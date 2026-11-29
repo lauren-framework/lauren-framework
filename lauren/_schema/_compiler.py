@@ -26,6 +26,7 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import json
 import pathlib
 import re
 import types
@@ -155,10 +156,11 @@ _CONSTRAINT_ATTRS = ("ge", "gt", "le", "lt", "multiple_of", "min_length", "max_l
 class _Meta:
     """Validation metadata collected from one ``Annotated[...]`` layer."""
 
-    __slots__ = ("constraints", "strict", "alias", "discriminator", "pydantic", "explicit")
+    __slots__ = ("constraints", "strict", "alias", "discriminator", "pydantic", "explicit", "schema_keywords")
 
     def __init__(self) -> None:
         self.constraints: list[_Constraint] = []
+        self.schema_keywords: dict[str, Any] = {}
         self.strict: bool | None = None
         self.alias: str | None = None
         self.discriminator: Any = None
@@ -170,6 +172,48 @@ def _is_field_descriptor(obj: Any) -> bool:
     from ..extractors import FieldDescriptor
 
     return isinstance(obj, FieldDescriptor)
+
+
+def _field_schema_keywords(descriptor: Any) -> dict[str, Any]:
+    """Validate documentation metadata without changing runtime validation."""
+    deprecated = descriptor.deprecated
+    if not isinstance(deprecated, bool):
+        raise CompileError(
+            "bad_constraint",
+            "FieldDescriptor.deprecated must be True or False; use QueryField(deprecated=True)",
+        )
+    keywords: dict[str, Any] = {"deprecated": True} if deprecated else {}
+    examples = descriptor.examples
+    if examples is None:
+        return keywords
+    if isinstance(examples, collections.abc.Mapping):
+        values = []
+        for name, example in examples.items():
+            if not isinstance(name, str) or not isinstance(example, collections.abc.Mapping):
+                raise CompileError(
+                    "bad_constraint",
+                    "FieldDescriptor.examples named entries must be ExampleObject mappings; "
+                    "use examples={'basic': {'value': ...}} or examples=[...]",
+                )
+            if "value" in example:
+                values.append(example["value"])
+    elif isinstance(examples, collections.abc.Sequence) and not isinstance(examples, (str, bytes, bytearray)):
+        values = list(examples)
+    else:
+        raise CompileError(
+            "bad_constraint",
+            "FieldDescriptor.examples must be a named mapping, a sequence of JSON values, or None; "
+            "use examples={'basic': {'value': ...}} or examples=[...]",
+        )
+    try:
+        # Snapshot mutable metadata and normalize tuples to JSON arrays. Do not
+        # stringify opaque objects: invalid documentation must fail at startup.
+        keywords["examples"] = json.loads(json.dumps(values, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise CompileError(
+            "bad_constraint", f"FieldDescriptor.examples must contain JSON-compatible inline values: {exc}"
+        ) from None
+    return keywords
 
 
 def collect_meta(metadata: tuple[Any, ...] | list[Any]) -> _Meta:
@@ -196,6 +240,7 @@ def collect_meta(metadata: tuple[Any, ...] | list[Any]) -> _Meta:
                 continue
             inner = collect_meta(list(getattr(item, "metadata", ()) or ()))
             meta.constraints.extend(inner.constraints)
+            meta.schema_keywords.update(inner.schema_keywords)
             meta.strict = inner.strict if inner.strict is not None else meta.strict
             alias = getattr(item, "alias", None)
             if isinstance(alias, str) and alias:
@@ -209,8 +254,11 @@ def collect_meta(metadata: tuple[Any, ...] | list[Any]) -> _Meta:
             meta.explicit = True
             continue
         legacy = _is_field_descriptor(item)
-        if legacy and getattr(item, "alias", None):
-            meta.alias = item.alias
+        if legacy:
+            meta.schema_keywords.pop("deprecated", None)
+            meta.schema_keywords.update(_field_schema_keywords(item))
+            if getattr(item, "alias", None):
+                meta.alias = item.alias
         found = False
         for attr in _CONSTRAINT_ATTRS:
             value = getattr(item, attr, None)
@@ -495,6 +543,8 @@ class TypeCompiler:
             node = self._constrain(node, meta.constraints, base)
         if meta.explicit and not node.explicit:
             node = _mark_explicit(node)
+        if meta.schema_keywords:
+            node = ConstrainedNode(node, [], schema_keywords=meta.schema_keywords)
         return node
 
     def _build_union(self, args: tuple[Any, ...], flavor: int) -> Node:
@@ -572,12 +622,12 @@ class TypeCompiler:
                 raise CompileError(
                     "unsupported_type", f"field {name!r} has no annotation", field=f"{cls.__name__}.{name}"
                 )
-            alias = _field_alias(ann)
-            wire = alias or (to_camel(name) if rename == "camel" else name)
             try:
+                alias = _field_alias(ann)
+                wire = alias or (to_camel(name) if rename == "camel" else name)
                 node = self.node(ann, field_flavor)
             except CompileError as exc:
-                if not init:
+                if not init and exc.reason == "unsupported_type":
                     node = AnyNode()
                 else:
                     if exc.field is None:

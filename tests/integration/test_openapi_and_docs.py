@@ -147,8 +147,9 @@ class TestRichOpenAPI:
         assert "requestBody" in op
         body = op["requestBody"]
         ref = body["content"]["application/json"]["schema"]["$ref"]
-        assert ref == "#/components/schemas/CreatePet"
-        assert "CreatePet" in schema["components"]["schemas"]
+        # Old pydantic releases split input/output components (``-Input``).
+        assert ref in ("#/components/schemas/CreatePet", "#/components/schemas/CreatePet-Input")
+        assert ref.rsplit("/", 1)[1] in schema["components"]["schemas"]
 
     @pytest.mark.asyncio
     async def test_response_model_referenced_in_200(self):
@@ -156,7 +157,7 @@ class TestRichOpenAPI:
         schema = app.openapi()
         op = schema["paths"]["/pets/{pet_id}"]["get"]
         ok = op["responses"]["200"]
-        assert ok["content"]["application/json"]["schema"]["$ref"].endswith("/Pet")
+        assert ok["content"]["application/json"]["schema"]["$ref"].endswith(("/Pet", "/Pet-Output"))
         # Extra responses declared on the route are preserved.
         assert "404" in op["responses"]
 
@@ -263,9 +264,15 @@ class TestDocsEndpoints:
         assert r.status_code == 200
         assert r.header("content-type").startswith("text/html")
         html = r.text
-        assert "SwaggerUIBundle" in html
+        # CSP-safe: the page carries data attributes and an external initializer.
+        assert 'data-docs-ui="swagger"' in html
+        assert "SwaggerUIBundle" not in html.split("swagger-ui-bundle.js")[0]
+        assert '<script src="/docs/init.js" defer></script>' in html
         # Default JSON URL is injected when docs_url is set and openapi_url isn't.
-        assert "/openapi.json" in html
+        assert 'data-openapi-url="/openapi.json"' in html
+        init = TestClient(app).get("/docs/init.js")
+        assert init.status_code == 200
+        assert "SwaggerUIBundle" in init.text
 
     @pytest.mark.asyncio
     async def test_redoc_served(self):
@@ -276,7 +283,10 @@ class TestDocsEndpoints:
         r = TestClient(app).get("/redoc")
         assert r.status_code == 200
         assert r.header("content-type").startswith("text/html")
-        assert "<redoc" in r.text
+        assert 'data-docs-ui="redoc"' in r.text
+        assert '<script src="/redoc/init.js" defer></script>' in r.text
+        assert "<redoc" not in r.text
+        assert TestClient(app).get("/redoc/init.js").status_code == 200
 
     @pytest.mark.asyncio
     async def test_all_three_together(self):
@@ -348,15 +358,15 @@ class TestDocsHelpers:
             title="Test",
             oauth2_redirect_url="https://example.com/oauth2/callback",
         )
-        assert "oauth2RedirectUrl" in html
-        assert "https://example.com/oauth2/callback" in html
+        assert 'data-oauth2-redirect-url="https://example.com/oauth2/callback"' in html
+        assert "SwaggerUIBundle(" not in html
 
     def test_swagger_ui_html_without_oauth2_redirect(self):
         from lauren._asgi._docs import swagger_ui_html
 
         html = swagger_ui_html(openapi_url="/openapi.json")
-        assert "oauth2RedirectUrl" not in html
-        assert "SwaggerUIBundle" in html
+        assert "data-oauth2-redirect-url" not in html
+        assert 'src="/docs/init.js"' in html
 
     def test_html_response_sets_content_type(self):
         from lauren._asgi._docs import html_response
@@ -401,7 +411,7 @@ class TestPythonTypeToSchema:
         from lauren._asgi._openapi import _python_type_to_schema
 
         result = _python_type_to_schema(bytes)
-        assert result == {"type": "string", "format": "binary"}
+        assert result == {"type": "string", "contentMediaType": "application/octet-stream"}
 
     def test_list_with_type_arg(self):
         from lauren._asgi._openapi import _python_type_to_schema
@@ -434,13 +444,13 @@ class TestPythonTypeToSchema:
         from lauren._asgi._openapi import _python_type_to_schema
 
         result = _python_type_to_schema(int | None)
-        assert result.get("type") == "integer"
+        assert result.get("type") == ["integer", "null"]
 
     def test_union_multiple_types(self):
         from lauren._asgi._openapi import _python_type_to_schema
 
         result = _python_type_to_schema(int | str)
-        assert "oneOf" in result
+        assert result == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
 
     def test_enum_type(self):
         from lauren._asgi._openapi import _python_type_to_schema

@@ -104,6 +104,7 @@ from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
 from .routing import PathConverter, RoutingConfig
+from .openapi import OpenAPIConfig
 from .serialization import (
     JSONEncoder,
     MsgspecEncoder,
@@ -404,6 +405,7 @@ __all__ = [
     # app
     "Lauren",
     "LaurenApp",
+    "OpenAPIConfig",
     "LaurenFactory",
     "DIContainer",
     "OperationScope",

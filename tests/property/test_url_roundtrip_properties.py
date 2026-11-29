@@ -131,4 +131,5 @@ def test_resolver_never_raises_and_only_reports_forwarded_values(
     if result.scheme is not None:
         assert result.scheme in ({"ws", "wss"} if websocket else {"http", "https"})
     if result.prefix is not None:
-        assert result.prefix.startswith("/") and not result.prefix.startswith("//")
+        # "" is the root prefix: a bare "/" has its trailing slash stripped.
+        assert result.prefix == "" or (result.prefix.startswith("/") and not result.prefix.startswith("//"))

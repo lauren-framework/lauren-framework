@@ -447,6 +447,8 @@ class FieldDescriptor:
     pattern: str | None = None
     description: str | None = None
     example: object | None = None
+    deprecated: bool = False
+    examples: Mapping[str, Any] | Sequence[Any] | None = None
 
     # ------------------------------------------------------------------
     # Composition — ``PathField(...) | pipe(fn) | MyPipeClass`` builds a
@@ -517,6 +519,8 @@ class FieldDescriptorKwargs(TypedDict, total=False):
     pattern: str | None
     description: str | None
     example: NotRequired[object | None]
+    deprecated: bool
+    examples: Mapping[str, Any] | Sequence[Any] | None
 
 
 def PathField(**kwargs: Unpack[FieldDescriptorKwargs]) -> FieldDescriptor:

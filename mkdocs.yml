@@ -195,6 +195,7 @@ nav:
     - Application Events: guides/events.md
     - Socket.IO: guides/socketio.md
     - Circular Module Imports: guides/circular-module-imports.md
+    - OpenAPI Contracts & Docs UIs: guides/openapi.md
     - OpenAPI Security from Guards: guides/openapi-security.md
     - Proxy & Static Files: guides/proxy-and-static-files.md
     - URLs, Proxies & Signed Links: guides/urls-and-proxies.md

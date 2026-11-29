@@ -9,6 +9,24 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `OpenAPIConfig` (`openapi=` on `LaurenFactory.create` and `Lauren`) builds the
+  OpenAPI 3.1 document once at startup from the compiled route plans and serves
+  cached bytes with an `ETag` (`If-None-Match` → 304). It configures `info`,
+  `servers`, `tags`, security schemes, operation-id and component-name
+  strategies, extra filtered documents (`OpenAPIDocument`), `WebhookSpec`
+  webhooks, build-time transformers and the error-response mode
+  (`"auto"` | `"declared"` | `"none"`). Document issues are kept on
+  `app.openapi_issues`; `OpenAPIConfig(strict=True)` raises `OpenAPISchemaError`
+  from `LaurenFactory.create` (off by default in 1.x). Mixing `openapi=` with the
+  legacy `openapi_*` / `docs_url` / `redoc_url` options raises
+  `OpenAPISchemaError(reason="conflicting_config")`.
+- `DocsUI` selects Swagger UI, ReDoc, Scalar or Stoplight Elements pages;
+  `DocsAssets` loads bundles from a CDN, explicit URLs or self-hosted files. Pages
+  carry no inline script (a `data-*` body plus a served `init.js`), so a strict
+  `script-src 'self'` CSP works.
+- Routes accept `openapi_extra=` and `examples=`; typed inputs document the
+  automatic `422` validation response and guards the `401`/`403` responses.
+
 - Typed URL-encoded and multipart forms for scalars, lists, optional values,
   dataclasses, `TypedDict`, Pydantic models and msgspec structs, including mixed
   text/file models. `FormField` and `UploadField` declare aliases, defaults and
@@ -26,6 +44,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- Generated OpenAPI documents are now 3.1-faithful: `Optional[T]` is
+  `type: [T, "null"]` (no `nullable`), unions are `anyOf`, `bytes` is
+  `contentMediaType`, `Literal` carries `type` with `const` / `enum`, and
+  `@raises` error responses pin the error `code`. Typed routes now list a `422`
+  response. The Swagger UI / ReDoc pages no longer embed an inline initializer;
+  they load `/docs/init.js` and `/redoc/init.js`. Set
+  `OpenAPIConfig(error_responses="declared")` to keep only `@raises` errors.
+- `OpenAPISchemaError` is now raised (invalid config, strict generation) instead of
+  reserved.
 - `UploadFile.read(size=-1)` now advances a file cursor. Call `await file.seek(0)`
   before rereading; `read_sync()` still returns a full-content snapshot without
   moving the cursor, and `UploadFile(data=...)` remains supported.

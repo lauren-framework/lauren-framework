@@ -784,6 +784,11 @@ exit).
   factory warns whenever they are on, and a production `Profile` from the typed
   configuration module makes `debug=` a `StartupError`
   (`reason="debug_in_production"`).
+- ❌ Treating `/docs` as a best-effort runtime view of an app. OpenAPI consumes
+  compiled route/extraction/response plans, builds once per app when docs are
+  enabled, and serves cached bytes. Use `OpenAPIConfig(strict=True)` in CI to
+  reject document issues; the 1.x default remains lenient. Schema extensions
+  reuse the app's type compiler, never another ad-hoc type translator.
 - ❌ Assuming dataclass / `TypedDict` bodies are type-checked under the 1.x
   default — `ValidationPolicy(stdlib_models="warn")` only *logs* what the native
   engine would reject and keeps the shallow value. Pass
