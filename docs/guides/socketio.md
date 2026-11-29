@@ -91,16 +91,38 @@ class MyGateway:
     ...
 ```
 
-Under the hood, `@socketio_controller` does three things:
+Under the hood, `@socketio_controller` is
+`@ws_controller(path, protocol=SocketIOProtocol(...))` plus the event mapping:
 
-1. Discovers all `@on_socketio_event`-marked methods.
-2. Synthesizes `@on_connect` / `@on_message("*")` / `@on_disconnect` hooks that drive
-   the Engine.IO + Socket.IO protocol state machine.
-3. Applies `@ws_controller(path)` so the existing WebSocket runtime (DI, middleware,
-   lifecycle) mounts the route.
+1. It discovers all `@on_socketio_event`-marked methods (reading each handler's
+   signature once, at decoration — nothing is inspected per event).
+2. It attaches `@on_connect` / `@on_message("*")` / `@on_disconnect` hooks that turn the
+   protocol's lifecycle and Socket.IO packets into calls of those handlers.
+3. It applies `@ws_controller(path, protocol=SocketIOProtocol(...))`, so the existing
+   WebSocket runtime (DI, lifecycle, limits, heartbeat) mounts the route.
+
+The Engine.IO / Socket.IO wire format is a [`WsProtocol`](websockets.md#wire-protocols-and-subprotocols):
+the runtime has no Socket.IO special case and patches nothing at import time. You can
+use the protocol directly with a plain `@ws_controller("/x", protocol=SocketIOProtocol())`
+and an `@on_message("*")` handler that takes an `InboundFrame`.
 
 The synthesized hooks live on the class's own `__dict__`, never a parent class, so
 Lauren's **strict inheritance rule** is preserved.
+
+### Heartbeat
+
+In Engine.IO v4 the **server** sends a `PING` every `pingInterval` and the client answers
+with `PONG`; a client that sees no `PING` within `pingInterval + pingTimeout` considers the
+connection dead and reconnects. `SocketIOProtocol` runs that heartbeat for you: it sends the
+`PING` every `ping_interval_ms` and closes the connection with code `1001` when no `PONG`
+follows within `ping_timeout_ms` (a handler that is still running cannot read the `PONG`, so
+it is not held against the client meanwhile). A client `PING` is still answered with `PONG`.
+Transport-level pings (`uvicorn --ws-ping-interval`) are a separate, server-side knob.
+`max_payload_bytes` is advertised in the handshake; enforce it with
+`@ws_controller(limits=WsLimits(max_message_bytes=...))` on a `SocketIOProtocol` gateway.
+
+A handler that raises is reported to the client as a Socket.IO `error` event
+(`["error", {"code", "message", "detail"}]`) after its ack, so the client keeps parsing the stream.
 
 ### Strict inheritance
 

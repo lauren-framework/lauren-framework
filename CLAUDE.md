@@ -430,6 +430,19 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   HTTP `Json[T]` extractors (pydantic, msgspec, dataclass, TypedDict) —
   the validator is built once at startup. `Discriminated[A | B, "key"]`
   payloads work the same way without requiring pydantic.
+- **Envelope and replies.** The default wire format (`JsonEnvelopeProtocol`) is
+  `{"event", "data", "ref"}`. A handler's **return value is its reply**: a frame
+  with a `ref` gets exactly one `{"event", "ref", "ok", "data" | "error"}` frame
+  (`None` is the ack); a frame without one behaves as before. `@on_message(reply=
+  "auto" | "always" | "never")`, `WsReply`, `@emits(Model, event=...)` + `ws.emit`
+  (typed pushes), `WsLimits` / `heartbeat=`, `WsConcurrency` (`$cancel`, FIFO
+  lanes) and `protocol=` (a `WsProtocol`: JSON envelope, raw text, Socket.IO) are
+  all `@ws_controller` options validated at startup. Event names starting with
+  `$` are reserved. `app.asyncapi()` is the startup-built AsyncAPI 3.0 contract
+  (`AsyncAPIConfig`, `asyncapi_url=` / `asyncapi_docs_url=`), built on the OpenAPI
+  schema registry — never a second schema emitter. Frames reach handlers through
+  `lauren/_wsproto.py` (protocols, limits) and `lauren/_ws_runtime.py` (dispatch);
+  the runtime holds no Socket.IO special case.
 - **Broadcast/rooms.** `BroadcastGroup` is a DI-injectable provider
   with `subscribe / unsubscribe / broadcast / unsubscribe_all`. The
   default in-process implementation is fine for single-worker dev;
@@ -716,6 +729,15 @@ exit).
   guards/interceptors on `@on_disconnect` / `@on_error` or on Socket.IO
   `@on_socketio_event` handlers, are rejected at startup; class-level
   `@use_middlewares` on a gateway never runs and logs a startup warning.
+- ❌ Hand-writing a correlation id in `data` and a `ws.send_json({"id": ...})`
+  reply. Have the client send a `ref` and **return** the value from the
+  `@on_message` handler: one correlated reply (or error reply) is sent for you.
+  Under `WsConcurrency` the handlers of one connection share its request-scoped
+  providers, and a handler must be cancel-safe (`$cancel` raises
+  `asyncio.CancelledError` in it).
+- ❌ Patching `lauren._ws_runtime` (or any module) to speak another wire format.
+  Implement a `WsProtocol` (`decode` / `encode_*` / `heartbeat` / `on_open`) and pass
+  `@ws_controller(path, protocol=...)`; keep per-connection state on `ws.state`.
 - ❌ Expecting `@post_construct` / `@pre_destruct` to fire per-request
   on a controller — `@controller` defaults to `Scope.SINGLETON` (NestJS
   behaviour), so lifecycle hooks fire once at startup/shutdown. If a

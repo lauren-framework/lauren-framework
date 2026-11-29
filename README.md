@@ -168,7 +168,11 @@ core ideas:
 * **WebSockets** — First-class `@ws_controller` gateways with typed validated
   frames, discriminated-union dispatch (`Discriminated[A | B, "key"]`),
   `BroadcastGroup` rooms, and native guard/interceptor enforcement via
-  `WsConnectionContext`.
+  `WsConnectionContext` (per connection) and `WsMessageContext` (per message).
+  A handler's return value is its reply (`ref` correlation, acks, error
+  replies), `@emits` + `ws.emit` push typed events, `WsLimits` / `heartbeat=`
+  bound frames, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
+  document (`AsyncAPIConfig`) with a docs page.
 * **Server-Sent Events** — `EventStream` with keep-alive heartbeats and
   `Last-Event-ID` resumability for AI token-streaming patterns.
 * **Typed streaming** — `StreamingResponse[T]` auto-negotiates between SSE,

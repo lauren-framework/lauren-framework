@@ -103,7 +103,7 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-lan-connect: [__WebSockets__](websockets.md)
 
     ---
-    First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed Pydantic frames, `BroadcastGroup` rooms, in-process testing.
+    First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed frames, request/reply with `ref`, `@emits` events, limits and heartbeats, concurrency with `$cancel`, `BroadcastGroup` rooms, in-process testing.
 
 -   :material-broadcast: [__Server-Sent Events__](server-sent-events.md)
 
@@ -134,6 +134,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     Engine.IO v4 / Socket.IO v5 adapter — `@socketio_controller`, `@on_socketio_event`, `SocketIOConnection`, automatic ACKs, DI injection.
+
+-   :material-lan-pending: [__AsyncAPI for WebSockets__](asyncapi.md)
+
+    ---
+    `app.asyncapi()` builds a validated AsyncAPI 3.0 document of your gateways at startup — channels, typed events, replies, security — served with a CSP-safe docs page; `strict=True` fails CI.
 
 -   :material-sync-circle: [__Circular Module Imports__](circular-module-imports.md)
 
