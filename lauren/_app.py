@@ -113,6 +113,10 @@ class Lauren:
         trust_deadline_header: bool = False,
         default_cache_control: Any | None = None,
         auto_etag: bool = False,
+        asyncapi: Any | None = None,
+        asyncapi_url: str | None = None,
+        asyncapi_docs_url: str | None = None,
+        ws_limits: Any | None = None,
     ) -> None:
         legacy = {
             "title": title,
@@ -206,6 +210,10 @@ class Lauren:
         self._trust_deadline_header = trust_deadline_header
         self._default_cache_control = default_cache_control
         self._auto_etag = auto_etag
+        self._asyncapi = asyncapi
+        self._asyncapi_url = asyncapi_url
+        self._asyncapi_docs_url = asyncapi_docs_url
+        self._ws_limits = ws_limits
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -601,6 +609,10 @@ class Lauren:
             trust_deadline_header=self._trust_deadline_header,
             default_cache_control=self._default_cache_control,
             auto_etag=self._auto_etag,
+            asyncapi=self._asyncapi,
+            asyncapi_url=self._asyncapi_url,
+            asyncapi_docs_url=self._asyncapi_docs_url,
+            ws_limits=self._ws_limits,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------
@@ -638,6 +650,18 @@ class Lauren:
                 "Await app.startup() first, or make at least one request."
             )
         return self._compiled.openapi()
+
+    def asyncapi(self) -> dict[str, Any]:
+        """Return the AsyncAPI 3.0 document of the WebSocket gateways.
+
+        Like :meth:`openapi`, available once the app is compiled.
+        """
+        if self._compiled is None:
+            raise LifecycleViolationError(
+                "asyncapi() is available only after startup(). "
+                "Await app.startup() first, or make at least one request."
+            )
+        return self._compiled.asyncapi()
 
     def routes(self) -> list[Any]:
         """Return the compiled route list.

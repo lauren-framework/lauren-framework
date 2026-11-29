@@ -28,8 +28,9 @@ surface (decorators, :class:`WebSocket`, :class:`BroadcastGroup`).
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import inspect as _inspect
-import json as _jsonlib
 import logging as _stdlib_logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -70,6 +71,22 @@ from .extractors import (
 )
 from .streaming import _build_adapter
 from ._urls._url import UrlAccess
+from ._wsproto import (
+    DEFAULT_PROTOCOL,
+    EMPTY_EMITS,
+    RESERVED_EVENT_PREFIX,
+    WS_EMITS,
+    ControlFrame,
+    EmitRegistry,
+    InboundFrame,
+    RateLimiter,
+    WsConcurrency,
+    WsEmitMeta,
+    WsLimits,
+    WsReply,
+    check_protocol,
+    negotiate_subprotocol,
+)
 from .types import Headers, Scope as DScope
 from .websockets import (
     WebSocket,
@@ -277,6 +294,13 @@ class CompiledMessage:
     #: apply their merge policy; string keys: the method wins) — what
     #: ``WsMessageContext.get_metadata`` reads.
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: ``"auto"`` / ``"always"`` / ``"never"`` from ``@on_message(reply=...)``.
+    reply_mode: str = "auto"
+    #: The handler's resolved return annotation (``None`` for ``-> None`` or no annotation) —
+    #: what AsyncAPI documents as the reply payload.
+    reply_type: Any = None
+    #: Whether the handler declares a return annotation at all.
+    reply_annotated: bool = False
 
 
 @dataclass
@@ -333,6 +357,20 @@ class CompiledGateway:
     #: Canonical host pattern of the gateway, captured during compilation.
     host: str | None = None
     route_name: str | None = None
+    #: The wire protocol every frame of this gateway goes through.
+    protocol: Any = DEFAULT_PROTOCOL
+    #: Effective per-connection limits (the gateway's own, else the app default).
+    limits: WsLimits | None = None
+    #: Seconds between heartbeat frames (``None``: the protocol's own, if any).
+    heartbeat: float | None = None
+    #: ``@emits`` table (the outbound events this gateway declares).
+    emits: EmitRegistry = EMPTY_EMITS
+    #: The same table with outbound validation on — used by ``WsTestClient`` sessions.
+    emits_checked: EmitRegistry = EMPTY_EMITS
+    #: ``"reply"`` or ``"close"``: what a denied per-message guard does.
+    on_message_denied: str = "reply"
+    #: Concurrent frame handling (``None`` or ``max_in_flight == 1``: one frame at a time).
+    concurrency: WsConcurrency | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +385,8 @@ def compile_gateways(
     ws_router: Router,
     logger: Any,
     validation: Any = None,
+    ws_limits: WsLimits | None = None,
+    debug: bool = False,
 ) -> dict[str, CompiledGateway]:
     """Walk ``module_graph``, build :class:`CompiledGateway` for every
     class that has its OWN ``@ws_controller`` marker.
@@ -365,7 +405,9 @@ def compile_gateways(
     ``validation`` is the app's validation runtime
     (:class:`lauren._schema._params.ValidationRuntime`); with it, every typed
     payload and every path / query / header / cookie parameter is compiled
-    with the same type compiler HTTP handlers use.
+    with the same type compiler HTTP handlers use. ``ws_limits`` is the app's
+    default :class:`~lauren.websockets.WsLimits` (a gateway's own wins);
+    ``debug`` turns outbound-event validation on for gateways that do not say.
     """
     from .reflect._reader import (  # noqa: PLC0415
         reflect_guards,
@@ -379,6 +421,13 @@ def compile_gateways(
         hooks = discover_ws_hooks(cls)
         owning_module = module_graph.module_for_controller(cls)
         _reject_unsupported_hook_policies(cls, hooks)
+        protocol = ctrl_meta.protocol if ctrl_meta.protocol is not None else DEFAULT_PROTOCOL
+        problem = check_protocol(protocol)
+        if problem is not None:
+            raise StartupError(
+                f"gateway {cls.__name__} has an invalid wire protocol {protocol!r}: {problem}",
+                detail={"reason": "ws_protocol_invalid", "gateway": cls.__name__, "problem": problem},
+            )
         class_guards = reflect_guards(cls)
         class_interceptors = reflect_interceptors(cls)
         class_values, class_keys = own_metadata(cls)
@@ -465,6 +514,7 @@ def compile_gateways(
                     f"duplicate @on_message({event!r}) on gateway {cls.__name__}",
                     detail={"gateway": cls.__name__, "event": event},
                 )
+            _reject_reserved_event(cls, event, f"@on_message({event!r})")
             extractions = _compile_ws_signature(
                 cls,
                 fn,
@@ -483,6 +533,7 @@ def compile_gateways(
                 validation=validation,
                 route=f"WEBSOCKET {path} #{event}",
             )
+            reply_type, reply_annotated = _reply_type(fn)
             messages[event] = CompiledMessage(
                 event=event,
                 handler_fn=fn,
@@ -495,6 +546,9 @@ def compile_gateways(
                 metadata=merge_metadata_levels(
                     [class_level, (f"handler {cls.__qualname__}.{fn.__name__}", *own_metadata(fn))]
                 ),
+                reply_mode=meta.reply,
+                reply_type=reply_type,
+                reply_annotated=reply_annotated,
             )
             all_metas.append(meta)
             logger.log(
@@ -504,6 +558,8 @@ def compile_gateways(
                 path=entry.path_template,
                 handler=f"{cls.__name__}.{fn.__name__}",
             )
+
+        emits_registry, emits_checked = _compile_emits(cls, ctrl_meta, validation=validation, debug=debug)
 
         class_middlewares = reflect_middlewares(cls)
         if class_middlewares:
@@ -551,10 +607,91 @@ def compile_gateways(
             on_connect_interceptors=connect_interceptors,
             guarded_handlers=frozenset(m.handler_fn for m in messages.values() if m.guards or m.interceptors)
             - {hooks["on_connect"], hooks["on_disconnect"], hooks["on_error"]},
+            protocol=protocol,
+            limits=ctrl_meta.limits if ctrl_meta.limits is not None else ws_limits,
+            heartbeat=ctrl_meta.heartbeat,
+            emits=emits_registry,
+            emits_checked=emits_checked,
+            on_message_denied=ctrl_meta.on_message_denied,
+            concurrency=ctrl_meta.concurrency,
         )
         # Host-routed gateways are keyed ``host + path`` (``entry.handler_key``).
         gateways[entry.handler_key[1]] = compiled
     return gateways
+
+
+def _reject_reserved_event(cls: type, event: str, where: str) -> None:
+    """Fail startup for an event name in the ``$`` namespace the framework reserves."""
+    if event.startswith(RESERVED_EVENT_PREFIX):
+        raise StartupError(
+            f"{where} on gateway {cls.__name__}: event names starting with "
+            f"{RESERVED_EVENT_PREFIX!r} are reserved for framework control frames",
+            detail={"reason": "ws_reserved_event", "gateway": cls.__name__, "event": event},
+        )
+
+
+def _reply_type(fn: Callable[..., Any]) -> tuple[Any, bool]:
+    """The handler's return annotation as ``(type, annotated)``; ``-> None`` gives ``(None, True)``."""
+    from ._asgi import _safe_type_hints  # noqa: PLC0415
+
+    hints = _safe_type_hints(fn)
+    if "return" not in hints:
+        return None, False
+    annotation = hints["return"]
+    if annotation is None or annotation is type(None):
+        return None, True
+    return annotation, True
+
+
+def _compile_emits(
+    cls: type, ctrl_meta: WsControllerMeta, *, validation: Any, debug: bool
+) -> tuple[EmitRegistry, EmitRegistry]:
+    """Build the gateway's ``@emits`` table, rejecting duplicate events and doubly-mapped types."""
+    declared: dict[str, WsEmitMeta] = {}
+    types: dict[type, str] = {}
+    for meta in cls.__dict__.get(WS_EMITS, ()):
+        _reject_reserved_event(cls, meta.event, f"@emits(..., event={meta.event!r})")
+        if meta.event in declared:
+            raise StartupError(
+                f"duplicate @emits event {meta.event!r} on gateway {cls.__name__}",
+                detail={"reason": "ws_duplicate_emit", "gateway": cls.__name__, "event": meta.event},
+            )
+        if isinstance(meta.model, type):
+            if meta.model in types:
+                raise StartupError(
+                    f"{meta.model.__name__} is declared with @emits twice on gateway {cls.__name__} "
+                    f"(events {types[meta.model]!r} and {meta.event!r})",
+                    detail={
+                        "reason": "ws_duplicate_emit",
+                        "gateway": cls.__name__,
+                        "type": meta.model.__name__,
+                        "events": [types[meta.model], meta.event],
+                    },
+                )
+            types[meta.model] = meta.event
+        declared[meta.event] = meta
+    if not declared and not ctrl_meta.strict_events:
+        return EMPTY_EMITS, EMPTY_EMITS
+    validators: dict[str, Any] = {}
+    compiler = getattr(validation, "compiler", None)
+    if compiler is not None:
+        for event, meta in declared.items():
+            try:
+                validators[event] = compiler.compile(meta.model)
+            except Exception:  # a type the engine cannot describe is simply not validated
+                continue
+    validate = ctrl_meta.validate_outbound if ctrl_meta.validate_outbound is not None else debug
+    registry = EmitRegistry(
+        types, declared, strict=ctrl_meta.strict_events, validate=validate, validators=validators
+    )
+    checked = (
+        registry
+        if registry.validate or ctrl_meta.validate_outbound is not None
+        else EmitRegistry(
+            types, declared, strict=ctrl_meta.strict_events, validate=True, validators=validators
+        )
+    )
+    return registry, checked
 
 
 def _reject_unsupported_hook_policies(cls: type, hooks: dict[str, Any]) -> None:
@@ -762,11 +899,10 @@ def _compile_ws_signature(
     doesn't know about and resolve them ourselves in
     :func:`_bind_ws_kwargs`.
     """
+    from ._asgi import _safe_type_hints  # noqa: PLC0415
+
     sig = _inspect.signature(fn)
-    try:
-        hints = _inspect.get_annotations(fn, eval_str=True)
-    except Exception:
-        hints = {}
+    hints = _safe_type_hints(fn)
     extractions: list[Extraction] = []
 
     # Both ``self`` (instance methods) and ``cls`` (classmethods) are
@@ -791,6 +927,21 @@ def _compile_ws_signature(
                 Extraction(
                     name=name,
                     source="websocket",
+                    inner_type=ann,
+                    field_descriptor=None,
+                    default=default,
+                    has_default=has_default,
+                )
+            )
+            continue
+
+        # Rule 2a: the decoded frame itself (event, ref, raw data) — for
+        # wildcard handlers and protocols that hand over undecoded text.
+        if ann is InboundFrame:
+            extractions.append(
+                Extraction(
+                    name=name,
+                    source="ws_frame",
                     inner_type=ann,
                     field_descriptor=None,
                     default=default,
@@ -1071,6 +1222,10 @@ async def handle_websocket(
     )
     if host_params:
         ws.host_params = dict(host_params)
+    protocol = gateway.protocol
+    ws._protocol = protocol
+    # Outbound events are validated under ``debug=`` and in ``WsTestClient`` sessions.
+    ws._emits = gateway.emits_checked if scope.get(TEST_SESSION_KEY) else gateway.emits
 
     request_cache: dict[type, Any] = {}
     # EventPublisher (lauren.events) joins this connection's DI scope through it.
@@ -1156,11 +1311,13 @@ async def handle_websocket(
     ) -> Any:
         """Run one frame through its handler's guards, then interceptors, then the handler.
 
-        A guard returning a falsy value answers with an error frame built
+        A guard returning a falsy value denies the frame with an error built
         from its ``deny_error`` (``forbidden`` by default); a guard raising
-        an :class:`HTTPError` answers with that error's envelope. Either way the handler does not run and the
-        connection stays open. Any other exception propagates to the
-        frame loop like a handler error.
+        an :class:`HTTPError` denies it with that error. Either way the handler
+        does not run: :class:`_Denied` carries the error to the frame dispatcher,
+        which answers (a correlated reply, an error frame, or a close). Any
+        other exception propagates like a handler error. Returns the handler's
+        value, as transformed by the interceptors.
         """
         msg_ctx = WsMessageContext(
             request=_ws_ctx.request,
@@ -1182,18 +1339,15 @@ async def handle_websocket(
             try:
                 allowed = await guard.can_activate(msg_ctx)
             except HTTPError as denial:
-                await _emit_error_frame(ws, denial)
-                return None
+                raise _Denied(denial) from denial
             if not allowed:
-                await _emit_error_frame(
-                    ws,
+                raise _Denied(
                     app._guard_denial(
                         guard_cls,
                         message=f"guard {guard_cls.__name__} denied the message",
                         detail={"guard": guard_cls.__name__, "event": event},
-                    ),
+                    )
                 )
-                return None
 
         async def _invoke_handler() -> Any:
             return await _call_hook(compiled.handler_fn, compiled.extractions, extra_values)
@@ -1285,6 +1439,20 @@ async def handle_websocket(
                 await _finalize_scope(container, request_cache)
                 return
 
+        # --- Subprotocol negotiation: the client must offer one the protocol speaks ---
+        acceptable, selected = negotiate_subprotocol(protocol, ws.client_subprotocols)
+        if not acceptable:
+            await send({"type": "websocket.close", "code": 1002, "reason": "subprotocol_mismatch"})
+            logger.warn(
+                f"WebSocket handshake rejected: none of {list(ws.client_subprotocols)} is a "
+                f"subprotocol of {protocol.name} ({list(protocol.subprotocols)})",
+                context="WebSocket",
+                path=path,
+            )
+            await _finalize_scope(container, request_cache)
+            return
+        ws._negotiated_subprotocol = selected
+
         # --- @on_connect (optionally wrapped by interceptors) ---
         async def _run_connect() -> Any:
             """Run @on_connect + auto-accept; innermost of the interceptor chain."""
@@ -1338,11 +1506,97 @@ async def handle_websocket(
 
     # ---- Message dispatch loop ----
 
+    async def _on_frame_error(exc: Exception) -> None:
+        """Report a failed frame: a correlated error reply, or an uncorrelated error frame."""
+        frame: InboundFrame | None = None
+        if isinstance(exc, _FrameFailure):
+            frame, exc = exc.frame, exc.error
+        if isinstance(exc, _Denied):
+            await _emit_error_frame(ws, exc.error)
+            return
+        if isinstance(exc, WebSocketError) or (frame is not None and isinstance(exc, LaurenError)):
+            # Validation + protocol errors (and, for a frame with a ``ref``, any
+            # Lauren error such as an ``HTTPError``): answer with the error
+            # itself; don't close unless the handler opted to.
+            if frame is None:
+                await _emit_error_frame(ws, exc)  # type: ignore[arg-type]
+            else:
+                await _send_error_reply(ws, protocol, frame, exc)  # type: ignore[arg-type]
+            return
+        handled = False
+        if gateway.on_error is not None:
+            try:
+                await _run_hook(
+                    gateway.on_error,
+                    gateway.on_error_extractions,
+                    extra_values={
+                        "__ws_error__": exc,
+                    },
+                )
+                handled = True
+            except Exception:
+                _stdlib_logging.getLogger("lauren").exception("Error in @on_error handler")
+        if frame is not None:
+            # Exactly one reply per frame with a ``ref``, handled or not.
+            if not handled:
+                _stdlib_logging.getLogger("lauren").error(
+                    "Unhandled error in @on_message handler", exc_info=exc
+                )
+            await _send_error_reply(
+                ws,
+                protocol,
+                frame,
+                _coded_error("internal_error", "internal error", {"type": type(exc).__name__}),
+            )
+        elif not handled:
+            _stdlib_logging.getLogger("lauren").error("Unhandled error in @on_message handler", exc_info=exc)
+            await _emit_error_frame(
+                ws,
+                WebSocketError(
+                    "internal error",
+                    detail={"type": type(exc).__name__},
+                ),
+            )
+
     disconnect_reason: WebSocketDisconnect | None = None
+    limits = gateway.limits
+    limiter = (
+        RateLimiter(limits.messages_per_second, limits.bucket_capacity)
+        if limits is not None and limits.messages_per_second is not None
+        else None
+    )
+    idle_timeout = limits.idle_timeout if limits is not None else None
+    heartbeat_interval = gateway.heartbeat or getattr(protocol, "heartbeat_interval", None)
+    heartbeat_timeout = getattr(protocol, "heartbeat_timeout", None) if heartbeat_interval else None
+    # The reader only races a stop signal when something can end the connection
+    # from outside it (an idle timeout, a missed heartbeat ack); otherwise the
+    # plain ``await ws.receive()`` fast path stays.
+    managed = idle_timeout is not None or heartbeat_timeout is not None
+    stop: asyncio.Event | None = asyncio.Event() if managed else None
+    reader = _Reader(ws, stop, idle_timeout) if stop is not None else None
+    heartbeat_task: asyncio.Task[None] | None = None
+    runner: _FrameRunner | None = None
+    if gateway.concurrency is not None and gateway.concurrency.max_in_flight > 1:
+        ws._send_lock = asyncio.Lock()
+        runner = _FrameRunner(gateway, ws, _run_hook, _on_frame_error)
+    if heartbeat_interval:
+        ws._heartbeat_ack = asyncio.Event()
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
+        )
     try:
         while ws.connected:
             try:
-                msg = await ws.receive()
+                if reader is not None:
+                    received = await reader.next()
+                    if received is None:
+                        break
+                    if received is _IDLE:
+                        await ws.close(code=1001, reason="idle_timeout")
+                        break
+                    msg = received
+                else:
+                    msg = await ws.receive()
             except WebSocketDisconnect as exc:
                 disconnect_reason = exc
                 break
@@ -1354,46 +1608,38 @@ async def handle_websocket(
                 # ``disconnect`` flow from client → server.
                 continue
 
+            if limits is not None:
+                verdict = await _check_limits(ws, gateway, limits, limiter, msg)
+                if verdict == _FRAME_DROPPED:
+                    continue
+                if verdict == _FRAME_CLOSED:
+                    break
+
+            ws._busy = True
             try:
-                if "bytes" in msg and msg["bytes"] is not None:
+                if runner is not None:
+                    await runner.feed(msg)
+                elif "bytes" in msg and msg["bytes"] is not None:
                     await _dispatch_binary(gateway, _run_hook, msg["bytes"], ws)
                 elif "text" in msg and msg["text"] is not None:
                     await _dispatch_text(gateway, _run_hook, msg["text"], ws)
             except WebSocketDisconnect as exc:
                 disconnect_reason = exc
                 break
-            except WebSocketError as exc:
-                # Validation + protocol errors: reply with a structured
-                # error frame; don't close unless the handler opted to.
-                await _emit_error_frame(ws, exc)
             except Exception as exc:
-                handled = False
-                if gateway.on_error is not None:
-                    try:
-                        await _run_hook(
-                            gateway.on_error,
-                            gateway.on_error_extractions,
-                            extra_values={
-                                "__ws_error__": exc,
-                            },
-                        )
-                        handled = True
-                    except Exception:
-                        import logging as _logging
-
-                        _logging.getLogger("lauren").exception("Error in @on_error handler")
-                if not handled:
-                    import logging as _logging
-
-                    _logging.getLogger("lauren").exception("Unhandled error in @on_message handler")
-                    await _emit_error_frame(
-                        ws,
-                        WebSocketError(
-                            "internal error",
-                            detail={"type": type(exc).__name__},
-                        ),
-                    )
+                await _on_frame_error(exc)
+            finally:
+                ws._busy = False
     finally:
+        # The heartbeat and the reader's stop watcher end with the loop.
+        if reader is not None:
+            reader.close()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+        # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
+        if runner is not None:
+            await runner.close()
         # ---- @on_disconnect + scope cleanup ----
         try:
             await _run_hook(
@@ -1423,76 +1669,338 @@ async def handle_websocket(
         )
 
 
-async def _dispatch_text(
+#: ``_Reader.next`` result: no frame arrived within ``idle_timeout``.
+_IDLE: Any = object()
+
+#: ``_check_limits`` verdicts.
+_FRAME_OK, _FRAME_DROPPED, _FRAME_CLOSED = 0, 1, 2
+
+
+class _Reader:
+    """Reads frames while watching for a reason to stop (idle timeout, missed heartbeat).
+
+    ``next()`` returns the next ASGI message, :data:`_IDLE` when none arrived
+    within ``idle_timeout``, or ``None`` once ``stop`` was set (the connection
+    was closed from outside the loop). A peer disconnect raises
+    :class:`WebSocketDisconnect`, as ``ws.receive()`` does.
+    """
+
+    __slots__ = ("_ws", "_stop", "_idle", "_stopper")
+
+    def __init__(self, ws: WebSocket, stop: asyncio.Event, idle_timeout: float | None) -> None:
+        self._ws = ws
+        self._stop = stop
+        self._idle = idle_timeout
+        self._stopper: asyncio.Future[Any] = asyncio.ensure_future(stop.wait())
+
+    async def next(self) -> Any:
+        receiving = asyncio.ensure_future(self._ws.receive())
+        try:
+            done, _ = await asyncio.wait(
+                {receiving, self._stopper}, timeout=self._idle, return_when=asyncio.FIRST_COMPLETED
+            )
+        except BaseException:
+            receiving.cancel()
+            raise
+        if receiving in done:
+            return receiving.result()
+        receiving.cancel()
+        await asyncio.gather(receiving, return_exceptions=True)
+        return None if self._stopper in done else _IDLE
+
+    def close(self) -> None:
+        self._stopper.cancel()
+
+
+async def _heartbeat_loop(
+    ws: WebSocket, protocol: Any, interval: float, timeout: float | None, stop: asyncio.Event | None
+) -> None:
+    """Send the protocol's heartbeat frame every ``interval`` seconds; close on a missed ack.
+
+    With a ``timeout`` the peer must answer (``heartbeat_ack``) in time or the
+    connection closes with 1001. A sequential handler that is still running
+    cannot read the ack, so a timeout while one runs is not held against the peer.
+    """
+    ack = ws._heartbeat_ack
+    assert ack is not None
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            frame = protocol.heartbeat()
+            if frame is None or not ws.connected:
+                return
+            ack.clear()
+            await ws.send_frame(frame)
+            if timeout is None:
+                continue
+            try:
+                await asyncio.wait_for(ack.wait(), timeout)
+            except asyncio.TimeoutError:
+                if not ws._busy:
+                    await ws.close(code=1001, reason="heartbeat_timeout")
+                    if stop is not None:
+                        stop.set()
+                    return
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # the socket went away under us; the frame loop reports the disconnect
+        return
+
+
+class _FrameRunner:
+    """Runs a connection's frames concurrently (``WsConcurrency(max_in_flight > 1)``).
+
+    The frame loop only reads and decodes: a control frame (``$cancel``,
+    heartbeats) is acted on at once, any other frame goes into a queue as long
+    as the reader's lookahead (``max_in_flight`` frames) allows — beyond that the
+    loop stops reading, so the transport pushes back instead of the server
+    buffering. A pump task starts each queued frame as soon as one of
+    ``max_in_flight`` slots is free. Frames in the same ordering lane take a
+    per-lane lock in arrival order, so they run strictly one after another.
+    ``close`` cancels everything still running and waits ``drain_timeout``.
+    """
+
+    def __init__(
+        self,
+        gateway: CompiledGateway,
+        ws: WebSocket,
+        run_hook: Callable[..., Awaitable[Any]],
+        on_error: Callable[[Exception], Awaitable[None]],
+    ) -> None:
+        concurrency = gateway.concurrency
+        assert concurrency is not None
+        self._gateway = gateway
+        self._ws = ws
+        self._run_hook = run_hook
+        self._on_error = on_error
+        self._concurrency = concurrency
+        self._queue: asyncio.Queue[InboundFrame] = asyncio.Queue(maxsize=concurrency.max_in_flight)
+        self._slots = asyncio.Semaphore(concurrency.max_in_flight)
+        self._lanes: dict[Any, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._by_ref: dict[Any, asyncio.Task[None]] = {}
+        self._queued: set[Any] = set()
+        self._cancelled: set[Any] = set()
+        self._pump_task = asyncio.create_task(self._pump())
+
+    async def feed(self, msg: dict[str, Any]) -> None:
+        """Decode one received message; run control frames now, queue everything else."""
+        data = msg.get("bytes")
+        if data is not None:
+            frame: Any = InboundFrame(BINARY_EVENT, data, None, True, data)
+        else:
+            text = msg.get("text")
+            if text is None:
+                return
+            frame = self._gateway.protocol.decode(text)
+            if frame is None:
+                return
+            if isinstance(frame, ControlFrame):
+                if frame.kind == "cancel":
+                    self.cancel(frame.ref)
+                else:
+                    await _handle_control(self._ws, frame)
+                return
+        if frame.ref is not None:
+            self._queued.add(frame.ref)
+        await self._queue.put(frame)
+
+    def cancel(self, ref: Any) -> None:
+        """Cancel the frame with this ``ref``, running or still queued; an unknown ref is ignored."""
+        task = self._by_ref.get(ref)
+        if task is not None:
+            self._cancelled.add(ref)
+            task.cancel()
+        elif ref in self._queued:
+            self._cancelled.add(ref)
+
+    async def _pump(self) -> None:
+        while True:
+            frame = await self._queue.get()
+            await self._slots.acquire()
+            ref = frame.ref
+            self._queued.discard(ref)
+            if ref is not None and ref in self._cancelled:
+                self._cancelled.discard(ref)
+                self._slots.release()
+                await self._reply_cancelled(frame)
+                continue
+            try:
+                lane = self._concurrency.lane(frame.event, frame.data)
+            except Exception as exc:
+                self._slots.release()
+                await self._on_error(exc)
+                continue
+            task = asyncio.create_task(self._run(frame, self._lane_lock(lane)))
+            self._tasks.add(task)
+            if ref is not None:
+                self._by_ref[ref] = task
+            task.add_done_callback(functools.partial(self._finished, ref=ref))
+
+    def _lane_lock(self, lane: Any) -> asyncio.Lock | None:
+        if lane is None:
+            return None
+        return self._lanes.setdefault(lane, asyncio.Lock())
+
+    def _finished(self, task: asyncio.Task[None], *, ref: Any) -> None:
+        self._tasks.discard(task)
+        if ref is not None and self._by_ref.get(ref) is task:
+            del self._by_ref[ref]
+        self._cancelled.discard(ref)
+        self._slots.release()
+
+    async def _run(self, frame: InboundFrame, lane: asyncio.Lock | None) -> None:
+        try:
+            if lane is None:
+                await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
+            else:
+                async with lane:
+                    await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
+        except asyncio.CancelledError:
+            if frame.ref is None or frame.ref not in self._cancelled:
+                raise  # the connection is closing, not a ``$cancel``
+            await self._reply_cancelled(frame)
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:
+            await self._on_error(exc)
+
+    async def _reply_cancelled(self, frame: InboundFrame) -> None:
+        compiled = self._gateway.messages.get(frame.event) or self._gateway.messages.get(WILDCARD_EVENT)
+        if frame.ref is None or (compiled is not None and compiled.reply_mode == "never"):
+            return
+        await _send_error_reply(
+            self._ws,
+            self._gateway.protocol,
+            frame,
+            _coded_error("cancelled", "the frame was cancelled", {"event": frame.event}),
+        )
+
+    async def close(self) -> None:
+        """Cancel the pump and every running frame, then wait up to ``drain_timeout`` for them."""
+        self._pump_task.cancel()
+        tasks = [self._pump_task, *self._tasks]
+        for task in tasks:
+            task.cancel()
+        _done, pending = await asyncio.wait(tasks, timeout=self._concurrency.drain_timeout)
+        if pending:
+            _stdlib_logging.getLogger("lauren").warning(
+                "%d WebSocket handler(s) ignored cancellation for %.1fs after the connection closed",
+                len(pending),
+                self._concurrency.drain_timeout,
+            )
+
+
+async def _check_limits(
+    ws: WebSocket,
+    gateway: CompiledGateway,
+    limits: WsLimits,
+    limiter: RateLimiter | None,
+    msg: dict[str, Any],
+) -> int:
+    """Apply the gateway's :class:`WsLimits` to one received message.
+
+    Returns :data:`_FRAME_OK` to dispatch it, :data:`_FRAME_DROPPED` after
+    answering a ``rate_limited`` error, or :data:`_FRAME_CLOSED` once the
+    connection was closed (1009 for an oversized frame, 1008 for sustained abuse).
+    """
+    text = msg.get("text")
+    data = msg.get("bytes")
+    cap = limits.max_message_bytes
+    if cap is not None:
+        if data is not None:
+            size = len(data)
+        elif text is not None:
+            chars = len(text)
+            # A character is at most 4 UTF-8 bytes: only borderline text is encoded to be measured.
+            size = chars if chars > cap or chars * 4 <= cap else len(text.encode("utf-8"))
+        else:
+            size = 0
+        if size > cap:
+            await ws.close(code=1009, reason="message_too_big")
+            return _FRAME_CLOSED
+    if limiter is not None:
+        verdict = limiter.consume()
+        if verdict == RateLimiter.ABUSE:
+            await ws.close(code=1008, reason="rate_limited")
+            return _FRAME_CLOSED
+        if verdict == RateLimiter.REJECT:
+            error = _coded_error(
+                "rate_limited",
+                "rate limit exceeded",
+                {"messages_per_second": limits.messages_per_second, "burst": limits.bucket_capacity},
+            )
+            correlated: InboundFrame | None = None
+            if text is not None and len(text) <= 4096:
+                try:
+                    decoded = gateway.protocol.decode(text)
+                except Exception:
+                    decoded = None
+                if isinstance(decoded, InboundFrame) and decoded.ref is not None:
+                    correlated = decoded
+            if correlated is not None:
+                await _send_error_reply(ws, gateway.protocol, correlated, error)
+            else:
+                await _emit_error_frame(ws, error)
+            return _FRAME_DROPPED
+    return _FRAME_OK
+
+
+class _Denied(Exception):
+    """A method-level guard denied a frame; ``error`` is the answer to send.
+
+    Raised by the per-message chain and caught by the frame dispatcher, which
+    decides whether the denial becomes a correlated reply, an error frame or a
+    close. Never escapes :func:`handle_websocket`.
+    """
+
+    def __init__(self, error: LaurenError) -> None:
+        super().__init__(error.message)
+        self.error = error
+
+
+class _FrameFailure(Exception):
+    """A frame that expects a correlated reply failed; the frame loop sends the error reply."""
+
+    def __init__(self, error: Exception, frame: InboundFrame) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.frame = frame
+
+
+#: Scope key ``WsTestClient`` sets so the runtime validates outbound events in tests.
+TEST_SESSION_KEY = "lauren.testing.session"
+
+
+def _coded_error(code: str, message: str, detail: dict[str, Any] | None = None) -> WebSocketError:
+    """A :class:`WebSocketError` whose payload carries ``code`` (codes are data, not classes)."""
+    error = WebSocketError(message, detail=detail)
+    error.code = code
+    return error
+
+
+def _dispatch_text(
     gateway: CompiledGateway,
     run_hook: Callable[..., Awaitable[Any]],
     text: str,
     ws: WebSocket,
-) -> None:
-    """Parse a text frame, find the handler, run it."""
-    try:
-        frame = _jsonlib.loads(text)
-    except _jsonlib.JSONDecodeError as e:
-        raise WebSocketValidationError(
-            f"invalid JSON frame: {e}",
-            detail={"fragment": text[:120]},
-        ) from e
-    if not isinstance(frame, dict):
-        raise WebSocketValidationError(
-            "frame must be a JSON object with an 'event' field",
-            detail={"received": type(frame).__name__},
-        )
-    event = frame.get("event")
-    if not isinstance(event, str):
-        raise WebSocketValidationError(
-            "frame missing required 'event' field",
-            detail={"frame_keys": list(frame.keys())},
-        )
-    compiled = gateway.messages.get(event) or gateway.messages.get(WILDCARD_EVENT)
-    if compiled is None:
-        raise WebSocketValidationError(
-            f"no handler for event {event!r}",
-            detail={"event": event, "known": list(gateway.messages.keys())},
-        )
-    payload = frame.get("data", frame)
-    # ``data`` is the conventional payload key; we fall back to the
-    # full frame so callers who embed their discriminator fields at
-    # the top level don't have to wrap everything in ``data``.
-    validator = compiled.payload_adapter
-    if validator is not None and hasattr(validator, "strategy"):
-        from ._schema._params import ItemFailure  # noqa: PLC0415
+) -> Awaitable[None]:
+    """Decode a text frame through the gateway's protocol, find the handler, run it.
 
-        try:
-            payload = validator.validate(payload)
-        except ItemFailure as failure:
-            root: tuple[str, ...] = ("frame", "data") if "data" in frame else ("frame",)
-            raise WebSocketValidationError.from_issues(
-                [issue.prefixed(*root) for issue in failure.issues],
-                event=event,
-                errors=failure.errors,
-                include_input=validator.runtime.include_input,
-            ) from failure.cause
-    elif validator is not None:
-        try:
-            payload = validator.validate_python(payload if event != payload else frame)
-        except Exception as exc:
-            _errors = getattr(exc, "errors", None)
-            raise WebSocketValidationError(
-                "validation error",
-                detail={
-                    "event": event,
-                    "errors": _errors() if callable(_errors) else [str(exc)],
-                },
-            ) from exc
-    extra: dict[str, Any] = {}
-    if compiled.payload_param is not None:
-        extra[compiled.payload_param] = payload
-    await run_hook(
-        compiled.handler_fn,
-        compiled.extractions,
-        extra_values=extra,
-        message=(compiled, event, payload),
-    )
+    A plain function returning the awaitable of the work: decoding happens here
+    and the common case hands back the dispatch coroutine itself, so a frame
+    costs no extra coroutine layer.
+    """
+    frame = gateway.protocol.decode(text)
+    if isinstance(frame, InboundFrame):
+        return _dispatch_frame(gateway, run_hook, frame, ws)
+    return _handle_decoded(ws, frame)
+
+
+async def _handle_decoded(ws: WebSocket, frame: ControlFrame | None) -> None:
+    """A frame the protocol decoded to a control frame (or dropped, ``None``)."""
+    if frame is not None:
+        await _handle_control(ws, frame)
 
 
 async def _dispatch_binary(
@@ -1502,34 +2010,153 @@ async def _dispatch_binary(
     ws: WebSocket,
 ) -> None:
     """Route a binary frame to ``@on_message("__binary__")``."""
-    compiled = gateway.messages.get(BINARY_EVENT) or gateway.messages.get(WILDCARD_EVENT)
-    if compiled is None:
-        raise WebSocketValidationError(
-            "no handler for binary frames",
-            detail={"size": len(data)},
+    await _dispatch_frame(gateway, run_hook, InboundFrame(BINARY_EVENT, data, None, True, data), ws)
+
+
+async def _handle_control(ws: WebSocket, frame: ControlFrame) -> None:
+    """Act on a protocol control frame: answer a peer heartbeat, note an ack, close."""
+    kind = frame.kind
+    if kind == "heartbeat":
+        if frame.reply is not None:
+            await ws.send_frame(frame.reply)
+    elif kind == "heartbeat_ack":
+        if ws._heartbeat_ack is not None:
+            ws._heartbeat_ack.set()
+    elif kind == "close":
+        await ws.close(code=1000)
+    # ``cancel`` frames only matter to a gateway that processes frames concurrently.
+
+
+async def _dispatch_frame(
+    gateway: CompiledGateway,
+    run_hook: Callable[..., Awaitable[Any]],
+    frame: InboundFrame,
+    ws: WebSocket,
+) -> None:
+    """Validate one frame, run its handler and send the reply the reply mode asks for.
+
+    A failure of a frame that expects a correlated reply is wrapped in
+    :class:`_FrameFailure` so the frame loop answers with an error reply
+    carrying the frame's ``ref``; any other failure propagates unchanged and is
+    reported as an uncorrelated error frame, exactly as for a frame without ``ref``.
+    """
+    event = frame.event
+    compiled = gateway.messages.get(event) or gateway.messages.get(WILDCARD_EVENT)
+    ref = frame.ref
+    try:
+        if compiled is None:
+            raise WebSocketValidationError(
+                f"no handler for event {event!r}"
+                if event != BINARY_EVENT
+                else "no handler for binary frames",
+                detail=(
+                    {"event": event, "known": list(gateway.messages.keys())}
+                    if event != BINARY_EVENT
+                    else {"size": len(frame.data)}
+                ),
+            )
+        payload = frame.data
+        if compiled.payload_adapter is not None and event != BINARY_EVENT:
+            payload = _validate_payload(compiled, frame)
+        extra: dict[str, Any] = {"__ws_frame__": frame}
+        if compiled.payload_param is not None:
+            extra[compiled.payload_param] = payload
+        result = await run_hook(
+            compiled.handler_fn,
+            compiled.extractions,
+            extra_values=extra,
+            message=(compiled, event, payload),
         )
-    extra: dict[str, Any] = {}
-    if compiled.payload_param is not None:
-        extra[compiled.payload_param] = data
-    await run_hook(
-        compiled.handler_fn,
-        compiled.extractions,
-        extra_values=extra,
-        message=(compiled, BINARY_EVENT, data),
+        mode = compiled.reply_mode
+        if mode != "never" and (ref is not None or mode == "always") and ws.connected:
+            await _send_reply(ws, gateway.protocol, frame, result)
+    except _Denied as denied:
+        if gateway.on_message_denied == "close":
+            await ws.close(code=1008, reason=str(denied.error.code))
+        elif ref is not None and (compiled is None or compiled.reply_mode != "never"):
+            await _send_error_reply(ws, gateway.protocol, frame, denied.error)
+        else:
+            await _emit_error_frame(ws, denied.error)
+    except WebSocketDisconnect:
+        raise
+    except Exception as exc:
+        if ref is not None and (compiled is None or compiled.reply_mode != "never"):
+            raise _FrameFailure(exc, frame) from exc
+        raise
+
+
+def _validate_payload(compiled: CompiledMessage, frame: InboundFrame) -> Any:
+    """Validate a decoded frame's payload against the handler's typed ``Json[...]`` parameter."""
+    payload = frame.data
+    event = frame.event
+    validator = compiled.payload_adapter
+    if validator is not None and hasattr(validator, "strategy"):
+        from ._schema._params import ItemFailure  # noqa: PLC0415
+
+        try:
+            return validator.validate(payload)
+        except ItemFailure as failure:
+            root: tuple[str, ...] = ("frame", "data") if frame.has_data else ("frame",)
+            raise WebSocketValidationError.from_issues(
+                [issue.prefixed(*root) for issue in failure.issues],
+                event=event,
+                errors=failure.errors,
+                include_input=validator.runtime.include_input,
+            ) from failure.cause
+    if validator is not None:
+        try:
+            return validator.validate_python(payload if event != payload else frame.raw)
+        except Exception as exc:
+            _errors = getattr(exc, "errors", None)
+            raise WebSocketValidationError(
+                "validation error",
+                detail={
+                    "event": event,
+                    "errors": _errors() if callable(_errors) else [str(exc)],
+                },
+            ) from exc
+    return payload
+
+
+async def _send_reply(ws: WebSocket, protocol: Any, frame: InboundFrame, result: Any) -> None:
+    """Send the single ``ok`` reply to ``frame``: the handler's value, or an ack for ``None``."""
+    event: str | None = None
+    if isinstance(result, WsReply):
+        event, result = result.event, result.data
+    await ws.send_frame(
+        protocol.encode_reply(frame, ok=True, data=result, event=event, encode=ws._encode_json)
     )
 
 
-async def _emit_error_frame(ws: WebSocket, exc: LaurenError) -> None:
-    """Send ``exc`` back to the client using the canonical envelope.
+async def _send_error_reply(ws: WebSocket, protocol: Any, frame: InboundFrame, error: LaurenError) -> None:
+    """Send the single error reply to ``frame`` (a silent no-op once the socket is gone)."""
+    if not ws.connected:
+        return
+    payload = error.to_payload()["error"]
+    try:
+        try:
+            out = protocol.encode_reply(frame, ok=False, error=payload, encode=ws._encode_json)
+        except Exception:
+            # An error detail the encoder cannot serialise must not leave the request unanswered.
+            payload = {"code": payload["code"], "message": payload["message"], "detail": {}}
+            out = protocol.encode_reply(frame, ok=False, error=payload, encode=ws._encode_json)
+        await ws.send_frame(out)
+    except Exception:  # the transport is gone: there is nobody to answer
+        pass
 
-    Matches the HTTP error envelope (``{"error": {"code", "message",
-    "detail"}}``) so clients that already parse one format don't need a
-    second parser for WebSockets. Silent no-op if the socket is dead.
+
+async def _emit_error_frame(ws: WebSocket, exc: LaurenError) -> None:
+    """Send ``exc`` to the client as an error frame no particular request caused.
+
+    The default protocol writes the canonical envelope — the same
+    ``{"error": {"code", "message", "detail"}}`` object as the HTTP error body,
+    so clients that already parse one format need no second parser. Silent
+    no-op if the socket is dead.
     """
     if not ws.connected:
         return
     try:
-        await ws.send_json(exc.to_payload())
+        await ws.send_frame(ws._protocol.encode_error(exc.to_payload()["error"], encode=ws._encode_json))
     except Exception:
         pass
 
@@ -1575,6 +2202,9 @@ async def _bind_ws_kwargs(
             continue
         if ext.source == "ws_error":
             kwargs[ext.name] = ws_error
+            continue
+        if ext.source == "ws_frame":
+            kwargs[ext.name] = extra.get("__ws_frame__")
             continue
         if ext.source == "ws_binary":
             # Binary payload — pulled from the ``extra`` bucket under

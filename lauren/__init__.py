@@ -106,6 +106,7 @@ from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
 from .routing import PathConverter, RoutingConfig
+from .asyncapi import AsyncAPIConfig
 from .openapi import OpenAPIConfig
 from .serialization import (
     JSONEncoder,
@@ -264,16 +265,25 @@ from .streaming import (
 )
 from .socketio import (
     SocketIOConnection,
+    SocketIOProtocol,
     on_socketio_event,
     socketio_controller,
 )
 from .websockets import (
     BroadcastGroup,
+    InboundFrame,
+    JsonEnvelopeProtocol,
+    RawTextProtocol,
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
     WebSocketRouteNotFoundError,
     WebSocketValidationError,
+    WsConcurrency,
+    WsLimits,
+    WsProtocol,
+    WsReply,
+    emits,
     on_connect,
     on_disconnect,
     on_error,
@@ -412,6 +422,7 @@ __all__ = [
     "Lauren",
     "LaurenApp",
     "OpenAPIConfig",
+    "AsyncAPIConfig",
     "LaurenFactory",
     "DIContainer",
     "OperationScope",
@@ -637,6 +648,14 @@ __all__ = [
     "on_message",
     "on_error",
     "WebSocket",
+    "emits",
+    "WsReply",
+    "WsConcurrency",
+    "WsLimits",
+    "WsProtocol",
+    "InboundFrame",
+    "JsonEnvelopeProtocol",
+    "RawTextProtocol",
     # reflect — context types
     "WsConnectionContext",
     "WsMessageContext",
@@ -683,6 +702,7 @@ __all__ = [
     "WebSocketRouteNotFoundError",
     # socket.io adapter
     "SocketIOConnection",
+    "SocketIOProtocol",
     "socketio_controller",
     "on_socketio_event",
     # errors

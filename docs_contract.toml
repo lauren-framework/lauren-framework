@@ -40,11 +40,21 @@
 "lauren.testing.WebSocketTestSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
+    "request", "expect_event", "cancel",
 ]
 "lauren.testing.WebSocketSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
     "close_code", "close_reason", "accepted_subprotocol",
+    "request", "expect_event", "cancel",
+]
+"lauren.WebSocket" = ["emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
+"lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
+"lauren.WsConcurrency" = ["max_in_flight", "ordered", "ordering_key", "drain_timeout", "lane"]
+"lauren.InboundFrame" = ["event", "data", "ref", "has_data", "raw"]
+"lauren.AsyncAPIConfig" = [
+    "info", "url", "docs_url", "strict", "servers", "security_schemes", "component_names", "assets",
+    "transformers", "build",
 ]
 "lauren.types.Request" = [
     "extensions", "host_params", "scheme", "host", "port", "root_path", "base_url", "full_url",
@@ -111,6 +121,7 @@
     "router", "container", "app_state", "routes", "openapi", "startup", "shutdown", "on_shutdown", "mount",
     "mounts", "scope", "context", "error_format", "describe", "type_compiler", "validation_policy",
     "response_validation", "json_fallback", "lifecycle_state", "begin_draining", "url_path_for", "urls",
+    "asyncapi", "asyncapi_issues",
 ]
 "lauren.Ok" = ["value", "headers", "status"]
 "lauren.Created" = ["value", "location", "headers", "status"]

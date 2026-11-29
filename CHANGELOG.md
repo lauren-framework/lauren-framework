@@ -69,6 +69,45 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `ManifestRoute` and `lauren routes`.
 - Guide: `docs/guides/request-deadlines.md`.
 
+- WebSocket request/reply: a frame with an optional `ref` (string up to 64
+  characters, or integer) gets exactly one correlated reply — the handler's
+  return value, an acknowledgement (`data: null`) for `None`, or an error
+  (`{"event", "ref", "ok": false, "error": {...}}`; the connection stays open).
+  `@on_message(..., reply="auto" | "always" | "never")` chooses when to reply
+  and `WsReply(data, event=...)` names the reply's event. Frames without a
+  `ref` behave exactly as before. Event names starting with `$` are reserved
+  for control frames and fail startup (`StartupError`,
+  `detail.reason="ws_reserved_event"`).
+- Typed outbound events: `@emits(Model, event="...")` and `await ws.emit(obj)` /
+  `await ws.emit("event", data)`; `@ws_controller(strict_events=True)` rejects
+  undeclared events and `validate_outbound=` validates declared payloads (on by
+  default under `debug=` and in `WsTestClient`). Duplicate declarations fail
+  startup (`detail.reason="ws_duplicate_emit"`).
+- `WsProtocol`, the wire-protocol seam of a gateway (`@ws_controller(protocol=...)`),
+  with `JsonEnvelopeProtocol` (default), `RawTextProtocol` and
+  `SocketIOProtocol`; `Sec-WebSocket-Protocol` negotiation (close 1002 when a
+  required subprotocol is not offered). An invalid protocol fails startup
+  (`detail.reason="ws_protocol_invalid"`).
+- `WsLimits` (`@ws_controller(limits=...)`, app default `ws_limits=`): maximum
+  frame size (1009), per-connection token-bucket rate limit (`rate_limited`
+  error, then 1008), idle timeout (1001); `@ws_controller(heartbeat=...)` and
+  `on_message_denied="close"`.
+- `WsConcurrency` (`@ws_controller(concurrency=...)`): opt-in concurrent frame
+  handling with a bounded number of in-flight frames, FIFO lanes (`ordered=`,
+  `ordering_key=`), `$cancel` by `ref` and cancel-and-drain on disconnect.
+- AsyncAPI 3.0: `app.asyncapi()` builds the document of every gateway once at
+  startup from the compiled plans and the OpenAPI schema registry; `AsyncAPIConfig`
+  (`asyncapi=`, or `asyncapi_url=` / `asyncapi_docs_url=`) serves it with an
+  `ETag` and a CSP-safe docs page; `AsyncAPIConfig(strict=True)` raises
+  `OpenAPISchemaError` at startup like `OpenAPIConfig(strict=True)`.
+- `WsTestClient(app, timeout=...)`, `ws.request(event, data)`,
+  `ws.expect_event(event)`, `ws.cancel(ref)` and `WsReplyError`; the same
+  helpers on `TestClient.websocket_connect` sessions.
+- `reflect_ws_messages` / `get_all_ws_gateways` report the real `payload_model`
+  and the new `reply_model`, `reply`, `guards`, `interceptors` (messages) and
+  `emits`, `protocol`, `limits` (gateways).
+- A handler parameter annotated `InboundFrame` receives the decoded frame.
+
 ### Changed
 
 - Static files are streamed from disk with a stat-based `ETag` and `Last-Modified` instead of being read into
@@ -86,6 +125,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `ConnectionResetError` from `Request.body()`, `Request.stream()` and `ByteStream` instead of looking
   like a complete, shorter body (the dispatcher treats it as a vanished client: no response, status 499
   in telemetry). `StreamReader[T]` still ends its iteration on a disconnect.
+
+- `socketio_controller` is now `@ws_controller(protocol=SocketIOProtocol(...))`
+  plus the event mapping: the adapter no longer patches the WebSocket runtime at
+  import time and reads each handler's signature once at decoration. The server
+  now sends the Engine.IO `PING` every `pingInterval` and closes the connection
+  (1001) when no `PONG` follows within `pingTimeout`, as Engine.IO v4 clients
+  expect. A failing Socket.IO handler is reported to the client as an
+  `error` event instead of a bare JSON frame the Socket.IO client cannot parse.
+- WebSocket handler annotations are resolved with the framework's type-hint
+  resolver (locally defined payload types work under `from __future__ import annotations`).
 
 ### Fixed
 
