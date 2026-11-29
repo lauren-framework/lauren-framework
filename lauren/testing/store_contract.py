@@ -49,6 +49,10 @@ Advance = Callable[[float], Any]
 _Check = Callable[[MakeStore, "Advance | None", int], Awaitable[None]]
 
 
+# A coarse clock (Windows) makes ``(now + ttl) - now`` exceed ``ttl`` by float noise.
+_CLOCK_EPSILON = 1e-6
+
+
 def _expect(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(f"Store contract violated: {message}")
@@ -110,7 +114,7 @@ async def _ttl_semantics(make: MakeStore, advance: Advance | None, n: int) -> No
     await store.set("short", b"v", ttl=30)
     remaining = await store.ttl("short")
     _expect(
-        remaining is not None and 0 < remaining <= 30,
+        remaining is not None and 0 < remaining <= 30 + _CLOCK_EPSILON,
         f"ttl() returns the remaining seconds (got {remaining!r})",
     )
     await store.set("short", b"v2")
@@ -118,7 +122,7 @@ async def _ttl_semantics(make: MakeStore, advance: Advance | None, n: int) -> No
     _expect(not await store.expire("missing", 10), "expire() of an absent key returns False")
     _expect(await store.expire("forever", 10), "expire() of a present key returns True")
     remaining = await store.ttl("forever")
-    _expect(remaining is not None and 0 < remaining <= 10, "expire() sets the TTL")
+    _expect(remaining is not None and 0 < remaining <= 10 + _CLOCK_EPSILON, "expire() sets the TTL")
 
 
 async def _incr(make: MakeStore, advance: Advance | None, n: int) -> None:
@@ -130,7 +134,8 @@ async def _incr(make: MakeStore, advance: Advance | None, n: int) -> None:
     await store.incr("fresh", ttl=30)
     remaining = await store.ttl("fresh")
     _expect(
-        remaining is not None and 0 < remaining <= 30, "incr(ttl=...) applies the TTL when it creates the key"
+        remaining is not None and 0 < remaining <= 30 + _CLOCK_EPSILON,
+        "incr(ttl=...) applies the TTL when it creates the key",
     )
     await store.incr("plain")
     await store.incr("plain", ttl=30)

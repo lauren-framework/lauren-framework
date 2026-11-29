@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import asyncio
 import threading
 from typing import Any
@@ -449,3 +451,15 @@ async def test_store_revocation_adapter_skips_already_expired_user_cutoffs() -> 
     store = MemoryStore(max_entries=10)
     await StoreRevocationStore(store).revoke_user("u", cutoff=1.0, ttl=-1)
     assert len(store) == 0
+
+
+async def test_contract_tolerates_float_noise_from_coarse_clocks() -> None:
+    class _CoarseClockStore(MemoryStore):
+        async def ttl(self, key: str) -> float | None:
+            remaining = await super().ttl(key)
+            # One float step above the whole-second TTL, as a coarse clock produces.
+            return None if remaining is None else math.nextafter(float(round(remaining)), math.inf)
+
+    ran = await run_store_contract(lambda: _CoarseClockStore(max_entries=10_000), checks=["ttl_semantics"])
+
+    assert ran == ["ttl_semantics"]
