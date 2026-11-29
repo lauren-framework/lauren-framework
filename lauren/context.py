@@ -74,7 +74,7 @@ class OperationScope:
 
     Several coroutines of one operation may share a scope. As within one HTTP
     request, two of them resolving the same request-scoped token for the
-    first time concurrently may each construct an instance.
+    first time concurrently share one construction (single-flight).
     """
 
     __slots__ = ("_name", "_container", "_cache", "_values", "_state", "_teardown_errors")

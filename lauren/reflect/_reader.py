@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any, ForwardRef, NamedTuple, TYPE_CHECKING, TypeVar, overload
 
+from .._deadline import UNSET_TIMEOUT
 from .._metadata import _UNSET, composed_records, own_metadata, read_metadata
 from .._metadata import MetadataKey, MetadataSetKey
 from ._responses import static_route_responses
@@ -72,6 +73,15 @@ _USE_ENCODER = "__lauren_use_encoder__"
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _declared_timeout(route_meta: Any, controller_meta: Any) -> float | None:
+    """The route's ``timeout=`` (else the controller's); ``None`` when none is declared or it is ``None``."""
+    for level in (route_meta, controller_meta):
+        value = getattr(level, "timeout", UNSET_TIMEOUT)
+        if value is not UNSET_TIMEOUT:
+            return value  # type: ignore[no-any-return]
+    return None
 
 
 def _join_path(*parts: str) -> str:
@@ -250,6 +260,9 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
                     host=getattr(ctrl_meta, "host", None),
                     max_body_size=getattr(rm, "max_body_size", None)
                     or getattr(ctrl_meta, "max_body_size", None),
+                    on_disconnect=getattr(rm, "on_disconnect", None)
+                    or getattr(ctrl_meta, "on_disconnect", None),
+                    timeout=_declared_timeout(rm, ctrl_meta),
                 )
             )
     return tuple(result)

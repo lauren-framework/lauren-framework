@@ -107,6 +107,16 @@ class ReflectedRoute:
     max_body_size: int | None = None
     """The route's body limit in bytes (route, else controller); ``None`` means the app's
     ``max_body_size``."""
+    on_disconnect: str | None = None
+    """The route's ``on_disconnect`` policy (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective policy (``"continue"`` unless
+    something sets ``"cancel"``); ``None`` from :func:`~lauren.reflect.reflect_routes`
+    when neither level declares one (the app default applies)."""
+    timeout: float | None = None
+    """The route's time budget in seconds (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective budget including the app's
+    ``default_timeout``; ``None`` means no budget (or none declared, from
+    :func:`~lauren.reflect.reflect_routes`)."""
     name: str | None = None
     """The route's full name for URL building (``"users.show"``, or the derived
     ``"UserController.show"``); ``None`` from :func:`~lauren.reflect.reflect_routes`

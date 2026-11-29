@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, ForwardRef, Literal, Mapping, Union, get_args, get_origin
 
 from .._config._secret import Secret
+from .._di._advanced import DepSpec, KeyedToken
 from .._di.custom import Token
 
 
@@ -88,6 +89,10 @@ class ManifestRoute:
     operation_id: str | None
     metadata_values: dict[str, Any] = field(default_factory=dict)
     host: str | None = None
+    #: What a client disconnect does to the route (``"continue"`` / ``"cancel"``).
+    on_disconnect: str = "continue"
+    #: The route's time budget in seconds (route > controller > ``default_timeout``), ``None``: none.
+    timeout: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +200,10 @@ def _name(value: Any) -> str:
     """Render a token, callable, class or annotation without object addresses."""
     if isinstance(value, Token):
         return f"Token({value.name})"
+    if isinstance(value, DepSpec):
+        return value.render(_name)
+    if isinstance(value, KeyedToken):
+        return f"{_name(value.base)}[key={value.key!r}]"
     if isinstance(value, str):
         return repr(value)
     if isinstance(value, ForwardRef):
@@ -371,6 +380,8 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
             deprecated=ch.route_meta.deprecated,
             tags=tuple(ch.route_meta.tags),
             operation_id=ch.route_meta.operation_id,
+            on_disconnect=ch.disconnect_policy,
+            timeout=ch.timeout,
             metadata_values={
                 _metadata_key(k): _safe_value(v)
                 for k, v in sorted(ch.metadata.items(), key=lambda kv: _metadata_key(kv[0]))

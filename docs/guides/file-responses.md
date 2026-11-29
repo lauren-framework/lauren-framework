@@ -4,7 +4,7 @@ Lauren provides two built-in factories for sending file content and XML from han
 
 ## `Response.file()` — streaming file download
 
-`Response.file()` is an **async** factory that opens the file with `anyio.open_file` and streams it in chunks. The event loop is never blocked, even for gigabyte-scale files.
+`Response.file()` is an **async** factory: one non-blocking `stat`, then the file is opened with `anyio.open_file` and streamed in chunks. The event loop is never blocked, even for gigabyte-scale files. The result is a `FileResponse` that already speaks the HTTP of file delivery — length, validators, byte ranges and conditional requests — so a handler only says which file to send.
 
 ```python title="app/documents.py"
 from pathlib import Path
@@ -22,6 +22,8 @@ The handler returns a streaming response with:
 
 - `Content-Type` auto-detected from the file extension (`application/pdf`, `image/png`, …)
 - `Content-Disposition: attachment; filename="<name>"` so the browser shows a Save-As dialog
+- `Content-Length`, so clients can show progress and HTTP/1.1 needs no chunked transfer
+- a strong `ETag` and a `Last-Modified` taken from the file's `stat`, and `Accept-Ranges: bytes`
 
 ### Serving inline (browser preview)
 
@@ -56,7 +58,11 @@ await Response.file(
     inline: bool = False,           # True → inline, False → attachment
     chunk_size: int = 65536,        # read buffer in bytes (default 64 KB)
     headers=None,                   # extra response headers
-) -> Response
+    etag=True,                      # True | "weak" | False | callable(path, stat) -> str
+    last_modified=True,             # send Last-Modified from the file's mtime
+    accept_ranges=True,             # honour Range requests
+    max_age=None,                   # convenience for Cache-Control: max-age=<seconds>
+) -> FileResponse
 ```
 
 Raises `FileNotFoundError` when `path` does not point to an existing file. Map it to a 404 with an exception handler:
@@ -68,6 +74,56 @@ from lauren import Response, exception_handler
 async def on_missing_file(exc: FileNotFoundError, request) -> Response:   # (exc, request)
     return Response(b"file not found", status=404)
 ```
+
+### Filenames: any Unicode name
+
+`Content-Disposition` is built to RFC 6266 with the RFC 8187 `filename*`
+parameter, so any name downloads correctly:
+
+<!-- docs-contract: fragment -->
+```python
+return await Response.file(path, filename="報告書 \"Q3\".pdf")
+# Content-Disposition: attachment; filename="___ \"Q3\".pdf"; filename*=UTF-8''%E5%A0%B1%E5%91%8A%E6%9B%B8%20%22Q3%22.pdf
+```
+
+A plain ASCII name stays `filename="report.pdf"`. Anything else — quotes,
+backslashes, `%`, accents, CJK, emoji — also gets an ASCII fallback (accents
+folded, other characters `_`) for clients without `filename*` support. The
+header is always Latin-1 encodable: a non-Latin-1 name used to turn the
+download into a `500`. A control character (CR, LF, NUL…) in `filename` raises
+`ValueError` when the response is built.
+
+### Validators and conditional requests
+
+The `ETag` is `"<mtime_ns hex>-<size hex>"` — cheap, no hashing — and changes
+whenever the file does. Clients that send `If-None-Match` or
+`If-Modified-Since` get a **`304 Not Modified`** and the file is never opened;
+`HEAD` returns the headers without opening it either. Pass `etag="weak"`,
+`etag=False`, or a callable `(path, stat) -> str` to tag by content hash; stat
+tags change on a redeploy even when the bytes did not. `max_age=3600` adds
+`Cache-Control: max-age=3600`; for anything richer chain
+`.with_cache_control(public=True, max_age=3600)`. See
+[Conditional Requests](conditional-requests.md).
+
+### Byte ranges
+
+A `GET` with a `Range` header is answered from the file:
+
+| Request | Response |
+|---|---|
+| `Range: bytes=0-499`, `bytes=500-`, `bytes=-500` | `206` with `Content-Range: bytes 0-499/1234` and the matching `Content-Length` |
+| a range past the end | `416` with `Content-Range: bytes */1234` |
+| `If-Range: <etag or date>` that no longer matches | the full `200` (the file changed; a weak tag never matches) |
+| several ranges, another unit, malformed syntax | the full `200` (RFC 9110 §14.2 allows it) |
+
+That is what video and audio seeking, resumable downloads and PDF.js partial
+loads need. Overlapping ranges are merged; `accept_ranges=False` turns the
+feature off. Conditional headers are evaluated first, so a matching
+`If-None-Match` beats `Range`.
+
+When the ASGI server advertises the `http.response.pathsend` extension, a full
+`200` is handed to it by path instead of being streamed through Python (a
+middleware that replaces the body disables that for the response).
 
 ### Serving user-generated content safely
 
@@ -86,7 +142,7 @@ async def serve(self, name: str) -> Response:
     return await Response.file(resolved, filename=name)
 ```
 
-For a full static-file server with ETag, cache headers, and built-in traversal protection, use [`StaticFilesModule`](proxy-and-static-files.md) instead.
+For a full static-file server with validators, ranges, cache headers, SPA fallback and built-in traversal protection, use [`StaticFilesModule`](proxy-and-static-files.md) instead. Receiving files is the other direction: see [File Uploads](file-uploads.md).
 
 ---
 
@@ -140,4 +196,6 @@ Response.xml(
 | Stream file with a custom name | `await Response.file(path, filename="report.pdf")` |
 | Return XML | `Response.xml("<root/>")` |
 | Return raw bytes (in-memory) | `Response.bytes(data, media_type="...")` |
+| Resume or seek inside a download | nothing to do: `Range` / `If-Range` are handled |
+| Revalidate with `304` | nothing to do: `ETag` / `Last-Modified` are sent |
 | Serve many static files from a directory | `StaticFilesModule` |

@@ -138,6 +138,32 @@ app = LaurenFactory.create(
 
 For full CORS support (preflight, credentials, max-age, vary), use the `CorsMiddleware` from the `lauren-middlewares` companion package.
 
+## Cache policy on authenticated routes
+
+A shared cache (CDN, proxy) may store a `public` response and replay it to
+another user. Declare the policy per route and let the framework warn you:
+
+```python fragment
+from lauren import cache_control, controller, get, use_guards
+
+@controller("/account")
+@use_guards(AuthGuard)
+@cache_control(private=True, max_age=0)        # per-user data: never public
+class AccountController:
+    @get("/me")
+    async def me(self) -> dict: ...
+
+    @get("/secret")
+    @cache_control(no_store=True)              # not even the browser keeps it
+    async def secret(self) -> dict: ...
+```
+
+`@cache_control(public=True)` on a guarded route logs a startup warning unless
+it says `allow_authenticated=True`; errors never get cacheable headers. App-wide
+default: `LaurenFactory.create(..., default_cache_control={"private": True,
+"max_age": 0})`. See
+[Conditional Requests & Cache-Control](../../docs/guides/conditional-requests.md).
+
 ## CORS does not stop cross-site JSON posts
 
 CORS only hides the *response*: a browser sends `text/plain`,

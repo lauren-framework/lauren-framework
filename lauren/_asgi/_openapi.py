@@ -23,6 +23,16 @@ from ._contracts import NO_BODY, OPAQUE, UNTYPED, describe_status
 
 DEFAULT_INFO: dict[str, Any] = {"title": "lauren application", "version": "1.0.0"}
 _PARAM_LOCATIONS = {"path": "path", "query": "query", "header": "header", "cookie": "cookie"}
+
+
+def _uses_if_match(compiled: Any) -> bool:
+    """Whether a route reads ``If-Match`` (an ``IfMatch`` parameter or ``@require_if_match()``)."""
+    policy = compiled.http_policy
+    return (policy is not None and policy.require_if_match) or any(
+        ext.source == "if_match" for ext in compiled.extractions
+    )
+
+
 _STATUS = re.compile(r"^[1-5](?:[0-9]{2}|XX)$")
 _LOCATION_HEADER = {
     "description": "URL of the resource",
@@ -314,6 +324,17 @@ class _OpenAPIBuilder:
                     if ext.has_default and ext.default is not ... and ext.default is not None:
                         schema.setdefault("default", copy.deepcopy(ext.default))
                 parameters.append(parameter)
+        if compiled is not None and _uses_if_match(compiled) and ("header", "if-match") not in seen:
+            policy = compiled.http_policy
+            parameters.append(
+                {
+                    "name": "If-Match",
+                    "in": "header",
+                    "required": bool(policy is not None and policy.require_if_match),
+                    "description": "Entity-tag of the version being modified (optimistic concurrency).",
+                    "schema": {"type": "string"},
+                }
+            )
         return parameters
 
     @staticmethod
@@ -481,10 +502,16 @@ class _OpenAPIBuilder:
             statuses.add(401)
         if any(ext.reads_body for ext in compiled.extractions):
             statuses.add(413)
+        if _uses_if_match(compiled):
+            statuses.add(412)
+            if compiled.http_policy is not None and compiled.http_policy.require_if_match:
+                statuses.add(428)
         if compiled.content_gate is not None and compiled.content_gate.strict:
             statuses.add(415)
         if compiled.negotiation is not None and compiled.negotiation.strict:
             statuses.add(406)
+        if compiled.lifetime is not None and compiled.lifetime.can_time_out:
+            statuses.add(504)  # a time budget (``timeout=``, a trusted inbound deadline) can run out
         if self.config.include_500:
             statuses.add(500)
         for status in sorted(statuses):

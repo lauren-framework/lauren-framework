@@ -134,6 +134,9 @@ async def _run(action: str, args: argparse.Namespace, out: TextIO, err: TextIO) 
                 if args.with_chain:
                     chain = (*route["middlewares"], *route["guards"], *route["interceptors"])
                     out.write(f"        chain: {' -> '.join(chain) if chain else '-'}\n")
+                    policy = _lifetime_policy(route)
+                    if policy:
+                        out.write(f"        policy: {policy}\n")
         return 0
     spec = app.openapi()
     serialized = json.dumps(spec, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -143,6 +146,16 @@ async def _run(action: str, args: argparse.Namespace, out: TextIO, err: TextIO) 
     else:
         out.write(serialized)
     return 0
+
+
+def _lifetime_policy(route: dict[str, Any]) -> str:
+    """``on_disconnect=cancel, timeout=2s`` for a route that deviates from the defaults, else ``""``."""
+    parts = []
+    if route.get("on_disconnect", "continue") != "continue":
+        parts.append(f"on_disconnect={route['on_disconnect']}")
+    if route.get("timeout") is not None:
+        parts.append(f"timeout={route['timeout']:g}s")
+    return ", ".join(parts)
 
 
 def inspect_main(action: str, argv: Sequence[str], stdout: TextIO, stderr: TextIO) -> int:

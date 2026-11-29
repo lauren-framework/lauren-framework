@@ -76,6 +76,30 @@ async def stream(self) -> EventStream:
     ...
 ```
 
+### Producers stop when the client leaves
+
+uvicorn never cancels the app when a browser tab closes, so Lauren reads `http.disconnect`
+itself and cancels the stream (`EventStream`, `StreamingResponse[T]`, `Response.stream`,
+`Response.file`) within a tick: the producer gets `CancelledError` at its next `await`, or
+`aclose()` at a `yield`. Always put cleanup in `try`/`finally` — it runs on completion *and*
+on disconnect:
+
+```python
+async def producer():
+    stream = await llm.stream(prompt)        # tokens are billed as they are generated
+    try:
+        async for token in stream:
+            yield ServerSentEvent(data=token)
+    finally:
+        await stream.aclose()                # stops the model call for a client that left
+```
+
+For an LLM endpoint this is the difference between paying for a whole completion and paying
+for the tokens the user saw. A POST that is not an `EventStream` can opt in with
+`@post(..., on_disconnect="cancel")`, protect a commit with `async with request.shield():` and
+bound itself with `timeout=` / a `deadline: Deadline` parameter
+(`deadline.remaining()` for the provider call). See `docs/guides/request-deadlines.md`.
+
 ### Typed streaming alternative
 
 For a single typed schema (Pydantic, dataclass, `msgspec.Struct`, or `Discriminated[A|B,"key"]`), use `StreamingResponse[T]` (content-negotiated SSE / NDJSON):

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import partial
+from pathlib import Path
 from typing import Any
-
-import anyio.to_thread
 
 from .._di import INJECTABLE_META, InjectableMeta
 from ..decorators import CONTROLLER_META, ControllerMeta, RouteMeta
@@ -54,22 +52,14 @@ def register_docs_routes(
     asset_name = ""
     assets = config.assets
     if assets.kind == "self_hosted":
-        from .._staticfiles import _serve_file
+        from .._staticfiles import _Options, _serve_file
 
         assert assets.directory is not None and assets.prefix is not None
         directory, prefix = assets.directory, assets.prefix
+        served = _Options(base=Path(directory).resolve(), dotfiles="deny", index=None)
 
         async def asset(self: Any, request: Request) -> Response:
-            return await anyio.to_thread.run_sync(
-                partial(
-                    _serve_file,
-                    directory,
-                    request.path_params["asset_path"],
-                    request,
-                    3600,
-                    dotfiles="deny",
-                )
-            )
+            return await _serve_file(served, request.path_params["asset_path"], request)
 
         asset_path = prefix.rstrip("/") + "/{asset_path:path}"
         add(asset_path, asset)
