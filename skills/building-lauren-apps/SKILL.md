@@ -41,11 +41,11 @@ app = LaurenFactory.create(
     json_encoder=MsgspecEncoder(),          # app-wide JSON encoder
     logger=default_logger(),                # NestJS-style structured logger
     signals=signal_bus,                     # SignalBus for lifecycle events
-    docs_url="/docs",                       # Swagger UI
-    openapi_url="/openapi.json",            # OpenAPI 3.1 schema
-    redoc_url="/redoc",                     # ReDoc
-    openapi_info={"title": "My API", "version": "1.0.0"},
-    openapi_security_schemes={"BearerAuth": {"type": "http", "scheme": "bearer"}},
+    openapi=OpenAPIConfig(                  # startup-built OpenAPI 3.1 + docs UIs
+        info={"title": "My API", "version": "1.0.0"},
+        security_schemes={"BearerAuth": {"type": "http", "scheme": "bearer"}},
+        strict=True,                        # fail startup on an undescribable type (use in CI)
+    ),                                      # (legacy docs_url=/openapi_url=/redoc_url= still work, but not together)
     app_state={"env": "prod"},              # shared state accessible via request.state.app
     mounts={"/static": static_app},         # ASGI sub-applications
     root_path="",                           # proxy prefix

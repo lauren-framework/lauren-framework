@@ -1,5 +1,7 @@
 # OpenAPI Security from Guards
 
+> Part of the [OpenAPI contract](openapi.md): the schemes declared here appear in the startup-built document.
+
 > Annotate guard classes with `@openapi_security(...)` and Lauren will automatically populate the `security` field on every operation they protect — without any changes to your controller code.
 
 ## The problem

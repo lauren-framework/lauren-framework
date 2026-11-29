@@ -260,8 +260,10 @@ core ideas:
   (`error_format="rfc9457"`), and `debug=True` serves development error pages
   with the traceback and route chain.
 * **OpenAPI 3.1** — Automatic schema generation from Pydantic models,
-  dataclasses, `TypedDict`, and `Discriminated` unions. Swagger UI and ReDoc
-  served out of the box.
+  dataclasses, `TypedDict`, and `Discriminated` unions, built and validated once
+  at startup (`OpenAPIConfig(strict=True)` fails CI on drift). Swagger UI and
+  ReDoc served out of the box; Scalar and Elements are one `DocsUI` away, with
+  no inline scripts so a strict CSP works.
 * **Health & readiness probes** — `HealthModule.for_root()` serves
   `/health/live`, `/health/ready`, `/health/startup` and a full report from the
   public `app.lifecycle_state` and `@health_check` methods on your singletons:

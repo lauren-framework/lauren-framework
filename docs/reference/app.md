@@ -20,6 +20,7 @@ The top-level entry points for creating and running a Lauren application.
 | `max_body_size` | `int` | `1_048_576` | App-wide request body limit in bytes (routes override it with `max_body_size=`) |
 | `app_state` | `AppState` | `None` | Application-level state container |
 | `logger` | `Logger` | `None` | Logger instance (defaults to `NullLogger`) |
+| `openapi` | `OpenAPIConfig` | `None` | Startup-built OpenAPI contract and docs UIs ([guide](../guides/openapi.md)); cannot be combined with the `openapi_*` / `docs_url` / `redoc_url` options below |
 | `openapi_info` | `dict[str, Any]` | `None` | OpenAPI info block (`title`, `version`, etc.) |
 | `openapi_servers` | `list[dict[str, Any]]` | `None` | OpenAPI servers list |
 | `openapi_security_schemes` | `dict[str, Any]` | `None` | OpenAPI security schemes |
