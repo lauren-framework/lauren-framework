@@ -485,6 +485,8 @@ class _OpenAPIBuilder:
             statuses.add(415)
         if compiled.negotiation is not None and compiled.negotiation.strict:
             statuses.add(406)
+        if compiled.lifetime is not None and compiled.lifetime.can_time_out:
+            statuses.add(504)  # a time budget (``timeout=``, a trusted inbound deadline) can run out
         if self.config.include_500:
             statuses.add(500)
         for status in sorted(statuses):

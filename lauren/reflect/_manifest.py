@@ -88,6 +88,10 @@ class ManifestRoute:
     operation_id: str | None
     metadata_values: dict[str, Any] = field(default_factory=dict)
     host: str | None = None
+    #: What a client disconnect does to the route (``"continue"`` / ``"cancel"``).
+    on_disconnect: str = "continue"
+    #: The route's time budget in seconds (route > controller > ``default_timeout``), ``None``: none.
+    timeout: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +375,8 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
             deprecated=ch.route_meta.deprecated,
             tags=tuple(ch.route_meta.tags),
             operation_id=ch.route_meta.operation_id,
+            on_disconnect=ch.disconnect_policy,
+            timeout=ch.timeout,
             metadata_values={
                 _metadata_key(k): _safe_value(v)
                 for k, v in sorted(ch.metadata.items(), key=lambda kv: _metadata_key(kv[0]))

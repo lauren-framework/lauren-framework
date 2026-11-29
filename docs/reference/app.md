@@ -45,6 +45,9 @@ The top-level entry points for creating and running a Lauren application.
 | `proxy` | `ProxyConfig` | `None` | Trusted reverse proxies whose `Forwarded` / `X-Forwarded-*` headers set `request.client` / `scheme` / `host` / `root_path` — see [URLs, Proxies & Signed Links](../guides/urls-and-proxies.md#trusted-reverse-proxies) |
 | `public_base_url` | `str` | `None` | The app's public URL: absolute links from `UrlBuilder` and the origin of pagination `Link` URLs |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for`, the `ValidSignature` guard) |
+| `on_disconnect` | `str` | `"continue"` | App default for a request whose client disconnects before the response starts: `"continue"` or `"cancel"` (a route's or controller's own `on_disconnect=` wins). Streaming responses always stop — see [Request Deadlines & Client Disconnects](../guides/request-deadlines.md) |
+| `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: none); exhausting it answers 504 `request_timeout` |
+| `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only) |
 | `strict_request_scope` | `bool` | `False` | `True` raises `DIScopeViolationError` (`reason="no_active_scope"`) when a `Scope.REQUEST` provider is resolved outside a request, WebSocket connection or `app.scope()`; the default falls back to an untracked transient and warns once per provider — see [Dependency Injection](../guides/dependency-injection.md#request-scoped-providers-resolved-outside-any-scope) |
 
 ### `LaurenFactory.create_context()`

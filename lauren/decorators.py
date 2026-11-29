@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, ForwardRef, TypeVar
 
+from ._deadline import UNSET_TIMEOUT, is_valid_timeout
 from ._di import INJECTABLE_META, InjectableMeta
 from ._urls._names import check_name, name_problem
 from .exceptions import (
@@ -232,6 +233,8 @@ class ControllerMeta:
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: Any = UNSET_TIMEOUT,
         host: str | None = None,
         name: str | None = None,
     ) -> None:
@@ -246,6 +249,10 @@ class ControllerMeta:
         self.consumes = consumes
         self.produces = produces
         self.max_body_size = max_body_size
+        #: Default ``on_disconnect`` / ``timeout`` of the controller's routes
+        #: (``None`` / unset: inherit; ``timeout=None``: no time budget).
+        self.on_disconnect = on_disconnect
+        self.timeout = timeout
 
         #: Host pattern (``"{tenant}.example.com"``); ``None`` serves every host.
         self.host = host
@@ -265,6 +272,8 @@ def controller(
     consumes: Sequence[str] | str | None = None,
     produces: Sequence[str] | str | None = None,
     max_body_size: int | None = None,
+    on_disconnect: str | None = None,
+    timeout: float | None = UNSET_TIMEOUT,
     host: str | None = None,
     name: str | None = None,
 ) -> Callable[[C], C]:
@@ -294,6 +303,11 @@ def controller(
     controller's routes (a route's own value wins); ``consumes`` applies to the
     routes that read a body. They are validated like the route options.
 
+    ``on_disconnect`` (``"continue"`` / ``"cancel"``) and ``timeout`` (seconds, or
+    ``None`` to opt out of an app default) are the controller's defaults for what
+    happens when the client disconnects and how long a route may run; a route's
+    own value wins. See :func:`get` and ``docs/guides/request-deadlines.md``.
+
     ``host`` (``"admin.example.com"``, ``"{tenant}.example.com"``) restricts
     the controller's routes to requests whose ``Host`` matches; ``{name}``
     labels are read with :class:`~lauren.extractors.HostParam`.
@@ -316,6 +330,8 @@ def controller(
                 "consumes": consumes,
                 "produces": produces,
                 "max_body_size": max_body_size,
+                "on_disconnect": on_disconnect,
+                "timeout": timeout,
                 "include_in_schema": include_in_schema,
             },
         )
@@ -367,6 +383,8 @@ class RouteMeta:
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: Any = UNSET_TIMEOUT,
         name: str | None = None,
     ) -> None:
         self.method = method.upper()
@@ -393,6 +411,10 @@ class RouteMeta:
         self.produces = produces
         #: Body size limit in bytes (``None``: controller / app default).
         self.max_body_size = max_body_size
+        #: ``"continue"`` / ``"cancel"`` (``None``: controller / app default).
+        self.on_disconnect = on_disconnect
+        #: Time budget in seconds; ``None``: explicitly none; unset: controller / app default.
+        self.timeout = timeout
         #: Route name (``name=``); namespaced by the controller / module names.
         self.name = name
 
@@ -493,6 +515,28 @@ def _check_max_body_size(value: Any) -> int:
     return value
 
 
+#: What a client that disconnects does to a route's request stage.
+ON_DISCONNECT_POLICIES: tuple[str, ...] = ("continue", "cancel")
+
+
+def _check_on_disconnect(value: Any) -> str:
+    if not isinstance(value, str) or value not in ON_DISCONNECT_POLICIES:
+        raise _RouteOptionError(
+            "invalid_on_disconnect",
+            f"on_disconnect must be one of {', '.join(map(repr, ON_DISCONNECT_POLICIES))}, got {value!r}",
+        )
+    return value
+
+
+def _check_timeout(value: Any) -> float:
+    if not is_valid_timeout(value):
+        raise _RouteOptionError(
+            "invalid_timeout",
+            f"timeout must be a positive, finite number of seconds (or None for no time budget), got {value!r}",
+        )
+    return float(value)
+
+
 #: Methods ``@route(methods=[...])`` accepts (no custom HTTP verbs).
 ROUTE_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 
@@ -574,6 +618,8 @@ _ROUTE_OPTION_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "consumes": _check_consumes,
     "produces": _check_produces,
     "max_body_size": _check_max_body_size,
+    "on_disconnect": _check_on_disconnect,
+    "timeout": _check_timeout,
     "methods": _check_route_methods,
     "name": _check_route_name,
     "include_in_schema": _check_include_in_schema,
@@ -587,7 +633,7 @@ def _validate_route_options(decorator: str, target: Any, options: Mapping[str, A
     out: dict[str, Any] = {}
     for name, value in options.items():
         validate = _ROUTE_OPTION_VALIDATORS.get(name)
-        if validate is None or (value is None and name != "methods"):
+        if validate is None or (value is None and name != "methods") or value is UNSET_TIMEOUT:
             out[name] = value
             continue
         try:
@@ -660,6 +706,8 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
         consumes: Sequence[str] | str | None = None,
         produces: Sequence[str] | str | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: float | None = UNSET_TIMEOUT,
         name: str | None = None,
     ) -> Callable[[F], F]:
         # Bare usage — ``@get`` on a function — passes the function as
@@ -683,6 +731,8 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
                     "consumes": consumes,
                     "produces": produces,
                     "max_body_size": max_body_size,
+                    "on_disconnect": on_disconnect,
+                    "timeout": timeout,
                     "name": name,
                 },
             )

@@ -93,6 +93,8 @@ def _reflected(method: str, path_template: str, ch: Any, name: str | None = None
         consumes=tuple(getattr(ch, "consumes", ())),
         produces=tuple(getattr(ch, "produces", ())),
         max_body_size=getattr(ch, "body_limit", None),
+        on_disconnect=getattr(ch, "disconnect_policy", None),
+        timeout=getattr(ch, "timeout", None),
         host=ch.host,
         name=name,
     )

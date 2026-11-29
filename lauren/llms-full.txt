@@ -47,18 +47,19 @@ common mistakes.
 36. [WebSockets](#websockets)
 37. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
 38. [Typed Streaming](#typed-streaming)
-39. [Socket.IO Compatibility](#socketio-compatibility)
-40. [Sessions](#sessions)
-41. [Stores & Caching](#stores--caching)
-42. [Codecs & content negotiation](#codecs--content-negotiation)
-43. [Configuration](#configuration)
-44. [Static Files](#static-files)
-45. [Request Arena](#request-arena)
-46. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-47. [AI Documentation Access](#ai-documentation-access)
-48. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-49. [Companion Packages](#companion-packages)
-50. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+39. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
+40. [Socket.IO Compatibility](#socketio-compatibility)
+41. [Sessions](#sessions)
+42. [Stores & Caching](#stores--caching)
+43. [Codecs & content negotiation](#codecs--content-negotiation)
+44. [Configuration](#configuration)
+45. [Static Files](#static-files)
+46. [Request Arena](#request-arena)
+47. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+48. [AI Documentation Access](#ai-documentation-access)
+49. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+50. [Companion Packages](#companion-packages)
+51. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -122,7 +123,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False)`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -181,6 +182,9 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `routing` | `RoutingConfig` | `None` | HTTP router policies (defaults: auto HEAD on, auto OPTIONS off, trailing slash ignored, raw path off). See [HTTP Routing](#http-routing); invalid config raises `StartupError` (`reason="invalid_routing_config"`). |
 | `proxy` | `ProxyConfig` | `None` | Trusted reverse proxies: their `Forwarded` / `X-Forwarded-*` headers set `request.client` / `scheme` / `host` / `root_path`; ignored from any other peer (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links); `StartupError` with `reason="invalid_proxy_config"`) |
 | `public_base_url` | `str` | `None` | The app's public URL (`"https://api.example.com/backend"`): absolute links from `UrlBuilder` outside a request, and the origin of pagination `Link` URLs (`StartupError` with `reason="invalid_public_base_url"`) |
+| `on_disconnect` | `str` | `"continue"` | App default for a request whose client disconnects before the response starts: `"continue"` (finish the handler) or `"cancel"` (cancel guards, interceptors and handler; nothing is sent; telemetry status 499). A controller's or route's own `on_disconnect=` wins; streaming responses always stop. See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects) |
+| `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: no budget; a route or controller `timeout=None` opts out); exhausting it answers 504 `request_timeout` |
+| `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only: the header is client-chosen) |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for` + the `ValidSignature` guard); `ValidSignature` without it fails with `reason="url_signing_disabled"` |
 
 `LaurenFactory.create_context(root_module, *, hosted_services=False, scheduler=False, drain_timeout=10.0, **create_kwargs)` builds the same app and wraps it in an `ApplicationContext` — the DI graph and lifecycle without HTTP, for scripts, commands and workers (see [Standalone Context & Commands](#standalone-context--commands)).
@@ -344,7 +348,7 @@ Violations raised at startup:
 - `CircularModuleError` — an import cycle exists.
 - `ModuleExportViolation` — an export is neither declared nor imported.
 
-### `@controller(prefix="", *, tags=None, summary=None, description=None, deprecated=False, security=None, consumes=None, produces=None, max_body_size=None, host=None, name=None)`
+### `@controller(prefix="", *, tags=None, summary=None, description=None, deprecated=False, security=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, host=None, name=None)`
 
 Declares a controller class. `name` namespaces the explicit route names of its routes (`@controller("/users", name="users")` + `@get("/{id}", name="show")` → `users.show`). Automatically makes the class `@injectable(scope=Scope.SINGLETON)` (NestJS behaviour): one instance for the app, so a controller may depend only on singletons. For per-request construction (request-scoped dependencies, per-request `@post_construct`), add `@injectable(scope=Scope.REQUEST)` *below* `@controller`.
 
@@ -357,7 +361,7 @@ class UserController:
 
 ### Route decorators
 
-- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, name=None)`
+- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, name=None)`
 - `@post(...)`, `@put(...)`, `@patch(...)`, `@delete(...)`, `@head(...)`, `@options(...)`
 - `@route(path="", *, methods=["GET", "POST"], **options)` — one metadata entry per verb; invalid methods raise `DecoratorUsageError` at decoration time.
 - `@any_method(path="", **options)` — catch any method at a node; explicit verb handlers win. Not an OpenAPI operation.
@@ -372,6 +376,8 @@ Each decorator attaches a `RouteMeta` to the method. Multiple route decorators o
 - `consumes` — accepted request media types (a string or a list; `type/subtype`, wildcards `*/*`, `type/*`, `application/*+json` allowed); always enforced with 415. See [Codecs & content negotiation](#codecs--content-negotiation).
 - `produces` — response media types, negotiated from `Accept` (concrete types only, first = default).
 - `max_body_size` — this route's body limit in bytes (positive `int`; larger or smaller than the app's).
+- `on_disconnect` — `"continue"` or `"cancel"`: what a client disconnect does to this route's request stage (route, else controller, else the app's `on_disconnect=`). See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
+- `timeout` — the route's time budget in seconds (positive, finite); `None` opts out of the controller's / app's budget. Exhausting it answers 504 `request_timeout`. `@controller(...)` takes both options as defaults for its routes.
 - `name` — the route name for URL building (dot-separated identifiers); without it a route is named `ControllerClass.method` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
 
 Invalid option values fail at decoration time with `DecoratorUsageError`
@@ -578,7 +584,13 @@ or mutating a `Response`.
 
 `ByteStream` is the zero-copy streaming body extractor:
 `body: ByteStream` receives an async iterable of raw `bytes` chunks so
-the handler can process the body without buffering it into memory.
+the handler can process the body without buffering it into memory. A body that
+ends in `http.disconnect` before its last chunk raises `ConnectionResetError`
+(from `ByteStream`, `Request.body()` and `Request.stream()`) instead of looking complete.
+
+`Request` also reports a vanished client: `request.disconnected` (plain flag),
+`await request.is_disconnected()`, `await request.wait_disconnected()` and
+`request.shield()` — see [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
 
 `UploadFile` is the seekable multipart file-upload value and extractor;
 `FormData` is the immutable ordered text/file multi-mapping. See
@@ -4823,6 +4835,14 @@ killing long-lived connections.
 `last_event_id(request.headers)` reads the browser's `Last-Event-ID`
 header for resumable streams.
 
+**Cancellation safety.** uvicorn never cancels the app when the client
+disconnects and its `send()` silently drops data, so Lauren reads
+`http.disconnect` itself and cancels the stream: the producer gets
+`CancelledError` at its next `await` (or `aclose()` at a `yield`), within a
+tick of the disconnect, whatever the route's `on_disconnect` policy. Put
+cleanup in `try`/`finally` — it always runs (see
+[Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)).
+
 ### Server-Sent Events Helpers
 
 `format_sse_event` formats a single SSE frame as its wire string without
@@ -4874,6 +4894,93 @@ The `Stream` extractor and `StreamReader[T]` consumer give the same
 typed-iteration story for *receiving* a stream from the client. Each inbound
 item is validated by the app's compiled validator for `T`; a bad item raises
 `ExtractorError` whose issues are rooted at `["item", <index>]`.
+
+---
+
+## Request Deadlines & Client Disconnects
+
+ASGI servers that advertise HTTP spec 2.3 (uvicorn, hypercorn, granian, daphne)
+never cancel the application when the client disconnects, and `send()` silently
+drops data: the only signal is `receive()` answering `{"type": "http.disconnect"}`.
+Lauren reads it for you (one watcher task per request that needs it, started only
+after the request body is complete so a body chunk is never stolen).
+
+| Need | API |
+|---|---|
+| Streams stop when the client leaves | automatic: `EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file` are cancelled (their `finally` runs) whatever the route's policy |
+| Cancel a handler for a vanished client | `on_disconnect="cancel"` on a route / controller / `LaurenFactory.create(on_disconnect=...)` |
+| Protect a critical section | `async with request.shield():` (also `with`; works for deadlines too) |
+| Poll | `request.disconnected` (flag, thread-safe), `await request.is_disconnected()`, `await request.wait_disconnected()` |
+| Bound a route's runtime | `timeout=` on a route / controller, `LaurenFactory.create(default_timeout=...)` → 504 `request_timeout` |
+| Read / pass on the remaining budget | a `deadline: Deadline` handler parameter |
+
+Defaults are unchanged: `on_disconnect="continue"`, no time budget. A route that
+neither opts in nor streams takes exactly the path it took before.
+
+```python run
+import asyncio
+from lauren import Deadline, EventStream, Json, LaurenFactory, Request, controller, get, module, post
+from lauren.testing import TestClient
+
+cancelled: list[str] = []
+
+@controller("/ai", on_disconnect="cancel")           # default of every route of the controller
+class AiController:
+    @post("/complete")                               # inherits "cancel"
+    async def complete(self, body: Json[dict]) -> dict:
+        try:
+            await asyncio.sleep(30)                  # the model call
+        except asyncio.CancelledError:
+            cancelled.append("complete")             # the client left: stop paying for tokens
+            raise
+        return {}
+
+    @post("/charge", on_disconnect="continue")       # the route wins: finish the payment
+    async def charge(self, body: Json[dict], request: Request) -> dict:
+        async with request.shield():                 # never cancelled, even under "cancel"
+            ...
+        return {"ok": True}
+
+    @get("/search", timeout=0.05)                    # 50 ms budget -> 504 request_timeout
+    async def search(self, deadline: Deadline) -> dict:
+        assert 0 < deadline.remaining() <= 0.05      # math.inf on a route without a budget
+        await asyncio.sleep(30)
+        return {}
+
+@module(controllers=[AiController])
+class AiModule:
+    pass
+
+with TestClient(LaurenFactory.create(AiModule)) as client:
+    aborted = client.post("/ai/complete", json={"prompt": "hi"}, disconnect_after=0.05)
+    assert aborted.aborted and aborted.status_code is None and cancelled == ["complete"]
+    assert client.post("/ai/charge", json={}).json() == {"ok": True}
+    slow = client.get("/ai/search")
+    assert slow.status_code == 504 and slow.json()["error"]["code"] == "request_timeout"
+```
+
+### `on_disconnect`
+
+- Values `"continue"` (default) and `"cancel"`; precedence route > controller > app (`@module(...)` has no such option yet). A bad value raises `DecoratorUsageError` (`reason="invalid_on_disconnect"`) or, on the factory, `StartupError`.
+- `"cancel"` runs guards + interceptors + extraction + handler in one `anyio.CancelScope`. On disconnect: the stage is cancelled, **nothing is sent**, `RequestComplete(status=499, client_disconnected=True)` fires, the request log line is `INFO`, and queued `BackgroundTasks` are discarded (handles `"cancelled"`). Request-scoped providers are still finalised.
+- The watcher only reads `receive()` once the body is complete (`body()` / `stream()` / `ByteStream` read the last chunk, or `Content-Length: 0`, or no length on `GET` / `HEAD` / `OPTIONS` / `DELETE`). A body the handler never reads is not watched.
+- Sync handlers cannot be interrupted: the request is released (`anyio.to_thread.run_sync(..., abandon_on_cancel=True)`), the thread's result is dropped, and a startup warning says so. Poll `request.disconnected` from the thread.
+- `on_disconnect="continue"` still sets `request.disconnected` for whoever listens (`is_disconnected()`, `wait_disconnected()`), and the response `send` is attempted.
+
+### Truncated bodies
+
+`Request.body()`, `Request.stream()` and `ByteStream` raise `ConnectionResetError("client disconnected before the request body was complete")` and set `request.disconnected` when `http.disconnect` arrives before the last chunk. The dispatcher maps any `ConnectionError` raised while the client is known to be gone to the client-gone outcome above (no response, status 499 in telemetry); no error class is added. `StreamReader[T]` still ends its iteration on a disconnect (an endless client stream ends that way) but sets the flag.
+
+### `timeout=` and `Deadline`
+
+- `timeout=` (seconds, positive and finite) bounds the request stage — guards, interceptors, extraction, handler — not global middleware and not a streaming body. Expiry cancels the stage and raises `RequestTimeoutError` (504, `request_timeout`, `detail={"timeout": seconds}`) into the normal error pipeline, so `@exception_handler(RequestTimeoutError)` can remap it. Levels: route > controller > `default_timeout=`; `timeout=None` opts out. Invalid values: `DecoratorUsageError` (`reason="invalid_timeout"`) / `StartupError`.
+- `deadline: Deadline` (a framework-supplied parameter; never an OpenAPI parameter): `remaining() -> float` (never negative, `math.inf` without a budget), `expires_at` (`time.monotonic()` clock), `expired`, `child(seconds)` (`async with deadline.child(0.5) as budget:` — a tighter nested budget; only the child expiring raises a catchable `RequestTimeoutError` from the block), `shield()`, `as_header()` (`{"x-request-deadline-ms": "..."}`), `cancel_scope` (the `anyio.CancelScope`, `None` without a budget).
+- `trust_deadline_header=True` adopts the tighter of the route's budget and an inbound `X-Request-Deadline-Ms`; malformed, negative or infinite values are ignored and `timeout=None` routes ignore it. Off by default (the header is client-chosen).
+- `on_disconnect="cancel"` composes with `timeout=`: a client that left wins (499), otherwise the deadline answers 504.
+
+### Observability and tooling
+
+`RequestComplete.client_disconnected` is `True` whenever the client was known to be gone while the request was handled (status 499 when no response started). `ReflectedRoute` (`reflect_routes`, `get_all_routes`), `app.describe()` / `lauren routes --json` (`ManifestRoute.on_disconnect`, `.timeout`) and `lauren routes --with-chain` expose the resolved policy. In tests, `client.get(path, disconnect_after=0.05)` and leaving `with client.stream(...)` deliver `http.disconnect` like a real server.
 
 ---
 
@@ -6105,7 +6212,7 @@ free — put connections in `@post_construct`.
 
 | Type | Key fields |
 |---|---|
-| `ReflectedRoute` | `method`, `path`, `full_path`, `summary`, `response_model`, `tags`, `deprecated`, `handler`, `status_code` (effective success status), `responses_typed`, `raises`, `guards`, `interceptors`, `middlewares`, `consumes`, `produces`, `max_body_size`, `name` (full route name) |
+| `ReflectedRoute` | `method`, `path`, `full_path`, `summary`, `response_model`, `tags`, `deprecated`, `handler`, `status_code` (effective success status), `responses_typed`, `raises`, `guards`, `interceptors`, `middlewares`, `consumes`, `produces`, `max_body_size`, `on_disconnect`, `timeout`, `name` (full route name) |
 | `ReflectedResponse` | `status`, `body_type` (`None`: no body), `description`, `source` (`"declared"` / `"raises"` / `"manual"`) — the entries of `ReflectedRoute.responses_typed` |
 | `ReflectedWsMessage` | `event`, `payload_model` (reserved — always `None` today), `summary`, `handler` |
 | `ReflectedController` | `cls`, `meta`, `guards`, `interceptors`, `middlewares`, `exception_handlers`, `routes` |
@@ -6338,6 +6445,29 @@ class AppModule: ...
 Point `livenessProbe` at `/health/live` (no dependency checks) and
 `readinessProbe` at `/health/ready`.
 
+### Anti-pattern: assuming the server cancels your handler when the client leaves
+
+```python
+# Don't: under uvicorn (ASGI spec 2.3) this keeps calling the model — and paying — for a client that is gone.
+@post("/complete")
+async def complete(self, body: Json[Prompt], llm: LlmClient) -> Completion:
+    return await llm.complete(body.prompt)
+
+# Do: opt in, and shield what must not be half-done.
+@post("/complete", on_disconnect="cancel", timeout=30)
+async def complete(self, body: Json[Prompt], llm: LlmClient) -> Completion:
+    return await llm.complete(body.prompt)
+
+@post("/charge", on_disconnect="cancel")
+async def charge(self, body: Json[Charge], request: Request) -> Receipt:
+    async with request.shield():          # a payment capture is never cancelled mid-way
+        return await self.payments.capture(body)
+```
+
+Streams (`EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file`)
+stop on their own — keep cleanup in `try`/`finally`. A sync handler's thread
+cannot be interrupted; poll `request.disconnected`.
+
 ### Anti-pattern: building `Response.json(...)` manually for every handler
 
 ```python
@@ -6499,6 +6629,8 @@ request.
 | Accept a non-JSON body | `@post("/import", consumes="text/csv")` with `body: Bytes`, or a codec + `consumes=` with `Json[T]` |
 | Serve MessagePack next to JSON | `ContentConfig(codecs=[MsgpackCodec()])` + `@get(..., produces=["application/json", "application/msgpack"])` |
 | Allow one large upload | `@post("/video", max_body_size=500 * 1024 * 1024)` — keep the app `max_body_size` small |
+| Stop work for a client that disconnected | `@post("/complete", on_disconnect="cancel")` (or on the controller / `LaurenFactory.create(on_disconnect=...)`); `async with request.shield():` for critical sections |
+| Bound a route's runtime, pass the budget downstream | `@get("/q", timeout=2.0)` + `deadline: Deadline` (`deadline.remaining()`, `deadline.child(0.5)`) → 504 `request_timeout` |
 
 ---
 

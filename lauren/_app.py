@@ -108,6 +108,9 @@ class Lauren:
         proxy: Any | None = None,
         public_base_url: str | None = None,
         url_signing: Any | None = None,
+        on_disconnect: str = "continue",
+        default_timeout: float | None = None,
+        trust_deadline_header: bool = False,
     ) -> None:
         legacy = {
             "title": title,
@@ -196,6 +199,9 @@ class Lauren:
         self._proxy = proxy
         self._public_base_url = public_base_url
         self._url_signing = url_signing
+        self._on_disconnect = on_disconnect
+        self._default_timeout = default_timeout
+        self._trust_deadline_header = trust_deadline_header
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -586,6 +592,9 @@ class Lauren:
             proxy=self._proxy,
             public_base_url=self._public_base_url,
             url_signing=self._url_signing,
+            on_disconnect=self._on_disconnect,
+            default_timeout=self._default_timeout,
+            trust_deadline_header=self._trust_deadline_header,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------

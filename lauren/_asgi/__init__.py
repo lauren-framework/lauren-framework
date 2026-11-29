@@ -180,6 +180,16 @@ from .._urls._registry import UrlBuilder
 from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from ._lifetime import (
+    AppLifetime,
+    abandon as _abandon,
+    check_app_lifetime,
+    compile_policy,
+    deadline_of as _deadline_of,
+    is_client_gone as _is_client_gone,
+    send_stream as _send_stream,
+)
+from .._deadline import Deadline as _DeadlineType
 from .._codecs._plan import (
     ContentRuntime,
     add_vary_accept as _add_vary_accept,
@@ -331,6 +341,13 @@ class CompiledHandler:
     form_plan: Any = None
     #: Another body extractor explicitly needs replay of the same bytes.
     form_buffer_body: bool = False
+    #: Effective ``on_disconnect`` policy (route > controller > app), ``"continue"`` by default.
+    disconnect_policy: str = "continue"
+    #: Effective time budget in seconds (route > controller > ``default_timeout``), or ``None``.
+    timeout: float | None = None
+    #: What runs around the request stage (:class:`~lauren._asgi._lifetime.RoutePolicy`), or ``None``
+    #: when the route neither cancels on disconnect nor has a budget.
+    lifetime: Any = None
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -506,6 +523,21 @@ def _compile_handler_signature(
                     Extraction(
                         name=name,
                         source="execution_context",
+                        inner_type=ann,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
+            # Deadline injection — the request's time budget, supplied at dispatch time.
+            if ann is _DeadlineType or (isinstance(ann, type) and issubclass(ann, _DeadlineType)):
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="deadline",
                         inner_type=ann,
                         field_descriptor=fd,
                         default=default,
@@ -2270,8 +2302,12 @@ class LaurenApp:
         Only *global* exception handlers apply: the error was raised outside
         any controller or route, so route- and controller-level handlers are
         not in force. An unclaimed ``HTTPError`` renders its own status; any
-        other exception is logged with its traceback and becomes a 500.
+        other exception is logged with its traceback and becomes a 500. A
+        connection error raised while the client is gone is not an error at all
+        (:func:`~lauren._asgi._lifetime.abandon`).
         """
+        if _is_client_gone(request, exc):
+            return _abandon(request)
         try:
             handled = await self._dispatch_exception_handlers(
                 exc,
@@ -2326,6 +2362,8 @@ class LaurenApp:
             # Pick an appropriate level based on status class.
             if status >= 500:
                 level = LogLevel.ERROR
+            elif status == 499 and request._disconnected:
+                level = LogLevel.INFO  # the client left; not a failure of ours
             elif status >= 400:
                 level = LogLevel.WARN
             else:
@@ -2581,6 +2619,8 @@ class LaurenApp:
                                         _bg = _BackgroundTasks()
                                         req2.state._lauren_bg_tasks = _bg
                                     kwargs_dict[ext.name] = _bg
+                                elif ext.source == "deadline":
+                                    kwargs_dict[ext.name] = _deadline_of(req2)
                                 elif ext.source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
@@ -2639,6 +2679,8 @@ class LaurenApp:
                             if compiled.is_coroutine:
                                 return await _bound(**kwargs)
                             _bnd, _kw = _bound, kwargs
+                            if compiled.lifetime is not None:
+                                return await compiled.lifetime.run_sync(req2, _bnd, _kw)
                             return await anyio.to_thread.run_sync(lambda: _bnd(**_kw))
 
                         # Build interceptor chain (innermost first, then wrap
@@ -2719,6 +2761,11 @@ class LaurenApp:
                         the error it was handling and also becomes a 500.
                         """
                         nonlocal captured_error
+                        if _is_client_gone(req, e):
+                            # A connection error while the client is gone (a truncated
+                            # body, a reset): nothing to answer, nobody to answer to.
+                            captured_error = e
+                            return _abandon(req)
                         if isinstance(e, ResponseContractViolation):
                             # The framework's own 500: exception handlers do not
                             # see it (the handler did not raise, its output is
@@ -2772,6 +2819,11 @@ class LaurenApp:
                         if compiled.body_limit is not None:
                             req._set_body_limit(compiled.body_limit)
                         chain: CallNext = run_handler
+                        _lifetime = compiled.lifetime
+                        if _lifetime is not None:
+                            # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
+                            # runs under a cancel scope (routes without either skip this).
+                            chain = functools.partial(_lifetime.run, run_handler)
                         for mw_cls in reversed(mw_classes):
                             # Middleware declared on the controller resolves
                             # within that controller's module.
@@ -2864,6 +2916,7 @@ class LaurenApp:
                             status=final_response.status,
                             duration_s=time.perf_counter() - t0,
                             error=captured_error,
+                            client_disconnected=request._disconnected,
                         )
                     )
                 except Exception as _sig_exc:
@@ -2971,16 +3024,30 @@ class LaurenApp:
         _fallback_token = _ACTIVE_FALLBACK.set(self._json_fallback)
         try:
             response = await self.handle(request)
+            _life = request._life
+            if _life is not None and _life.abandoned:
+                # The client left before a response started (``on_disconnect="cancel"``,
+                # a truncated body): there is nobody to answer. Background tasks
+                # follow a *sent* response, so they are discarded, not run.
+                _cancel_background_tasks(request)
+                return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
-            await _send_response(response, send, head=head)
+            await _send_response(response, send, head=head, request=request)
             _response_sent = True
+            _life = request._life
+            if _life is not None:
+                # Stop the disconnect watcher now: the response is complete, and
+                # a server answers receive() with http.disconnect from here on.
+                await _life.aclose()
             if _bg is not None and _bg._has_tasks():
                 await _bg._run(signals=self._signals, logger=self._logger)
         except asyncio.CancelledError:
-            # Task was cancelled (client disconnect or server shutdown).
-            # No response can be sent — re-raise so the ASGI server can
-            # close the connection cleanly. Background tasks that never
-            # started will not run: settle their handles.
+            # Task was cancelled — by server shutdown, or by a server that
+            # drops the connection (spec >= 2.4 servers such as newer
+            # uvicorn/granian do; spec 2.3 ones never cancel, see
+            # ``on_disconnect=``). No response can be sent — re-raise so the
+            # ASGI server can close the connection cleanly. Background tasks
+            # that never started will not run: settle their handles.
             _cancel_background_tasks(request)
             raise
         except BaseException as exc:
@@ -3038,7 +3105,13 @@ class LaurenApp:
             owner = request.__dict__.get("__lauren_upload_owner__")
             if owner is not None:
                 await owner.close()
-            self._arena.release_request(request)
+            _life = request._life
+            if _life is None:
+                self._arena.release_request(request)
+            else:
+                await _life.aclose()
+                if not _life.no_pool:  # an abandoned sync thread may still read it
+                    self._arena.release_request(request)
 
     async def _start_lazily(self) -> None:
         """Run :meth:`startup` once for a driver that never sent lifespan events.
@@ -3620,12 +3693,17 @@ async def _send_response(
     send: Callable[[dict[str, Any]], Awaitable[None]],
     *,
     head: bool = False,
+    request: Request | None = None,
 ) -> None:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
+
+    With ``request`` a streaming body is cancelled as soon as the client
+    disconnects (:func:`~lauren._asgi._lifetime.send_stream`), whatever the
+    route's ``on_disconnect`` policy: nobody consumes the rest of the stream.
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -3656,11 +3734,16 @@ async def _send_response(
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
         # Once the response headers are sent we cannot send a fallback error
-        # response if streaming fails.  Wrap the body loop so that:
-        # - asyncio.CancelledError  → re-raised (server shutdown / client gone)
+        # response if streaming fails.  The body loop therefore ends silently:
+        # - asyncio.CancelledError  → re-raised (server shutdown)
+        # - the client disconnecting → the watcher cancels the loop (ASGI spec 2.3
+        #   servers never cancel the app and silently drop what ``send`` gets)
         # - Any other send() failure → absorbed; the ASGI server closes the
         #   connection when this coroutine returns without a more_body=False
         #   chunk, which is the correct signal for an interrupted stream.
+        if request is not None:
+            await _send_stream(request, stream, send)
+            return
         try:
             async for chunk in stream:
                 if isinstance(chunk, str):
@@ -3739,6 +3822,9 @@ class LaurenFactory:
         proxy: ProxyConfig | None = None,
         public_base_url: str | None = None,
         url_signing: UrlSigningConfig | None = None,
+        on_disconnect: str = "continue",
+        default_timeout: float | None = None,
+        trust_deadline_header: bool = False,
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -3846,8 +3932,20 @@ class LaurenFactory:
         gateway is named here; two routes with one explicit ``name=`` raise
         :class:`~lauren.exceptions.RouterConflictError`
         (``reason="duplicate_route_name"``).
+
+        ``on_disconnect`` (``"continue"``, the default, or ``"cancel"``) is the
+        app-wide policy for a request whose client disconnects before the
+        response starts: ``"cancel"`` cancels the route's guards, interceptors
+        and handler and sends nothing (status 499 in telemetry); a controller's
+        or route's own ``on_disconnect=`` wins. Streaming responses are always
+        cancelled when the client leaves. ``default_timeout`` (seconds) is the
+        time budget of every route without its own ``timeout=`` (``None``: no
+        budget); an exhausted budget answers 504 ``request_timeout``.
+        ``trust_deadline_header=True`` lets a caller shorten a route's budget
+        with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
         """
         _log: Logger = logger or NullLogger()
+        app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
                 f"routing must be a RoutingConfig, got {type(routing).__name__}",
@@ -4372,6 +4470,19 @@ class LaurenFactory:
                         streaming=streaming_item is not None,
                         form_plan=form_plan,
                     )
+                    # ``on_disconnect=`` / ``timeout=``: route > controller > app, resolved
+                    # once so the request path reads plain fields.
+                    route_disconnect, route_timeout, route_lifetime = compile_policy(
+                        rmeta, ctrl_meta, app_lifetime
+                    )
+                    if route_lifetime is not None and not inspect.iscoroutinefunction(fn):
+                        _log.warn(
+                            f"{route_label} ({ctrl_cls.__name__}.{fn.__name__}) is a sync handler with "
+                            "on_disconnect='cancel' or a timeout: its thread cannot be interrupted, so the "
+                            "response is abandoned, not the work (poll request.disconnected cooperatively)",
+                            context="RequestLifetime",
+                            route=route_label,
+                        )
                     compiled = CompiledHandler(
                         controller_cls=ctrl_cls,
                         handler_fn=fn,
@@ -4416,6 +4527,9 @@ class LaurenFactory:
                         consumes=route_content.consumes,
                         produces=route_content.produces,
                         consumes_declared=route_content.consumes_declared,
+                        disconnect_policy=route_disconnect,
+                        timeout=route_timeout,
+                        lifetime=route_lifetime,
                     )
                     compiled_handlers[entry.handler_key] = compiled
                     _log.log(
