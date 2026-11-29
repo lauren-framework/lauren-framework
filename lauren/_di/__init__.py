@@ -70,6 +70,7 @@ registry; this preserves backward compatibility and keeps test setup concise.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Mapping
@@ -82,18 +83,35 @@ from ..exceptions import (
     CircularDependencyError,
     DIScopeViolationError,
     DuplicateBindingError,
+    LifecycleViolationError,
     MissingProviderError,
     ProtocolAmbiguityError,
     StartupError,
     UnresolvableParameterError,
 )
 from ..types import Scope
+from ._advanced import (
+    MISS,
+    DepSpec,
+    Factory,
+    FactorySpec,
+    Keyed,
+    KeyedMapSpec,
+    KeyedToken,
+    Lazy,
+    LazySpec,
+    ModuleRef,
+    OptionalMiss,
+    OptionalSpec,
+    single_flight,
+)
 from ._overrides import OverridePlan, ProviderOverride
 from .custom import (
     CustomProvider,
     OptionalDep,
     Token,
     _InjectMarker,
+    custom_token,
 )
 
 _logger = logging.getLogger("lauren")
@@ -182,6 +200,9 @@ class InjectableMeta:
     scope: Scope = Scope.SINGLETON
     provides: tuple[type, ...] = ()
     multi: bool = False
+    #: Binds the provider under ``(token, key)`` for every ``provides`` token
+    #: instead of the bare token (keyed providers, ``dict[str, T]``).
+    key: str | None = None
 
 
 @dataclass
@@ -205,7 +226,9 @@ class Provider:
 
     ``deps`` are constructor / function arguments to resolve via DI.
     ``field_deps`` are class-body-annotated attributes resolved to plain
-    attributes set on the instance before ``__init__`` runs.
+    attributes set on the instance after construction. Each entry's second
+    element is a DI token, or a dependency spec (``T | None``, ``Lazy[T]``,
+    ``Factory[T]``, ``dict[str, T]`` — see ``_advanced``).
     """
 
     cls: type
@@ -229,9 +252,9 @@ class Provider:
     #: construction sites that set ``cls`` continue to work — see
     #: :meth:`_call_factory` for the fallback.
     factory: Callable[..., Any] | None = None
-    #: Class-body annotated dependencies: ``(attribute_name, type)`` pairs.
-    #: Resolved before ``__init__`` runs and set as plain attributes.
-    field_deps: tuple[tuple[str, type], ...] = ()
+    #: Class-body annotated dependencies: ``(attribute_name, token)`` pairs.
+    #: Resolved and set as plain attributes right after construction.
+    field_deps: tuple[tuple[str, Any], ...] = ()
     #: True when this provider was declared via ``@injectable()`` on a
     #: function rather than a class. Affects lifecycle semantics (no
     #: ``@post_construct`` / ``@pre_destruct`` on a plain value).
@@ -325,6 +348,17 @@ class DIContainer:
         #: container runs (see :meth:`register_instance`). Holding the object
         #: keeps the id stable; one entry per object, whatever its tokens.
         self._lifecycle_owners: dict[int, Any] = {}
+        #: In-flight constructions (single-flight): singleton key, or
+        #: ``(id(request_cache), key)`` for a request-scoped provider.
+        self._flights: dict[Any, asyncio.Future[Any]] = {}
+        #: Keyed bindings by base token, in registration order: ``T -> {key: provider}``.
+        self._keyed_index: dict[Any, dict[str, Provider]] = {}
+        #: One :class:`ModuleRef` per module (``None`` = app-wide providers).
+        self._module_refs: dict[type | None, ModuleRef] = {}
+        #: Optional dependencies that found no provider, rebuilt by every compile.
+        self._optional_misses: list[OptionalMiss] = []
+        #: The same for handler parameters (recorded while routes compile).
+        self._handler_optional_misses: list[OptionalMiss] = []
 
     # -- Registration ------------------------------------------------------
 
@@ -349,11 +383,12 @@ class DIContainer:
                     override,
                     owning_module=owning_module,
                     target_scope=meta.scope if meta is not None else Scope.SINGLETON,
-                    provides=tuple(meta.provides) if meta is not None else (),
+                    provides=_provided_tokens(meta) if meta is not None else (),
                     multi=meta.multi if meta is not None else False,
                 )
         if meta is None:
             raise MissingProviderError(f"{_describe(target)} is not marked @injectable")
+        provided = _provided_tokens(meta)
 
         # Function providers: the token the container indexes by is the
         # function itself (functions are hashable and unique), so
@@ -373,7 +408,7 @@ class DIContainer:
             provider = Provider(
                 cls=token,  # type: ignore[arg-type]
                 scope=meta.scope,
-                provides=tuple(meta.provides),
+                provides=provided,
                 multi=meta.multi,
                 deps=tuple(deps),
                 post_construct=None,
@@ -386,7 +421,7 @@ class DIContainer:
             )
             self._providers[token] = provider
             self._bind_token(token, provider)
-            for tok in meta.provides:
+            for tok in provided:
                 self._bind_token(tok, provider)
             return provider
 
@@ -417,7 +452,7 @@ class DIContainer:
         provider = Provider(
             cls=cls,
             scope=meta.scope,
-            provides=tuple(meta.provides),
+            provides=provided,
             multi=meta.multi,
             deps=tuple(deps),
             post_construct=post[0] if post else None,
@@ -431,7 +466,7 @@ class DIContainer:
         )
         self._providers[cls] = provider
         self._bind_token(cls, provider)
-        for tok in meta.provides:
+        for tok in provided:
             self._bind_token(tok, provider)
         return provider
 
@@ -453,9 +488,28 @@ class DIContainer:
                     multi=provider.multi,
                 )
                 return
+        if isinstance(token, KeyedToken):
+            self._index_keyed(token, provider)
         self._token_bindings.setdefault(token, []).append(provider)
         self._registered.setdefault(id(provider), provider)
         self._instance_index = None
+
+    def _index_keyed(self, token: KeyedToken, provider: Provider) -> None:
+        """Record a keyed binding; one key may name one provider per base token."""
+        by_key = self._keyed_index.setdefault(token.base, {})
+        existing = by_key.get(token.key)
+        if existing is not None and existing is not provider:
+            raise DuplicateBindingError(
+                f"{_describe(token.base)} already has a provider for key {token.key!r} "
+                f"({_describe(existing.cls)}); keys must be unique per token",
+                detail={
+                    "token": _describe(token.base),
+                    "key": token.key,
+                    "reason": "duplicate_key",
+                    "providers": [_describe(existing.cls), _describe(provider.cls)],
+                },
+            )
+        by_key[token.key] = provider
 
     # ------------------------------------------------------------------
     # Build-time overrides (``lauren.testing.Test``)
@@ -900,13 +954,15 @@ class DIContainer:
         """Single entry point that dispatches to the right helper.
 
         Used by :class:`LaurenFactory` so the module-graph compiler
-        doesn't need to know the four-way branch.
+        doesn't need to know the four-way branch. A ``key=`` on the record
+        binds the provider under the composite ``(provide, key)`` token.
         """
+        token = custom_token(custom)
         if self._overrides is not None:
-            override = self._overrides.get(custom.provide)
+            override = self._overrides.get(token)
             if override is not None:
                 return self._register_override(
-                    custom.provide,
+                    token,
                     override,
                     owning_module=owning_module,
                     target_scope=custom.scope if custom.kind in ("class", "factory") else Scope.SINGLETON,
@@ -915,7 +971,7 @@ class DIContainer:
                 )
         if custom.kind == "value":
             return self.register_value(
-                custom.provide,
+                token,
                 custom.value,
                 owning_module=owning_module,
                 multi=custom.multi,
@@ -923,7 +979,7 @@ class DIContainer:
         if custom.kind == "class":
             assert custom.use_class is not None
             return self.register_class(
-                custom.provide,
+                token,
                 custom.use_class,
                 owning_module=owning_module,
                 scope=custom.scope,
@@ -932,7 +988,7 @@ class DIContainer:
         if custom.kind == "factory":
             assert custom.factory is not None
             return self.register_factory(
-                custom.provide,
+                token,
                 custom.factory,
                 inject=custom.inject,
                 scope=custom.scope,
@@ -941,7 +997,7 @@ class DIContainer:
             )
         if custom.kind == "existing":
             return self.register_alias(
-                custom.provide,
+                token,
                 custom.existing,
                 owning_module=owning_module,
             )
@@ -975,6 +1031,287 @@ class DIContainer:
 
     # -- Compilation -------------------------------------------------------
 
+    def _check_scope(self, chosen: Provider, *, for_scope: Scope) -> None:
+        """Enforce the scope-narrowing rule on a single edge.
+
+        A wider-scoped consumer must never depend on a narrower-scoped
+        provider — that would either keep a short-lived instance alive
+        past its sensible lifetime (``SINGLETON`` consumers) or silently
+        cache a per-resolution value (``REQUEST`` consumers of a
+        ``TRANSIENT`` provider).
+
+        :class:`~lauren.types.Scope` is an ``IntEnum`` whose values are
+        explicitly ordered from narrowest (``TRANSIENT = 0``) to widest
+        (``SINGLETON = 2``). That lets us replace the previous lookup
+        table with a single comparison — a dependent outlives its
+        dependency exactly when ``consumer_scope > dependency_scope``.
+        """
+        if for_scope > chosen.scope:
+            raise DIScopeViolationError(
+                f"{for_scope.label.capitalize()} depends on "
+                f"{chosen.scope.label}-scoped {_describe(chosen.cls)}",
+                detail={
+                    "dependent_scope": for_scope.label,
+                    "dependency_scope": chosen.scope.label,
+                    "dependency": _describe(chosen.cls),
+                },
+            )
+
+    def _resolve_edges(self, token: Any, *, for_scope: Scope, owning_module: type | None) -> list[Provider]:
+        """Resolve ``token`` to the list of dep-graph providers it expands to.
+
+        Normal (scalar) tokens resolve to a single-element list. A
+        ``list[T]`` token resolves to every multi-bound provider for
+        ``T``; the caller treats each element as an independent edge
+        so cycle detection and scope checks apply per-binding.
+
+        This function raises the same typed errors as before —
+        ``MissingProviderError``, ``ProtocolAmbiguityError``,
+        ``DIScopeViolationError`` — so callers that were relying on
+        the original exception semantics keep working.
+        """
+        element_type = _multi_binding_element_type(token)
+        if element_type is not None:
+            # ``list[T]``: every registered provider for ``T`` becomes an
+            # edge. Non-multi registrations are a programming error in
+            # this context — the user either forgot ``multi=True`` or
+            # should depend on ``T`` directly.
+            inner_bindings = self._token_bindings.get(element_type)
+            if not inner_bindings:
+                raise MissingProviderError(
+                    f"No provider for {_describe(element_type)} "
+                    f"(requested as {_describe(token)}). "
+                    "Register at least one provider with multi=True.",
+                    detail={"token": _describe(token)},
+                )
+            visible = [b for b in inner_bindings if self._is_visible(b, owning_module)]
+            if not visible:
+                owner_name = owning_module.__name__ if owning_module is not None else "<global>"
+                raise MissingProviderError(
+                    f"No provider for {_describe(element_type)} "
+                    f"(requested as {_describe(token)}) "
+                    f"visible from module {owner_name}.",
+                    detail={
+                        "token": _describe(token),
+                        "module": owner_name,
+                    },
+                )
+            if not all(b.multi for b in visible):
+                # A mix of multi / non-multi (or a lone non-multi) is a
+                # registration error. Surface it with the same exception
+                # class users already handle for "multiple bindings".
+                raise ProtocolAmbiguityError(
+                    f"{_describe(token)} requires every provider for "
+                    f"{_describe(element_type)} to be registered with "
+                    "multi=True",
+                    detail={
+                        "token": _describe(token),
+                        "element": _describe(element_type),
+                        "count": len(visible),
+                    },
+                )
+            # Scope narrowing applies to each provider independently:
+            # a singleton consumer of ``list[T]`` must not receive a
+            # request-scoped member.
+            for b in visible:
+                self._check_scope(b, for_scope=for_scope)
+            return list(visible)
+
+        bindings = self._token_bindings.get(token)
+        if not bindings and getattr(token, "_is_runtime_protocol", False):
+            # Structural Protocol fallback — when no provider is explicitly
+            # registered under a Protocol token, scan for providers whose
+            # class is a structural subtype of the Protocol. The scan is
+            # scoped to the *owning module* of the consumer so that each
+            # module sees only its own runner/service, not those imported
+            # from sibling modules.
+            bindings = _structural_protocol_providers(
+                token,
+                owning_module,
+                self._providers,
+                is_visible=self._is_visible if self._visible else None,
+            )
+        if not bindings:
+            raise MissingProviderError(
+                f"No provider for {_describe(token)}",
+                detail={"token": _describe(token)},
+            )
+        # Filter by visibility first — a caller can only see bindings
+        # within its module's reach.
+        visible_bindings = [b for b in bindings if self._is_visible(b, owning_module)]
+        if not visible_bindings:
+            owner_name = owning_module.__name__ if owning_module is not None else "<global>"
+            raise MissingProviderError(
+                f"No provider for {_describe(token)} "
+                f"visible from module {owner_name}. "
+                "Either declare it in this module or import a module that exports it.",
+                detail={
+                    "token": _describe(token),
+                    "module": owner_name,
+                },
+            )
+        if len(visible_bindings) > 1 and not all(b.multi for b in visible_bindings):
+            raise ProtocolAmbiguityError(
+                f"Multiple bindings for {_describe(token)}",
+                detail={"count": len(visible_bindings)},
+            )
+        chosen = visible_bindings[0]
+        self._check_scope(chosen, for_scope=for_scope)
+        return [chosen]
+
+    def _framework_tokens(self) -> set[Any]:
+        """Tokens the runtime supplies instead of a provider (skipped by dependency checks)."""
+        from ..types import Request as _Request
+        from ._scope import framework_value_types
+
+        return {_Request, ModuleRef, *framework_value_types()}
+
+    def _validate_dependency(
+        self,
+        name: str,
+        dep: Any,
+        consumer: Provider,
+        defaults: Mapping[str, bool],
+        framework_tokens: set[Any],
+        *,
+        record: bool = True,
+        for_scope: Scope | None = None,
+    ) -> list[Provider]:
+        """Validate one dependency of ``consumer``; return its construction edges.
+
+        The edges are the providers that must exist before ``consumer`` can be
+        built — the ones cycle detection follows. Three escape hatches turn a
+        missing provider into "not an edge": a parameter default, an explicit
+        :class:`OptionalDep` wrap on a ``use_factory`` inject entry, and a
+        ``T | None`` annotation (which records an :class:`OptionalMiss`).
+        ``Lazy[T]`` validates ``T`` but contributes no edge, so a cycle that
+        passes through one is allowed. ``for_scope`` replaces the consumer's
+        scope in the narrowing check (``Factory[T]`` holds no instance, so any
+        consumer may ask for a fresh transient).
+        """
+        scope = consumer.scope if for_scope is None else for_scope
+        if isinstance(dep, DepSpec):
+            try:
+                return self._validate_spec(
+                    name, dep, consumer, defaults, framework_tokens, record=record, for_scope=scope
+                )
+            except MissingProviderError:
+                if defaults.get(name, False) or name in consumer.optional_dep_names:
+                    return []
+                raise
+        if dep in framework_tokens:
+            return []
+        try:
+            return self._resolve_edges(dep, for_scope=scope, owning_module=consumer.owning_module)
+        except ProtocolAmbiguityError:
+            raise
+        except MissingProviderError:
+            # Parameter defaults and an explicit OptionalDep wrap on a
+            # use_factory inject entry are intentional; both share a handler.
+            if defaults.get(name, False):
+                return []
+            if name in consumer.optional_dep_names:
+                return []
+            raise
+
+    def _validate_spec(
+        self,
+        name: str,
+        spec: DepSpec,
+        consumer: Provider,
+        defaults: Mapping[str, bool],
+        framework_tokens: set[Any],
+        *,
+        record: bool,
+        for_scope: Scope,
+    ) -> list[Provider]:
+        inner = spec.token
+        if isinstance(spec, OptionalSpec):
+            if inner in framework_tokens:
+                return []
+            try:
+                return self._resolve_edges(inner, for_scope=for_scope, owning_module=consumer.owning_module)
+            except MissingProviderError:
+                if record:
+                    self._optional_misses.append(self._optional_miss(consumer, name, inner))
+                return []
+        if isinstance(spec, KeyedMapSpec):
+            entries = self._keyed_providers(inner, consumer.owning_module)
+            if not entries:
+                if spec.soft:
+                    return []
+                raise MissingProviderError(
+                    f"No keyed provider for {_describe(inner)} (requested as {spec.__name__}). "
+                    'Register one with @injectable(provides=[T], key="...") or use_*(provide=T, key="...").',
+                    detail={"token": spec.__name__, "reason": "no_keyed_providers"},
+                )
+            providers = [provider for _, provider in entries]
+            for provider in providers:
+                self._check_scope(provider, for_scope=for_scope)
+            return providers
+        if isinstance(spec, LazySpec):
+            # ``Lazy[T]``: ``T`` must exist and narrow like a normal edge, but the
+            # edge never takes part in construction-time cycle detection.
+            self._validate_dependency(
+                name, inner, consumer, defaults, framework_tokens, record=record, for_scope=for_scope
+            )
+            return []
+        # ``Factory[T]`` builds a fresh ``T`` per call and keeps none, so it may be
+        # asked for by any consumer — as long as ``T`` really is transient.
+        edges = self._validate_dependency(
+            name, inner, consumer, defaults, framework_tokens, record=record, for_scope=Scope.TRANSIENT
+        )
+        for provider in edges:
+            scope = self._terminal(provider, consumer.owning_module).scope
+            if scope is not Scope.TRANSIENT:
+                target = _describe(provider.cls)
+                raise DIScopeViolationError(
+                    f"Factory[{target}] needs a transient provider but {target} is {scope.label}-scoped; "
+                    f"inject {target} directly, or declare it Scope.TRANSIENT",
+                    detail={
+                        "dependent_scope": consumer.scope.label,
+                        "dependency_scope": scope.label,
+                        "dependency": target,
+                        "reason": "factory_requires_transient",
+                        "hints": [
+                            f"{target} is {scope.label}-scoped, so every call would return the same object: "
+                            f"inject {target} directly.",
+                            f"Or mark {target} @injectable(scope=Scope.TRANSIENT) to get a fresh instance per call.",
+                        ],
+                    },
+                )
+        return edges
+
+    def _optional_miss(self, consumer: Provider, parameter: str, token: Any) -> OptionalMiss:
+        reason = "not_visible" if self._candidate_bindings(token, consumer.owning_module) else "no_provider"
+        module = consumer.owning_module
+        return OptionalMiss(
+            consumer=_describe(consumer.cls),
+            parameter=parameter,
+            token=_describe(token),
+            reason=reason,
+            module=_describe(module) if module is not None else None,
+        )
+
+    def optional_misses(self) -> tuple[OptionalMiss, ...]:
+        """Optional (``T | None``) dependencies that resolve to ``None`` (compile + handlers)."""
+        return (*self._optional_misses, *self._handler_optional_misses)
+
+    def note_handler_optional_miss(
+        self, handler: str, parameter: str, token: Any, *, owning_module: type | None
+    ) -> None:
+        """Record a handler parameter typed ``T | None`` that found no provider (route compile)."""
+        reason = "not_visible" if self._candidate_bindings(token, owning_module) else "no_provider"
+        self._handler_optional_misses.append(
+            OptionalMiss(
+                consumer=handler,
+                parameter=parameter,
+                token=_describe(token),
+                reason=reason,
+                module=_describe(owning_module) if owning_module is not None else None,
+            )
+        )
+
     def compile(self) -> None:
         """Validate graph: detect cycles, missing deps, scope violations."""
         if self._compiled:
@@ -982,142 +1319,12 @@ class DIContainer:
         WHITE, GRAY, BLACK = 0, 1, 2
         color: dict[Any, int] = {c: WHITE for c in self._providers}
         stack: list[Any] = []
-
-        def _check_scope(chosen: Provider, *, for_scope: Scope) -> None:
-            """Enforce the scope-narrowing rule on a single edge.
-
-            A wider-scoped consumer must never depend on a narrower-scoped
-            provider — that would either keep a short-lived instance alive
-            past its sensible lifetime (``SINGLETON`` consumers) or silently
-            cache a per-resolution value (``REQUEST`` consumers of a
-            ``TRANSIENT`` provider).
-
-            :class:`~lauren.types.Scope` is an ``IntEnum`` whose values are
-            explicitly ordered from narrowest (``TRANSIENT = 0``) to widest
-            (``SINGLETON = 2``). That lets us replace the previous lookup
-            table with a single comparison — a dependent outlives its
-            dependency exactly when ``consumer_scope > dependency_scope``.
-            """
-            if for_scope > chosen.scope:
-                raise DIScopeViolationError(
-                    f"{for_scope.label.capitalize()} depends on "
-                    f"{chosen.scope.label}-scoped {_describe(chosen.cls)}",
-                    detail={
-                        "dependent_scope": for_scope.label,
-                        "dependency_scope": chosen.scope.label,
-                        "dependency": _describe(chosen.cls),
-                    },
-                )
-
-        def resolve_one(token: Any, *, for_scope: Scope, owning_module: type | None) -> list[Provider]:
-            """Resolve ``token`` to the list of dep-graph providers it expands to.
-
-            Normal (scalar) tokens resolve to a single-element list. A
-            ``list[T]`` token resolves to every multi-bound provider for
-            ``T``; the caller treats each element as an independent edge
-            so cycle detection and scope checks apply per-binding.
-
-            This function raises the same typed errors as before —
-            ``MissingProviderError``, ``ProtocolAmbiguityError``,
-            ``DIScopeViolationError`` — so callers that were relying on
-            the original exception semantics keep working.
-            """
-            element_type = _multi_binding_element_type(token)
-            if element_type is not None:
-                # ``list[T]``: every registered provider for ``T`` becomes an
-                # edge. Non-multi registrations are a programming error in
-                # this context — the user either forgot ``multi=True`` or
-                # should depend on ``T`` directly.
-                inner_bindings = self._token_bindings.get(element_type)
-                if not inner_bindings:
-                    raise MissingProviderError(
-                        f"No provider for {_describe(element_type)} "
-                        f"(requested as {_describe(token)}). "
-                        "Register at least one provider with multi=True.",
-                        detail={"token": _describe(token)},
-                    )
-                visible = [b for b in inner_bindings if self._is_visible(b, owning_module)]
-                if not visible:
-                    owner_name = owning_module.__name__ if owning_module is not None else "<global>"
-                    raise MissingProviderError(
-                        f"No provider for {_describe(element_type)} "
-                        f"(requested as {_describe(token)}) "
-                        f"visible from module {owner_name}.",
-                        detail={
-                            "token": _describe(token),
-                            "module": owner_name,
-                        },
-                    )
-                if not all(b.multi for b in visible):
-                    # A mix of multi / non-multi (or a lone non-multi) is a
-                    # registration error. Surface it with the same exception
-                    # class users already handle for "multiple bindings".
-                    raise ProtocolAmbiguityError(
-                        f"{_describe(token)} requires every provider for "
-                        f"{_describe(element_type)} to be registered with "
-                        "multi=True",
-                        detail={
-                            "token": _describe(token),
-                            "element": _describe(element_type),
-                            "count": len(visible),
-                        },
-                    )
-                # Scope narrowing applies to each provider independently:
-                # a singleton consumer of ``list[T]`` must not receive a
-                # request-scoped member.
-                for b in visible:
-                    _check_scope(b, for_scope=for_scope)
-                return list(visible)
-
-            bindings = self._token_bindings.get(token)
-            if not bindings and getattr(token, "_is_runtime_protocol", False):
-                # Structural Protocol fallback — when no provider is explicitly
-                # registered under a Protocol token, scan for providers whose
-                # class is a structural subtype of the Protocol. The scan is
-                # scoped to the *owning module* of the consumer so that each
-                # module sees only its own runner/service, not those imported
-                # from sibling modules.
-                bindings = _structural_protocol_providers(
-                    token,
-                    owning_module,
-                    self._providers,
-                    is_visible=self._is_visible if self._visible else None,
-                )
-            if not bindings:
-                raise MissingProviderError(
-                    f"No provider for {_describe(token)}",
-                    detail={"token": _describe(token)},
-                )
-            # Filter by visibility first — a caller can only see bindings
-            # within its module's reach.
-            visible_bindings = [b for b in bindings if self._is_visible(b, owning_module)]
-            if not visible_bindings:
-                owner_name = owning_module.__name__ if owning_module is not None else "<global>"
-                raise MissingProviderError(
-                    f"No provider for {_describe(token)} "
-                    f"visible from module {owner_name}. "
-                    "Either declare it in this module or import a module that exports it.",
-                    detail={
-                        "token": _describe(token),
-                        "module": owner_name,
-                    },
-                )
-            if len(visible_bindings) > 1 and not all(b.multi for b in visible_bindings):
-                raise ProtocolAmbiguityError(
-                    f"Multiple bindings for {_describe(token)}",
-                    detail={"count": len(visible_bindings)},
-                )
-            chosen = visible_bindings[0]
-            _check_scope(chosen, for_scope=for_scope)
-            return [chosen]
+        self._optional_misses = []
 
         # Framework-provided types that are resolved by the runtime rather
-        # than by DI (Request, plus the context types features seed into
-        # operation scopes). These are skipped during dep resolution.
-        from ..types import Request as _Request
-        from ._scope import framework_value_types
-
-        framework_tokens = {_Request, *framework_value_types()}
+        # than by DI (Request, ModuleRef, plus the context types features seed
+        # into operation scopes). These are skipped during dep resolution.
+        framework_tokens = self._framework_tokens()
 
         def visit(provider: Provider) -> None:
             tok = provider.cls
@@ -1158,31 +1365,12 @@ class DIContainer:
             # Field-injected attributes are always required (they have no
             # parameter-level default concept); add them to the dep graph.
             dep_iter = list(provider.deps) + list(provider.field_deps)
-            for name, dep_type in dep_iter:
-                if dep_type in framework_tokens:
-                    continue
-                try:
-                    dep_providers = resolve_one(
-                        dep_type,
-                        for_scope=provider.scope,
-                        owning_module=provider.owning_module,
-                    )
-                except ProtocolAmbiguityError:
-                    raise
-                except MissingProviderError:
-                    # Three escape hatches: parameter defaults, an
-                    # explicit OptionalDep wrap on a use_factory inject
-                    # entry, and (legacy) a field-side default. Only
-                    # the first two are intentional, but they share the
-                    # same handler.
-                    if defaults.get(name, False):
-                        continue
-                    if name in provider.optional_dep_names:
-                        continue
-                    raise
+            for name, dep in dep_iter:
                 # ``list[T]`` deps expand to every bound provider; each edge
                 # participates in cycle detection on its own terms.
-                for dep_provider in dep_providers:
+                for dep_provider in self._validate_dependency(
+                    name, dep, provider, defaults, framework_tokens
+                ):
                     visit(dep_provider)
             stack.pop()
             color[tok] = BLACK
@@ -1227,6 +1415,11 @@ class DIContainer:
         parameter that happens to be typed ``list[T]`` but has no
         providers at all from one whose DI path should be taken.
         """
+        if token is ModuleRef:
+            return True
+        keyed_base = _keyed_map_element(token)
+        if keyed_base is not None:
+            return bool(self._keyed_providers(keyed_base, owning_module))
         effective = _multi_binding_element_type(token) or token
         bindings = self._token_bindings.get(effective)
         if not bindings:
@@ -1234,6 +1427,64 @@ class DIContainer:
         if owning_module is None:
             return True
         return any(self._is_visible(b, owning_module) for b in bindings)
+
+    def _candidate_bindings(self, token: Any, owning_module: type | None) -> list[Provider]:
+        """Every binding ``token`` names, whether or not ``owning_module`` can see it."""
+        element = _multi_binding_element_type(token)
+        if element is not None:
+            return list(self._token_bindings.get(element, ()))
+        keyed_base = _keyed_map_element(token)
+        if keyed_base is not None:
+            return list(self._keyed_index.get(keyed_base, {}).values())
+        bindings = self._token_bindings.get(token)
+        if not bindings and getattr(token, "_is_runtime_protocol", False):
+            bindings = _structural_protocol_providers(
+                token,
+                owning_module,
+                self._providers,
+                is_visible=self._is_visible if self._visible else None,
+            )
+        return list(bindings or ())
+
+    def _visible_bindings(self, token: Any, owning_module: type | None) -> list[Provider]:
+        """The bindings of ``token`` that ``owning_module`` can see."""
+        return [
+            b for b in self._candidate_bindings(token, owning_module) if self._is_visible(b, owning_module)
+        ]
+
+    def _keyed_providers(self, base: Any, owning_module: type | None) -> list[tuple[str, Provider]]:
+        """Every keyed binding of ``base`` visible from ``owning_module``, in registration order."""
+        return [
+            (key, provider)
+            for key, provider in self._keyed_index.get(base, {}).items()
+            if self._is_visible(provider, owning_module)
+        ]
+
+    def _terminal(self, provider: Provider, owning_module: type | None) -> Provider:
+        """Follow ``use_existing`` aliases to the provider that actually builds the value."""
+        seen: set[int] = set()
+        while provider.provider_kind == "existing" and id(provider) not in seen:
+            seen.add(id(provider))
+            visible = self._visible_bindings(provider.alias_target, provider.owning_module or owning_module)
+            if len(visible) != 1:
+                break
+            provider = visible[0]
+        return provider
+
+    def _is_resolvable(
+        self, token: Any, owning_module: type | None, framework_values: Mapping[Any, Any]
+    ) -> bool:
+        """True when resolving ``token`` from ``owning_module`` would find a provider or a runtime value."""
+        if token in framework_values or token is ModuleRef:
+            return True
+        return bool(self._visible_bindings(token, owning_module))
+
+    def module_ref(self, module: type | None) -> ModuleRef:
+        """The :class:`ModuleRef` of ``module`` (one per module, ``None`` for app-wide providers)."""
+        ref = self._module_refs.get(module)
+        if ref is None:
+            ref = self._module_refs[module] = ModuleRef(self, module)
+        return ref
 
     def get_provider(self, token: Any, *, owning_module: type | None = None) -> Provider:
         bindings = self._token_bindings.get(token)
@@ -1298,6 +1549,8 @@ class DIContainer:
         framework_values = framework_values or {}
         if token in framework_values:
             return framework_values[token]
+        if token is ModuleRef:
+            return self.module_ref(owning_module)
         # ``list[T]`` tokens expand to every visible multi-binding for
         # ``T``. The inner resolution reuses the same request cache and
         # framework values so request-scoped collaborators still see a
@@ -1311,6 +1564,16 @@ class DIContainer:
                 framework_values=framework_values,
                 owning_module=owning_module,
             )
+        if not isinstance(token, type):
+            # Dependency specs (``T | None``, ``Lazy[T]``, ``Factory[T]``,
+            # ``dict[str, T]``) never reach the binding table.
+            if isinstance(token, DepSpec):
+                return await self._resolve_spec(token, request_cache, framework_values, owning_module)
+            keyed_base = _keyed_map_element(token)
+            if keyed_base is not None:
+                return await self._resolve_keyed_map(
+                    keyed_base, request_cache, framework_values, owning_module
+                )
         bindings = self._token_bindings.get(token)
         if not bindings and getattr(token, "_is_runtime_protocol", False):
             bindings = _structural_protocol_providers(
@@ -1404,6 +1667,79 @@ class DIContainer:
             results.append(await self._instantiate(provider, request_cache, framework_values))
         return results
 
+    async def _resolve_spec(
+        self,
+        spec: DepSpec,
+        request_cache: dict[Any, Any] | None,
+        framework_values: dict[Any, Any],
+        owning_module: type | None,
+    ) -> Any:
+        """Materialise a dependency spec for a consumer living in ``owning_module``."""
+        inner = spec.token
+        if isinstance(spec, OptionalSpec):
+            if self._is_resolvable(inner, owning_module, framework_values):
+                return await self.resolve(
+                    inner,
+                    request_cache=request_cache,
+                    framework_values=framework_values,
+                    owning_module=owning_module,
+                )
+            return None
+        if isinstance(spec, LazySpec):
+            return Lazy(self, inner, owning_module, request_cache, framework_values)
+        if isinstance(spec, FactorySpec):
+            return Factory(self, inner, owning_module, request_cache, framework_values)
+        assert isinstance(spec, KeyedMapSpec)
+        return await self._resolve_keyed_map(inner, request_cache, framework_values, owning_module)
+
+    async def _resolve_keyed_map(
+        self,
+        base: Any,
+        request_cache: dict[Any, Any] | None,
+        framework_values: dict[Any, Any],
+        owning_module: type | None,
+    ) -> dict[str, Any]:
+        """Resolve ``dict[str, T]`` to ``{key: instance}`` for every visible keyed binding of ``T``."""
+        entries = self._keyed_providers(base, owning_module)
+        if not entries:
+            owner_name = owning_module.__name__ if owning_module is not None else "<global>"
+            raise MissingProviderError(
+                f"No keyed provider for {_describe(base)} (requested as dict[str, {_describe(base)}]) "
+                f"visible from module {owner_name}",
+                detail={"token": f"dict[str, {_describe(base)}]", "module": owner_name},
+            )
+        resolved: dict[str, Any] = {}
+        for key, provider in entries:
+            resolved[key] = await self._instantiate(provider, request_cache, framework_values)
+        return resolved
+
+    async def _resolve_dependency(
+        self,
+        dep: Any,
+        consumer: Provider,
+        request_cache: dict[Any, Any] | None,
+        framework_values: dict[Any, Any],
+    ) -> Any:
+        """Resolve one dependency of ``consumer`` through the container."""
+        if consumer.scope == Scope.SINGLETON and isinstance(dep, (LazySpec, FactorySpec)):
+            # A singleton outlives every request: its deferred handles must never
+            # capture the request that happened to build it (a pooled ``Request``).
+            request_cache, framework_values = None, {}
+        return await self.resolve(
+            dep,
+            request_cache=request_cache,
+            framework_values=framework_values,
+            owning_module=consumer.owning_module,
+        )
+
+    @staticmethod
+    def _cached(table: dict[Any, Any], key: Any) -> Any:
+        """The finished instance for ``key`` in ``table`` (singletons or a request cache), else :data:`MISS`."""
+        if key in table:
+            cached = table[key]
+            return cached.value if isinstance(cached, _GeneratorContextWrapper) else cached
+        return MISS
+
     async def _instantiate(
         self,
         provider: Provider,
@@ -1433,7 +1769,8 @@ class DIContainer:
             if _singleton_key in self._singletons:
                 cached = self._singletons[_singleton_key]
                 return cached.value if isinstance(cached, _GeneratorContextWrapper) else cached
-        elif provider.scope == Scope.REQUEST:
+            return await self._single_flight(provider, _singleton_key, request_cache, framework_values)
+        if provider.scope == Scope.REQUEST:
             if request_cache is None:
                 # No request, WebSocket connection or OperationScope is active:
                 # strict mode refuses; lax mode (the 1.x default) falls back to
@@ -1442,19 +1779,66 @@ class DIContainer:
             elif _singleton_key in request_cache:
                 cached = request_cache[_singleton_key]
                 return cached.value if isinstance(cached, _GeneratorContextWrapper) else cached
+            else:
+                return await self._single_flight(provider, _singleton_key, request_cache, framework_values)
+        return await self._construct(provider, _singleton_key, request_cache, framework_values)
 
+    async def _single_flight(
+        self,
+        provider: Provider,
+        key: Any,
+        request_cache: dict[Any, Any] | None,
+        framework_values: dict[Any, Any],
+    ) -> Any:
+        """Build a cached provider once, however many callers resolve it at the same time.
+
+        Only the cache-miss path comes here; a cache hit never pays for it.
+        """
+        shared = provider.scope == Scope.SINGLETON
+        table = self._singletons if shared else request_cache
+        assert table is not None
+        # A singleton is one flight per container; a request-scoped instance is one per request cache.
+        flight_key = key if shared else (id(request_cache), key)
+
+        def reentry() -> BaseException:
+            name = _describe(provider.cls)
+            return CircularDependencyError(
+                f"{name} was resolved while it is being constructed ({name} -> {name}); "
+                "a provider cannot await its own instance. Inject Lazy[...] or resolve it after construction.",
+                detail={"cycle": [name, name], "reason": "reentrant_resolution"},
+            )
+
+        return await single_flight(
+            self._flights,
+            flight_key,
+            lambda: self._construct(provider, key, request_cache, framework_values),
+            lambda: self._cached(table, key),
+            reentry_error=reentry,
+        )
+
+    async def _construct(
+        self,
+        provider: Provider,
+        key: Any,
+        request_cache: dict[Any, Any] | None,
+        framework_values: dict[Any, Any],
+    ) -> Any:
+        """Build ``provider``'s instance, cache it in its scope and run per-resolution hooks."""
         # Build ``kwargs`` for the factory: function-provider parameters
         # and class-provider __init__ / __new__ parameters are resolved
         # identically.
         defaults = _callable_default_map(provider)
         kwargs: dict[str, Any] = {}
         for name, dep_type in provider.deps:
+            if (
+                type(dep_type) is OptionalSpec
+                and defaults.get(name, False)
+                and not self._is_resolvable(dep_type.token, provider.owning_module, framework_values)
+            ):
+                continue  # no provider: the parameter's own default applies
             try:
-                kwargs[name] = await self.resolve(
-                    dep_type,
-                    request_cache=request_cache,
-                    framework_values=framework_values,
-                    owning_module=provider.owning_module,
+                kwargs[name] = await self._resolve_dependency(
+                    dep_type, provider, request_cache, framework_values
                 )
             except MissingProviderError:
                 if dep_type in framework_values:
@@ -1478,12 +1862,23 @@ class DIContainer:
         # and lets user-written initializers read the injected values.
         if not provider.is_function_provider:
             field_values: dict[str, Any] = {}
+            absent: list[str] = []
             for attr, dep_type in provider.field_deps:
-                field_values[attr] = await self.resolve(
-                    dep_type,
-                    request_cache=request_cache,
-                    framework_values=framework_values,
-                    owning_module=provider.owning_module,
+                if type(dep_type) is OptionalSpec and not self._is_resolvable(
+                    dep_type.token, provider.owning_module, framework_values
+                ):
+                    # ``cache: Cache | None`` with no provider: None, unless
+                    # ``__init__`` already assigned the attribute.
+                    absent.append(attr)
+                    continue
+                if (
+                    type(dep_type) is KeyedMapSpec
+                    and dep_type.soft
+                    and not self._keyed_providers(dep_type.token, provider.owning_module)
+                ):
+                    continue  # plain data field typed dict[str, T]: leave it alone
+                field_values[attr] = await self._resolve_dependency(
+                    dep_type, provider, request_cache, framework_values
                 )
             # For ``use_class`` the token (``cls`` field) and the
             # *concrete class to instantiate* (``factory`` field) are
@@ -1492,7 +1887,7 @@ class DIContainer:
             # implementation is a real Python class. Pick the right
             # one to pass to the constructor.
             target = provider.factory if provider.provider_kind == "class" else provider.cls
-            instance = await _construct_class(target, kwargs, field_values)  # type: ignore[arg-type]
+            instance = await _construct_class(target, kwargs, field_values, absent)  # type: ignore[arg-type]
         else:
             # Function provider: call the factory; the return value IS
             # the dependency. ``await`` if it returns a coroutine.
@@ -1521,9 +1916,9 @@ class DIContainer:
                 instance = result
 
         if provider.scope == Scope.SINGLETON:
-            self._singletons[_singleton_key] = instance
+            self._singletons[key] = instance
         elif provider.scope == Scope.REQUEST and request_cache is not None:
-            request_cache[_singleton_key] = instance
+            request_cache[key] = instance
 
         # Run @post_construct for REQUEST and TRANSIENT scopes here — those
         # scopes construct per request (or per resolution) so there is no
@@ -1557,6 +1952,113 @@ class DIContainer:
             "torn down. Use `app.scope()` or enable `strict_request_scope=True`.",
             name,
         )
+
+    # -- Dynamic resolution (ModuleRef) --------------------------------------
+
+    def _dynamic_providers(self, token: Any, visibility: type | None, owner: type | None) -> list[Provider]:
+        """The providers ``token`` names from ``visibility``; raises when there are none."""
+        candidates = self._candidate_bindings(token, visibility)
+        owner_name = owner.__name__ if owner is not None else "<app>"
+        if not candidates:
+            raise MissingProviderError(
+                f"No provider for {_describe(token)} (ModuleRef of {owner_name})",
+                detail={"token": _describe(token), "module": owner_name},
+            )
+        visible = [b for b in candidates if self._is_visible(b, visibility)]
+        if not visible:
+            raise MissingProviderError(
+                f"No provider for {_describe(token)} visible from module {owner_name}. "
+                "Export it from its module and import that module here, or use refs.strict(False).",
+                detail={"token": _describe(token), "module": owner_name},
+            )
+        return visible
+
+    def dynamic_get(self, token: Any, visibility: type | None, *, owner: type | None) -> Any:
+        """Back :meth:`ModuleRef.get`: an already-constructed singleton visible from ``visibility``."""
+        token = _normalise_dynamic_token(token)
+        label = _describe(token)
+        if _multi_binding_element_type(token) is not None or _keyed_map_element(token) is not None:
+            raise LifecycleViolationError(
+                f"ModuleRef.get returns one singleton, but {label} names a collection; "
+                f"use `await refs.resolve({label})`",
+                detail={"token": label, "reason": "get_collection"},
+            )
+        providers = self._dynamic_providers(token, visibility, owner)
+        if len(providers) > 1 and not all(b.multi for b in providers):
+            raise ProtocolAmbiguityError(
+                f"Multiple bindings for {label}", detail={"token": label, "count": len(providers)}
+            )
+        provider = self._terminal(providers[0], visibility)
+        if provider.scope != Scope.SINGLETON:
+            raise LifecycleViolationError(
+                f"{label} is {provider.scope.label}-scoped; ModuleRef.get only returns singletons. "
+                f"Use `await refs.resolve({label})`",
+                detail={"token": label, "scope": provider.scope.label, "reason": "get_not_singleton"},
+            )
+        key = id(provider) if provider.multi else provider.cls
+        hit = self._cached(self._singletons, key)
+        if hit is MISS:
+            raise LifecycleViolationError(
+                f"{label} has not been constructed yet (ModuleRef.get was called before startup, or the "
+                f"singleton is built lazily); use `await refs.resolve({label})`",
+                detail={"token": label, "reason": "not_constructed"},
+            )
+        return hit
+
+    async def dynamic_resolve(self, token: Any, visibility: type | None, *, owner: type | None) -> Any:
+        """Back :meth:`ModuleRef.resolve`: any singleton or transient visible from ``visibility``."""
+        token = _normalise_dynamic_token(token)
+        providers = self._dynamic_providers(token, visibility, owner)
+        for provider in providers:
+            scope = self._terminal(provider, visibility).scope
+            if scope == Scope.REQUEST:
+                label = _describe(token)
+                raise LifecycleViolationError(
+                    f"{label} is request-scoped: it lives inside a request, so ModuleRef.resolve cannot build "
+                    "it. Inject it into a request-scoped provider or a handler instead.",
+                    detail={"token": label, "scope": scope.label, "reason": "request_scope_unavailable"},
+                )
+        return await self.resolve(token, owning_module=visibility)
+
+    def creation_plan(self, cls: type, visibility: type | None, *, owner: type | None) -> Provider:
+        """Compile the dependency plan :meth:`ModuleRef.create` uses for the unregistered class ``cls``."""
+        if not isinstance(cls, type):
+            raise UnresolvableParameterError(
+                f"ModuleRef.create expects a class; got {cls!r}", detail={"target": repr(cls)}
+            )
+        post = _find_lifecycle_hooks(cls, "__lauren_post_construct__")
+        plan = Provider(
+            cls=cls,
+            scope=Scope.TRANSIENT,
+            provides=(),
+            multi=False,
+            deps=tuple(_inspect_class_deps(cls)),
+            owning_module=visibility,
+            factory=cls,
+            field_deps=tuple(_collect_field_deps(cls)),
+            post_construct=post[0] if post else None,
+            post_construct_hooks=post,
+        )
+        defaults = _callable_default_map(plan)
+        framework_tokens = self._framework_tokens()
+        for name, dep in (*plan.deps, *plan.field_deps):
+            for edge in self._validate_dependency(name, dep, plan, defaults, framework_tokens, record=False):
+                if self._terminal(edge, visibility).scope == Scope.REQUEST:
+                    label = _describe(edge.cls)
+                    raise LifecycleViolationError(
+                        f"{_describe(cls)}.{name} needs the request-scoped {label}, which ModuleRef.create "
+                        "cannot supply outside a request",
+                        detail={
+                            "token": label,
+                            "class": _describe(cls),
+                            "reason": "request_scope_unavailable",
+                        },
+                    )
+        return plan
+
+    async def dynamic_create(self, plan: Provider) -> Any:
+        """Build one instance from a :meth:`creation_plan` (not cached, not registered)."""
+        return await self._construct(plan, plan.cls, None, {})
 
     # -- Lifecycle access --------------------------------------------------
 
@@ -2003,10 +2505,7 @@ def _params_to_deps(
                     detail={"target": owner_label, "param": name},
                 )
             continue
-        token = _extract_inject_token(ann)
-        if token is None:
-            token = _unwrap_annotated(ann)
-        deps.append((name, token))
+        deps.append((name, _dependency_token(ann)))
     return deps
 
 
@@ -2074,7 +2573,7 @@ def _extract_inject_token(ann: Any) -> Any | None:
     return None
 
 
-def _collect_field_deps(cls: type) -> list[tuple[str, type]]:
+def _collect_field_deps(cls: type) -> list[tuple[str, Any]]:
     """Collect class-body-annotated DI fields.
 
     Only annotations that **clearly name an injectable collaborator**
@@ -2124,7 +2623,7 @@ def _collect_field_deps(cls: type) -> list[tuple[str, type]]:
     # we use that as a second defence against treating plain-data
     # fields (even those without an in-body default) as DI fields.
     dataclass_fields: dict[str, Any] = getattr(cls, "__dataclass_fields__", {}) or {}
-    deps: list[tuple[str, type]] = []
+    deps: list[tuple[str, Any]] = []
     for name in own_annotations:
         if name in cls.__dict__:
             # Class-level default present → not a DI field.
@@ -2140,15 +2639,24 @@ def _collect_field_deps(cls: type) -> list[tuple[str, type]]:
         # to read it, which is the right signal).
         if isinstance(ann, str):
             continue
+        # ``T | None`` is optional injection: peel the ``None`` and inject the
+        # provider of ``T`` (or leave the field ``None``).
+        inner, optional = _split_optional(ann)
         # ``Annotated[T, Inject("TOKEN")]`` overrides the default
         # type-hint-as-token convention. The injected token may be a
         # string or a Token instance, neither of which would pass
         # ``_looks_injectable`` — so we short-circuit BEFORE that gate.
-        inject_token = _extract_inject_token(ann)
-        if inject_token is not None:
-            deps.append((name, inject_token))
+        # ``Annotated[T, Keyed("k")]`` names a keyed binding the same way.
+        explicit = _explicit_token(inner)
+        if explicit is not None:
+            deps.append((name, OptionalSpec(explicit) if optional else explicit))
             continue
-        if not _looks_injectable(ann):
+        # ``Lazy[T]`` / ``Factory[T]`` / ``dict[str, T]`` are explicit shapes.
+        spec = _generic_spec(_unwrap_annotated(inner), soft=True)
+        if spec is not None:
+            deps.append((name, spec))
+            continue
+        if not _looks_injectable(inner):
             # The annotation names something the container obviously
             # cannot produce (``str``, ``int``, ``list[str]``, ...). We
             # leave the attribute alone — the user's ``__init__`` (or a
@@ -2158,8 +2666,115 @@ def _collect_field_deps(cls: type) -> list[tuple[str, type]]:
         # the downstream resolver sees the bare token it was registered
         # under (the function factory, the injectable class, etc.)
         # rather than the typing wrapper.
-        deps.append((name, _unwrap_annotated(ann)))
+        token = _unwrap_annotated(inner)
+        deps.append((name, OptionalSpec(token) if optional else token))
     return deps
+
+
+def _provided_tokens(meta: InjectableMeta) -> tuple[Any, ...]:
+    """The tokens a provider is bound under besides its own: ``provides``, keyed when ``key=`` is set."""
+    if meta.key is None:
+        return tuple(meta.provides)
+    return tuple(KeyedToken(token, meta.key) for token in meta.provides)
+
+
+def _split_optional(ann: Any) -> tuple[Any, bool]:
+    """Split ``T | None`` / ``Optional[T]`` into ``(T, True)``; anything else is ``(ann, False)``.
+
+    Only a union of exactly one type and ``None`` is optional injection —
+    ``A | B | None`` stays an ordinary (unresolvable) token. ``Annotated``
+    wrappers are looked through: ``Annotated[T | None, Inject("X")]`` and
+    ``Annotated[T, Inject("X")] | None`` both split to the annotated ``T``.
+    """
+    import types as _types
+    import typing as _typing
+
+    origin = _typing.get_origin(ann)
+    if origin is _typing.Annotated:
+        base, *metadata = _typing.get_args(ann)
+        inner, optional = _split_optional(base)
+        if optional:
+            return _typing.Annotated[(inner, *metadata)], True
+        return ann, False
+    if origin is _typing.Union or origin is _types.UnionType:
+        args = _typing.get_args(ann)
+        rest = [a for a in args if a is not type(None)]
+        if len(args) == 2 and len(rest) == 1:
+            return rest[0], True
+    return ann, False
+
+
+def _explicit_token(ann: Any) -> Any | None:
+    """The token ``Annotated[T, Inject(...)]`` / ``Annotated[T, Keyed(...)]`` names, else ``None``."""
+    inject_token = _extract_inject_token(ann)
+    if inject_token is not None:
+        return inject_token
+    metadata = getattr(ann, "__metadata__", None)
+    if metadata:
+        for entry in metadata:
+            if isinstance(entry, Keyed):
+                return KeyedToken(_unwrap_annotated(ann), entry.key)
+    return None
+
+
+def _keyed_map_element(token: Any) -> Any | None:
+    """Return ``T`` when ``token`` is ``dict[str, T]``, else ``None``."""
+    import typing as _typing
+
+    if _typing.get_origin(token) is not dict:
+        return None
+    args = _typing.get_args(token)
+    if len(args) != 2 or args[0] is not str:
+        return None
+    return _unwrap_annotated(args[1])
+
+
+def _generic_spec(token: Any, *, soft: bool = False) -> DepSpec | None:
+    """The dependency spec a ``Lazy[T]`` / ``Factory[T]`` / ``dict[str, T]`` token stands for."""
+    import typing as _typing
+
+    origin = _typing.get_origin(token)
+    if origin is None:
+        return None
+    if origin is Lazy or origin is Factory:
+        args = _typing.get_args(token)
+        if len(args) != 1:
+            return None
+        inner = _dependency_token(args[0])
+        return LazySpec(inner) if origin is Lazy else FactorySpec(inner)
+    element = _keyed_map_element(token)
+    if element is not None:
+        return KeyedMapSpec(element, soft=soft)
+    return None
+
+
+def _dependency_token(ann: Any) -> Any:
+    """The DI token (or dependency spec) a parameter annotation asks for.
+
+    ``Annotated[T, Inject(x)]`` → ``x``; ``Annotated[T, Keyed(k)]`` → the keyed
+    token; ``Lazy[T]`` / ``Factory[T]`` / ``dict[str, T]`` → their spec;
+    ``T | None`` → an optional spec when ``T`` could be a provider (a primitive
+    such as ``str | None`` is left exactly as before); otherwise ``T`` itself.
+    """
+    inner, optional = _split_optional(ann)
+    explicit = _explicit_token(inner)
+    token = explicit if explicit is not None else _unwrap_annotated(inner)
+    spec = _generic_spec(token)
+    if spec is not None:
+        return spec
+    if not optional:
+        return token
+    if explicit is not None or _looks_injectable(inner):
+        return OptionalSpec(token)
+    # ``str | None`` and friends: not a provider token, left exactly as before.
+    legacy = _extract_inject_token(ann)
+    return legacy if legacy is not None else _unwrap_annotated(ann)
+
+
+def _normalise_dynamic_token(token: Any) -> Any:
+    """Normalise a token handed to :class:`ModuleRef` (``Annotated`` markers unwrapped)."""
+    explicit = _explicit_token(token)
+    return explicit if explicit is not None else _unwrap_annotated(token)
 
 
 def _unwrap_annotated(ann: Any) -> Any:
@@ -2370,6 +2985,7 @@ async def _construct_class(
     cls: type,
     init_kwargs: dict[str, Any],
     field_values: dict[str, Any],
+    absent_fields: list[str] | None = None,
 ) -> Any:
     """Construct an instance of ``cls`` via Python's normal call protocol.
 
@@ -2439,6 +3055,15 @@ async def _construct_class(
             object.__setattr__(result, attr, value)
         except (AttributeError, TypeError):
             pass
+    # An optional field (``cache: Cache | None``) with no provider is ``None``
+    # — unless ``__init__`` already assigned it, which a plain annotation must
+    # never clobber.
+    for attr in absent_fields or ():
+        if not hasattr(result, attr):
+            try:
+                object.__setattr__(result, attr, None)
+            except (AttributeError, TypeError):
+                pass
     return result
 
 

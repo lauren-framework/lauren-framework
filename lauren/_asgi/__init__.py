@@ -601,20 +601,36 @@ def _compile_handler_signature(
             # provider of ``T`` at resolution time. ``has_provider``
             # handles the ``list[T]`` shape internally so the compiler
             # only has to decide whether the token *looks* resolvable.
-            from .._di import _extract_inject_token, _multi_binding_element_type
+            from .._di import (
+                _explicit_token,
+                _keyed_map_element,
+                _looks_injectable,
+                _multi_binding_element_type,
+                _split_optional,
+                _unwrap_annotated,
+            )
+            from .._di._advanced import OptionalSpec
+
+            # ``T | None`` asks for the provider of ``T`` when one is visible
+            # from the controller's module (DI wins only then — a
+            # ``Model | None`` body parameter keeps its optional-body route).
+            di_ann, di_optional = _split_optional(ann)
 
             # ``Annotated[T, Inject("X")]`` overrides the type-as-token
-            # convention. When the marker is present we resolve against
-            # the user-supplied token rather than the bare annotation —
-            # this is how non-class tokens (strings, Token instances)
-            # reach into route handler signatures.
-            inject_token = _extract_inject_token(ann)
-            if inject_token is not None and container.has_provider(inject_token, owning_module=owning_module):
+            # convention, and ``Annotated[T, Keyed("k")]`` names a keyed
+            # binding. When a marker is present we resolve against the
+            # token it names rather than the bare annotation — this is how
+            # non-class tokens (strings, Token instances) reach into route
+            # handler signatures.
+            explicit_token = _explicit_token(di_ann)
+            if explicit_token is not None and container.has_provider(
+                explicit_token, owning_module=owning_module
+            ):
                 extractions.append(
                     Extraction(
                         name=name,
                         source="depends",
-                        inner_type=inject_token,
+                        inner_type=explicit_token,
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -624,16 +640,20 @@ def _compile_handler_signature(
                 param_names.append(name)
                 continue
 
-            is_multi_list = _multi_binding_element_type(ann) is not None
+            is_multi_list = _multi_binding_element_type(di_ann) is not None
+            is_keyed_map = _keyed_map_element(di_ann) is not None
             looks_like_di_token = (
-                isinstance(ann, type) or (callable(ann) and not isinstance(ann, type)) or is_multi_list
+                isinstance(di_ann, type)
+                or (callable(di_ann) and not isinstance(di_ann, type))
+                or is_multi_list
+                or is_keyed_map
             )
-            if looks_like_di_token and container.has_provider(ann, owning_module=owning_module):
+            if looks_like_di_token and container.has_provider(di_ann, owning_module=owning_module):
                 extractions.append(
                     Extraction(
                         name=name,
                         source="depends",
-                        inner_type=ann,
+                        inner_type=di_ann,
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -688,6 +708,28 @@ def _compile_handler_signature(
                         name=name,
                         source="query",
                         inner_type=inner_type,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
+            if di_optional and (explicit_token is not None or _looks_injectable(di_ann)):
+                # ``sms: SmsGateway | None`` with no visible provider is ``None``.
+                optional_token = explicit_token if explicit_token is not None else _unwrap_annotated(di_ann)
+                container.note_handler_optional_miss(
+                    f"{controller_cls.__name__}.{fn.__name__}",
+                    name,
+                    optional_token,
+                    owning_module=owning_module,
+                )
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="depends",
+                        inner_type=OptionalSpec(optional_token),
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -4597,6 +4639,19 @@ class LaurenFactory:
             routes=len(compiled_handlers),
             ws_gateways=len(ws_gateways),
         )
+        # Optional (``T | None``) dependencies that found no provider: "why is it None?"
+        # is answerable from the startup log.
+        for miss in container.optional_misses():
+            _log.verbose(
+                f"optional dependency {miss.consumer}.{miss.parameter} resolves to None: "
+                f"{miss.token} has no visible provider ({miss.reason})",
+                context="DIContainer",
+                consumer=miss.consumer,
+                parameter=miss.parameter,
+                token=miss.token,
+                reason=miss.reason,
+                module=miss.module,
+            )
 
         # ---- Phase 6a: Provider discovery ----
         # One scan over every registered provider for the markers features

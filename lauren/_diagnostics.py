@@ -12,6 +12,7 @@ import inspect
 from collections import deque
 from typing import Any
 
+from ._di._advanced import DepSpec
 from .exceptions import (
     CircularDependencyError,
     DIScopeViolationError,
@@ -28,6 +29,12 @@ _BASE = "https://lauren-py.dev/reference/errors/"
 def _name(token: Any) -> str:
     """Describe a provider token as it appears in error detail."""
     return getattr(token, "__name__", None) or (token if isinstance(token, str) else repr(token))
+
+
+def _edge_target(token: Any) -> str:
+    """The provider an edge points at: ``T`` for ``T | None`` / ``Factory[T]``, else the token's own name."""
+    inner = token.token if isinstance(token, DepSpec) else token
+    return _name(inner)
 
 
 def _source(target: Any) -> dict[str, Any] | None:
@@ -164,7 +171,7 @@ def _dependency_path(error: StartupError, container: Any) -> tuple[list[dict[str
             if provider.scope.label != error.detail.get("dependent_scope"):
                 continue
             for param, token in (*provider.deps, *provider.field_deps):
-                if _name(token) == dependency:
+                if _edge_target(token) == dependency:
                     pairs = [(_name(provider.cls), dependency)]
                     break
             if pairs:
@@ -177,7 +184,11 @@ def _dependency_path(error: StartupError, container: Any) -> tuple[list[dict[str
             continue
         target = target or provider.factory or provider.cls
         parameter = next(
-            (param for param, token in (*provider.deps, *provider.field_deps) if _name(token) == child_name),
+            (
+                param
+                for param, token in (*provider.deps, *provider.field_deps)
+                if _edge_target(token) == child_name
+            ),
             "<alias>" if provider.provider_kind == "existing" else "?",
         )
         edge = {"from": parent_name, "to": child_name, "parameter": parameter}
@@ -205,7 +216,7 @@ def enrich_startup_error(
     """
     if "docs_url" in error.detail:
         return error
-    hints: list[str] = []
+    hints: list[str] = list(error.detail.get("hints", ()))
     target: Any = handler or controller
     if isinstance(error, MissingProviderError) and graph is not None and container is not None:
         hints, target = _missing_provider(error, graph, container)
@@ -240,10 +251,12 @@ def enrich_startup_error(
                 chain = " -> ".join(f"{edge['from']}.{edge['parameter']}" for edge in edges)
                 hints.append(f"Dependency path: {chain} -> {edges[-1]['to']}.")
         if isinstance(error, DIScopeViolationError):
-            hints.append("Make the consumer request-scoped or resolve the dependency within app.scope().")
+            if error.detail.get("reason") != "factory_requires_transient":
+                hints.append("Make the consumer request-scoped or resolve the dependency within app.scope().")
         else:
             hints.append(
-                "Break the dependency cycle by extracting the shared dependency into a separate provider."
+                "Break the dependency cycle by extracting the shared dependency into a separate provider, "
+                "or defer one edge with Lazy[T] (await lazy.get())."
             )
     if hints:
         error.detail["hints"] = hints
