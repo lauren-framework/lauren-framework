@@ -229,6 +229,7 @@ async def send_stream(
     """
     watcher = ensure_watcher(request)
     finished = False
+    sending = False  # inside ``send()``: an OSError there is the connection, not the producer
     try:
         with anyio.CancelScope() as scope:
             watcher.on_fire(scope.cancel)
@@ -236,18 +237,21 @@ async def send_stream(
                 async for chunk in stream:
                     if isinstance(chunk, str):
                         chunk = chunk.encode("utf-8")
+                    sending = True
                     await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                    sending = False
                 # Servers answer ``receive()`` with ``http.disconnect`` once a response
                 # completes: stop watching before the last chunk so that is not
                 # mistaken for a client that left.
                 watcher.discard(scope.cancel)
                 watcher.stop()
+                sending = True
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
                 finished = True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if isinstance(exc, OSError):
+                if sending and isinstance(exc, OSError):
                     request._note_disconnect()
             finally:
                 watcher.discard(scope.cancel)

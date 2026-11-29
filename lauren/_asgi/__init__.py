@@ -3032,7 +3032,21 @@ class LaurenApp:
                 _cancel_background_tasks(request)
                 return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
-            await _send_response(response, send, head=head, request=request)
+            try:
+                await _send_response(response, send, head=head, request=request)
+            except OSError:
+                # ASGI >= 2.4 servers raise OSError from send() once the client is
+                # gone: nobody to answer, and not an error of ours. The response was
+                # not delivered, so its background tasks are discarded, not run.
+                request._note_disconnect()
+                _cancel_background_tasks(request)
+                self._logger.verbose(
+                    "the client disconnected before the response could be sent",
+                    context="Request",
+                    method=request.method,
+                    path=request.path,
+                )
+                return
             _response_sent = True
             _life = request._life
             if _life is not None:

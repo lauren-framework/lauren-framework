@@ -664,6 +664,58 @@ async def test_a_producer_that_raises_mid_stream_ends_the_body_without_a_traceba
     assert harness.response_complete is False  # the connection is left to close: the stream was cut short
 
 
+async def test_an_oserror_from_the_producer_is_not_mistaken_for_a_disconnect() -> None:
+    seen: dict[str, Any] = {}
+
+    @controller("/s")
+    class Streams:
+        @get("/sse")
+        async def sse(self, request: Request) -> EventStream:
+            seen["request"] = request
+
+            async def reads_a_file() -> AsyncIterator[Any]:
+                yield {"data": 1}
+                raise FileNotFoundError("the producer's own bug")
+
+            return EventStream(reads_a_file())
+
+    app = build(Streams)
+    harness = Harness(app, "GET", "/s/sse")
+    await harness.run()
+    assert harness.response_complete is False
+    assert seen["request"].disconnected is False  # the client never left
+
+
+async def test_an_oserror_from_send_of_a_plain_response_is_the_client_gone_not_a_500(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ran: list[str] = []
+
+    def audit() -> None:
+        ran.append("audit")  # pragma: no cover - must not run
+
+    @controller("/p")
+    class Plain:
+        @post("/p")
+        async def p(self, tasks: BackgroundTasks) -> dict:
+            tasks.add_task(audit)
+            return {"ok": True}
+
+    logger = InMemoryLogger()
+    app = build(Plain, logger=logger)
+    harness = Harness(app, "POST", "/p/p", spec_version="2.4")
+
+    async def closed_connection(message: dict[str, Any]) -> None:
+        raise OSError("connection closed")
+
+    harness.send = closed_connection  # type: ignore[method-assign]
+    with caplog.at_level("ERROR", logger="lauren"):
+        await harness.run()
+    assert ran == []
+    assert not [record for record in caplog.records if "Unhandled error escaped" in record.getMessage()]
+    assert any("disconnected before the response" in message for message in logger.messages())
+
+
 async def test_head_request_to_a_stream_route_closes_the_producer_without_a_watcher() -> None:
     probe = Probe.new()
 
