@@ -183,4 +183,7 @@ Cookie-authenticated form routes still need CSRF protection; accepting an HTML
 form media type is not an authentication boundary.
 
 See [Content Negotiation & Body Limits](content-negotiation.md),
-[Validation](validation.md) and [Typed Streaming](typed-streaming.md).
+[Validation](validation.md) and [Typed Streaming](typed-streaming.md). Sending
+stored files back — ranges, `ETag` / `304`, Unicode download names — is
+[File Responses & XML](file-responses.md); serving a directory of them is
+[Proxy & Static Files](proxy-and-static-files.md).

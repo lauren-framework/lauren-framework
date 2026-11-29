@@ -14,6 +14,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `use_value`, `use_class`, `use_factory`, `use_existing`, `Token`, and `Inject` — when `@injectable` isn't enough.
 
+-   :material-transit-connection-variant: [__Advanced Dependency Injection__](advanced-di.md)
+
+    ---
+    `T | None` optional injection, `ModuleRef` for dynamic resolution without a global container, `Lazy[T]` to break cycles, `Factory[T]` for a fresh instance per call, keyed providers and `dict[str, T]` registries, and single-flight singletons.
+
 -   :material-auto-fix: [__Implicit Parameter Extraction__](implicit-params.md)
 
     ---
@@ -58,7 +63,12 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-file-download-outline: [__File Responses & XML__](file-responses.md)
 
     ---
-    `await Response.file(...)` for streamed downloads, browser-inline previews, and XML responses with `Response.xml(...)`.
+    `await Response.file(...)` for streamed downloads with `Content-Length`, `ETag` / `304`, byte ranges and Unicode-safe filenames, browser-inline previews, and XML responses with `Response.xml(...)`.
+
+-   :material-cached: [__Conditional Requests & Cache-Control__](conditional-requests.md)
+
+    ---
+    `with_etag` / `with_last_modified` give automatic `304`s, `@cache_control` / `@etag` declare caching policy, `IfMatch` + `@require_if_match()` stop lost updates with `412` / `428`.
 
 -   :material-shape-plus: [__Custom Responses__](custom-responses.md)
 
@@ -158,7 +168,7 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-server-network: [__Proxy & Static Files__](proxy-and-static-files.md)
 
     ---
-    Run behind a reverse proxy with `root_path`, and serve static assets with `StaticFilesModule.for_root("/static", directory="./public")` — ETag caching, path traversal protection, multiple mounts.
+    Run behind a reverse proxy with `root_path`, and serve static assets with `StaticFilesModule.for_root("/static", directory="./public")` — validators, ranges, `immutable` assets, SPA fallback, precompressed files, dotfile and path traversal protection, multiple mounts.
 
 -   :material-link-variant: [__URLs, Proxies & Signed Links__](urls-and-proxies.md)
 

@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, ForwardRef, Iterable, Mapping
 
 from ..decorators import MODULE_META, ModuleMeta
+from .._di._advanced import KeyedToken
 from .._di.custom import CustomProvider, normalise_provider_token
 from ..exceptions import (
     CircularModuleError,
@@ -266,8 +267,16 @@ class ModuleGraph:
             compiled.providers = providers
 
             # Validate exports: must either be declared locally or imported.
+            exported: set[Any] = set()
             for exp in meta.exports:
-                if exp not in own_tokens and exp not in imported_exports:
+                # Exporting a bare token also exports every keyed provider of
+                # it (``use_value(provide=T, key="k")`` is bound as ``(T, "k")``).
+                keyed = {
+                    tok
+                    for tok in own_tokens | imported_exports
+                    if isinstance(tok, KeyedToken) and tok.base == exp
+                }
+                if exp not in own_tokens and exp not in imported_exports and not keyed:
                     raise ModuleExportViolation(
                         f"{mod_cls.__name__} exports {_describe_token(exp)} "
                         "which it neither declares nor imports",
@@ -276,7 +285,9 @@ class ModuleGraph:
                             "export": _describe_token(exp),
                         },
                     )
-            compiled.exported = set(meta.exports)
+                exported.add(exp)
+                exported |= keyed
+            compiled.exported = exported
 
             path.pop()
             color[mod_cls] = BLACK

@@ -67,7 +67,7 @@ of the controller: ``@controller("/users", name="users")`` with
 ### `injectable`
 
 ```python
-def injectable(args: Any = (), scope: Scope = Scope.SINGLETON, provides: list[type] | None = None, multi: bool = False) -> Callable[[_T], _T]
+def injectable(args: Any = (), scope: Scope = Scope.SINGLETON, provides: list[type] | None = None, multi: bool = False, key: str | None = None) -> Callable[[_T], _T]
 ```
 
 Mark a class or function as a DI provider.
@@ -90,6 +90,15 @@ through DI exactly like a class constructor's::
 Other consumers depend on the function by referencing it directly
 (``Depends[make_session]`` or an annotated ``sess: Depends[make_session]``
 field).
+
+**Keyed providers** — ``key="stripe"`` binds the provider under
+``(token, "stripe")`` for every ``provides`` token *instead of* the bare
+token, so several implementations of one token coexist. Consumers pick one
+with ``Annotated[PaymentProcessor, Keyed("stripe")]`` or collect them all
+with ``dict[str, PaymentProcessor]``::
+
+    @injectable(provides=[PaymentProcessor], key="stripe")
+    class StripeProcessor: ...
 
 Must be invoked with parentheses: ``@injectable()`` or
 ``@injectable(scope=Scope.REQUEST)``. The bare form ``@injectable``

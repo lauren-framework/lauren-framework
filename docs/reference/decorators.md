@@ -88,6 +88,18 @@ See the [Typed Metadata, State Keys & Composition guide](../guides/typed-metadat
 
 ::: lauren.propagate_metadata
 
+## HTTP caching & preconditions
+
+Guide: [Conditional Requests & Cache-Control](../guides/conditional-requests.md).
+
+::: lauren.cache_control
+
+::: lauren.etag
+
+::: lauren.require_if_match
+
+::: lauren.IfMatch
+
 ## Lifecycle
 
 ::: lauren.post_construct

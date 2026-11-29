@@ -91,11 +91,12 @@ lauren/                      — framework package
 ├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
 ├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
-├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser
+├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
+├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
 ├── _modules/                — module graph & visibility
@@ -138,6 +139,7 @@ lauren/                      — framework package
 ├── context.py               — OperationScope (request scope outside HTTP, via app.scope())
 ├── events.py                — EventBus, EventPublisher, @on_event, EventContext, EmitResult (domain events)
 ├── scheduling.py            — @hosted_service, @interval/@cron/@run_once, ScheduleModule, SchedulerRegistry, ManualClock
+├── http_caching.py          — public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions`
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
@@ -266,6 +268,11 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Wrap handler execution (timing, caching, transforms) | `@injectable` interceptor + `@use_interceptors` |
 | Inject a typed value into a handler parameter | Custom `Extractor` (`extractors.py`) |
 | Share state across a single request | `Scope.REQUEST` injectable |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (strict module visibility; never a global container) |
+| Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
+| A singleton that needs a fresh transient per job | `Factory[T]` (transient `T`); `await factory()` |
+| A dependency that may not exist | `sms: SmsGateway \| None` (constructor, function provider, field, handler) |
+| Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
@@ -282,6 +289,11 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Cache an expensive computation | `CacheModule.for_root()` + `await cache.get_or_set(key, factory, ttl=..., tags=(...), type=T)` |
 | Cache a GET response server-side | `@cache_response(ttl=..., vary=(...), key=...)` on the handler |
 | Make an unsafe request safe to retry | `@idempotent(ttl=..., scope=...)` (`Idempotency-Key` header) |
+| Return 304 for unchanged data | `.with_etag(tag)` / `.with_last_modified(dt)` on the response (a `GET` / `HEAD` carrying a validator is answered `304` automatically), `request.preconditions.check(etag=tag)` to skip expensive work, `@etag(auto=True)` for a body hash |
+| Prevent lost updates (optimistic concurrency) | `if_match: IfMatch` + `if_match.ensure(current_tag)` (412) and `@require_if_match()` (428 without the header) |
+| Declare a route's `Cache-Control` | `@cache_control(max_age=300, public=True)` on the route or controller (closest wins; `default_cache_control=` app-wide); `private=True` / `no_store=True` for authenticated data |
+| Serve a file with ranges, validators and a Unicode name | `await Response.file(path, filename="報告書.pdf")` (`FileResponse`: `Content-Length`, `ETag`, `206` / `416`, RFC 6266 / 8187) |
+| Serve a built SPA / fingerprinted assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Share state across workers (sessions, cache, locks) | One `Store` via `StoresModule.for_root(default=...)` |
 | Paginate a list endpoint | `paging: OffsetPagination` / `PageNumberPagination` / `CursorPagination[C]` + return `Page[T]` / `CursorPage[T]` (`Page.of`, `Page.from_rows`, `CursorPage.from_rows`); `PaginationConfig` app-wide or in `Annotated[...]` |
 | Sign a value the client must not forge | `lauren._signing.Signer(secrets, namespace="<feature>")` (first key signs, all verify) — never hand-rolled `hmac` |
@@ -484,6 +496,29 @@ exit).
 
 ## 8. Common Pitfalls
 
+- ❌ Storing `app.container` (or a `DIContainer`) in a module-level global to resolve providers
+  dynamically. Two apps in one process share it and `container.resolve()` without an
+  `owning_module` skips module visibility. Inject `ModuleRef` and `await refs.resolve(Token)`.
+- ❌ `Factory[T]` of a singleton or request-scoped `T` (startup `DIScopeViolationError`, `reason="factory_requires_transient"`)
+  — every call would return the same object; inject `T` directly. Break a cycle with ONE `Lazy[T]`
+  edge, not by hiding the container; a cycle with no `Lazy` edge still fails startup.
+- ❌ Expecting a keyed provider to satisfy the bare token: `@injectable(provides=[T], key="k")` binds
+  `(T, "k")` *instead of* `T`. Inject `Annotated[T, Keyed("k")]` or `dict[str, T]`.
+- ❌ `@cache_control(public=True)` on a guarded route (or under global
+  guards): a shared cache may replay one user's response to another. Use
+  `private=True` / `no_store=True`; `create()` logs a startup warning, and
+  `allow_authenticated=True` is the explicit opt-in for genuinely public data.
+  `@cache_control` and `@etag` apply to `GET` / `HEAD` only and never to errors.
+- ❌ Hand-writing `f'attachment; filename="{name}"'`, or sending a non-Latin-1
+  header value: the ASGI send encodes headers as latin-1, so a CJK name used to
+  turn a download into a 500. `Response.file(filename=...)` builds the RFC 6266 /
+  8187 header (`content_disposition(...)` in `lauren.http_caching`).
+- ❌ Serving a directory that contains dotfiles with `dotfiles="allow"`: `.env`,
+  `.git/` and `.htpasswd` become public (`for_root` logs a warning naming the
+  ones at the top level). Keep the default policy; build into a clean `dist/`.
+- ❌ Reading a static file (or hashing it) in a handler to compute an `ETag`:
+  `Response.file` / `StaticFilesModule` tag from one `stat` and answer `304`,
+  `206` and `HEAD` without opening the file.
 - ❌ Assuming the ASGI server cancels your handler when the client disconnects —
   it doesn't (uvicorn advertises spec 2.3: `send()` silently drops, the app task
   is never cancelled). Use `on_disconnect="cancel"` or

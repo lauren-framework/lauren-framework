@@ -10,7 +10,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 |---|---|
 | [building-lauren-apps](building-lauren-apps/) | Project layout, `LaurenFactory.create()`, root module, `StaticFilesModule`, mount system, app bootstrap |
 | [building-lauren-controllers](building-lauren-controllers/) | Route handlers, HTTP method decorators, typed extractors, pipes, serialization, `@use_encoder` |
-| [building-lauren-services](building-lauren-services/) | DI scopes (`SINGLETON`/`REQUEST`/`TRANSIENT`), custom providers (`Token`, `use_value`, `use_class`, `use_factory`, `use_existing`), lifecycle hooks |
+| [building-lauren-services](building-lauren-services/) | DI scopes (`SINGLETON`/`REQUEST`/`TRANSIENT`), custom providers (`Token`, `use_value`, `use_class`, `use_factory`, `use_existing`), lifecycle hooks, optional injection (`T | None`), `ModuleRef`, `Lazy[T]` / `Factory[T]`, keyed registries |
 | [building-lauren-guards](building-lauren-guards/) | Guards (`can_activate`), interceptors (`CallHandler`), middleware (`dispatch`/`call_next`), `@exception_handler`, typed `MetadataKey` / `StateKey` policy, `compose`, `@provides_state`, `@use_guards` / `@use_interceptors` / `@use_middlewares` |
 | [rbac-engine](rbac-engine/) / [abac-evaluation](abac-evaluation/) | Guard policies using typed metadata (`MetadataKey` / `MetadataSetKey`), typed `StateKey` and reusable `compose` bundles |
 | [building-lauren-streaming](building-lauren-streaming/) | SSE (`EventStream`, `ServerSentEvent`), WebSocket gateways (`@ws_controller`), `StreamingResponse[T]`, Socket.IO adapter |
@@ -36,7 +36,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 |---|---|
 | `MetadataInheritanceError` | [building-lauren-services](building-lauren-services/) §Strict inheritance |
 | `ModuleExportViolation` | [building-lauren-apps](building-lauren-apps/) §Module wiring |
-| `CircularDependencyError` | [building-lauren-services](building-lauren-services/) §Custom providers |
+| `CircularDependencyError` | [building-lauren-services](building-lauren-services/) §Advanced injection (`Lazy[T]`) |
 | `UnresolvableProviderError` | [building-lauren-apps](building-lauren-apps/) §Module imports |
 | `DecoratorUsageError` | [building-lauren-guards](building-lauren-guards/) §Guards |
 | `SessionConfigError` | [building-lauren-sessions](building-lauren-sessions/) §Configuration |

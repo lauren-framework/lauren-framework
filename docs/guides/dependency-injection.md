@@ -756,7 +756,7 @@ What a scope does:
 | `values=` | `app.scope("job", values={JobContext: ctx})` seeds framework values: `scope.resolve(JobContext)` and any provider constructor parameter of that type receive `ctx` |
 | Visibility | `scope.resolve(token)` resolves globally; `scope.resolve(token, owning_module=SomeModule)` only sees what `SomeModule` can see |
 | Lifetime | Single use: `resolve()` outside the `async with` block, or entering twice, raises `LifecycleViolationError`. Scopes do not nest or inherit |
-| Concurrency | Several coroutines of one operation may share a scope. As within one HTTP request, two of them resolving the same request-scoped token for the first time concurrently may each build an instance |
+| Concurrency | Several coroutines of one operation may share a scope. As within one HTTP request, two of them resolving the same request-scoped token for the first time concurrently share one construction (single-flight) |
 
 Open scopes while the app is running (after `await app.startup()`), so
 singletons have run their `@post_construct`. `Lauren()` apps have the same
@@ -854,6 +854,11 @@ now: the suite then proves nothing leaks.
 | Inject into middleware (with deps) | `@middleware()` + `@injectable()` |
 | Reference a function provider | `Depends[factory_fn]` |
 | Non-class token | `Token("X")` + `Inject(TOKEN)` in `Annotated[T, Inject(TOKEN)]` |
+| A dependency that may not exist | `sms: SmsGateway \| None` — see [Advanced DI](advanced-di.md) |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`, `await refs.resolve(Token)` |
+| Break a provider cycle | `Lazy[T]` — `await lazy.get()` |
+| A fresh transient inside a singleton | `Factory[T]` — `await factory()` |
+| Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Request-scoped providers in a script or job | `async with app.scope() as scope:` / `ctx.scope()` |
 | Fail on request-scoped providers resolved outside a scope | `strict_request_scope=True` |
 | Use request-scoped providers outside a request | `async with app.scope("name") as scope:` + `await scope.resolve(T)` |
@@ -863,6 +868,7 @@ now: the suite then proves nothing leaks.
 ## See also
 
 - [Declaring an Injectable](declaring-injectables.md) — `@injectable` in depth.
+- [Advanced Dependency Injection](advanced-di.md) — `T | None`, `ModuleRef`, `Lazy`, `Factory`, keyed providers, single-flight construction.
 - [Custom Providers](custom-providers.md) — `use_value` / `use_class` / `use_factory` / `use_existing` in depth.
 - [Core Concepts → Modules](../core-concepts/modules.md) — visibility, imports, exports.
 - [Core Concepts → Injectables](../core-concepts/injectables.md) — scopes, Protocols, multi-bindings.

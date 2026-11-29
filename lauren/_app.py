@@ -111,6 +111,8 @@ class Lauren:
         on_disconnect: str = "continue",
         default_timeout: float | None = None,
         trust_deadline_header: bool = False,
+        default_cache_control: Any | None = None,
+        auto_etag: bool = False,
     ) -> None:
         legacy = {
             "title": title,
@@ -202,6 +204,8 @@ class Lauren:
         self._on_disconnect = on_disconnect
         self._default_timeout = default_timeout
         self._trust_deadline_header = trust_deadline_header
+        self._default_cache_control = default_cache_control
+        self._auto_etag = auto_etag
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -595,6 +599,8 @@ class Lauren:
             on_disconnect=self._on_disconnect,
             default_timeout=self._default_timeout,
             trust_deadline_header=self._trust_deadline_header,
+            default_cache_control=self._default_cache_control,
+            auto_etag=self._auto_etag,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------

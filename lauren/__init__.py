@@ -92,6 +92,7 @@ from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
 from ._di import DIContainer
+from ._di._advanced import Factory, Keyed, Lazy, ModuleRef
 from ._di.custom import (
     Inject,
     OptionalDep,
@@ -184,6 +185,7 @@ from .exceptions import (
     NotFoundError,
     OpenAPISchemaError,
     PreconditionFailedError,
+    PreconditionRequiredError,
     ProtocolAmbiguityError,
     RequestBodyTooLarge,
     RequestTimeoutError,
@@ -321,6 +323,7 @@ from .reflect import (
     error_catalog,
 )
 from ._staticfiles import StaticFilesModule
+from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
 from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
 from .pagination import (
@@ -427,6 +430,11 @@ __all__ = [
     "Token",
     "Inject",
     "OptionalDep",
+    # Advanced DI: dynamic resolution, deferred / per-call / keyed injection
+    "ModuleRef",
+    "Lazy",
+    "Factory",
+    "Keyed",
     "use_value",
     "use_class",
     "use_factory",
@@ -494,6 +502,12 @@ __all__ = [
     "raises",
     # static files
     "StaticFilesModule",
+    # HTTP caching, conditional requests and file delivery (lauren.http_caching)
+    "cache_control",
+    "etag",
+    "require_if_match",
+    "IfMatch",
+    "FileResponse",
     # pagination (lauren.pagination)
     "OffsetPagination",
     "PageNumberPagination",
@@ -707,6 +721,7 @@ __all__ = [
     "PreconditionFailedError",
     "RequestBodyTooLarge",
     "UnsupportedMediaTypeError",
+    "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
     "RequestTimeoutError",

@@ -73,6 +73,9 @@ INTERCEPTOR_META = "__lauren_interceptor__"
 USE_INTERCEPTORS = "__lauren_use_interceptors__"
 USE_ENCODER = "__lauren_use_encoder__"
 RAISES_META = "__lauren_raises__"
+CACHE_CONTROL_META = "__lauren_cache_control__"
+ETAG_META = "__lauren_etag__"
+REQUIRE_IF_MATCH_META = "__lauren_require_if_match__"
 
 #: Well-known ``@set_metadata`` key marking a route or controller as public.
 #: Guards that honour it (``ctx.get_metadata(PUBLIC_METADATA_KEY, False)``)
@@ -91,6 +94,7 @@ def injectable(
     scope: Scope = Scope.SINGLETON,
     provides: list[type] | None = None,
     multi: bool = False,
+    key: str | None = None,
 ) -> Callable[[_T], _T]:
     """Mark a class or function as a DI provider.
 
@@ -113,6 +117,15 @@ def injectable(
     (``Depends[make_session]`` or an annotated ``sess: Depends[make_session]``
     field).
 
+    **Keyed providers** — ``key="stripe"`` binds the provider under
+    ``(token, "stripe")`` for every ``provides`` token *instead of* the bare
+    token, so several implementations of one token coexist. Consumers pick one
+    with ``Annotated[PaymentProcessor, Keyed("stripe")]`` or collect them all
+    with ``dict[str, PaymentProcessor]``::
+
+        @injectable(provides=[PaymentProcessor], key="stripe")
+        class StripeProcessor: ...
+
     Must be invoked with parentheses: ``@injectable()`` or
     ``@injectable(scope=Scope.REQUEST)``. The bare form ``@injectable``
     is rejected because it hides intent and would quietly bind the
@@ -120,12 +133,31 @@ def injectable(
     """
     if args:
         _reject_bare_usage("injectable", args[0])
+    if key is not None:
+        if not isinstance(key, str) or not key:
+            raise DecoratorUsageError(
+                f"@injectable(key=...) needs a non-empty string; got {key!r}.",
+                detail={"decorator": "injectable", "reason": "invalid_key", "key": repr(key)},
+            )
+        if not provides:
+            raise DecoratorUsageError(
+                f"@injectable(key={key!r}) needs provides=[Token]: the key names a binding of that token, "
+                'e.g. @injectable(provides=[PaymentProcessor], key="stripe").',
+                detail={"decorator": "injectable", "reason": "key_without_provides"},
+            )
+        if multi:
+            raise DecoratorUsageError(
+                "@injectable(key=...) and multi=True cannot be combined; collect keyed providers with "
+                "dict[str, T] and multi-bound ones with list[T].",
+                detail={"decorator": "injectable", "reason": "key_with_multi"},
+            )
 
     def decorator(target: _T) -> _T:
         meta = InjectableMeta(
             scope=scope,
             provides=tuple(provides or []),
             multi=multi,
+            key=key,
         )
         # Functions don't have a ``__dict__`` the same way classes do
         # (Python allows attribute assignment on plain functions), so
@@ -1795,6 +1827,9 @@ __all__ = [
     "ExceptionHandlerMeta",
     "OpenAPISecurityMeta",
     "RAISES_META",
+    "CACHE_CONTROL_META",
+    "ETAG_META",
+    "REQUIRE_IF_MATCH_META",
     "RESPONSE_VALIDATION_MODES",
     "CONTROLLER_META",
     "MODULE_META",
