@@ -259,9 +259,24 @@ A change is ready for merge when:
 ## Releasing
 
 Releases go `dev` → PR → `main` → tag → PyPI. The version comes from the git
-tag (setuptools-scm); pushing a `vX.Y.Z` tag runs the `release` workflow, which
+tag (setuptools-scm), so there is nothing to edit; **the tag is the release**.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds,
 publishes to PyPI and creates the GitHub Release. Only release when the
 maintainer asks. Full procedure: `CLAUDE.md` §13.
+
+Update the tag with nox, push it, watch the workflow (from `main`, after the
+release PR is merged):
+
+```bash
+git switch main && git pull --ff-only && git fetch --tags
+nox -s ver_inc -- --minor   # or --patch / --major: prints the next tag and the commands
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z
+gh run list --workflow release.yml --limit 1
+gh run watch <run-id> --exit-status
+```
+
+Checklist:
 
 - [ ] On `dev`: `git fetch --tags` and `nox -s ver_inc -- --minor` (or
       `--patch` for fixes only) to get the next version.
@@ -273,12 +288,17 @@ maintainer asks. Full procedure: `CLAUDE.md` §13.
       `python scripts/sync_doc_facts.py` and `nox -s docs`.
 - [ ] `nox -s tests docs_contract llms_check lint typecheck docs` passes;
       commit (`meta: prepare release vX.Y.Z`) and push `dev`.
-- [ ] Open the PR from `dev` into `main`; wait for every GitHub Actions check
-      to pass, then merge.
-- [ ] On `main`: `git tag -a vX.Y.Z -m "Release vX.Y.Z"` and
-      `git push origin vX.Y.Z` (the commands `ver_inc` prints).
-- [ ] Watch the `release` workflow until PyPI has the new version; publish
-      any security advisory together with the release.
+- [ ] Open the PR from `dev` into `main` (check
+      `git merge-tree --write-tree origin/main origin/dev` is clean first);
+      wait for every GitHub Actions check to pass, then merge.
+- [ ] On `main`: update the tag with `nox -s ver_inc`, `git tag -a`, and
+      `git push origin vX.Y.Z`. Never tag a red build or a commit that is not on
+      `main`.
+- [ ] Watch `release.yml` (`gh run watch <id> --exit-status`) until it is green,
+      then confirm PyPI and `gh release view vX.Y.Z`; publish any security
+      advisory together with the release.
+- [ ] A version already on PyPI cannot be re-uploaded: if a release is bad, ship
+      the next patch.
 
 ## A Quick Tour for New Agents
 
@@ -398,6 +418,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | `DuplicateRouteError` | Two handlers registered on the same method + path | Rename one route |
 | `UnresolvableProviderError` | Type not registered anywhere, or owning module not imported | Import the owning module in the consumer module |
 | `LifecycleConfigError` | A scheduled job without `ScheduleModule.for_root()`, a hosted service / job on a non-singleton provider, or a hook on a non-method | Import `ScheduleModule.for_root()`; make the provider a singleton; decorate methods only |
+| `OpenAPISchemaError` | Invalid `OpenAPIConfig`, `openapi=` mixed with `docs_url=` / `openapi_url=`, or `strict=True` met an undescribable type | Fix the config; for a document issue read `detail.issues` (each has route, method, location, reason) |
 | `SessionConfigError` | Sessions misconfigured, or `Session` injected with sessions disabled | Pass `sessions=SessionConfig(...)` / fix the unsafe cookie config |
 | `DIScopeViolationError` (`reason="no_active_scope"`) | With `strict_request_scope=True`, a `Scope.REQUEST` provider resolved outside a request, WebSocket connection or `app.scope()`; also `ctx.resolve()` of a request-scoped token | Resolve it inside `async with app.scope() as scope:` / `ctx.scope()` |
 | `DuplicateBindingError` (`reason="duplicate_command_name"`) / `UnresolvableParameterError` (`reason="unsupported_command_parameter"`) | Two `@command`s share a name or alias / a command parameter is neither a CLI type nor a provider visible from its module | Rename; use a CLI type, or export/import the provider |

@@ -27,6 +27,7 @@ import pathlib
 import re
 import uuid
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 
 from ._issues import (
@@ -830,14 +831,18 @@ class PatternCheck(Check):
 
 
 class ConstrainedNode(Node):
-    __slots__ = ("inner", "checks")
+    __slots__ = ("inner", "checks", "schema_keywords")
 
-    def __init__(self, inner: Node, checks: list[Check]) -> None:
+    def __init__(
+        self, inner: Node, checks: list[Check], *, schema_keywords: dict[str, Any] | None = None
+    ) -> None:
         super().__init__()
         self.inner = inner
         self.checks = tuple(checks)
+        self.schema_keywords = dict(schema_keywords or {})
         self.kind = inner.kind
         self.exact_types = inner.exact_types
+        self.explicit = inner.explicit
 
     def validate(self, value: Any) -> Any:
         result = self.inner.validate(value)
@@ -855,6 +860,7 @@ class ConstrainedNode(Node):
         out = dict(self.inner.schema(ctx))
         for check in self.checks:
             out.update(check.keywords())
+        out.update(deepcopy(self.schema_keywords))
         return out
 
     @property

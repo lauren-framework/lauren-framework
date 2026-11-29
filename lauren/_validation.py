@@ -7,8 +7,8 @@ This module keeps the type detectors the engine and the factory share, and
 :func:`validate_as` — the shallow 1.x validator that
 ``ValidationPolicy(stdlib_models="legacy")`` / ``"warn"`` still answer with and
 that the configuration loader uses to build settings from already-coerced
-values. :func:`json_schema_for` remains the OpenAPI generator's schema source
-until the OpenAPI work moves to ``CompiledType.json_schema``.
+values. :func:`json_schema_for` is a compatibility wrapper around the same
+F02 emitter used by compiled types and the OpenAPI document registry.
 
 All third-party imports are deferred to function bodies so that neither
 pydantic nor msgspec is required at module import time.
@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any, Union, get_args, get_origin
-
-from ._typing import resolve_type_hints
 
 __all__ = [
     "is_pydantic_model",
@@ -195,101 +193,21 @@ def validate_as(tp: Any, data: dict[str, Any], *, field: str = "body", lax: bool
 # ---------------------------------------------------------------------------
 
 
-def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:  # noqa: PLR0911
-    """Recursively convert a type annotation to a JSON Schema fragment."""
-    import typing
-
-    if annotation is type(None):
-        return {"type": "null"}
-
-    # Annotated[T, ...] — strip metadata
-    if get_origin(annotation) is typing.Annotated:
-        return _annotation_to_json_schema(get_args(annotation)[0])
-
-    # Optional[T] / Union[T, None]
-    origin = get_origin(annotation)
-    if origin is Union:
-        args = get_args(annotation)
-        schemas = [_annotation_to_json_schema(a) for a in args]
-        if len(schemas) == 2 and {"type": "null"} in schemas:
-            non_null = [s for s in schemas if s != {"type": "null"}][0]
-            non_null = dict(non_null)
-            non_null["nullable"] = True
-            return non_null
-        return {"anyOf": schemas}
-
-    # Literal[...]
-    try:
-        if origin is typing.Literal:
-            return {"enum": list(get_args(annotation))}
-    except AttributeError:
-        pass
-
-    # list / List[T]
-    if origin in (list, typing.List) or annotation is list:
-        item_args = get_args(annotation)
-        schema: dict[str, Any] = {"type": "array"}
-        if item_args:
-            schema["items"] = _annotation_to_json_schema(item_args[0])
-        return schema
-
-    # dict / Dict[K, V]
-    if origin in (dict, typing.Dict) or annotation is dict:
-        return {"type": "object"}
-
-    # Scalars
-    _scalar_map = {
-        str: "string",
-        int: "integer",
-        float: "number",
-        bool: "boolean",
-        bytes: "string",
-    }
-    if annotation in _scalar_map:
-        return {"type": _scalar_map[annotation]}
-
-    # Nested structured type
-    if is_json_body_type(annotation):
-        return json_schema_for(annotation)
-
-    return {}
-
-
-def _schema_from_dataclass(tp: Any) -> dict[str, Any]:
-    hints = resolve_type_hints(tp, include_extras=False)
-    required: list[str] = []
-    properties: dict[str, Any] = {}
-    for f in dataclasses.fields(tp):
-        properties[f.name] = _annotation_to_json_schema(hints.get(f.name, Any))
-        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:  # type: ignore[misc]
-            required.append(f.name)
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        schema["required"] = required
-    return schema
-
-
-def _schema_from_typeddict(tp: Any) -> dict[str, Any]:
-    hints = resolve_type_hints(tp, include_extras=False)
-    required_keys: frozenset[str] = getattr(tp, "__required_keys__", frozenset())
-    properties = {k: _annotation_to_json_schema(v) for k, v in hints.items()}
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required_keys:
-        schema["required"] = sorted(required_keys)
-    return schema
-
-
 def json_schema_for(tp: Any) -> dict[str, Any]:
-    """Generate a JSON Schema dict for *tp*.  Raises :exc:`TypeError` for unsupported types."""
-    tp = _peel_to_inner(tp)
-    if is_pydantic_model(tp):
-        return tp.model_json_schema()
-    if is_msgspec_struct(tp):
-        import msgspec.json
+    """Generate a structured model schema through F02's compiled emitter.
 
-        return msgspec.json.schema(tp)
-    if is_dataclass(tp):
-        return _schema_from_dataclass(tp)
-    if is_typeddict(tp):
-        return _schema_from_typeddict(tp)
-    raise TypeError(f"Cannot generate JSON schema for: {tp!r}")
+    Keep the legacy inline root shape while retaining definitions needed by
+    recursive and nested fields. New document builders should keep a shared
+    schema registry instead of calling this compatibility helper per type.
+    """
+    from ._schema._compiler import TypeCompiler
+
+    tp = _peel_to_inner(tp)
+    if not is_json_body_type(tp):
+        raise TypeError(f"Cannot generate JSON schema for: {tp!r}")
+    schema = TypeCompiler().compile(tp).json_schema()
+    definitions = schema.get("$defs", {})
+    ref = schema.get("$ref", "")
+    if ref.startswith("#/$defs/") and ref.removeprefix("#/$defs/") in definitions:
+        return {**definitions[ref.removeprefix("#/$defs/")], "$defs": definitions}
+    return schema

@@ -28,7 +28,7 @@ of the module's controllers: ``@module(name="accounts")`` +
 ### `controller`
 
 ```python
-def controller(prefix: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, deprecated: bool = False, security: list[dict[str, Any]] | None = None, consumes: Sequence[str] | str | None = None, produces: Sequence[str] | str | None = None, max_body_size: int | None = None, host: str | None = None, name: str | None = None) -> Callable[[C], C]
+def controller(prefix: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, deprecated: bool = False, include_in_schema: bool = True, security: list[dict[str, Any]] | None = None, consumes: Sequence[str] | str | None = None, produces: Sequence[str] | str | None = None, max_body_size: int | None = None, host: str | None = None, name: str | None = None) -> Callable[[C], C]
 ```
 
 Declare a controller class.

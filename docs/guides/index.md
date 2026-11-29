@@ -140,6 +140,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Break circular import cycles between feature modules using `ForwardRef("ClassName")` in `@module(imports=[...])` — resolved lazily at startup.
 
+-   :material-api: [__OpenAPI Contracts & Docs UIs__](openapi.md)
+
+    ---
+    `OpenAPIConfig` builds a cached OpenAPI 3.1 document at startup from the compiled routes — strict mode, extra document views, webhooks, and CSP-safe Swagger / ReDoc / Scalar / Elements pages.
+
 -   :material-shield-lock: [__OpenAPI Security from Guards__](openapi-security.md)
 
     ---

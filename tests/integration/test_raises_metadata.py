@@ -132,11 +132,19 @@ def test_static_reflect_tolerates_a_declaration_the_app_would_reject() -> None:
 def test_openapi_documents_one_response_per_error_status() -> None:
     responses = _app().openapi()["paths"]["/users/{id}"]["get"]["responses"]
 
-    assert sorted(responses) == ["200", "401", "404"]
+    # 422 is the automatic validation response for the typed ``id`` path parameter.
+    assert sorted(responses) == ["200", "401", "404", "422"]
     assert responses["404"]["description"] == "No user with that id"
     assert responses["404"]["x-lauren-error-codes"] == ["not_found"]
     assert responses["404"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/LaurenErrorEnvelope"}}
+        "application/json": {
+            "schema": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/LaurenErrorEnvelope"},
+                    {"properties": {"error": {"properties": {"code": {"const": "not_found"}}}}},
+                ]
+            }
+        }
     }
 
 
@@ -152,7 +160,14 @@ def test_openapi_problem_details_use_the_problem_media_type() -> None:
 
     content = doc["paths"]["/users/{id}"]["get"]["responses"]["404"]["content"]
     assert content == {
-        "application/problem+json": {"schema": {"$ref": "#/components/schemas/LaurenProblemDetails"}}
+        "application/problem+json": {
+            "schema": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/LaurenProblemDetails"},
+                    {"properties": {"code": {"const": "not_found"}, "status": {"const": 404}}},
+                ]
+            }
+        }
     }
     assert "LaurenProblemDetails" in doc["components"]["schemas"]
 

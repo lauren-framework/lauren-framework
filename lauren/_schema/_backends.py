@@ -92,19 +92,15 @@ class PydanticModelNode(Node):
         return isinstance(value, self.model)
 
     def schema(self, ctx: Any) -> dict[str, Any]:
-        def build() -> dict[str, Any]:
-            raw = self.model.model_json_schema(ref_template=ctx.ref_template)  # type: ignore[attr-defined]
-            defs = raw.pop("$defs", {})
-            # Older Pydantic versions wrap a recursive root reference in ``allOf``.
-            root = raw
-            if set(raw) == {"allOf"} and len(raw["allOf"]) == 1:
-                root = raw["allOf"][0]
-            own = defs.pop(self.model.__name__, None) if "$ref" in root else None
-            for name, sub in defs.items():
-                ctx.add_raw(name, sub)
-            return own if own is not None else raw
-
-        return ctx.define(self.model, build)
+        name = ctx.name_for(self.model)
+        if name in ctx.defs:
+            return ctx.ref(name)
+        return _pydantic_schema(
+            self.model.__pydantic_core_schema__,  # type: ignore[attr-defined]
+            self.model.model_json_schema,  # type: ignore[attr-defined]
+            ctx,
+            root=self.model,
+        )
 
     @property
     def label(self) -> str:
@@ -148,10 +144,62 @@ class PydanticAdapterNode(Node):
         return self._cls is not None and isinstance(value, self._cls)
 
     def schema(self, ctx: Any) -> dict[str, Any]:
-        raw = self._adapter.json_schema(ref_template=ctx.ref_template)
-        for name, sub in raw.pop("$defs", {}).items():
-            ctx.add_raw(name, sub)
-        return raw
+        if self._cls is not None:
+            name = ctx.name_for(self._cls)
+            if name in ctx.defs:
+                return ctx.ref(name)
+        return _pydantic_schema(self._adapter.core_schema, self._adapter.json_schema, ctx, root=self._cls)
+
+
+def _pydantic_schema(
+    core_schema: Any,
+    generate: Callable[..., dict[str, Any]],
+    ctx: Any,
+    *,
+    root: Any,
+) -> dict[str, Any]:
+    """Keep backend definition identities through Pydantic's naming hook.
+
+    The default generator simplifies definition names independently for each
+    call. That loses the identity needed to import two unrelated ``User``
+    definitions into one document. The supported ``get_defs_ref`` hook keeps
+    those names unique locally; ``SchemaContext`` owns their document names.
+    """
+    from pydantic.json_schema import GenerateJsonSchema
+
+    classes: dict[str, Any] = {}
+    seen: set[int] = set()
+
+    def collect(value: Any) -> None:
+        if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, dict):
+            if isinstance(value.get("cls"), type) and isinstance(value.get("ref"), str):
+                classes[value["ref"]] = value["cls"]
+            for item in value.values():
+                collect(item)
+        else:
+            for item in value:
+                collect(item)
+
+    collect(core_schema)
+    owners: dict[str, Any] = {}
+
+    class _IdentityGenerator(GenerateJsonSchema):
+        def get_defs_ref(self, core_mode_ref: Any) -> Any:
+            name = super().get_defs_ref(core_mode_ref)
+            # Prevent the generator's final simplification from throwing away
+            # the identity map (or merging equal schemas of different classes).
+            self._prioritized_defsref_choices[name] = [name]
+            owner = classes.get(core_mode_ref[0])
+            if owner is None:
+                raise TypeError(f"cannot identify Pydantic schema definition {core_mode_ref[0]!r}")
+            owners[name] = owner
+            return name
+
+    raw = generate(ref_template="#/$defs/{model}", schema_generator=_IdentityGenerator, mode=ctx.mode)
+    return ctx.import_schema(raw, owners, root=root)
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +327,50 @@ class MsgspecDecodeError(Exception):
     """The body is not valid JSON (raised by the msgspec single-decode path)."""
 
 
+def _upload_dec_hook(tp: type, value: Any) -> Any:
+    """Preserve upload objects; never construct a file from decoded JSON values."""
+    from ..types import UploadFile
+
+    if issubclass(tp, UploadFile) and isinstance(value, tp):
+        return value
+    raise TypeError(f"expected an instance of {tp.__name__}")
+
+
+def _upload_schema_hook(tp: type) -> dict[str, Any]:
+    from ..types import UploadFile
+
+    if isinstance(tp, type) and issubclass(tp, UploadFile):
+        return {"type": "string", "format": "binary"}
+    raise NotImplementedError(f"unsupported schema type {tp!r}")
+
+
+def _msgspec_schema_types(msgspec: Any, root: type) -> list[Any]:
+    """Collect named backend types without translating their schemas."""
+    info = msgspec.inspect
+    named = (info.StructType, info.DataclassType, info.TypedDictType, info.NamedTupleType, info.EnumType)
+    types: dict[Any, None] = {root: None}
+    seen: set[int] = set()
+
+    def collect(value: Any) -> None:
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, named):
+            types[value.cls] = None
+            for field in getattr(value, "fields", ()):
+                collect(field.type)
+        for attr in ("type", "item_type", "key_type", "value_type"):
+            child = getattr(value, attr, None)
+            if isinstance(child, info.Type):
+                collect(child)
+        for attr in ("item_types", "types"):
+            for child in getattr(value, attr, ()):
+                collect(child)
+
+    collect(info.type_info(root))
+    return list(types)
+
+
 class MsgspecStructNode(Node):
     """A ``msgspec.Struct``: ``msgspec.convert`` (or one ``msgspec.json.decode`` for bodies)."""
 
@@ -299,7 +391,7 @@ class MsgspecStructNode(Node):
             return value
         msgspec = self._msgspec
         try:
-            return msgspec.convert(value, type=self.struct, strict=self.strict)
+            return msgspec.convert(value, type=self.struct, strict=self.strict, dec_hook=_upload_dec_hook)
         except msgspec.ValidationError as exc:
             raise _Invalid(translate_msgspec(str(exc)), str(exc)) from None
 
@@ -330,16 +422,20 @@ class MsgspecStructNode(Node):
         return isinstance(value, self.struct)
 
     def schema(self, ctx: Any) -> dict[str, Any]:
-        def build() -> dict[str, Any]:
-            (root,), components = self._msgspec.json.schema_components(
-                [self.struct], ref_template=ctx.ref_template.replace("{model}", "{name}")
-            )
-            own = components.pop(self.struct.__name__, None)
-            for name, sub in components.items():
-                ctx.add_raw(name, sub)
-            return own if own is not None else root
-
-        return ctx.define(self.struct, build)
+        name = ctx.name_for(self.struct)
+        if name in ctx.defs:
+            return ctx.ref(name)
+        # Asking for a root schema for every named nested type gives a public
+        # mapping from backend definition names back to their actual classes.
+        # No dependence on msgspec's private name-map implementation is needed.
+        types = _msgspec_schema_types(self._msgspec, self.struct)
+        roots, definitions = self._msgspec.json.schema_components(
+            types, ref_template="#/$defs/{name}", schema_hook=_upload_schema_hook
+        )
+        owners = {
+            root["$ref"].removeprefix("#/$defs/"): tp for tp, root in zip(types, roots) if "$ref" in root
+        }
+        return ctx.import_schema({**roots[0], "$defs": definitions}, owners, root=self.struct)
 
     @property
     def label(self) -> str:

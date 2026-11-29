@@ -119,6 +119,14 @@ from .._schema._params import (
     failure_weight as _failure_weight,
     merge_failures as _merge_failures,
 )
+from .._forms._plan import build_form_plan
+from .._openapi._runtime import (
+    UNSET as _OPENAPI_UNSET,
+    bind_openapi as _bind_openapi,
+    openapi_document as _openapi_document,
+    resolve_openapi as _resolve_openapi,
+)
+from ..openapi import OpenAPIConfig
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -145,7 +153,6 @@ from ..types import (
     Headers,
     Request,
     Response,
-    Scope as DScope,
     ServerInfo,
 )
 from .._sessions import (
@@ -294,6 +301,8 @@ class CompiledHandler:
     #: Declared success responses (:class:`~lauren._asgi._contracts.ResponseTable`),
     #: read once at startup; consumed by OpenAPI and the reflect readers.
     response_table: Any = None
+    #: Original resolved annotation, including opaque response subtypes such as SSE.
+    return_annotation: Any = None
     #: Compiled response contract (:class:`~lauren._asgi._contracts.ResponsePlan`),
     #: or ``None`` when the plain coercion path is equivalent (no declared
     #: status, no typed results, ``response_validation="off"``).
@@ -318,6 +327,10 @@ class CompiledHandler:
     produces: tuple[str, ...] = ()
     #: ``consumes`` was declared (``consumes=``) rather than inferred.
     consumes_declared: bool = False
+    #: Shared startup-compiled form bindings and streamed part policies.
+    form_plan: Any = None
+    #: Another body extractor explicitly needs replay of the same bytes.
+    form_buffer_body: bool = False
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -1118,6 +1131,7 @@ class LaurenApp:
         # keyed by (method, route template) → media types already reported.
         self._strict_content_type: bool | str = strict_content_type
         self._content: ContentRuntime | None = None  # factory binds this app's codec registry
+        _bind_openapi(self, OpenAPIConfig(url=None, ui=()))
         self._content_type_warned: dict[tuple[str, str], set[str]] = {}
         self._app_state = app_state
         self._strict_lifecycle = strict_lifecycle
@@ -1385,10 +1399,14 @@ class LaurenApp:
     def routes(self) -> list[RouteEntry]:
         return self._router.routes()
 
-    def openapi(self) -> dict[str, Any]:
-        from ._openapi import generate_openapi
+    def openapi(self, document: str | None = None) -> dict[str, Any]:
+        """Return an independent copy of a cached OpenAPI document."""
+        return _openapi_document(self, document)
 
-        return generate_openapi(self)
+    @property
+    def openapi_issues(self) -> tuple[Any, ...]:
+        """Collected documentation issues (empty before a disabled-docs lazy build)."""
+        return getattr(self, "_openapi_issues", ())
 
     @property
     def logger(self) -> Logger:
@@ -2448,6 +2466,10 @@ class LaurenApp:
                     req._handler_class = compiled.controller_cls
                     req._handler_func = compiled.handler_fn
                     req._route_template = entry.path_template
+                    if compiled.form_plan is not None:
+                        req.__dict__["__lauren_form_plan__"] = compiled.form_plan
+                        if compiled.form_buffer_body:
+                            req.__dict__["__lauren_form_buffer_body__"] = True
                     handler_qualname = getattr(compiled.handler_fn, "__qualname__", None)
 
                     # Build effective per-route middleware list: controller → route.
@@ -2527,6 +2549,8 @@ class LaurenApp:
 
                         # ------------ inner invocation (wrapped by interceptors) ---
                         async def _invoke_handler() -> Any:
+                            if compiled.form_buffer_body:
+                                await req2.body()
                             # Instantiate controller + extract args
                             controller = await self._container.resolve(
                                 compiled.controller_cls,
@@ -2931,6 +2955,7 @@ class LaurenApp:
             authority=authority,
             urls=self._urls,
         )
+        request.__dict__["__lauren_content__"] = self._content
         if self._match_raw_path:
             # ``RoutingConfig(match_raw_path=True)``: route on the raw path,
             # percent-decoding each segment (``Request.reset`` clears it).
@@ -3010,6 +3035,9 @@ class LaurenApp:
             # awaitable body finishes first — if the body is a streaming
             # iterable it may still reference the request's ``_receive``
             # callable.
+            owner = request.__dict__.get("__lauren_upload_owner__")
+            if owner is not None:
+                await owner.close()
             self._arena.release_request(request)
 
     async def _start_lazily(self) -> None:
@@ -3681,12 +3709,13 @@ class LaurenFactory:
         max_body_size: int = 1_048_576,
         app_state: AppState | None = None,
         logger: Logger | None = None,
-        openapi_info: dict[str, Any] | None = None,
-        openapi_servers: list[dict[str, Any]] | None = None,
-        openapi_security_schemes: dict[str, Any] | None = None,
-        openapi_url: str | None = None,
-        docs_url: str | None = None,
-        redoc_url: str | None = None,
+        openapi_info: Any = _OPENAPI_UNSET,
+        openapi_servers: Any = _OPENAPI_UNSET,
+        openapi_security_schemes: Any = _OPENAPI_UNSET,
+        openapi_url: Any = _OPENAPI_UNSET,
+        docs_url: Any = _OPENAPI_UNSET,
+        redoc_url: Any = _OPENAPI_UNSET,
+        openapi: OpenAPIConfig | None = None,
         arena: RequestArena | None = None,
         arena_capacity: int | None = None,
         json_encoder: JSONEncoder | None = None,
@@ -3876,6 +3905,25 @@ class LaurenFactory:
             logger=_log,
         )
 
+        openapi_config = _resolve_openapi(
+            openapi,
+            {
+                "openapi_info": openapi_info,
+                "openapi_servers": openapi_servers,
+                "openapi_security_schemes": openapi_security_schemes,
+                "openapi_url": openapi_url,
+                "docs_url": docs_url,
+                "redoc_url": redoc_url,
+            },
+        )
+        openapi_info = dict(openapi_config.info) if openapi_config.info is not None else None
+        openapi_servers = [dict(value) for value in openapi_config.servers] or None
+        openapi_security_schemes = (
+            dict(openapi_config.security_schemes) if openapi_config.security_schemes is not None else None
+        )
+        openapi_url = openapi_config.url
+        docs_url = next((ui.path for ui in openapi_config.ui if ui.kind == "swagger"), None)
+        redoc_url = next((ui.path for ui in openapi_config.ui if ui.kind == "redoc"), None)
         effective_global_middlewares = list(global_middlewares or [])
         effective_global_guards = list(global_guards or [])
         effective_global_interceptors = list(global_interceptors or [])
@@ -4263,6 +4311,13 @@ class LaurenFactory:
                             pagination=pagination_config,
                             path_converters=entry.converters,
                         )
+                        form_plan = build_form_plan(
+                            extractions,
+                            validation_runtime,
+                            route=f"{rmeta.method} {entry.path_template}",
+                            owner=ctrl_cls.__name__,
+                            handler=fn.__name__,
+                        )
                         _check_host_params(ctrl_cls, fn, extractions, entry)
                     except StartupError as exc:
                         from .._diagnostics import enrich_startup_error
@@ -4315,6 +4370,7 @@ class LaurenFactory:
                         extractions=extractions,
                         table=response_table,
                         streaming=streaming_item is not None,
+                        form_plan=form_plan,
                     )
                     compiled = CompiledHandler(
                         controller_cls=ctrl_cls,
@@ -4345,9 +4401,16 @@ class LaurenFactory:
                         encoder=fn_encoder or ctrl_encoder or None,
                         json_body=any(ext.source == "json" for ext in extractions),
                         response_table=response_table,
+                        return_annotation=return_hint,
                         response_plan=response_plan,
                         raises=tuple(route_raises),
                         content_gate=route_content.gate,
+                        form_plan=form_plan,
+                        form_buffer_body=form_plan is not None
+                        and any(
+                            ext.reads_body and ext.source not in ("form", "upload_file")
+                            for ext in extractions
+                        ),
                         negotiation=route_content.negotiation,
                         body_limit=route_content.body_limit,
                         consumes=route_content.consumes,
@@ -4369,17 +4432,11 @@ class LaurenFactory:
         # like any user-defined route, but they are marked
         # ``include_in_schema=False`` so they do not pollute the OpenAPI
         # document itself.
-        if openapi_url or docs_url or redoc_url:
-            _register_docs_routes(
-                router=router,
-                compiled_handlers=compiled_handlers,
-                openapi_url=openapi_url,
-                docs_url=docs_url,
-                redoc_url=redoc_url,
-            )
-            # Ensure _DocsController is resolvable as a global singleton.
-            if _DocsController not in {p.cls for p in container.all_providers()}:
-                container.register(_DocsController)
+        from .._openapi._routes import register_docs_routes
+
+        docs_controller, bind_docs = register_docs_routes(router, compiled_handlers, openapi_config)
+        if docs_controller is not None:
+            container.register(docs_controller)
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
@@ -4673,10 +4730,10 @@ class LaurenFactory:
         app._docs_url = docs_url  # type: ignore[attr-defined]
         app._redoc_url = redoc_url  # type: ignore[attr-defined]
         app._root_path = root_path  # type: ignore[attr-defined]
-        # Bind app into the stub docs handlers so they can call app.openapi().
-        for compiled in compiled_handlers.values():
-            if getattr(compiled.handler_fn, "__lauren_docs_stub__", False):
-                compiled.handler_fn.__lauren_app__ = app  # type: ignore[attr-defined]
+        # Each docs controller closes over one app only; build after every
+        # compiled route, encoder and public URL has been installed.
+        bind_docs(app)
+        _bind_openapi(app, openapi_config)
         _log.verbose(
             f"Phase 7/7 app built: {len(compiled_handlers)} route(s) — "
             "awaiting startup() to run lifecycle hooks",
@@ -4917,125 +4974,6 @@ def _own_controller_meta(cls: type) -> ControllerMeta:
         f"{cls.__name__} is not a controller (missing @controller)",
         detail={"class": cls.__name__},
     )
-
-
-# ---------------------------------------------------------------------------
-# Built-in documentation endpoints
-# ---------------------------------------------------------------------------
-
-
-class _DocsController:
-    """Synthetic controller that serves OpenAPI JSON, Swagger UI, and ReDoc.
-
-    Instances are constructed by :func:`_register_docs_routes` with a lazy
-    reference to the owning :class:`LaurenApp` (injected after the app is
-    built) so ``openapi_json`` always reflects the live schema.
-    """
-
-    # The factory fills these in after the app is fully assembled.
-    __lauren_app__: "LaurenApp | None" = None
-
-    def __init__(self) -> None:
-        pass
-
-
-def _register_docs_routes(
-    *,
-    router: Router,
-    compiled_handlers: dict[tuple[str, str], CompiledHandler],
-    openapi_url: str | None,
-    docs_url: str | None,
-    redoc_url: str | None,
-) -> None:
-    """Register the docs endpoints directly on ``router`` / ``compiled_handlers``.
-
-    The handlers close over the *app* via a thunk that's resolved when
-    ``LaurenFactory.create`` is about to return — see the call site that
-    sets ``__lauren_app__`` on each handler function.
-    """
-    from ._docs import redoc_html, swagger_ui_html
-    from ..decorators import ControllerMeta, RouteMeta
-
-    ctrl_meta = ControllerMeta(prefix="", tags=[])
-    setattr(_DocsController, CONTROLLER_META, ctrl_meta)
-
-    # The JSON endpoint must exist whenever docs or redoc are requested;
-    # both UIs fetch it. If the user only asked for one UI, we still expose
-    # the JSON at a sensible default so the UI has somewhere to fetch from.
-    effective_openapi_url = openapi_url or ("/openapi.json" if (docs_url or redoc_url) else None)
-
-    routes: list[tuple[str, str, Any]] = []
-
-    if effective_openapi_url:
-
-        async def openapi_json(self_unused) -> Any:
-            app = openapi_json.__lauren_app__  # type: ignore[attr-defined]
-            return app.openapi()
-
-        openapi_json.__lauren_docs_stub__ = True  # type: ignore[attr-defined]
-        openapi_json.__lauren_app__ = None  # type: ignore[attr-defined]
-        openapi_json.__qualname__ = "_DocsController.openapi_json"
-        routes.append(("GET", effective_openapi_url, openapi_json))
-
-    if docs_url:
-
-        async def swagger_ui(self_unused) -> Response:
-            body = swagger_ui_html(openapi_url=effective_openapi_url or "/openapi.json")
-            return Response.text(body).with_header("content-type", "text/html; charset=utf-8")
-
-        swagger_ui.__lauren_docs_stub__ = True  # type: ignore[attr-defined]
-        swagger_ui.__lauren_app__ = None  # type: ignore[attr-defined]
-        swagger_ui.__qualname__ = "_DocsController.swagger_ui"
-        routes.append(("GET", docs_url, swagger_ui))
-
-    if redoc_url:
-
-        async def redoc(self_unused) -> Response:
-            body = redoc_html(openapi_url=effective_openapi_url or "/openapi.json")
-            return Response.text(body).with_header("content-type", "text/html; charset=utf-8")
-
-        redoc.__lauren_docs_stub__ = True  # type: ignore[attr-defined]
-        redoc.__lauren_app__ = None  # type: ignore[attr-defined]
-        redoc.__qualname__ = "_DocsController.redoc"
-        routes.append(("GET", redoc_url, redoc))
-
-    # Register _DocsController in the container as a trivial singleton so
-    # it can be resolved during request dispatch without needing DI deps.
-    if routes:
-        if INJECTABLE_META not in _DocsController.__dict__:
-            setattr(_DocsController, INJECTABLE_META, InjectableMeta(scope=DScope.SINGLETON))
-
-    for method, path, fn in routes:
-        rmeta = RouteMeta(
-            method=method,
-            path=path,
-            include_in_schema=False,
-            summary="Built-in documentation endpoint",
-        )
-        entry = router.add_route(
-            method,
-            path,
-            fn,
-            handler_class=_DocsController,
-            metadata={
-                "controller_meta": ctrl_meta,
-                "route_meta": rmeta,
-                "extra": {},
-            },
-        )
-        compiled = CompiledHandler(
-            controller_cls=_DocsController,
-            handler_fn=fn,
-            route_meta=rmeta,
-            path_template=entry.path_template,
-            extractions=(),
-            middleware_chain=(),
-            guards=(),
-            metadata={},
-            owning_module=None,
-            is_coroutine=inspect.iscoroutinefunction(fn),
-        )
-        compiled_handlers[entry.handler_key] = compiled
 
 
 __all__ = ["LaurenApp", "LaurenFactory", "CompiledHandler"]

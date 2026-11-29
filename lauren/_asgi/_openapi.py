@@ -1,107 +1,96 @@
-"""OpenAPI 3.1 generator.
-
-Walks :class:`CompiledHandler` extractions to produce rich, faithful
-documentation: path / query / header / cookie parameters with their Python
-types, request bodies from ``Json[Model]``, response bodies from
-``response_model``, and constraints lifted from :class:`FieldDescriptor`
-(``ge`` / ``le`` / ``min_length`` / ``max_length`` / ``pattern`` / ``example``
-/ ``description`` / ``alias``).
-
-The generator also surfaces a top-level ``tags`` array (deduplicated across
-controllers and routes) and supports caller-supplied ``info`` / ``servers`` /
-``security_schemes`` overrides.
-"""
+"""Build OpenAPI contracts from startup-compiled routing and validation plans."""
 
 from __future__ import annotations
 
-import inspect as _inspect
-from typing import Any, ForwardRef, TYPE_CHECKING, get_args, get_origin
+import copy
+import re
+from collections.abc import Mapping
+from typing import Any, ForwardRef, get_origin
 
 from .._cache._policy import CACHE_RESPONSE_META
+from .._openapi._schema import _SchemaRegistry
+from .._pagination._openapi import contribute_openapi as _contribute_pagination
 from .._routing import ANY_METHOD
 from .._routing._converters import is_builtin_converter
-from .._typing import resolve_type_hints
-from ..decorators import OPENAPI_SECURITY_META, ControllerMeta, RouteMeta
-from ..extractors import FieldDescriptor, Extraction
-from ..streaming import (
-    FORMAT_TO_MEDIA_TYPE,
-    discriminator_key,
-    discriminator_variants,
-    is_discriminated_union,
-)
-
-if TYPE_CHECKING:
-    from . import LaurenApp
-
-from .._validation import (
-    is_pydantic_model,
-    is_msgspec_struct,
-    is_dataclass,
-    is_typeddict,
-    json_schema_for,
-)
-from .._discriminated import (
-    is_native_discriminated_union,
-    openapi_schema_for_discriminated,
-)
-from .._pagination._openapi import contribute_openapi as _contribute_pagination
-
+from .._schema._compiler import TypeCompiler, split_annotated, type_name
+from .._schema._params import ModelPlan
+from ..decorators import OPENAPI_SECURITY_META
+from ..exceptions import OpenAPISchemaError
+from ..openapi import OpenAPIConfig, OpenAPIContext, OpenAPIDocument, OpenAPIIssue, RouteInfo
+from ..sse import EventStream
+from ..streaming import FORMAT_TO_MEDIA_TYPE
+from ._contracts import NO_BODY, OPAQUE, UNTYPED, describe_status
 
 DEFAULT_INFO: dict[str, Any] = {"title": "lauren application", "version": "1.0.0"}
+_PARAM_LOCATIONS = {"path": "path", "query": "query", "header": "header", "cookie": "cookie"}
+_STATUS = re.compile(r"^[1-5](?:[0-9]{2}|XX)$")
+_LOCATION_HEADER = {
+    "description": "URL of the resource",
+    "schema": {"type": "string", "format": "uri-reference"},
+}
 
 
-# ---------------------------------------------------------------------------
-# Component registry — cycle detection, $defs lifting, title/description
-# ---------------------------------------------------------------------------
+def _merge(target: dict[str, Any], extra: Mapping[str, Any]) -> None:
+    for key, value in extra.items():
+        if isinstance(value, Mapping) and isinstance(target.get(key), dict):
+            _merge(target[key], value)
+        else:
+            target[key] = copy.deepcopy(value)
+
+
+def _collect_guard_security(guards: tuple[type, ...]) -> list[dict[str, list[str]]] | None:
+    groups: list[Any] = []
+    for guard in guards:
+        metadata = getattr(guard, OPENAPI_SECURITY_META, None)
+        if metadata is not None and metadata.requirements:
+            groups.append(metadata.requirements)
+    if not groups:
+        return None
+    if len(groups) == 1:
+        return [dict(requirement) for requirement in groups[0]]
+    merged: dict[str, list[str]] = {}
+    for group in groups:
+        for requirement in group:
+            merged.update(requirement)
+    return [merged]
+
+
+def _plain_schema(tp: Any) -> dict[str, Any]:
+    registry = _SchemaRegistry(TypeCompiler())
+    root = registry.schema(tp)
+    document = {"schema": root, "components": {"schemas": registry.schemas}}
+    registry.finalize(document)
+    if "$ref" in root:
+        definition = registry.schemas.get(root["$ref"].rsplit("/", 1)[-1], {})
+        if "enum" in definition:
+            return copy.deepcopy(definition)
+    return root
+
+
+def _python_type_to_schema(tp: Any) -> dict[str, Any]:
+    """Compatibility helper using the native emitter, not a second translator.
+
+    The legacy helper described unsupported types as ``{}`` rather than raising;
+    the document builder itself reports them as issues (or errors in strict mode).
+    """
+    try:
+        return _plain_schema(tp)
+    except OpenAPISchemaError:
+        return {}
 
 
 class _ComponentRegistry:
-    """Schema component registry with cycle detection and ``$defs`` lifting.
-
-    Drop-in replacement for the plain ``{"schemas": {}}`` dict used by earlier
-    phases. Implements ``__contains__`` / ``__getitem__`` / ``__setitem__`` /
-    ``setdefault`` so existing callers that treat it as a dict continue to work.
-    """
+    """Compatibility mapping for callers of the older private schema helpers."""
 
     def __init__(self) -> None:
-        self._schemas: dict[str, dict[str, Any]] = {}
-        self._building: set[str] = set()
+        self._registry = _SchemaRegistry(TypeCompiler())
+        self._schemas = self._registry.schemas
 
     def ensure(self, model: type) -> str:
-        """Register *model* in the component registry and return its ``$ref`` path."""
-        name = model.__name__
-        if name in self._schemas:
-            return f"#/components/schemas/{name}"
-        if name in self._building:
-            # Recursive back-reference — return the forward ref; schema is filled in
-            # once the outer call to ensure() completes.
-            return f"#/components/schemas/{name}"
-        self._building.add(name)
-        try:
-            try:
-                raw: dict[str, Any] = json_schema_for(model)
-            except Exception:
-                raw = {"type": "object"}
-            self._lift_defs(raw)
-            raw.setdefault("title", model.__name__)
-            doc = getattr(model, "__doc__", None)
-            if doc and "description" not in raw:
-                first_line = doc.strip().split("\n")[0].strip()
-                if first_line:
-                    raw["description"] = first_line
-            self._schemas[name] = raw
-        finally:
-            self._building.discard(name)
-        return f"#/components/schemas/{name}"
-
-    def _lift_defs(self, schema: dict[str, Any]) -> None:
-        """Hoist pydantic ``$defs`` / ``definitions`` into top-level components."""
-        defs = schema.pop("$defs", None) or schema.pop("definitions", None)
-        if not defs:
-            return
-        for def_name, def_schema in defs.items():
-            self._lift_defs(def_schema)
-            self._schemas.setdefault(def_name, def_schema)
+        schema = self._registry.schema(model)
+        doc = {"schema": schema, "components": {"schemas": self._schemas}}
+        self._registry.finalize(doc)
+        return schema["$ref"]
 
     def as_dict(self) -> dict[str, Any]:
         return dict(self._schemas)
@@ -119,828 +108,803 @@ class _ComponentRegistry:
         return self._schemas.setdefault(key, default)
 
 
-# ---------------------------------------------------------------------------
-# Schema translation
-# ---------------------------------------------------------------------------
-
-
-def _python_type_to_schema(tp: Any) -> dict[str, Any]:
-    """Translate a Python type hint into a JSON Schema snippet.
-
-    Handles primitives (including datetime, UUID, Decimal), ``list[T]``,
-    ``dict[str, T]``, ``Optional[T]``, ``Literal[...]``, enums (via their value
-    type), and ``Union[A, B]``.  Structured model types (Pydantic, msgspec,
-    dataclass, TypedDict) are the caller's responsibility — register them in
-    ``components`` and return a ``$ref``.
-    """
-    import datetime as _dt  # noqa: PLC0415
-    import decimal as _decimal  # noqa: PLC0415
-    import uuid as _uuid  # noqa: PLC0415
-    from typing import Literal, Union  # noqa: PLC0415
-
-    if tp is int:
-        return {"type": "integer"}
-    if tp is float:
-        return {"type": "number"}
-    if tp is bool:
-        return {"type": "boolean"}
-    if tp is str:
-        return {"type": "string"}
-    if tp is None or tp is type(None):
-        return {"type": "null"}
-    if tp is bytes:
-        return {"type": "string", "format": "binary"}
-    if tp is _dt.datetime:
-        return {"type": "string", "format": "date-time"}
-    if tp is _dt.date:
-        return {"type": "string", "format": "date"}
-    if tp is _dt.time:
-        return {"type": "string", "format": "time"}
-    if tp is _uuid.UUID:
-        return {"type": "string", "format": "uuid"}
-    if tp is _decimal.Decimal:
-        return {"type": "string", "format": "decimal"}
-
-    origin = get_origin(tp)
-    args = get_args(tp)
-
-    # Literal["cat"] → {"const": "cat"} ; Literal["a","b"] → {"enum": [...]}
-    if origin is Literal:
-        vals = list(args)
-        return {"const": vals[0]} if len(vals) == 1 else {"enum": vals}
-
-    if origin in (list, tuple):
-        item_type = args[0] if args else str
-        return {"type": "array", "items": _python_type_to_schema(item_type)}
-    if origin is dict:
-        value_t = args[1] if len(args) == 2 else str
-        return {"type": "object", "additionalProperties": _python_type_to_schema(value_t)}
-
-    # Optional[T] / T | None / Union[A, B, ...]
-    import types as _types  # noqa: PLC0415
-
-    _union_origins: set[Any] = {Union}
-    _union_type = getattr(_types, "UnionType", None)
-    if _union_type is not None:
-        _union_origins.add(_union_type)
-    if origin in _union_origins:
-        non_none = [a for a in args if a is not type(None)]
-        nullable = type(None) in args
-        if len(non_none) == 1:
-            s = _python_type_to_schema(non_none[0])
-            return {**s, "nullable": True} if nullable else s
-        return {"oneOf": [_python_type_to_schema(a) for a in non_none]}
-
-    try:
-        import enum as _enum  # noqa: PLC0415
-
-        if isinstance(tp, type) and issubclass(tp, _enum.Enum):
-            values = [e.value for e in tp]
-            base = type(values[0]) if values else str
-            schema = _python_type_to_schema(base)
-            schema["enum"] = values
-            return schema
-    except Exception:
-        pass
-    return {}  # unknown → permissive
-
-
-def _apply_field_descriptor(schema: dict[str, Any], fd: FieldDescriptor) -> dict[str, Any]:
-    """Annotate ``schema`` with constraints from ``fd``."""
-    if fd.ge is not None:
-        schema["minimum"] = fd.ge
-    if fd.le is not None:
-        schema["maximum"] = fd.le
-    if fd.gt is not None:
-        schema["exclusiveMinimum"] = fd.gt
-    if fd.lt is not None:
-        schema["exclusiveMaximum"] = fd.lt
-    if fd.min_length is not None:
-        schema["minLength"] = fd.min_length
-    if fd.max_length is not None:
-        schema["maxLength"] = fd.max_length
-    if fd.pattern is not None:
-        schema["pattern"] = fd.pattern
-    if fd.example is not None:
-        schema["example"] = fd.example
-    return schema
-
-
 def _ensure_component(components: dict[str, Any], model: type) -> str:
-    """Register a structured-body model in ``components`` and return its ``$ref``."""
+    """Compatibility entry point backed by the same native schema registry."""
     schemas = components["schemas"]
     if isinstance(schemas, _ComponentRegistry):
         return schemas.ensure(model)
-    # Legacy plain-dict path (kept for call sites that bypass the registry).
-    name = model.__name__
-    if name not in schemas:
-        try:
-            schema = json_schema_for(model)
-        except (TypeError, Exception):
-            schema = {"type": "object"}
-        defs = schema.pop("$defs", None) or schema.pop("definitions", None)
-        if defs:
-            for dname, dschema in defs.items():
-                schemas.setdefault(dname, dschema)
+    registry = _SchemaRegistry(TypeCompiler())
+    result = registry.schema(model)
+    document = {"schema": result, "components": {"schemas": registry.schemas}}
+    registry.finalize(document)
+    for name, schema in registry.schemas.items():
+        if name in schemas and schemas[name] != schema:
+            raise OpenAPISchemaError(
+                "component names conflict", detail={"reason": "component_name_conflict", "name": name}
+            )
         schemas[name] = schema
-    return f"#/components/schemas/{name}"
+    return result["$ref"]
 
 
-def _schema_for_discriminated_union(target: Any, components: dict[str, Any]) -> dict[str, Any]:
-    """Build a ``oneOf`` + ``discriminator`` schema for a tagged union.
-
-    Emits the canonical OpenAPI 3.1 shape (feature 6)::
-
-        {
-          "oneOf": [{"$ref": "#/components/schemas/ImageEvent"}, ...],
-          "discriminator": {
-            "propertyName": "kind",
-            "mapping": {"image": "#/components/schemas/ImageEvent", ...}
-          }
-        }
-
-    The mapping keys are the ``Literal`` values observed on each variant's
-    discriminator field; we read them out of the variant's JSON Schema
-    (which Pydantic already populates with the enum constraint) to stay
-    independent of how users type the discriminator.
-    """
-    key = discriminator_key(target)
-    variants = discriminator_variants(target)
-    one_of: list[dict[str, Any]] = []
-    mapping: dict[str, str] = {}
-    for variant in variants:
-        ref = _ensure_component(components, variant)
-        one_of.append({"$ref": ref})
-        tag = _variant_tag_value(variant, key)
-        if tag is not None:
-            mapping[str(tag)] = ref
-    schema: dict[str, Any] = {"oneOf": one_of}
-    if key is not None:
-        schema["discriminator"] = {"propertyName": key}
-        if mapping:
-            schema["discriminator"]["mapping"] = mapping
+def _apply_field_descriptor(schema: dict[str, Any], descriptor: Any) -> dict[str, Any]:
+    for attr, keyword in (
+        ("ge", "minimum"),
+        ("le", "maximum"),
+        ("gt", "exclusiveMinimum"),
+        ("lt", "exclusiveMaximum"),
+        ("min_length", "minLength"),
+        ("max_length", "maxLength"),
+        ("pattern", "pattern"),
+        ("example", "example"),
+    ):
+        value = getattr(descriptor, attr, None)
+        if value is not None:
+            schema[keyword] = value
     return schema
 
 
-def _variant_tag_value(variant: type, key: str | None) -> Any:
-    """Read the ``Literal`` tag value declared on ``variant.<key>``.
-
-    We consult the variant's JSON Schema so a ``Literal["image"]`` field
-    surfaces as ``{"const": "image"}`` or ``{"enum": ["image"]}`` and we
-    pick it up uniformly. Returning ``None`` means Pydantic didn't pin the
-    field to a constant, in which case the discriminator mapping simply
-    omits that variant — OpenAPI still validates it via ``oneOf``.
-    """
-    if key is None:
-        return None
-    try:
-        schema = json_schema_for(variant)
-    except Exception:
-        return None
-    props = schema.get("properties") or {}
-    field_schema = props.get(key) or {}
-    if "const" in field_schema:
-        return field_schema["const"]
-    enum = field_schema.get("enum")
-    if isinstance(enum, list) and len(enum) == 1:
-        return enum[0]
-    return None
+def _error_summary(error: type, status: int) -> str:
+    description = (error.__dict__.get("__doc__") or "").strip()
+    return description.split("\n", 1)[0].strip() if description else describe_status(status)
 
 
-def _schema_for_extraction(ext: Extraction, components: dict[str, Any]) -> dict[str, Any]:
-    """Build a JSON-Schema fragment describing an extraction's input shape.
+class _OpenAPIBuilder:
+    def __init__(self, app: Any, config: OpenAPIConfig, document: OpenAPIDocument | None) -> None:
+        self.app, self.config, self.document = app, config, document
+        self.issues: list[OpenAPIIssue] = []
+        self.notes: list[OpenAPIIssue] = []
+        self.compiler = getattr(app, "type_compiler", None) or TypeCompiler()
+        self.registry = _SchemaRegistry(
+            self.compiler, component_names=config.component_names, on_issue=self.issue
+        )
+        self.components = self.registry.schemas
+        self.routes: list[RouteInfo] = []
+        self.operation_ids: set[str] = set()
+        self.where: dict[str, Any] = {}
 
-    Pipes are intentionally not reflected in the schema: they transform the
-    value server-side after it has crossed the wire, so documenting the
-    original wire type is the correct client contract.
-    """
-    inner = ext.inner_type
-    # Discriminated unions surface as oneOf + discriminator rather than a bare $ref.
-    if is_native_discriminated_union(inner):
-        return openapi_schema_for_discriminated(inner, components["schemas"])
-    if is_discriminated_union(inner):
-        return _schema_for_discriminated_union(inner, components)
-    if isinstance(inner, type) and (
-        is_pydantic_model(inner) or is_msgspec_struct(inner) or is_dataclass(inner) or is_typeddict(inner)
-    ):
-        return {"$ref": _ensure_component(components, inner)}
-    # list[Model] / tuple[Model, ...] → array of $ref
-    if get_origin(inner) in (list, tuple):
-        item_args = get_args(inner)
-        item_type = item_args[0] if item_args else None
-        if (
-            item_type is not None
-            and isinstance(item_type, type)
-            and (
-                is_pydantic_model(item_type)
-                or is_msgspec_struct(item_type)
-                or is_dataclass(item_type)
-                or is_typeddict(item_type)
+    def issue(
+        self, reason: str, target: Any = None, where: Mapping[str, Any] | None = None, message: str = ""
+    ) -> None:
+        location = dict(self.where if where is None else where)
+        issue = OpenAPIIssue(
+            str(location.get("route", "")),
+            str(location.get("method", "")),
+            str(location.get("location", "schema")),
+            reason,
+            type_name(target) if target is not None else "",
+            message,
+        )
+        (self.notes if reason == "untyped_response" else self.issues).append(issue)
+
+    def schema(
+        self, tp: Any, *, node: Any = None, mode: str = "validation", location: str = "schema"
+    ) -> dict[str, Any]:
+        return self.registry.schema(tp, node=node, mode=mode, where={**self.where, "location": location})
+
+    def _route_info(self, entry: Any, compiled: Any) -> RouteInfo:
+        route = entry.metadata["route_meta"]
+        controller = entry.metadata["controller_meta"]
+        return RouteInfo(
+            compiled.controller_cls if compiled else entry.handler_class,
+            compiled.handler_fn if compiled else entry.handler,
+            entry.method,
+            entry.path_template,
+            getattr(compiled, "route_name", None) or route.name,
+            tuple(getattr(compiled, "versions", ())),
+            tuple(route.tags or controller.tags),
+            getattr(compiled, "owning_module", None),
+        )
+
+    def _included(self, info: RouteInfo, hidden: bool) -> bool:
+        document = self.document
+        if document is None:
+            return not hidden
+        selected = (
+            (not document.tags or bool(set(info.tags).intersection(document.tags)))
+            and (not document.modules or info.module in document.modules)
+            and (not document.versions or bool(set(info.versions).intersection(document.versions)))
+        )
+        if document.include is not None:
+            try:
+                selected = selected and bool(document.include(info))
+            except Exception as exc:
+                self.issue("document_filter_error", info.handler, message=str(exc))
+                return False
+        if hidden and selected and document.include is not None:
+            self.issue(
+                "hidden_route_in_document", info.handler, message="a document filter selected a hidden route"
             )
-        ):
-            return {"type": "array", "items": {"$ref": _ensure_component(components, item_type)}}
-    schema = _python_type_to_schema(inner)
-    if ext.field_descriptor is not None:
-        _apply_field_descriptor(schema, ext.field_descriptor)
-    return schema
+        return selected and not hidden
 
-
-# ---------------------------------------------------------------------------
-# Parameter & operation builders
-# ---------------------------------------------------------------------------
-
-
-_PARAM_LOCATIONS = {
-    "path": "path",
-    "query": "query",
-    "header": "header",
-    "cookie": "cookie",
-}
-
-
-def _build_parameter(ext: Extraction, components: dict[str, Any]) -> dict[str, Any] | None:
-    loc = _PARAM_LOCATIONS.get(ext.source)
-    if loc is None:
-        return None
-    fd = ext.field_descriptor
-    name = fd.alias if fd and fd.alias else ext.name
-    if loc == "header":
-        # Header names are case-insensitive; OpenAPI convention uses kebab-case.
-        name = name.replace("_", "-")
-    schema = _schema_for_extraction(ext, components)
-    param: dict[str, Any] = {
-        "name": name,
-        "in": loc,
-        "required": loc == "path" or not ext.has_default,
-        "schema": schema,
-    }
-    if fd and fd.description:
-        param["description"] = fd.description
-    if ext.has_default and ext.default is not ... and ext.default is not None:
-        schema.setdefault("default", ext.default)
-    return param
-
-
-def _build_request_body(ext: Extraction, components: dict[str, Any]) -> dict[str, Any] | None:
-    """Build a ``requestBody`` fragment from a body-reading extraction."""
-    if ext.source == "json":
-        return {
-            "required": not ext.has_default,
-            "content": {"application/json": {"schema": _schema_for_extraction(ext, components)}},
-        }
-    if ext.source == "form":
-        return {
-            "required": not ext.has_default,
-            "content": {
-                "application/x-www-form-urlencoded": {"schema": _schema_for_extraction(ext, components)}
-            },
-        }
-    if ext.source == "bytes":
-        return {
-            "required": not ext.has_default,
-            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
-        }
-    return None
-
-
-def _effective_model_schema(effective_model: Any, components: dict[str, Any]) -> dict[str, Any]:
-    """Schema of a response body type (the historical ``response_model`` rendering)."""
-    if is_native_discriminated_union(effective_model):
-        return openapi_schema_for_discriminated(effective_model, components["schemas"])
-    if is_discriminated_union(effective_model):
-        return _schema_for_discriminated_union(effective_model, components)
-    if isinstance(effective_model, type) and (
-        is_pydantic_model(effective_model)
-        or is_msgspec_struct(effective_model)
-        or is_dataclass(effective_model)
-        or is_typeddict(effective_model)
-    ):
-        return {"$ref": _ensure_component(components, effective_model)}
-    if get_origin(effective_model) in (list, tuple):
-        item_args = get_args(effective_model)
-        if (
-            item_args
-            and isinstance(item_args[0], type)
-            and (
-                is_pydantic_model(item_args[0])
-                or is_msgspec_struct(item_args[0])
-                or is_dataclass(item_args[0])
-                or is_typeddict(item_args[0])
+    def _operation_id(self, info: RouteInfo, meta: Any, count: int, ordinal: int) -> str:
+        if meta.operation_id is not None:
+            value = meta.operation_id
+        elif callable(self.config.operation_ids):
+            try:
+                value = self.config.operation_ids(info)
+            except Exception as exc:
+                self.issue("operation_id_error", info.handler, message=str(exc))
+                value = ""
+        else:
+            method = getattr(info.handler, "__name__", "operation")
+            imperative = info.controller is not None and info.controller.__name__ == "_LaurenAppController"
+            value = (
+                method
+                if self.config.operation_ids == "method" or imperative
+                else f"{info.controller.__name__ if info.controller else 'App'}_{method}"
             )
-        ):
-            ref = _ensure_component(components, item_args[0])
-            return {"type": "array", "items": {"$ref": ref}}
-        return _python_type_to_schema(effective_model)
-    return _python_type_to_schema(effective_model)
+            if count > 1:
+                value += "_" + (
+                    info.name.replace(".", "_") if meta.name and info.name else f"{info.method}_{ordinal}"
+                )
+        if not isinstance(value, str) or not value.strip():
+            self.issue("invalid_operation_id", info.handler, message="operation IDs must be nonempty strings")
+            value = f"operation_{len(self.operation_ids) + 1}"
+        if value in self.operation_ids:
+            self.issue("duplicate_operation_id", info.handler, message=f"duplicate operationId {value!r}")
+            base, suffix = value, 2
+            while value in self.operation_ids:
+                value = f"{base}_{suffix}"
+                suffix += 1
+        self.operation_ids.add(value)
+        return value
 
-
-def _is_model_type(tp: Any) -> bool:
-    return isinstance(tp, type) and (
-        is_pydantic_model(tp) or is_msgspec_struct(tp) or is_dataclass(tp) or is_typeddict(tp)
-    )
-
-
-def _response_body_schema(body: Any, components: dict[str, Any]) -> dict[str, Any]:
-    """Schema of a declared response body: models by ``$ref``, containers and unions recursively."""
-    from .._schema._compiler import split_annotated
-
-    if is_native_discriminated_union(body) or is_discriminated_union(body):
-        return _effective_model_schema(body, components)
-    base, _ = split_annotated(body)
-    if base is not body:
-        return _response_body_schema(base, components)
-    if base is dict:
-        return {"type": "object"}
-    if base is list:
-        return {"type": "array"}
-    if is_native_discriminated_union(base) or is_discriminated_union(base) or _is_model_type(base):
-        return _effective_model_schema(base, components)
-    origin = get_origin(base)
-    args = get_args(base)
-    if origin in (list, set, frozenset) and args:
-        return {"type": "array", "items": _response_body_schema(args[0], components)}
-    if origin is dict and len(args) == 2:
-        return {"type": "object", "additionalProperties": _response_body_schema(args[1], components)}
-    if origin in _union_origins() and args:
-        non_none = [a for a in args if a is not type(None)]
-        members = [_response_body_schema(a, components) for a in non_none]
-        if type(None) in args:
-            members.append({"type": "null"})
-        return members[0] if len(members) == 1 else {"anyOf": members}
-    return _effective_model_schema(base, components)
-
-
-def _union_origins() -> tuple[Any, ...]:
-    import types as _types  # noqa: PLC0415
-    from typing import Union  # noqa: PLC0415
-
-    return (Union, _types.UnionType)
-
-
-#: Documented ``Location`` header of a ``Created`` / ``Accepted`` response.
-_LOCATION_HEADER: dict[str, Any] = {
-    "description": "URL of the resource the response refers to",
-    "schema": {"type": "string", "format": "uri-reference"},
-}
-
-#: Error envelope components referenced by ``@raises`` responses, per ``error_format``.
-_ERROR_COMPONENTS: dict[str, tuple[str, str, dict[str, Any]]] = {
-    "default": (
-        "LaurenErrorEnvelope",
-        "application/json",
-        {
-            "type": "object",
-            "title": "LaurenErrorEnvelope",
-            "required": ["error"],
-            "properties": {
-                "error": {
-                    "type": "object",
-                    "required": ["code", "message"],
-                    "properties": {
-                        "code": {"type": "string"},
-                        "message": {"type": "string"},
-                        "detail": {"type": "object"},
-                    },
+    def _parameters(self, compiled: Any, entry: Any) -> list[dict[str, Any]]:
+        parameters: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for ext in compiled.extractions if compiled else ():
+            location = _PARAM_LOCATIONS.get(ext.source)
+            if location is None:
+                continue
+            plan = ext.compiled
+            if isinstance(plan, ModelPlan):
+                root = self.schema(plan.model, node=plan.node, location=f"{location}.{ext.name}")
+                root = self._dereference(root)
+                properties, required = root.get("properties", {}), root.get("required", ())
+                fields = [
+                    (name, properties.get(name, {}), name in required and not plan.optional, array)
+                    for name, array in plan.wires
+                ]
+            else:
+                descriptor = ext.field_descriptor
+                name = descriptor.alias if descriptor and descriptor.alias else ext.name
+                if location == "header":
+                    name = name.replace("_", "-")
+                schema = self.schema(
+                    ext.inner_type, node=getattr(plan, "node", None), location=f"{location}.{name}"
+                )
+                converter = entry.converters.get(ext.name) if location == "path" else None
+                if converter is not None and not (
+                    is_builtin_converter(converter) and converter.name in ("str", "path")
+                ):
+                    if ext.inner_type in (str, converter.python_type):
+                        schema = dict(converter.openapi_schema())
+                fields = [(name, schema, location == "path" or not ext.has_default, self._array(schema))]
+            for name, schema, required, array in fields:
+                key = location, name.lower() if location == "header" else name
+                if key in seen:
+                    self.issue(
+                        "duplicate_parameter",
+                        ext.inner_type,
+                        message=f"parameter {location}.{name} occurs twice",
+                    )
+                    continue
+                seen.add(key)
+                parameter: dict[str, Any] = {
+                    "name": name,
+                    "in": location,
+                    "required": required,
+                    "schema": schema,
                 }
-            },
-        },
-    ),
-    "problem": (
-        "LaurenProblemDetails",
-        "application/problem+json",
-        {
-            "type": "object",
-            "title": "LaurenProblemDetails",
-            "properties": {
+                if array and location == "query":
+                    parameter.update(style="form", explode=True)
+                descriptor = ext.field_descriptor
+                if descriptor is not None and not isinstance(plan, ModelPlan):
+                    if descriptor.description:
+                        parameter["description"] = descriptor.description
+                    if getattr(descriptor, "deprecated", False):
+                        parameter["deprecated"] = True
+                    examples = getattr(descriptor, "examples", None)
+                    if isinstance(examples, Mapping):
+                        parameter["examples"] = copy.deepcopy(dict(examples))
+                    elif examples is not None:
+                        schema["examples"] = copy.deepcopy(list(examples))
+                    elif descriptor.example is not None:
+                        parameter["example"] = descriptor.example
+                    if ext.has_default and ext.default is not ... and ext.default is not None:
+                        schema.setdefault("default", copy.deepcopy(ext.default))
+                parameters.append(parameter)
+        return parameters
+
+    @staticmethod
+    def _array(schema: Mapping[str, Any]) -> bool:
+        return schema.get("type") == "array" or any(
+            _OpenAPIBuilder._array(item) for item in schema.get("anyOf", ())
+        )
+
+    def _dereference(self, schema: dict[str, Any]) -> dict[str, Any]:
+        seen = set()
+        while "$ref" in schema and schema["$ref"] not in seen:
+            seen.add(schema["$ref"])
+            schema = self.components.get(schema["$ref"].rsplit("/", 1)[-1], {})
+        return schema
+
+    def _body(self, compiled: Any) -> dict[str, Any] | None:
+        if compiled is None:
+            return None
+        form = compiled.form_plan
+        if form is not None:
+            schema = form.schema(
+                self.components, schema_factory=lambda tp, node: self.schema(tp, node=node, location="body")
+            )
+            encoding = form.encoding()
+            return {
+                "required": any(
+                    not ext.has_default
+                    for ext in compiled.extractions
+                    if ext.source in ("form", "upload_file")
+                ),
+                "content": {
+                    media: {
+                        "schema": schema,
+                        **({"encoding": encoding} if encoding and media == "multipart/form-data" else {}),
+                    }
+                    for media in compiled.consumes
+                },
+            }
+        for ext in compiled.extractions:
+            if ext.source not in ("json", "bytes", "byte_stream", "stream"):
+                continue
+            streaming = ext.source == "stream"
+            if ext.source in ("bytes", "byte_stream"):
+                schema = {"type": "string", "contentMediaType": "application/octet-stream"}
+                media = compiled.consumes or ("application/octet-stream",)
+            else:
+                schema = self.schema(
+                    ext.inner_type, node=getattr(ext.compiled, "node", None), location="body"
+                )
+                media = (
+                    tuple(FORMAT_TO_MEDIA_TYPE.values())
+                    if streaming
+                    else (compiled.consumes if compiled.consumes_declared else ("application/json",))
+                )
+            body: dict[str, Any] = {
+                "required": not ext.has_default,
+                "content": {name: {"schema": schema} for name in media},
+            }
+            examples = getattr(compiled.route_meta, "examples", None)
+            if examples:
+                for value in body["content"].values():
+                    value["examples"] = copy.deepcopy(dict(examples))
+            if streaming:
+                body["x-streaming"] = True
+            return body
+        return None
+
+    def _error_schema(
+        self, *, validation: bool = False, code: str | None = None, status: int | None = None
+    ) -> dict[str, Any]:
+        problem = self.app._error_format != "default"
+        if problem:
+            name = "LaurenValidationProblem" if validation else "LaurenProblemDetails"
+            properties: dict[str, Any] = {
                 "type": {"type": "string"},
                 "title": {"type": "string"},
                 "status": {"type": "integer"},
                 "detail": {"type": "string"},
                 "instance": {"type": "string"},
                 "code": {"type": "string"},
-            },
-        },
-    ),
-}
-
-
-def _error_summary(exc_type: type) -> str:
-    doc = (exc_type.__dict__.get("__doc__") or "").strip()
-    if doc:
-        return doc.split("\n")[0].strip()
-    from ._contracts import describe_status  # noqa: PLC0415
-
-    return describe_status(int(exc_type.status_code))  # type: ignore[attr-defined]
-
-
-def _add_raises(
-    responses: dict[str, Any], raises: Any, components: dict[str, Any], error_format: str
-) -> None:
-    """One response per declared error status, referencing the error envelope."""
-    by_status: dict[int, list[Any]] = {}
-    for spec in raises:
-        by_status.setdefault(spec.status_code, []).append(spec)
-    if not by_status:
-        return
-    name, media, schema = _ERROR_COMPONENTS["default" if error_format == "default" else "problem"]
-    components["schemas"].setdefault(name, schema)
-    for status in sorted(by_status):
-        specs = by_status[status]
-        description = "; ".join(dict.fromkeys(s.description or _error_summary(s.exc_type) for s in specs))
-        entry = responses.setdefault(str(status), {"description": description})
-        entry.setdefault("content", {}).setdefault(
-            media, {"schema": {"$ref": f"#/components/schemas/{name}"}}
-        )
-        codes = entry.setdefault("x-lauren-error-codes", [])
-        for spec in specs:
-            if spec.code not in codes:
-                codes.append(spec.code)
-
-
-def _build_responses(
-    rmeta: RouteMeta,
-    components: dict[str, Any],
-    *,
-    streaming_item_type: Any = None,
-    return_annotation: Any = None,
-    table: Any = None,
-    raises: Any = (),
-    error_format: str = "default",
-) -> dict[str, Any]:
-    responses: dict[str, Any] = {}
-    for code, v in (rmeta.responses or {}).items():
-        responses[str(code)] = dict(v) if isinstance(v, dict) else {"description": str(v)}
-    if table is not None:
-        _add_declared_responses(responses, table, rmeta, components, manual=bool(responses))
-        _add_raises(responses, raises, components, error_format)
-        return responses
-    if not responses:
-        responses["200"] = {"description": "Success"}
-
-    # Effective response type: explicit response_model wins; fall back to the
-    # handler's return annotation when no streaming is happening.
-    _skip = {type(None), None, _inspect.Parameter.empty}
-    effective_model = rmeta.response_model
-    if effective_model is None and streaming_item_type is None and return_annotation not in _skip:
-        effective_model = return_annotation
-
-    if effective_model is not None:
-        schema = _effective_model_schema(effective_model, components)
-        ok = responses.setdefault("200", {"description": "Success"})
-        ok.setdefault("content", {})
-        # StreamingResponse[T] — declare all three negotiable content types.
-        if streaming_item_type is not None:
-            item_schema = _resolve_item_schema(streaming_item_type, components)
-            for media in FORMAT_TO_MEDIA_TYPE.values():
-                ok["content"][media] = {"schema": item_schema}
+            }
+            schema: dict[str, Any] = {"type": "object", "properties": properties}
+            if validation:
+                properties["issues"] = self._issues_schema()
         else:
-            ok["content"]["application/json"] = {"schema": schema}
-    elif streaming_item_type is not None:
-        # Streaming-only route (no response_model declared).
-        item_schema = _resolve_item_schema(streaming_item_type, components)
-        ok = responses.setdefault("200", {"description": "Success"})
-        ok.setdefault("content", {})
-        for media in FORMAT_TO_MEDIA_TYPE.values():
-            ok["content"][media] = {"schema": item_schema}
-    return responses
+            name = "LaurenValidationErrorEnvelope" if validation else "LaurenErrorEnvelope"
+            detail: dict[str, Any] = {"type": "object"}
+            if validation:
+                detail["required"] = ["issues"]
+                detail["properties"] = {"issues": self._issues_schema()}
+            schema = {
+                "type": "object",
+                "required": ["error"],
+                "properties": {
+                    "error": {
+                        "type": "object",
+                        "required": ["code", "message"],
+                        "properties": {
+                            "code": {"type": "string"},
+                            "message": {"type": "string"},
+                            "detail": detail,
+                        },
+                    }
+                },
+            }
+        self.components.setdefault(name, schema)
+        reference: dict[str, Any] = {"$ref": f"#/components/schemas/{name}"}
+        if code is not None:
+            pinned: dict[str, Any] = {"code": {"const": code}}
+            if problem and status is not None:
+                pinned["status"] = {"const": status}
+            fields = pinned if problem else {"error": {"properties": pinned}}
+            reference = {"allOf": [reference, {"properties": fields}]}
+        return reference
 
-
-def _add_declared_responses(
-    responses: dict[str, Any], table: Any, rmeta: RouteMeta, components: dict[str, Any], *, manual: bool
-) -> None:
-    """Document the route's declared success responses (status → body) from its response table."""
-    from ._contracts import NO_BODY, OPAQUE, UNTYPED, describe_status  # noqa: PLC0415
-
-    for member in table.members:
-        # An annotation that could not be resolved stays undescribed.
-        described = member.body not in (NO_BODY, OPAQUE, UNTYPED) and not isinstance(
-            member.body, (str, ForwardRef)
+    def _issues_schema(self) -> dict[str, Any]:
+        self.components.setdefault(
+            "LaurenValidationIssue",
+            {
+                "type": "object",
+                "required": ["loc", "type", "msg"],
+                "properties": {
+                    "loc": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+                    "type": {"type": "string"},
+                    "msg": {"type": "string"},
+                    "ctx": {"type": "object"},
+                },
+            },
         )
-        if manual and not described and not table.status_declared and str(member.status) not in responses:
-            continue  # an undeclared default next to hand-written responses stays undocumented
-        entry = responses.setdefault(
-            str(member.status), {"description": member.description or describe_status(member.status)}
-        )
-        if table.stream_item is not None:
-            item_schema = _resolve_item_schema(table.stream_item, components)
-            content = entry.setdefault("content", {})
-            for media in FORMAT_TO_MEDIA_TYPE.values():
-                content[media] = {"schema": item_schema}
-        elif described:
-            schema = _response_body_schema(member.body, components)
-            entry.setdefault("content", {})["application/json"] = {"schema": schema}
-        if member.location:
-            entry.setdefault("headers", {}).setdefault("Location", dict(_LOCATION_HEADER))
-    if rmeta.response_headers:
-        primary = table.bare.status if table.bare is not None else table.members[0].status
-        entry = responses.setdefault(str(primary), {"description": describe_status(primary)})
-        headers = entry.setdefault("headers", {})
-        for name, spec in rmeta.response_headers.items():
-            headers[name] = (
-                {"description": spec, "schema": {"type": "string"}} if isinstance(spec, str) else dict(spec)
+        return {"type": "array", "items": {"$ref": "#/components/schemas/LaurenValidationIssue"}}
+
+    def _add_errors(self, responses: dict[str, Any], compiled: Any) -> None:
+        if compiled is None:
+            return
+        mode = self.config.error_responses
+        media = "application/json" if self.app._error_format == "default" else "application/problem+json"
+        declared: dict[int, list[Any]] = {}
+        if mode != "none":
+            for spec in compiled.raises:
+                declared.setdefault(spec.status_code, []).append(spec)
+            for status, specs in declared.items():
+                codes = list(dict.fromkeys(spec.code for spec in specs))
+                schemas = [self._error_schema(code=code, status=status) for code in codes]
+                responses[str(status)] = {
+                    "description": "; ".join(
+                        dict.fromkeys(
+                            spec.description or _error_summary(spec.exc_type, status) for spec in specs
+                        )
+                    ),
+                    "content": {media: {"schema": schemas[0] if len(schemas) == 1 else {"oneOf": schemas}}},
+                    "x-lauren-error-codes": codes,
+                }
+        if mode != "auto":
+            return
+        statuses = set()
+        if any(
+            ext.source in (*_PARAM_LOCATIONS, "json", "form", "upload_file", "state", "stream")
+            for ext in compiled.extractions
+        ):
+            statuses.add(422)
+        guards = (*self.app._global_guards, *compiled.guards)
+        if guards:
+            statuses.add(403)
+        if any(getattr(guard, OPENAPI_SECURITY_META, None) is not None for guard in guards):
+            statuses.add(401)
+        if any(ext.reads_body for ext in compiled.extractions):
+            statuses.add(413)
+        if compiled.content_gate is not None and compiled.content_gate.strict:
+            statuses.add(415)
+        if compiled.negotiation is not None and compiled.negotiation.strict:
+            statuses.add(406)
+        if self.config.include_500:
+            statuses.add(500)
+        for status in sorted(statuses):
+            responses.setdefault(
+                str(status),
+                {
+                    "description": describe_status(status),
+                    "content": {media: {"schema": self._error_schema(validation=status == 422)}},
+                },
             )
 
-
-def _resolve_item_schema(item_type: Any, components: dict[str, Any]) -> dict[str, Any]:
-    """Schema fragment for a single streamed item (model / union / primitive)."""
-    if is_native_discriminated_union(item_type):
-        return openapi_schema_for_discriminated(item_type, components["schemas"])
-    if is_discriminated_union(item_type):
-        return _schema_for_discriminated_union(item_type, components)
-    if isinstance(item_type, type) and (
-        is_pydantic_model(item_type)
-        or is_msgspec_struct(item_type)
-        or is_dataclass(item_type)
-        or is_typeddict(item_type)
-    ):
-        return {"$ref": _ensure_component(components, item_type)}
-    return _python_type_to_schema(item_type)
-
-
-# ---------------------------------------------------------------------------
-# Guard-derived security
-# ---------------------------------------------------------------------------
-
-
-def _collect_guard_security(
-    guards: tuple[type, ...],
-) -> list[dict[str, list[str]]] | None:
-    """Derive an OpenAPI ``security`` array from a compiled handler's guards.
-
-    Resolution rules:
-
-    * Guards without ``@openapi_security`` metadata are ignored.
-    * A **single** decorated guard → its requirements are returned verbatim
-      (preserving OR semantics: ``[{"BearerAuth": []}, {"ApiKey": []}]``).
-    * **Multiple** decorated guards → their requirements are AND-merged into
-      a single requirement object so that *all* schemes must be present:
-      ``[{"BearerAuth": [], "TenantHeader": []}]``.
-    * Returns ``None`` when no guard carries security metadata.
-    """
-    per_guard: list[list[dict[str, list[str]]]] = []
-    for guard_cls in guards:
-        meta = getattr(guard_cls, OPENAPI_SECURITY_META, None)
-        if meta is None or not meta.requirements:
-            continue
-        per_guard.append(list(meta.requirements))
-
-    if not per_guard:
-        return None
-
-    if len(per_guard) == 1:
-        # Single guard — return its requirements verbatim (OR semantics).
-        return [dict(r) for r in per_guard[0]]
-
-    # Multiple guards — AND semantics: merge all into one requirement object.
-    merged: dict[str, list[str]] = {}
-    for reqs in per_guard:
-        for req in reqs:
-            merged.update(req)
-    return [merged]
-
-
-# ---------------------------------------------------------------------------
-# Top-level generator
-# ---------------------------------------------------------------------------
-
-
-def _apply_media_types(op: dict[str, Any], compiled: Any) -> None:
-    """Document a route's declared ``consumes`` and its ``produces`` media types.
-
-    The request body lists every declared ``consumes`` entry (same schema);
-    success responses documented as ``application/json`` list every
-    ``produces`` entry. Inferred JSON bodies and plain JSON responses keep
-    today's single ``application/json`` entry. F06 owns full fidelity.
-    """
-    body = op.get("requestBody")
-    consumes = getattr(compiled, "consumes", ())
-    if body is not None and consumes and getattr(compiled, "consumes_declared", False):
-        content = body.get("content") or {}
-        schema: dict[str, Any] = next(iter(content.values()), {})
-        body["content"] = {media: dict(schema) for media in consumes}
-    produces = getattr(compiled, "produces", ())
-    if (
-        not produces
-        or tuple(produces) == ("application/json",)
-        or getattr(compiled, "streaming_item_type", None)
-        or getattr(compiled, "negotiation", None) is None
-    ):
-        return
-    from ._contracts import UNTYPED  # noqa: PLC0415
-
-    table = getattr(compiled, "response_table", None)
-    untyped = {str(member.status) for member in table.members if member.body is UNTYPED} if table else set()
-    for status, response in op.get("responses", {}).items():
-        if not str(status).startswith("2") or not isinstance(response, dict):
-            continue
-        content = response.get("content")
-        if not content:
-            if status in untyped:
-                response["content"] = {media: {} for media in produces}
-            continue
-        if "application/json" not in content:
-            continue
-        response_schema: dict[str, Any] = content.pop("application/json")
-        for media in produces:
-            content.setdefault(media, dict(response_schema))
-
-
-def _apply_converter_schema(param: dict[str, Any], ext: Extraction, converter: Any) -> None:
-    """Describe a typed path segment by its converter (``{id:int(min=1)}`` → integer, minimum 1).
-
-    Applies when the handler's annotation adds nothing more specific: the
-    parameter is ``str``-typed, unannotated or of the converter's own type.
-    Untyped ``{name}`` and wildcard segments keep the annotation's schema.
-    """
-    if is_builtin_converter(converter) and getattr(converter, "name", "") in ("str", "path"):
-        return
-    if ext.inner_type is not str and ext.inner_type is not getattr(converter, "python_type", str):
-        return
-    schema = dict(converter.openapi_schema())
-    if ext.field_descriptor is not None:
-        _apply_field_descriptor(schema, ext.field_descriptor)
-    param["schema"] = schema
-
-
-def generate_openapi(app: "LaurenApp") -> dict[str, Any]:
-    info = getattr(app, "_openapi_info", None) or DEFAULT_INFO
-    servers = getattr(app, "_openapi_servers", None)
-    root_path = getattr(app, "_root_path", "")
-    if not servers and root_path:
-        servers = [{"url": root_path}]
-    security_schemes = getattr(app, "_openapi_security_schemes", None)
-
-    paths: dict[str, Any] = {}
-    registry = _ComponentRegistry()
-    components: dict[str, Any] = {"schemas": registry}
-    if security_schemes:
-        components["securitySchemes"] = dict(security_schemes)
-    tag_set: dict[str, dict[str, Any]] = {}
-
-    app_global_guards = getattr(app, "_global_guards", ())
-
-    for entry in app.router.routes():
-        rmeta: RouteMeta = entry.metadata["route_meta"]
-        ctrl_meta: ControllerMeta = entry.metadata["controller_meta"]
-        # Method-agnostic routes (``@any_method``) have no OpenAPI operation;
-        # synthesized HEAD / OPTIONS answers are not routes at all.
-        if not rmeta.include_in_schema or entry.method == ANY_METHOD:
-            continue
-        compiled = app._handlers.get(entry.handler_key)  # type: ignore[attr-defined]
-        # ``path_format`` drops converter specs: ``/items/{id:int}`` → ``/items/{id}``.
-        path_item = paths.setdefault(entry.path_format, {})
-        op: dict[str, Any] = {}
-        if rmeta.summary or ctrl_meta.summary:
-            op["summary"] = rmeta.summary or ctrl_meta.summary
-        if rmeta.description or ctrl_meta.description:
-            op["description"] = rmeta.description or ctrl_meta.description
-        tags = list(rmeta.tags or ctrl_meta.tags)
-        if tags:
-            op["tags"] = tags
-            for t in tags:
-                tag_set.setdefault(t, {"name": t})
-        if rmeta.deprecated or ctrl_meta.deprecated:
-            op["deprecated"] = True
-        if rmeta.operation_id:
-            op["operationId"] = rmeta.operation_id
-
-        params: list[dict[str, Any]] = []
-        request_body: dict[str, Any] | None = None
-        if compiled is not None:
-            seen_param_keys: set[tuple[str, str]] = set()
-            for ext in compiled.extractions:
-                p = _build_parameter(ext, components)
-                if p is not None and p["in"] == "path" and ext.name in entry.converters:
-                    _apply_converter_schema(p, ext, entry.converters[ext.name])
-                if p is not None:
-                    key = (p["in"], p["name"])
-                    if key in seen_param_keys:
+    def _responses(self, compiled: Any, meta: Any) -> dict[str, Any]:
+        responses: dict[str, Any] = {}
+        table = compiled.response_table if compiled else None
+        if table is None:
+            responses["200"] = {"description": "Success"}
+            self.issue("untyped_response", message="no compiled response annotation")
+        else:
+            for member in table.members:
+                entry: dict[str, Any] = {"description": member.description or describe_status(member.status)}
+                body, _ = split_annotated(member.body)
+                if (
+                    body is OPAQUE
+                    and split_annotated(getattr(compiled, "return_annotation", None))[0] is EventStream
+                ):
+                    body = EventStream
+                if table.stream_item is not None:
+                    schema = self.schema(table.stream_item, mode="serialization", location="response")
+                    entry["content"] = {media: {"schema": schema} for media in FORMAT_TO_MEDIA_TYPE.values()}
+                elif body is UNTYPED:
+                    self.issue("untyped_response", message="response body is not annotated")
+                    if (
+                        meta.responses
+                        and not table.status_declared
+                        and member.status not in meta.responses
+                        and str(member.status) not in meta.responses
+                    ):
                         continue
-                    seen_param_keys.add(key)
-                    params.append(p)
-                    continue
-                body = _build_request_body(ext, components)
-                if body is not None and request_body is None:
-                    request_body = body
-        else:  # pragma: no cover - routes registered outside Phase 5
-            for pname in entry.param_names:
-                params.append(
+                    if compiled.negotiation is not None:
+                        entry["content"] = {media: {} for media in compiled.produces}
+                elif body is OPAQUE or body is NO_BODY:
+                    pass
+                elif isinstance(body, (str, ForwardRef)):
+                    self.issue(
+                        "unresolvable_response", body, message="return annotation could not be resolved"
+                    )
+                elif body is EventStream:
+                    entry["content"] = {"text/event-stream": {"schema": {"type": "string"}}}
+                elif body is str:
+                    entry["content"] = {"text/plain": {"schema": {"type": "string"}}}
+                elif body is bytes:
+                    entry["content"] = {
+                        "application/octet-stream": {
+                            "schema": {"type": "string", "contentMediaType": "application/octet-stream"}
+                        }
+                    }
+                else:
+                    from .._pagination._page import PageResponse
+
+                    if get_origin(body) not in PageResponse.__subclasses__():
+                        schema = self.schema(member.body, mode="serialization", location="response")
+                        produces = compiled.produces or ("application/json",)
+                        entry["content"] = {media: {"schema": schema} for media in produces}
+                if member.location:
+                    entry.setdefault("headers", {})["Location"] = copy.deepcopy(_LOCATION_HEADER)
+                responses[str(member.status)] = entry
+            if meta.response_headers:
+                primary = str(table.default_status)
+                responses.setdefault(
+                    primary, {"description": describe_status(table.default_status)}
+                ).setdefault("headers", {}).update(
                     {
-                        "name": pname,
-                        "in": "path",
-                        "required": True,
-                        "schema": {"type": "string"},
+                        name: {"description": value, "schema": {"type": "string"}}
+                        if isinstance(value, str)
+                        else copy.deepcopy(value)
+                        for name, value in meta.response_headers.items()
                     }
                 )
-        if params:
-            op["parameters"] = params
-        if request_body is not None:
-            op["requestBody"] = request_body
-        host_pattern = getattr(entry, "_host_pattern", None)
-        if host_pattern is not None:
-            # Host-routed operations name their host; ``{label}`` parameters
-            # become server variables.
-            server: dict[str, Any] = {"url": host_pattern.openapi_url()}
-            if host_pattern.param_names:
-                server["variables"] = {name: {"default": name} for name in host_pattern.param_names}
-            op["servers"] = [server]
-        # Extract return annotation from the handler function for response schema inference.
-        return_annotation: Any = None
-        table = getattr(compiled, "response_table", None) if compiled is not None else None
-        if compiled is not None and table is None:
-            try:
-                hints = resolve_type_hints(compiled.handler_fn, include_extras=False)
-                ret = hints.get("return", _inspect.Parameter.empty)
-                # An unresolvable return annotation is skipped, as before.
-                if ret is not _inspect.Parameter.empty and not isinstance(ret, (ForwardRef, str)):
-                    return_annotation = ret
-            except Exception:
-                pass
-
-        streaming_item = getattr(compiled, "streaming_item_type", None) if compiled else None
-        op["responses"] = _build_responses(
-            rmeta,
-            components,
-            streaming_item_type=streaming_item,
-            return_annotation=return_annotation,
-            table=table,
-            raises=getattr(compiled, "raises", ()) if compiled is not None else (),
-            error_format=getattr(app, "_error_format", "default"),
-        )
-        if streaming_item is not None:
-            # Feature 7 — vendor extension telling OpenAPI tooling this
-            # operation yields a structured, typed stream.
-            op["x-streaming"] = True
-        cache_policy = getattr(compiled.handler_fn, CACHE_RESPONSE_META, None) if compiled else None
-        if cache_policy is not None:
-            # Server-side response caching (``@cache_response``) — seconds.
-            op["x-cache-ttl"] = cache_policy.ttl
-        if compiled is not None:
-            # Pagination parameters and Page[T] / CursorPage[T] bodies (one
-            # seam, picked up by F06's generic-schema naming later).
-            page_response: Any = rmeta.response_model
-            if page_response is None:
-                page_response = (
-                    table.bare.body if table is not None and table.bare is not None else return_annotation
+        self._add_errors(responses, compiled)
+        for status, value in meta.responses.items():
+            key = str(status)
+            if key != "default" and not _STATUS.fullmatch(key):
+                self.issue("invalid_response_status", message=f"invalid response status {status!r}")
+                continue
+            if (
+                key.isdigit()
+                and key.startswith("2")
+                and table is not None
+                and int(key) not in {member.status for member in table.members}
+            ):
+                self.issue(
+                    "manual_response_conflicts_with_contract",
+                    message=f"manual status {key} differs from the declared response table",
                 )
-            _contribute_pagination(
-                op,
-                extractions=compiled.extractions,
-                response_type=page_response,
-                status=str(table.default_status) if table is not None else "200",
-                components=components,
-                app_config=app._pagination,
-                item_schema=_resolve_item_schema,
+            responses[key] = (
+                copy.deepcopy(value) if isinstance(value, Mapping) else {"description": str(value)}
             )
+        return responses
 
-        if compiled is not None:
-            _apply_media_types(op, compiled)
+    def build(self) -> dict[str, Any]:
+        entries = []
+        counts: dict[tuple[Any, Any], int] = {}
+        for entry in self.app.router.routes():
+            if entry.method == ANY_METHOD:
+                continue
+            compiled = self.app._handlers.get(entry.handler_key)
+            info = self._route_info(entry, compiled)
+            meta, ctrl = entry.metadata["route_meta"], entry.metadata["controller_meta"]
+            hidden = not meta.include_in_schema or not getattr(ctrl, "include_in_schema", True)
+            if not hidden:
+                key = info.controller, info.handler
+                counts[key] = counts.get(key, 0) + 1
+            entries.append((entry, compiled, info, meta, ctrl, hidden))
+        # The registry finalizes late collisions after all visible operations.
+        # Do not emit hidden routes or wrapper types merely to reserve names.
+        paths: dict[str, Any] = {}
+        tag_info = {str(tag["name"]): dict(tag) for tag in self.config.tags if "name" in tag}
+        ordinals: dict[tuple[Any, Any], int] = {}
+        for entry, compiled, info, meta, ctrl, hidden in entries:
+            self.where = {"route": info.path_template, "method": info.method, "location": "operation"}
+            if not self._included(info, hidden):
+                continue
+            self.routes.append(info)
+            key = info.controller, info.handler
+            ordinals[key] = ordinals.get(key, 0) + 1
+            operation: dict[str, Any] = {
+                "operationId": self._operation_id(info, meta, counts.get(key, 1), ordinals[key])
+            }
+            for name in ("summary", "description"):
+                value = getattr(meta, name) or getattr(ctrl, name)
+                if value:
+                    operation[name] = value
+            if info.tags:
+                operation["tags"] = list(info.tags)
+                for name in info.tags:
+                    tag_info.setdefault(name, {"name": name})
+            if meta.deprecated or ctrl.deprecated:
+                operation["deprecated"] = True
+            parameters = self._parameters(compiled, entry)
+            if parameters:
+                operation["parameters"] = parameters
+            body = self._body(compiled)
+            if body is not None:
+                operation["requestBody"] = body
+            operation["responses"] = self._responses(compiled, meta)
+            if compiled is not None:
+                if (
+                    compiled.streaming_item_type is not None
+                    or split_annotated(getattr(compiled, "return_annotation", None))[0] is EventStream
+                    or any(member.body is EventStream for member in compiled.response_table.members)
+                ):
+                    operation["x-streaming"] = True
+                policy = getattr(compiled.handler_fn, CACHE_RESPONSE_META, None)
+                if policy is not None:
+                    operation["x-cache-ttl"] = policy.ttl
+                table = compiled.response_table
+                page_type = meta.response_model or (
+                    table.bare.body if table is not None and table.bare is not None else None
+                )
+                _contribute_pagination(
+                    operation,
+                    extractions=compiled.extractions,
+                    response_type=page_type,
+                    status=str(table.default_status) if table is not None else "200",
+                    components={"schemas": self.components},
+                    app_config=self.app._pagination,
+                    item_schema=lambda tp, _: self.schema(tp, mode="serialization"),
+                )
+                security = ctrl.security or _collect_guard_security(
+                    tuple((*self.app._global_guards, *compiled.guards))
+                )
+                if security:
+                    operation["security"] = [dict(value) for value in security]
+            host = getattr(entry, "_host_pattern", None)
+            if host is not None:
+                server: dict[str, Any] = {"url": host.openapi_url()}
+                if host.param_names:
+                    server["variables"] = {name: {"default": name} for name in host.param_names}
+                operation["servers"] = [server]
+            extra = getattr(meta, "openapi_extra", None)
+            if extra:
+                _merge(operation, extra)
+            item = paths.setdefault(entry.path_format, {})
+            previous = item.get(entry.method.lower())
+            if previous is not None:
+                known = {server["url"] for server in previous.get("servers", ())}
+                for server in operation.get("servers", ()):
+                    if server["url"] not in known:
+                        previous.setdefault("servers", []).append(server)
+                continue
+            item[entry.method.lower()] = operation
+        document_info = {
+            **DEFAULT_INFO,
+            **dict(self.config.info or {}),
+            **(dict(self.document.info or {}) if self.document else {}),
+        }
+        doc: dict[str, Any] = {
+            "openapi": "3.1.0",
+            "info": document_info,
+            "paths": paths,
+            "components": {"schemas": self.components},
+        }
+        servers = self.config.servers or ([{"url": self.app._root_path}] if self.app._root_path else ())
+        if servers:
+            doc["servers"] = [dict(server) for server in servers]
+        if self.config.security_schemes:
+            doc["components"]["securitySchemes"] = copy.deepcopy(dict(self.config.security_schemes))
+        if tag_info:
+            doc["tags"] = list(tag_info.values())
+        if self.config.webhooks:
+            hooks: dict[str, Any] = {}
+            for webhook in self.config.webhooks:
+                self.where = {"route": webhook.name, "method": webhook.method, "location": "webhook"}
+                operation = {
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": self.schema(webhook.payload)}},
+                    },
+                    "responses": copy.deepcopy(dict(webhook.responses))
+                    if webhook.responses
+                    else {"200": {"description": "OK"}},
+                }
+                if webhook.description:
+                    operation["description"] = webhook.description
+                hooks.setdefault(webhook.name, {})[webhook.method.lower()] = operation
+            doc["webhooks"] = hooks
+        self.registry.finalize(doc)
+        context = OpenAPIContext(tuple(self.routes), self.compiler, self.config)
+        for transformer in self.config.transformers:
+            try:
+                result = transformer(doc, context)
+                if result is not None:
+                    self.issue(
+                        "invalid_transformer",
+                        transformer,
+                        message="a transformer must mutate the document and return None",
+                    )
+            except Exception as exc:
+                self.issue("transformer_error", transformer, message=str(exc))
+        self._validate(doc)
+        self.app._openapi_issues = (*getattr(self.app, "_openapi_issues", ()), *self.issues)
+        if self.issues and self.config.strict:
+            raise OpenAPISchemaError(
+                f"OpenAPI document has {len(self.issues)} issue(s)",
+                detail={"issues": [issue.to_dict() for issue in self.issues]},
+            )
+        logger = getattr(self.app, "logger", None)
+        if logger is not None:
+            if self.issues:
+                logger.warn(
+                    f"OpenAPI: {len(self.issues)} issue(s); set strict=True to fail", context="OpenAPI"
+                )
+            for issue in (*self.issues, *self.notes):
+                logger.verbose(
+                    f"{issue.method} {issue.route} {issue.location}: {issue.reason}: {issue.message}",
+                    context="OpenAPI",
+                )
+        return doc
 
-        # Calculates the OpenAPI `security` requirements for this operation by inspecting
-        # the compiled handler's guards and the app's global guards. Resolution rules:
-        # * Guards without `@openapi_security` metadata are ignored.
-        # * A single decorated guard → its requirements are returned verbatim (preserving OR semantics
-        #   e.g. `[{"BearerAuth": []}, {"ApiKey": []}]`).
-        if compiled is not None and compiled.guards:
-            guard_sec = _collect_guard_security(compiled.guards)
-            if guard_sec is not None:
-                op["security"] = guard_sec
-                # If controller specifies the 'security', it overrides what the guards have
-            if ctrl_meta.security:
-                op["security"] = [dict(s) for s in ctrl_meta.security]
-        elif ctrl_meta.security:
-            op["security"] = [dict(s) for s in ctrl_meta.security]
-        elif app_global_guards:
-            guard_sec = _collect_guard_security(app_global_guards)
-            if guard_sec is not None:
-                op["security"] = guard_sec
+    def _validate(self, doc: dict[str, Any]) -> None:
+        self.where = {"location": "document"}
+        if doc.get("openapi") != "3.1.0":
+            self.issue("invalid_document", message="the document must declare OpenAPI 3.1.0")
+        info = doc.get("info")
+        if not isinstance(info, dict) or any(
+            not isinstance(info.get(key), str) or not info[key] for key in ("title", "version")
+        ):
+            self.issue("invalid_document", message="info requires nonempty string title and version")
+        methods = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+        ids: set[str] = set()
+        for section in ("paths", "webhooks"):
+            paths = doc.get(section, {})
+            if not isinstance(paths, dict):
+                self.issue("invalid_document", message=f"{section} must be a mapping")
+                continue
+            for path, item in paths.items():
+                self.where = {"route": str(path), "location": section}
+                if (
+                    not isinstance(path, str)
+                    or (section == "paths" and not path.startswith("/"))
+                    or not isinstance(item, dict)
+                ):
+                    self.issue("invalid_document", message=f"invalid {section} item {path!r}")
+                    continue
+                for method, operation in item.items():
+                    if method not in methods:
+                        continue
+                    self.where = {"route": path, "method": method.upper(), "location": "operation"}
+                    if not isinstance(operation, dict):
+                        self.issue("invalid_operation", message="an operation must be a mapping")
+                        continue
+                    operation_id = operation.get("operationId")
+                    if operation_id is not None or section == "paths":
+                        if not isinstance(operation_id, str) or not operation_id.strip():
+                            self.issue(
+                                "invalid_operation_id", message="operationId must be a nonempty string"
+                            )
+                        elif operation_id in ids:
+                            self.issue(
+                                "duplicate_operation_id", message=f"duplicate operationId {operation_id!r}"
+                            )
+                        else:
+                            ids.add(operation_id)
+                    responses = operation.get("responses")
+                    if not isinstance(responses, dict) or not responses:
+                        self.issue("invalid_response", message="an operation needs a response mapping")
+                    else:
+                        for status, response in responses.items():
+                            if not isinstance(status, str) or (
+                                status != "default" and not _STATUS.fullmatch(status)
+                            ):
+                                self.issue(
+                                    "invalid_response_status", message=f"invalid response status {status!r}"
+                                )
+                            if not isinstance(response, dict) or (
+                                "$ref" not in response and not isinstance(response.get("description"), str)
+                            ):
+                                self.issue(
+                                    "invalid_response", message=f"response {status!r} requires a description"
+                                )
+                            if (
+                                status in ("204", "304")
+                                and isinstance(response, dict)
+                                and response.get("content")
+                            ):
+                                self.issue(
+                                    "body_not_allowed", message=f"response {status} cannot carry content"
+                                )
+                    parameters = operation.get("parameters", [])
+                    if not isinstance(parameters, list):
+                        self.issue("invalid_parameter", message="parameters must be an array")
+                        continue
+                    seen: set[tuple[str, str]] = set()
+                    for parameter in parameters:
+                        if not isinstance(parameter, dict):
+                            self.issue("invalid_parameter", message="each parameter must be a mapping")
+                            continue
+                        if "$ref" in parameter:
+                            continue
+                        name, location = parameter.get("name"), parameter.get("in")
+                        if (
+                            not isinstance(name, str)
+                            or not name
+                            or location not in ("query", "header", "path", "cookie")
+                        ):
+                            self.issue("invalid_parameter", message="parameter name/in is invalid")
+                            continue
+                        key = location, name.lower() if location == "header" else name
+                        if key in seen:
+                            self.issue(
+                                "duplicate_parameter", message=f"parameter {location}.{name} occurs twice"
+                            )
+                        seen.add(key)
+                        if location == "path" and parameter.get("required") is not True:
+                            self.issue("invalid_parameter", message="path parameters must be required")
+        active: set[int] = set()
 
-        method_key = entry.method.lower()
-        previous = path_item.get(method_key)
-        if previous is not None and ("servers" in previous or "servers" in op):
-            # OpenAPI permits only one operation per path and method, even
-            # when Lauren routes different handlers on different hosts. Keep
-            # the first operation's shape and advertise every host through
-            # its operation-level server list rather than silently losing
-            # the first host when the later entry overwrites the slot.
-            known = {server["url"] for server in previous.get("servers", ())}
-            for server in op.get("servers", ()):
-                if server["url"] not in known:
-                    previous.setdefault("servers", []).append(server)
-            continue
-        path_item[method_key] = op
+        def visit(value: Any, location: tuple[str, ...] = (), *, opaque: bool = False) -> None:
+            if not isinstance(value, (dict, list)):
+                return
+            if id(value) in active:
+                self.issue("invalid_document", message="the document contains a cyclic JSON value")
+                return
+            active.add(id(value))
+            try:
+                if isinstance(value, dict):
+                    ref = value.get("$ref")
+                    if not opaque and isinstance(ref, str) and ref.startswith("#/"):
+                        target: Any = doc
+                        for part in ref[2:].split("/"):
+                            part = part.replace("~1", "/").replace("~0", "~")
+                            if not isinstance(target, dict) or part not in target:
+                                self.issue("unresolved_reference", message=f"unresolved $ref {ref}")
+                                break
+                            target = target[part]
+                    schema_location = "schema" in location or location[:2] == ("components", "schemas")
+                    named_map = bool(location) and location[-1] in (
+                        "properties",
+                        "patternProperties",
+                        "$defs",
+                        "dependentSchemas",
+                        "schemas",
+                    )
+                    if (
+                        not opaque
+                        and not named_map
+                        and schema_location
+                        and isinstance(value.get("nullable"), bool)
+                    ):
+                        self.issue("invalid_nullability", message="OpenAPI 3.1 uses null types, not nullable")
+                    for key, nested in value.items():
+                        payload = not named_map and (
+                            key in ("example", "default", "enum", "const")
+                            or key == "examples"
+                            and isinstance(nested, list)
+                            or key == "value"
+                            and len(location) > 1
+                            and location[-2] == "examples"
+                            or str(key).startswith("x-")
+                        )
+                        visit(nested, (*location, str(key)), opaque=opaque or payload)
+                else:
+                    for index, nested in enumerate(value):
+                        visit(nested, (*location, str(index)), opaque=opaque)
+            finally:
+                active.remove(id(value))
 
-    result_components: dict[str, Any] = {"schemas": registry.as_dict()}
-    if security_schemes:
-        result_components["securitySchemes"] = dict(security_schemes)
-    doc: dict[str, Any] = {
-        "openapi": "3.1.0",
-        "info": dict(info),
-        "paths": paths,
-        "components": result_components,
-    }
-    if servers:
-        doc["servers"] = [dict(s) for s in servers]
-    if tag_set:
-        doc["tags"] = list(tag_set.values())
-    return doc
+        visit(doc)
+
+
+def generate_openapi(
+    app: Any, *, config: OpenAPIConfig | None = None, document: OpenAPIDocument | None = None
+) -> dict[str, Any]:
+    """Build one contract; normal application access serves its per-app cache."""
+    if config is None:
+        config = getattr(app, "_openapi_config", None) or OpenAPIConfig(
+            info=getattr(app, "_openapi_info", None),
+            servers=getattr(app, "_openapi_servers", None) or (),
+            security_schemes=getattr(app, "_openapi_security_schemes", None),
+            url=None,
+            ui=(),
+        )
+    return _OpenAPIBuilder(app, config, document).build()

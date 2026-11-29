@@ -262,8 +262,12 @@ class ProfileModule:
 
 
 spec = LaurenFactory.create(ProfileModule).openapi()
-assert sorted(spec["paths"]["/profiles/{id}"]["get"]["responses"]) == ["200", "401", "404"]
+assert sorted(spec["paths"]["/profiles/{id}"]["get"]["responses"]) == ["200", "401", "404", "422"]
 ```
+
+Typed inputs (path, query, header, body) also add the automatic `422` validation
+response; `OpenAPIConfig(error_responses="declared")` documents only `@raises`
+and `"none"` documents no errors.
 
 Stacking accumulates; a class-level `@raises` applies to the class's own routes
 (a subclass controller does not inherit it). Every argument must be an

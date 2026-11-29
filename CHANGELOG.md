@@ -7,6 +7,68 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-11-29
+
+### Added
+
+- Python 3.15 is declared as a supported interpreter and exercised in CI.
+- Deployment examples under `examples/deployment/` for Docker, Google Cloud Run, Azure Container
+  Apps, AWS Lambda and Cloudflare Workers.
+- `OpenAPIConfig` (`openapi=` on `LaurenFactory.create` and `Lauren`) builds the
+  OpenAPI 3.1 document once at startup from the compiled route plans and serves
+  cached bytes with an `ETag` (`If-None-Match` → 304). It configures `info`,
+  `servers`, `tags`, security schemes, operation-id and component-name
+  strategies, extra filtered documents (`OpenAPIDocument`), `WebhookSpec`
+  webhooks, build-time transformers and the error-response mode
+  (`"auto"` | `"declared"` | `"none"`). Document issues are kept on
+  `app.openapi_issues`; `OpenAPIConfig(strict=True)` raises `OpenAPISchemaError`
+  from `LaurenFactory.create` (off by default in 1.x). Mixing `openapi=` with the
+  legacy `openapi_*` / `docs_url` / `redoc_url` options raises
+  `OpenAPISchemaError(reason="conflicting_config")`.
+- `DocsUI` selects Swagger UI, ReDoc, Scalar or Stoplight Elements pages;
+  `DocsAssets` loads bundles from a CDN, explicit URLs or self-hosted files. Pages
+  carry no inline script (a `data-*` body plus a served `init.js`), so a strict
+  `script-src 'self'` CSP works.
+- Routes accept `openapi_extra=` and `examples=`; typed inputs document the
+  automatic `422` validation response and guards the `401`/`403` responses.
+
+- Typed URL-encoded and multipart forms for scalars, lists, optional values,
+  dataclasses, `TypedDict`, Pydantic models and msgspec structs, including mixed
+  text/file models. `FormField` and `UploadField` declare aliases, defaults and
+  upload size, media-type, sniffing and count constraints; typed forms always
+  validate independently of the stdlib-model migration policy.
+- `MultipartConfig`, nested under `ContentConfig.multipart`, bounds incremental
+  parsing, part/field/file counts, text and header sizes, and per-file
+  `SpooledTemporaryFile` storage. Undeclared files drain without spooling by
+  default; disk operations are offloaded and partial uploads close on errors
+  or cancellation.
+- Immutable ordered `FormData` text/file multipairs through `Form[FormData]`
+  and cached `Request.multipart()`. Uploads expose `file`, `safe_filename`,
+  `seek`, `write`, `stream`, `save` and `close`, and remain open through response
+  streams and `BackgroundTasks` before automatic cleanup.
+
+### Changed
+
+- Generated OpenAPI documents are now 3.1-faithful: `Optional[T]` is
+  `type: [T, "null"]` (no `nullable`), unions are `anyOf`, `bytes` is
+  `contentMediaType`, `Literal` carries `type` with `const` / `enum`, and
+  `@raises` error responses pin the error `code`. Typed routes now list a `422`
+  response. The Swagger UI / ReDoc pages no longer embed an inline initializer;
+  they load `/docs/init.js` and `/redoc/init.js`. Set
+  `OpenAPIConfig(error_responses="declared")` to keep only `@raises` errors.
+- `OpenAPISchemaError` is now raised (invalid config, strict generation) instead of
+  reserved.
+- `UploadFile.read(size=-1)` now advances a file cursor. Call `await file.seek(0)`
+  before rereading; `read_sync()` still returns a full-content snapshot without
+  moving the cursor, and `UploadFile(data=...)` remains supported.
+- File fields, including nested files, are rejected in JSON body models at
+  startup; use forms instead. Raw `Form[dict]`, bare `Form`, `Request.form()`
+  and the default 422 status for malformed multipart framing remain compatible.
+- Routes combining forms/uploads with another explicit body-reading extractor
+  buffer raw bytes once for replay; ordinary form/file-only routes stay
+  incremental. A low-level `Request.body()` call after unbuffered multipart
+  parsing raises a clear error instead of waiting on exhausted input.
+
 ## [1.12.0] - 2026-11-15
 
 ### Added
@@ -1164,7 +1226,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.13.0
 [1.12.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.12.0
 [1.11.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.11.0
 [1.10.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.10.0

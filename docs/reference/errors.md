@@ -101,7 +101,7 @@ best-effort, so they are collected rather than aborting shutdown.
 | `ExceptionHandlerConfigError` | `StartupError` | — | `exception_handler_config` | <span id="exception-handler-config"></span>An `@exception_handler` / `@use_exception_handlers` was misused. |
 | `SessionConfigError` | `StartupError` | — | `session_config` | <span id="session-config"></span>A `SessionConfig` was invalid, or a `Session` was injected into a handler in an app that did not enable sessions. |
 | `ConfigValidationError` | `StartupError` | — | `config_validation` | <span id="config-validation"></span>One or more settings classes failed to load or validate. |
-| `OpenAPISchemaError` | `StartupError` | — | `openapi_schema` | <span id="openapi-schema"></span>Reserved for strict OpenAPI generation — not raised yet. |
+| `OpenAPISchemaError` | `StartupError` | — | `openapi_schema` | <span id="openapi-schema"></span>An OpenAPI config is invalid, or strict generation met a type it cannot describe. |
 | `DecoratorUsageError` | `StartupError` | — | `decorator_usage` | <span id="decorator-usage"></span>A decorator or provider helper was used incorrectly — most often without parentheses. |
 | `HTTPError` | `LaurenError` | 500 | `http_error` | <span id="http-error"></span>Base class for errors mapped to HTTP responses. |
 | `ExtractorError` | `HTTPError` | 422 | `extractor_error` | <span id="extractor-error"></span>A request value could not be extracted or validated. |

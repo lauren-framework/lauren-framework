@@ -227,10 +227,10 @@ Joins the existing ``*ConfigError`` family (``MiddlewareConfigError``,
 class OpenAPISchemaError
 ```
 
-Reserved for strict OpenAPI generation — not raised yet.
+An OpenAPI config is invalid, or strict generation met a type it cannot describe.
 
-A schema that cannot be generated currently degrades to a generic
-``{"type": "object"}`` entry instead of failing startup.
+With ``OpenAPIConfig(strict=False)`` (the 1.x default) undescribable types
+are logged and kept on ``app.openapi_issues`` instead of failing startup.
 
 ## HTTP errors
 

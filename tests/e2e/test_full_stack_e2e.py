@@ -158,4 +158,4 @@ class TestPydanticPresentRegressionE2E:
 
     def test_pydantic_schema_in_openapi(self, pyd_client):
         spec = pyd_client.get("/openapi.json").json()
-        assert "PydModel" in spec["components"]["schemas"]
+        assert any(name.split("-")[0] == "PydModel" for name in spec["components"]["schemas"])

@@ -132,6 +132,15 @@ core ideas:
   stdlib. Works with `@dataclass`, `TypedDict`, `msgspec.Struct`, and
   `pydantic.BaseModel`. OpenAPI emits `oneOf` + `discriminator.mapping`
   automatically.
+* **Typed forms & bounded uploads** — `Form[T]` binds scalars, repeated fields,
+  dataclasses, `TypedDict`, Pydantic models and msgspec structs from URL-encoded
+  or multipart bodies, including mixed text and `UploadFile` fields.
+  `FormField` / `UploadField` declare aliases and constraints;
+  `ContentConfig(multipart=MultipartConfig(...))` bounds incremental parsing
+  and temporary-file spooling. `FormData` preserves repeated text/file pairs.
+  Uploads stay open through response streams and background tasks, then close
+  automatically. See [Forms and File Uploads](docs/guides/file-uploads.md),
+  including the cursor-based `read()` migration (`await file.seek(0)` to reread).
 * **Three-scope DI** — `SINGLETON`, `REQUEST`, and `TRANSIENT` scopes with
   Protocol bindings, multi-bindings (`list[T]`), and NestJS-style custom
   providers (`use_value` / `use_class` / `use_factory` / `use_existing`).
@@ -251,8 +260,10 @@ core ideas:
   (`error_format="rfc9457"`), and `debug=True` serves development error pages
   with the traceback and route chain.
 * **OpenAPI 3.1** — Automatic schema generation from Pydantic models,
-  dataclasses, `TypedDict`, and `Discriminated` unions. Swagger UI and ReDoc
-  served out of the box.
+  dataclasses, `TypedDict`, and `Discriminated` unions, built and validated once
+  at startup (`OpenAPIConfig(strict=True)` fails CI on drift). Swagger UI and
+  ReDoc served out of the box; Scalar and Elements are one `DocsUI` away, with
+  no inline scripts so a strict CSP works.
 * **Health & readiness probes** — `HealthModule.for_root()` serves
   `/health/live`, `/health/ready`, `/health/startup` and a full report from the
   public `app.lifecycle_state` and `@health_check` methods on your singletons:
