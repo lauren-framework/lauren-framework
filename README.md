@@ -191,8 +191,15 @@ core ideas:
   proxies only, and `UrlSigningConfig` + `ValidSignature` give expiring,
   tamper-proof links.
 * **Custom responses & file delivery** — Return your own `Response` subclasses,
-  stream downloads with `await Response.file(...)`, or emit XML with
+  stream downloads with `await Response.file(...)` (`Content-Length`, `ETag` /
+  `304`, `Range` → `206`, Unicode-safe filenames), or emit XML with
   `Response.xml(...)` while keeping the dispatch pipeline untouched.
+* **Conditional requests & HTTP caching** — `.with_etag(...)` /
+  `.with_last_modified(...)` make a `GET` answer `304 Not Modified` by itself,
+  `@cache_control(...)` / `@etag(auto=True)` declare a validated policy (with a
+  startup warning for `public` on a guarded route), and `IfMatch` +
+  `@require_if_match()` stop lost updates with `412` / `428`. See
+  [Conditional Requests](docs/guides/conditional-requests.md).
 * **Background tasks** — `BackgroundTasks` extractor fires work after the
   response is sent. `TaskHandle` exposes `status`, `done`, `cancel()` (before
   the task starts) and `await result()` (from another coroutine). Signals
@@ -249,7 +256,9 @@ core ideas:
   middleware or module and is validated by the real factory. `AsyncTestClient`
   and an opt-in pytest plugin round it out.
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
-  with ETag caching, `Cache-Control`, path-traversal protection, and dotfiles
+  streams files with `ETag` / `Last-Modified` validators and `Range`,
+  `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
+  `.br` / `.gz` siblings, path-traversal protection, and dotfiles
   (`.env`, `.git/`) hidden by default (`/.well-known/` still served).
 * **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter via `@socketio_controller`.
 * **Stable error contract** — A closed error catalog with stable `code`s and
@@ -485,6 +494,17 @@ from lauren.static_files import StaticFilesModule
 @module(imports=[StaticFilesModule.for_root("/assets", directory="./public")])
 class AppModule:
     pass
+```
+
+Fingerprinted bundles and single-page apps:
+
+```python
+StaticFilesModule.for_root(
+    "/", directory="./dist",
+    immutable=r"\.[0-9a-f]{8,}\.",   # app.3f9a1c2b.js → max-age=31536000, immutable
+    spa_fallback="index.html",       # browser navigations to unknown paths get the shell
+    precompressed=("br", "gzip"),    # serve app.js.br / app.js.gz per Accept-Encoding
+)
 ```
 
 Or mount any ASGI sub-app:

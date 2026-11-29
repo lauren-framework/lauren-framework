@@ -44,7 +44,7 @@
 ]
 "lauren.types.Request" = [
     "extensions", "host_params", "scheme", "host", "port", "root_path", "base_url", "full_url",
-    "path_with_query", "url_for", "url_path_for", "ws_url_for", "form", "multipart",
+    "path_with_query", "url_for", "url_path_for", "ws_url_for", "form", "multipart", "preconditions",
 ]
 "lauren.types.UploadFile" = [
     "filename", "content_type", "headers", "name", "size", "file", "safe_filename",
@@ -84,7 +84,13 @@
 "lauren.Response" = [
     "status", "status_code", "headers", "body",
     "with_header", "with_headers", "with_body", "with_cookie", "delete_cookie",
+    "with_etag", "with_last_modified", "with_cache_control", "with_vary",
     "json", "text", "html", "bytes", "xml", "file", "empty", "redirect", "stream", "sse",
+]
+"lauren.FileResponse" = ["path", "size", "from_stat", "negotiate_range", "pathsend_path", "stream_body"]
+"lauren.IfMatch" = ["present", "star", "tags", "matches", "ensure"]
+"lauren.http_caching.Preconditions" = [
+    "check", "conditional", "if_match", "if_none_match", "if_modified_since", "if_unmodified_since",
 ]
 "lauren.Lauren" = [
     "get", "post", "put", "patch", "delete", "head", "options", "route", "any_method", "include_module",

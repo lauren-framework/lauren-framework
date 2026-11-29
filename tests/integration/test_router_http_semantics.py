@@ -203,7 +203,7 @@ def test_head_on_static_files(tmp_path: pathlib.Path) -> None:
         response = client.head("/static/app.css")
 
     assert response.status_code == 200
-    assert response.header("content-type") == "text/css"
+    assert response.header("content-type") == "text/css; charset=utf-8"
     assert response.header("content-length") == "19"
     assert response.header("etag")
     assert response.content == b""

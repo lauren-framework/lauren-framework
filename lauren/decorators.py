@@ -72,6 +72,9 @@ INTERCEPTOR_META = "__lauren_interceptor__"
 USE_INTERCEPTORS = "__lauren_use_interceptors__"
 USE_ENCODER = "__lauren_use_encoder__"
 RAISES_META = "__lauren_raises__"
+CACHE_CONTROL_META = "__lauren_cache_control__"
+ETAG_META = "__lauren_etag__"
+REQUIRE_IF_MATCH_META = "__lauren_require_if_match__"
 
 #: Well-known ``@set_metadata`` key marking a route or controller as public.
 #: Guards that honour it (``ctx.get_metadata(PUBLIC_METADATA_KEY, False)``)
@@ -1745,6 +1748,9 @@ __all__ = [
     "ExceptionHandlerMeta",
     "OpenAPISecurityMeta",
     "RAISES_META",
+    "CACHE_CONTROL_META",
+    "ETAG_META",
+    "REQUIRE_IF_MATCH_META",
     "RESPONSE_VALIDATION_MODES",
     "CONTROLLER_META",
     "MODULE_META",

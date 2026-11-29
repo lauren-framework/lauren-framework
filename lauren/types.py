@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import json as jsonlib
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import (
     Annotated,
@@ -19,6 +20,7 @@ from typing import (
     Mapping,
     Protocol,
     Sequence,
+    TYPE_CHECKING,
     TypeVar,
     Union,
     get_args,
@@ -33,6 +35,9 @@ from ._forms._upload import _UploadStorage
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
 from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
 from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
+
+if TYPE_CHECKING:
+    from ._http._conditional import Preconditions
 
 T = TypeVar("T")
 
@@ -681,6 +686,18 @@ class Request(UrlAccess):
         return self._headers
 
     @property
+    def preconditions(self) -> "Preconditions":
+        """The request's conditional headers (``If-Match``, ``If-None-Match``, ...), read lazily.
+
+        ``request.preconditions.check(etag=tag)`` returns a ready ``304``
+        when the client's copy is current, so a handler can skip expensive
+        work; see :class:`lauren.http_caching.Preconditions`.
+        """
+        from ._http._conditional import Preconditions
+
+        return Preconditions(self._method, self._headers)
+
+    @property
     def cookies(self) -> dict[str, str]:
         if self._cookies is None:
             cookie_header = self._headers.get("cookie", "")
@@ -1227,19 +1244,29 @@ class Response:
         inline: bool = False,
         chunk_size: int = 65536,
         headers: "Headers | None" = None,
+        etag: Any = True,
+        last_modified: bool = True,
+        accept_ranges: bool = True,
+        max_age: int | None = None,
     ) -> "Response":
         """Stream a file from the filesystem asynchronously.
 
-        Uses ``anyio.open_file`` for non-blocking reads so the event loop
-        is never blocked, even for large files.  MIME type is auto-detected
-        from the file extension when ``media_type`` is omitted.
+        Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+        ``stat`` so the event loop is never blocked, even for large files.
+        MIME type is auto-detected from the file extension when
+        ``media_type`` is omitted. The response carries ``Content-Length``, a
+        stat-based ``ETag``, ``Last-Modified`` and ``Accept-Ranges: bytes``;
+        a conditional ``GET`` is answered ``304`` and a ``Range`` request
+        ``206`` / ``416`` without the handler doing anything (RFC 9110).
 
         :param path: Filesystem path to the file (``str`` or ``Path``).
         :param media_type: Content-Type override.  Detected automatically
             from the extension when ``None`` (falls back to
             ``application/octet-stream`` for unknown extensions).
         :param filename: Name sent in the ``Content-Disposition`` header.
-            Defaults to the basename of ``path``.
+            Defaults to the basename of ``path``. Any Unicode name works: a
+            non-ASCII name gets an ASCII fallback plus an RFC 8187
+            ``filename*`` parameter.
         :param inline: When ``True`` the browser displays the file inline
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
@@ -1247,10 +1274,18 @@ class Response:
         :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
         :param headers: Extra response headers merged before the
             Content-Type and Content-Disposition headers are applied.
+        :param etag: ``True`` (default) for a strong stat-based ``ETag``
+            (``"<mtime_ns>-<size>"``), ``"weak"`` for a weak one, ``False``
+            for none, or a callable ``(path, stat_result) -> str`` (a content
+            hash, say).
+        :param last_modified: Send ``Last-Modified`` from the file's mtime.
+        :param accept_ranges: Honour ``Range`` requests (``Accept-Ranges: bytes``).
+        :param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
         :raises FileNotFoundError: When ``path`` does not point to an
             existing file.
-        :return: A streaming :class:`Response` ready to be returned from
-            a handler.
+        :raises ValueError: When ``filename`` contains a control character.
+        :return: A :class:`~lauren.http_caching.FileResponse` ready to be
+            returned from a handler.
 
         Example — serve a generated PDF::
 
@@ -1270,43 +1305,36 @@ class Response:
                     inline=True,
                 )
         """
-        import mimetypes
-        import pathlib
+        import os
+        import stat as stat_module
 
         import anyio
 
-        file_path = pathlib.Path(path)  # type: ignore[arg-type]
-        if not file_path.is_file():
+        from ._http._disposition import content_disposition
+        from ._http._file import FileResponse
+
+        file_path = os.fspath(path)
+        try:
+            info = await anyio.Path(file_path).stat()
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            raise FileNotFoundError(f"Response.file: no such file: {file_path!s}") from None
+        if not stat_module.S_ISREG(info.st_mode):
             raise FileNotFoundError(f"Response.file: no such file: {file_path!s}")
 
-        resolved_media_type = media_type
-        if resolved_media_type is None:
-            guessed, _ = mimetypes.guess_type(str(file_path))
-            resolved_media_type = guessed or "application/octet-stream"
-
-        resolved_filename = filename or file_path.name
-        disposition_type = "inline" if inline else "attachment"
-        content_disposition = f'{disposition_type}; filename="{resolved_filename}"'
-
-        _chunk = chunk_size
-
-        async def _stream() -> AsyncIterator[bytes]:
-            async with await anyio.open_file(str(file_path), "rb") as fh:
-                while True:
-                    chunk = await fh.read(_chunk)
-                    if not chunk:
-                        break
-                    yield chunk
-
         hdr = MutableHeaders(list((headers or Headers()).raw()))
-        hdr.set("content-disposition", content_disposition)
-
-        return cls(
-            b"",
-            status=200,
+        hdr.set(
+            "content-disposition", content_disposition(filename or os.path.basename(file_path), inline=inline)
+        )
+        return FileResponse.from_stat(
+            file_path,
+            info,
+            media_type=media_type,
             headers=hdr,
-            media_type=resolved_media_type,
-            stream=_stream(),
+            chunk_size=chunk_size,
+            etag=etag,
+            last_modified=last_modified,
+            accept_ranges=accept_ranges,
+            max_age=max_age,
         )
 
     @classmethod
@@ -1415,6 +1443,44 @@ class Response:
         if isinstance(body, str):
             body = body.encode("utf-8")  # type: ignore[union-attr]
         return self._clone(body=body, stream=None)
+
+    def with_etag(self, tag: str, *, weak: bool = False) -> "Response":
+        """Set the ``ETag`` validator: ``with_etag("v42")`` sends ``"v42"``, ``weak=True`` sends ``W/"v42"``.
+
+        An already-quoted tag (``'"v42"'``, ``'W/"v42"'``) is kept as given. A
+        GET / HEAD carrying it is answered ``304`` when the client's
+        ``If-None-Match`` still matches.
+        """
+        from ._http._validators import format_etag
+
+        return self.with_header("etag", format_etag(tag, weak=weak))
+
+    def with_last_modified(self, when: "datetime | int | float") -> "Response":
+        """Set ``Last-Modified`` from a ``datetime`` (naive means UTC) or POSIX timestamp."""
+        from ._http._validators import format_http_date
+
+        return self.with_header("last-modified", format_http_date(when))
+
+    def with_cache_control(self, **directives: Any) -> "Response":
+        """Set ``Cache-Control`` from directive keywords, replacing any earlier value.
+
+        ``max_age`` / ``s_maxage`` / ``stale_while_revalidate`` /
+        ``stale_if_error`` take seconds (or a ``timedelta``); ``public``,
+        ``private``, ``no_cache``, ``no_store``, ``must_revalidate``,
+        ``proxy_revalidate``, ``immutable`` and ``no_transform`` take
+        ``True``. Contradictions (``public`` with ``private``, ``no_store``
+        with ``max_age``) raise :class:`ValueError`.
+        """
+        from ._http._cache_control import build_cache_control
+
+        return self.with_header("cache-control", build_cache_control(directives))
+
+    def with_vary(self, *names: str) -> "Response":
+        """Add header names to ``Vary``: merged with the existing value, case-insensitively, without repeats."""
+        from ._http._cache_control import merge_vary
+
+        merged = merge_vary(self._headers.getall("vary"), names)
+        return self.with_header("vary", merged) if merged else self
 
     def with_cookie(
         self,

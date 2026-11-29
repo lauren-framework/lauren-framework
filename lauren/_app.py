@@ -108,6 +108,8 @@ class Lauren:
         proxy: Any | None = None,
         public_base_url: str | None = None,
         url_signing: Any | None = None,
+        default_cache_control: Any | None = None,
+        auto_etag: bool = False,
     ) -> None:
         legacy = {
             "title": title,
@@ -196,6 +198,8 @@ class Lauren:
         self._proxy = proxy
         self._public_base_url = public_base_url
         self._url_signing = url_signing
+        self._default_cache_control = default_cache_control
+        self._auto_etag = auto_etag
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -586,6 +590,8 @@ class Lauren:
             proxy=self._proxy,
             public_base_url=self._public_base_url,
             url_signing=self._url_signing,
+            default_cache_control=self._default_cache_control,
+            auto_etag=self._auto_etag,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------

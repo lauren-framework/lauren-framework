@@ -290,6 +290,7 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.PreconditionFailedError",
         "lauren.RequestBodyTooLarge",
         "lauren.UnsupportedMediaTypeError",
+        "lauren.PreconditionRequiredError",
         "lauren.TooManyRequestsError",
         "lauren.ServiceUnavailableError",
         "lauren.RequestTimeoutError",

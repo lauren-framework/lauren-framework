@@ -136,7 +136,13 @@ app = LaurenFactory.create(AppModule)
 
 - `GET /static` → serves `public/index.html`
 - `GET /static/css/app.css` → serves `public/css/app.css`
+- `GET /static/docs/` → serves `public/docs/index.html` (`/static/docs` redirects to `/static/docs/`)
 - `GET /static/missing.png` → **404**
+
+Files are streamed from disk — never read whole into memory — with
+`Content-Length`, `Accept-Ranges`, an `ETag` and a `Last-Modified` taken from
+the file's `stat`. `text/*`, JavaScript, JSON, XML and SVG are sent with
+`charset=utf-8`.
 
 ### Multiple mounts
 
@@ -167,11 +173,16 @@ StaticFilesModule.for_root("/s", directory="./dist", max_age=86400)
 StaticFilesModule.for_root("/s", directory="./dist", max_age=0)
 ```
 
-### Conditional GET (ETag)
+### Conditional GET and ranges
 
-Every 200 response includes an `ETag` derived from the file content.  Browsers
-and CDNs that send `If-None-Match` back receive a **304 Not Modified** without
-the body, saving bandwidth.
+Every file carries a stat-based `ETag` (`"<mtime_ns>-<size>"`, no hashing) and a
+`Last-Modified`. Browsers and CDNs that send `If-None-Match` (weak tags and `*`
+match, as RFC 9110 requires) or `If-Modified-Since` back receive a **304 Not
+Modified** without the body and without the file being opened. `Range` and
+`If-Range` work too — `206`, `416` — so video seeking and resumable downloads
+just work, and `HEAD` returns the headers alone. The mechanics are shared with
+[`Response.file`](file-responses.md) and described in
+[Conditional Requests](conditional-requests.md).
 
 ### Security
 
@@ -207,3 +218,52 @@ touched, and again to the resolved path, so `/s/../dist/.env` (which leaves the
 root and comes back) and symlinks into dot-directories are hidden as well. An
 unknown value raises `ValueError` from `for_root`. Only reach for
 `dotfiles="allow"` when every dotfile in the directory is meant to be public.
+
+### Fingerprinted assets, SPA fallback and precompressed files
+
+```python
+StaticFilesModule.for_root(
+    "/",
+    directory="./dist",
+    immutable=r"\.[0-9a-f]{8,}\.",      # app.3f9a1c2b.js -> max-age=31536000, immutable
+    spa_fallback="index.html",          # unknown paths a browser asks for as text/html -> the shell
+    precompressed=("br", "gzip"),       # app.js.br / app.js.gz served per Accept-Encoding
+)
+```
+
+- **`immutable`** — a regular expression searched in the request path. Matching
+  files (a bundler's content hashes) get `Cache-Control: public,
+  max-age=31536000, immutable`, so browsers never revalidate them. The rest keep
+  `max_age`.
+- **`index`** — the file a directory request serves (`"index.html"` by default;
+  `None` serves no directory index). `/docs` (no slash) redirects with `308` to
+  `/docs/` so relative links in the page resolve.
+- **`spa_fallback`** — a `GET` / `HEAD` that would be a `404` but *asks for
+  `text/html`* (a browser navigation; `*/*` and `application/json` do not count)
+  gets this file, sent with `Cache-Control: no-cache` so a new deploy is seen at
+  once. API clients still see the `404`. Off by default.
+- **`precompressed`** — for `app.js`, an `app.js.br` / `.gz` / `.zst` sibling is
+  served (with `Content-Encoding`, the original's `Content-Type`, its own `ETag`)
+  when `Accept-Encoding` allows it; the order of the tuple is the server's
+  preference. Every response from such a mount says `Vary: Accept-Encoding`.
+  Lauren does not compress on the fly — `lauren-middlewares.gzip` does that.
+- **`follow_symlinks=False`** — also refuse a symlink *inside* the tree (a link
+  that leaves it is always a `403`). The default keeps today's behaviour.
+
+### Startup checks
+
+`for_root` validates what it can while the modules are declared. With
+`check_dir=True` a directory that does not exist raises `StartupError`
+(`detail={"reason": "static_dir_missing", "directory": ...}`) instead of
+answering `404` to every request in production; so does an `spa_fallback` that
+is not a file in it (`"static_fallback_missing"`). The default `check_dir="warn"`
+logs the same finding as a warning; `False` skips it. An `immutable` pattern that
+is not a regular expression, an `index` with a path in it, an unknown
+`precompressed` encoding or a bad `check_dir` raise `StartupError` with
+`detail={"reason": "invalid_static_option", "option": ...}`. With
+`dotfiles="allow"` a warning names the dotfiles found at the top of the
+directory.
+
+Uploading files into a directory like this is the other half of the story: see
+[File Uploads](file-uploads.md); generating a download response from a handler
+is [File Responses & XML](file-responses.md).
