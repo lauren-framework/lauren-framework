@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
+import json
 import sys
 import uuid
 from dataclasses import dataclass
@@ -71,6 +73,34 @@ async def test_a_call_returns_the_declared_type_and_matches_a_raw_request(api: A
     assert user == UserOut(42, "user-42", datetime.date(2020, 1, 2))
     raw = await api.transport.client.get("/users/42")  # type: ignore[attr-defined]
     assert raw.json() == {"id": 42, "name": "user-42", "joined": "2020-01-02"}
+
+
+@pytest.mark.parametrize(
+    ("handler", "params", "url"),
+    [
+        (UserController.get_user, {"id": 9}, "/users/9"),
+        (
+            UserController.list_users,
+            {"dietary": ["a", "b,c"], "limit": 2},
+            "/users?dietary=a&dietary=b%2Cc&limit=2",
+        ),
+        (UserController.as_dict, {"id": 4}, "/users/4/dict"),
+        (UserController.search, {"filters": Filters(q="x y", limit=3)}, "/users/search/models?q=x+y&limit=3"),
+        (MiscController.echo_list, {"items": ["p", "q"]}, "/misc/echo-list?items=p&items=q"),
+        (FileController.tree, {"path": "a b/c"}, "/files/tree/a%20b/c"),
+    ],
+)
+async def test_results_equal_the_same_request_sent_with_the_test_client(
+    api: ApiClient, handler: Any, params: dict[str, Any], url: str
+) -> None:
+    result = await api.call(handler, **params)
+    raw = await api.transport.client.get(url)  # type: ignore[attr-defined]
+    assert raw.status_code == 200
+    expected = raw.json()
+    as_json = json.loads(
+        json.dumps(result, default=lambda o: dataclasses.asdict(o) if dataclasses.is_dataclass(o) else str(o))
+    )
+    assert as_json == expected
 
 
 async def test_created_carries_the_location_and_the_decoded_value(api: ApiClient) -> None:

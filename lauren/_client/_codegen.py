@@ -555,6 +555,8 @@ class _Render:
         for name in models:
             body.append(self._model(name))
         names = [self.types.names[n] for n in (*enums, *models)]
+        if self.style == "pydantic":  # older pydantic needs forward references resolved explicitly
+            body.extend(f"{self.types.names[n]}.model_rebuild()\n" for n in models)
         body.append("__all__ = [" + ", ".join(f'"{n}"' for n in names) + "]\n")
         return "\n".join(head) + "\n\n" + "\n\n".join(body)
 
