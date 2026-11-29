@@ -59,8 +59,10 @@ common mistakes.
 48. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
 49. [AI Documentation Access](#ai-documentation-access)
 50. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-51. [Companion Packages](#companion-packages)
-52. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+51. [Plugins & Application Options](#plugins--application-options)
+52. [Configurable & Global Modules](#configurable--global-modules)
+53. [Companion Packages](#companion-packages)
+54. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -124,7 +126,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -223,11 +225,14 @@ client = TestClient(app)
 assert client.post("/users", json={"name": "ada"}).status_code == 201
 ```
 
-`Lauren(...)` accepts every `LaurenFactory.create` option — the OpenAPI ones
-under friendlier names (`title` / `version` / `description` → `openapi_info`,
-`servers` → `openapi_servers`, `security_schemes` →
-`openapi_security_schemes`) — and differs in defaults: `/docs`, `/redoc` and
-`/openapi.json` are enabled. `debug=True` (or a `DebugConfig`) is forwarded to
+`Lauren(...)` accepts every `LaurenFactory.create` option, by construction: every
+keyword except its own FastAPI-style `title` / `version` / `description` (→
+`openapi_info`), `servers` (→ `openapi_servers`) and `security_schemes` (→
+`openapi_security_schemes`) is a field of the shared `AppOptions` model (see
+[Plugins & Application Options](#plugins--application-options)), so an option added
+to the factory is accepted here too and an unknown name is a `TypeError`. It also
+takes `options=AppOptions(...)` and `plugins=[...]` (`app.add_plugin(plugin)`), and
+differs in defaults: `/docs`, `/redoc` and `/openapi.json` are enabled. `debug=True` (or a `DebugConfig`) is forwarded to
 the factory when the app compiles — see [Debug Error Pages](#debug-error-pages);
 `app.debug` reports whether it is on. It internally creates a root module from
 the registered routes and modules. Mutators — `include_module`, `add_middleware`,
@@ -258,7 +263,7 @@ Attributes & methods:
 - `app.lifecycle_state: AppLifecycleState` — `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED` when `startup()` raised (until it is retried; see [Lifecycle state](#lifecycle-state)).
 - `app.begin_draining(*, reason="") -> bool` — `READY → DRAINING`: readiness fails while requests are still served. Synchronous, idempotent; `True` only when it changed the state.
 - `await app(scope, receive, send)` — standard ASGI callable (HTTP + lifespan).
-- `app.mount(path, app)` — mount a sub-ASGI application at a path prefix.
+- `app.mount(path, app, *, lifespan=True)` — mount a sub-ASGI application at a path prefix; a mounted `LaurenApp` / `Lauren` is started and stopped with this app and a foreign ASGI app receives the lifespan protocol (see [Mounting Sub-Applications](#mounting-sub-applications)).
 - `app.scope(name="operation", *, values=None)` — open an `OperationScope` for request-scoped providers outside a request (see [Operation scopes](#operation-scopes-appscope)).
 - `app.type_compiler: TypeCompiler` — the type compiler `create()` used; `app.type_compiler.compile(T)` gives services the HTTP layer's validation (see [Validation](#validation)).
 - `app.validation_policy: ValidationPolicy` — the app's validation policy.
@@ -285,6 +290,18 @@ app.mount("/admin", admin_app)
 ```
 
 Any ASGI callable (not just `LaurenApp`) can be mounted — this includes Starlette, FastAPI, or raw ASGI apps.
+
+A mounted application shares the parent's lifecycle. `startup()` starts every mounted
+`LaurenApp` / `Lauren` (one that is already running is left alone) before the parent
+reports ready, so its `@post_construct` hooks run; `shutdown()` stops them after the
+parent's drain and before the parent's own `@pre_destruct` hooks. A foreign ASGI
+application receives the ASGI lifespan protocol (`lifespan.startup` /
+`lifespan.shutdown`); one that does not speak lifespan is tolerated, as ASGI servers
+do, and `app.mount(path, asgi_app, lifespan=False)` keeps an app out of it. A
+sub-application whose startup fails fails the parent's startup with `StartupError`
+(`detail["mount"]` is the prefix, `reason="mount_startup_failed"`, chained from the
+cause) and the mounts already started are stopped again. Mount before `startup()`: an
+application mounted afterwards is routed to but never started.
 
 ---
 
@@ -1667,6 +1684,8 @@ class AppModule: ...
 Resolution rules:
 - A provider is visible inside a module if it's declared there, or imported from an `exports`-listed module.
 - Imports propagate: `A imports B` + `B imports C` makes C's exports visible to A only if B re-exports them.
+- `@module(is_global=True)` makes a module's **exports** visible to every module without an import (see [Configurable & Global Modules](#configurable--global-modules)).
+- `ConfigurableModule[Options]` templates give `for_root(...)` / `for_root_async(...)` dynamic modules a first-class contract (same section).
 
 ---
 
@@ -7056,10 +7075,225 @@ Lauren serializes the return value automatically.
 
 ---
 
+## Plugins & Application Options
+
+A **plugin** installs a package into an application with one line:
+`LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`.
+`LaurenPlugin` is a `Protocol` (subclassing is optional): an object with a
+`name`, an optional `requires` tuple of plugin names, `on_app_init(app: AppBuilder)`
+and an optional `on_app_built(app: LaurenApp)`. `on_app_init` runs synchronously,
+in list order, **before** the module graph is built; `AppBuilder` is the only thing
+a plugin can touch. There is no entry-point discovery and no runtime registration —
+plugins are passed explicitly.
+
+```python run
+from lauren import AppBuilder, LaurenFactory, LaurenPlugin, controller, get, middleware, module
+from lauren.testing import TestClient
+
+@middleware()
+class PoweredBy:
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        return response.with_header("x-powered-by", "lauren")
+
+class PoweredByPlugin(LaurenPlugin):
+    name = "powered-by"
+
+    def on_app_init(self, app: AppBuilder) -> None:
+        app.add_global_middleware(PoweredBy, position="outermost")
+
+@controller("/")
+class PoweredController:
+    @get("/")
+    async def index(self) -> dict:
+        return {"ok": True}
+
+@module(controllers=[PoweredController])
+class PoweredModule: ...
+
+powered_app = LaurenFactory.create(PoweredModule, plugins=[PoweredByPlugin()])
+with TestClient(powered_app) as powered_client:
+    assert powered_client.get("/").headers["x-powered-by"] == "lauren"
+```
+
+### `AppBuilder`
+
+| Method | Effect |
+|---|---|
+| `add_global_middleware(cls, *, position="outer")` | `"outermost"` (before the session engine), `"outer"` (after it, before the user's list) or `"inner"` (after the user's list) |
+| `add_global_guard(cls)` / `add_global_interceptor(cls)` / `add_global_exception_handler(h)` | appended after the application's own list, in plugin order |
+| `add_global_ws_guard(cls)` / `add_global_ws_interceptor(cls)` | the same for WebSocket gateways |
+| `add_provider(provider)` | a global provider (like `global_providers=`) |
+| `add_module(module_cls, *, is_global=False)` | import a module through a synthetic root wrapping the user's root; `is_global=True` exposes its exports app-wide |
+| `mount(path, app, *, lifespan=True)` | a mounted sub-application, started and stopped with the app |
+| `set_json_encoder(enc)` / `set_error_format(fmt)` | **exclusive**: a second plugin, or an explicit `json_encoder=` / `error_format=`, fails startup naming both parties |
+| `on_startup(fn)` / `on_shutdown(fn)` | app-scoped callbacks (sync or async): startup after every `@post_construct`, shutdown before `@pre_destruct` |
+| `extend_openapi(fn)` | `fn(doc)` returns the document (or edits it and returns `None`), applied when the cached OpenAPI document is built |
+| `add_manifest_section(name, fn)` / `add_advisory(message, *, code="advisory")` | a section of `app.describe()` (`sections[name]`), and a startup warning listed under `sections["plugins"]` |
+| `options` | the resolved, read-only `AppOptions` |
+
+The final global middleware order is
+`[plugin "outermost"] + [session engine] + [plugin "outer"] + [global_middlewares] + [plugin "inner"]`
+(within a position: plugin order, then call order); `app.describe().globals.middlewares`
+reports it and `sections["plugins"]` says who contributed what. The other global lists
+are the user's list followed by the plugins'.
+
+Startup validation (`StartupError`, `detail["reason"]`): `duplicate_plugin` (two
+different instances with one `name`; the same instance twice is installed once),
+`plugin_dependency` (`requires=` names a plugin that is absent — `detail["problem"] ==
+"missing"` — or listed later — `"misordered"`), `option_conflict` (exclusive setters,
+two mounts of one prefix, one manifest section name), `invalid_plugin` (a class or an
+object without `on_app_init` in `plugins=[...]`), `plugin_error` (an exception inside
+`on_app_init` / `on_app_built`: `detail={"plugin", "phase"}`, chained `from` the
+original so the traceback points at the plugin). `on_app_built(app)` receives the
+finished `LaurenApp`; register app-scoped signal listeners there
+(`app.signals.on(RequestComplete)(fn)`), never on the default bus.
+
+### `AppOptions` — one options model, two front doors
+
+`AppOptions` is a frozen dataclass whose fields are exactly the options of
+`LaurenFactory.create` (same names and defaults). `LaurenFactory.create(root, *,
+options=opts, plugins=[...])` and `Lauren(options=opts, plugins=[...])` accept it;
+`create` keeps its flat typed keywords (folded into one `AppOptions`) and giving the
+same option both ways raises `DecoratorUsageError` (`detail["reason"] ==
+"duplicate_option"`). `Lauren(...)` takes every `AppOptions` field as a keyword —
+plus the FastAPI-style `title` / `version` / `description` / `servers` /
+`security_schemes` — so a new factory option is accepted by construction and an unknown
+name is a `TypeError`. A parity test fails when `create` gains an option `AppOptions`
+lacks. `Lauren` also has `plugins=[...]`, `app.add_plugin(plugin)` and
+`app.mount(path, app, *, lifespan=True)`.
+
+```python run
+from lauren import AppOptions, Lauren, LaurenFactory, controller, get, module
+
+@controller("/")
+class OptionsController:
+    @get("/")
+    async def index(self) -> dict:
+        return {}
+
+@module(controllers=[OptionsController])
+class OptionsModule: ...
+
+shared = AppOptions(error_format="rfc9457", root_path="/api", default_timeout=5.0)
+declarative = LaurenFactory.create(OptionsModule, options=shared)
+imperative = Lauren(options=shared)
+assert declarative.error_format == imperative._compile_now().error_format == "rfc9457"
+```
+
+### Mounted sub-application lifecycle
+
+`app.mount(path, sub)` makes the parent own the sub-application's lifetime:
+`startup()` starts every mounted `LaurenApp` / `Lauren` (unless it is already running)
+before the parent reports ready, `shutdown()` stops them after the parent's drain and
+before its own `@pre_destruct` hooks. A foreign ASGI sub-application receives the ASGI
+lifespan protocol; one that does not speak lifespan is tolerated, and
+`mount(path, app, lifespan=False)` keeps an app out of it. A sub-application that fails
+to start fails the parent's startup with `StartupError` (`detail["mount"]` is the
+prefix, `reason="mount_startup_failed"`, chained from the cause). Mount before
+`startup()`.
+
+---
+
+## Configurable & Global Modules
+
+`ConfigurableModule[Options]` is the base class of a **module template**: the
+subclass's own `@module(...)` lists what is common to every configuration and
+`for_root(...)` / `for_root_async(...)` return a *configured module* to import. It
+replaces hand-made `for_root` factories (a fresh `@module` per call, `__signature__`
+and `__globals__` tricks, eager `use_value` services).
+
+```python run
+from dataclasses import dataclass
+
+from lauren import ConfigurableModule, LaurenFactory, controller, get, injectable, module, post_construct
+from lauren.testing import TestClient
+
+@dataclass(frozen=True, slots=True)
+class SmtpOptions:
+    host: str = "localhost"
+    port: int = 25
+
+@injectable()
+class SmtpMailer:
+    def __init__(self, options: SmtpOptions) -> None:   # the options class is the token
+        self.options = options
+        self.connected = False
+
+    @post_construct
+    async def connect(self) -> None:                      # ordinary lifecycle hooks run
+        self.connected = True
+
+@module(providers=[SmtpMailer], exports=[SmtpMailer])
+class SmtpModule(ConfigurableModule[SmtpOptions]):
+    """Configure with SmtpModule.for_root(...) or SmtpModule.for_root_async(...)."""
+
+@controller("/mail")
+class MailController:
+    def __init__(self, mailer: SmtpMailer) -> None:
+        self.mailer = mailer
+
+    @get("/")
+    async def info(self) -> dict:
+        return {"host": self.mailer.options.host, "connected": self.mailer.connected}
+
+@module(
+    controllers=[MailController],
+    imports=[SmtpModule.for_root(SmtpOptions(host="smtp.internal"))],
+)
+class MailAppModule: ...
+
+with TestClient(LaurenFactory.create(MailAppModule)) as mail_client:
+    assert mail_client.get("/mail/").json() == {"host": "smtp.internal", "connected": True}
+```
+
+| Aspect | Rule |
+|---|---|
+| Template vs configured | The decorated subclass is a template; importing it unconfigured fails Phase 1 (`StartupError`, `reason="unconfigured_module"`, with the `for_root(...)` hint). `ConfigurableModule` itself is not `@module`-decorated, so subclassing it never trips strict inheritance |
+| `for_root(options=None, *, is_global=False)` | Returns a configured class named `Template[root]` carrying the template's controllers / providers / imports / exports (and every other `@module` field) plus an options provider (`use_value`). `options` is an instance, a mapping of its fields, or `None` for all-default options |
+| Options token | The options class; override with `options_token = Token("...")`; `export_options = True` re-exports it; `provide_options = False` registers no options provider (templates whose configured modules must coexist) |
+| Validation | Struct options (dataclass, `TypedDict`, msgspec, pydantic) are validated at the `for_root` call by the native engine (`validate_options = True`, enforcing; a `ValidationPolicy` or `False` overrides) — `ValueError` / `TypeError` at the call site |
+| `for_root_async(*, use_factory, injects=(), imports=(), is_global=False)` | Registers `use_factory(provide=Options, factory=..., injects=injects)` (sync or async factory; `imports` supplies the modules exporting the injected tokens). The result is validated when the factory runs (lifespan startup) and fails with `StartupError` (`reason="invalid_module_options"`) naming the module |
+| Identity | Equal options (hashable) give the **same** configured class, so one configuration imported from several modules is one module. Different configurations of one template in one graph raise `ModuleExportViolation` with `detail["call_sites"]` (both `file:line`), `detail["template"]` and a hint: configure once with `is_global=True`, or use a feature module |
+| `module_parts(options) -> ModuleParts` | Override for configuration-dependent controllers / providers / exports / imports (`ModuleParts(controllers=, providers=, exports=, imports=)`); start from `super().module_parts(options)`. Not available with `for_root_async` |
+| `feature_module(name=, providers=, exports=, controllers=, imports=)` | A module that relies on the root configuration (`is_global=True`, or an explicit import) and adds feature-scoped providers (the TypeORM `forFeature` pattern) |
+| `configure(options, *, is_global=False)` | What `for_root` calls; a template with its own `for_root(...)` signature (`StaticFilesModule`) builds its options and calls this |
+| Testing | `Test.create_testing_module(...).override_module(SmtpModule).with_module(Fake)` replaces **every** configured instance of the template |
+| Reflection | `lauren.reflect.reflect_configured_module(cls)` → `ReflectedConfiguredModule(template, options, is_async, is_global, configured_at)` |
+
+`StaticFilesModule` is itself a `ConfigurableModule` (public signature unchanged).
+
+### Global modules: `@module(is_global=True)`
+
+```python run
+from lauren import injectable, module
+
+@injectable()
+class CoreClock:
+    pass
+
+@module(providers=[CoreClock], exports=[CoreClock], is_global=True)
+class CoreModule: ...
+```
+
+A global module's **exports** (never its private providers) are visible to every
+module without an import — for infrastructure such as configuration, logging or a
+database. The module must still be reachable from the root graph (imported once, or
+added by a plugin: `app.add_module(CoreModule)` with `is_global=True` there too); two
+global modules exporting one token raise the usual ambiguity error
+(`ProtocolAmbiguityError`). `app.describe().sections["global_modules"]` lists them. A
+configured module is global with `for_root(options, is_global=True)`.
+
+---
+
 ## Companion Packages
 
 The framework stays small on purpose; cross-cutting concerns live in
-companion packages that depend on stock `lauren>=1.0`.
+companion packages that depend on stock `lauren>=1.0`. A companion installs itself
+with one line by shipping a `LaurenPlugin` (`LaurenFactory.create(AppModule,
+plugins=[...])`, see [Plugins & Application Options](#plugins--application-options))
+and/or a `ConfigurableModule` (`Module.for_root(...)`, see
+[Configurable & Global Modules](#configurable--global-modules)).
 
 ### `lauren-middlewares`
 
@@ -7157,6 +7391,10 @@ request.
 | Task | Pattern |
 |---|---|
 | Register a dependency | `@injectable()` on the class; add to `@module(providers=[...])` |
+| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
+| Write a `for_root` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` / `for_root_async(use_factory=..., injects=[...])` |
+| Make a module's exports app-wide | `@module(..., exports=[X], is_global=True)` (infrastructure only) |
+| Share options between `create()` and `Lauren(...)` | `AppOptions(...)` passed as `options=` |
 | Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (never a global container) |
 | Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
 | A fresh transient inside a singleton | `Factory[T]`; `await factory()` |

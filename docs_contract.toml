@@ -115,7 +115,7 @@
     "get", "post", "put", "patch", "delete", "head", "options", "route", "any_method", "include_module",
     "add_middleware", "add_guard", "add_interceptor", "add_exception_handler", "add_provider", "mount",
     "on_startup", "on_shutdown", "startup", "shutdown", "openapi", "routes", "container", "scope", "state",
-    "debug", "lifecycle_state", "begin_draining", "url_path_for",
+    "debug", "lifecycle_state", "begin_draining", "url_path_for", "add_plugin",
 ]
 "lauren.LaurenApp" = [
     "router", "container", "app_state", "routes", "openapi", "startup", "shutdown", "on_shutdown", "mount",
@@ -307,3 +307,17 @@
     "query", "allow_authenticated", "per_caller",
 ]
 "lauren.cache.IdempotencyPolicy" = ["ttl", "header", "required", "scope", "lock_ttl"]
+"lauren.AppBuilder" = [
+    "add_global_middleware", "add_global_guard", "add_global_interceptor", "add_global_exception_handler",
+    "add_global_ws_guard", "add_global_ws_interceptor", "add_provider", "add_module", "mount",
+    "set_json_encoder", "set_error_format", "on_startup", "on_shutdown", "extend_openapi",
+    "add_manifest_section", "add_advisory", "options",
+]
+"lauren.LaurenPlugin" = ["name", "requires", "on_app_init", "on_app_built"]
+"lauren.AppOptions" = ["as_kwargs", "replace", "max_body_size", "json_encoder", "error_format", "global_middlewares", "mounts"]
+"lauren.ConfigurableModule" = [
+    "for_root", "for_root_async", "configure", "feature_module", "module_parts",
+    "options_token", "export_options", "provide_options", "validate_options",
+]
+"lauren.ModuleParts" = ["controllers", "providers", "exports", "imports"]
+"lauren.reflect.ReflectedConfiguredModule" = ["cls", "template", "options", "is_async", "is_global", "configured_at"]

@@ -35,17 +35,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Awaitable, Callable
 
 from . import context as _context
 from .decorators import ROUTE_META, controller, module
 from .exceptions import LifecycleViolationError, OpenAPISchemaError
 from ._openapi._runtime import UNSET as _OPENAPI_UNSET
+from ._plugins import AppOptions, LaurenPlugin, fold_options
 from .openapi import OpenAPIConfig
 from .signals import AppLifecycleState
 from ._urls._module import APP_ROUTES_FLAG
-from .types import AppState, DebugConfig
+from .types import AppState
 
 
 class Lauren:
@@ -68,72 +69,50 @@ class Lauren:
         title: Any = _OPENAPI_UNSET,
         version: Any = _OPENAPI_UNSET,
         description: Any = _OPENAPI_UNSET,
-        openapi_url: Any = _OPENAPI_UNSET,
-        docs_url: Any = _OPENAPI_UNSET,
-        redoc_url: Any = _OPENAPI_UNSET,
         servers: Any = _OPENAPI_UNSET,
         security_schemes: Any = _OPENAPI_UNSET,
-        openapi: OpenAPIConfig | None = None,
-        debug: bool | DebugConfig = False,
-        max_body_size: int = 1_048_576,
-        strict_lifecycle: bool = True,
-        app_state: AppState | None = None,
-        logger: Any | None = None,
-        global_middlewares: list[type] | None = None,
-        global_guards: list[type] | None = None,
-        global_interceptors: list[type] | None = None,
-        global_exception_handlers: list[Any] | None = None,
-        global_providers: list[Any] | None = None,
-        global_ws_guards: list[type] | None = None,
-        global_ws_interceptors: list[type] | None = None,
-        sessions: Any | None = None,
-        content: Any | None = None,
-        json_encoder: Any | None = None,
-        error_format: str = "default",
-        problem_type_base: str | None = None,
-        root_path: str = "",
-        mounts: dict[str, Any] | None = None,
-        signals: Any | None = None,
-        arena: Any | None = None,
-        arena_capacity: int | None = None,
-        lazy_startup: bool = True,
-        hosted_services: bool = True,
-        scheduler: bool = True,
-        validation: Any | None = None,
-        strict_request_scope: bool = False,
-        response_validation: str = "off",
-        json_fallback: str = "warn",
-        pagination: Any | None = None,
-        routing: Any | None = None,
-        proxy: Any | None = None,
-        public_base_url: str | None = None,
-        url_signing: Any | None = None,
-        on_disconnect: str = "continue",
-        default_timeout: float | None = None,
-        trust_deadline_header: bool = False,
-        default_cache_control: Any | None = None,
-        auto_etag: bool = False,
-        asyncapi: Any | None = None,
-        asyncapi_url: str | None = None,
-        asyncapi_docs_url: str | None = None,
-        ws_limits: Any | None = None,
+        options: AppOptions | None = None,
+        plugins: Sequence[LaurenPlugin] = (),
+        **option_kwargs: Any,
     ) -> None:
+        """Create an application; every argument is optional.
+
+        ``title``, ``version``, ``description``, ``servers`` and
+        ``security_schemes`` are the FastAPI-style spelling of the OpenAPI
+        ``info`` / ``servers`` / ``security_schemes`` options. **Every other
+        keyword argument is an :class:`~lauren.AppOptions` field** — exactly the
+        options :meth:`LaurenFactory.create` takes (``debug``, ``max_body_size``,
+        ``sessions``, ``json_encoder``, ``global_guards``, ``mounts``,
+        ``default_timeout``, ...). They are collected into one ``AppOptions`` (or
+        pass it whole as ``options=``), so a new factory option is accepted here
+        by construction and an unknown name raises :class:`TypeError`. ``plugins``
+        installs :class:`~lauren.LaurenPlugin` instances (see :meth:`add_plugin`).
+
+        Unlike the factory, the three documentation endpoints default **on**
+        (``/openapi.json``, ``/docs``, ``/redoc``, as in FastAPI); pass ``None``
+        for any of ``openapi_url`` / ``docs_url`` / ``redoc_url`` to disable it.
+        """
+        opts = fold_options(options, option_kwargs)
         legacy = {
             "title": title,
             "version": version,
             "description": description,
-            "openapi_url": openapi_url,
-            "docs_url": docs_url,
-            "redoc_url": redoc_url,
             "servers": servers,
             "security_schemes": security_schemes,
+            "openapi_info": opts.openapi_info,
+            "openapi_servers": opts.openapi_servers,
+            "openapi_security_schemes": opts.openapi_security_schemes,
+            "openapi_url": opts.openapi_url,
+            "docs_url": opts.docs_url,
+            "redoc_url": opts.redoc_url,
         }
+        supplied = [name for name, value in legacy.items() if value is not _OPENAPI_UNSET]
+        openapi = opts.openapi
         if openapi is not None:
             if not isinstance(openapi, OpenAPIConfig):
                 raise OpenAPISchemaError(
                     "openapi= expects OpenAPIConfig", detail={"reason": "invalid_config"}
                 )
-            supplied = [name for name, value in legacy.items() if value is not _OPENAPI_UNSET]
             if supplied:
                 raise OpenAPISchemaError(
                     "Pass openapi= or legacy OpenAPI kwargs, not both.",
@@ -150,13 +129,32 @@ class Lauren:
                 dict(openapi.security_schemes) if openapi.security_schemes is not None else None
             )
         else:
-            title = "lauren application" if title is _OPENAPI_UNSET else title
-            version = "1.0.0" if version is _OPENAPI_UNSET else version
-            description = None if description is _OPENAPI_UNSET else description
-            openapi_url = "/openapi.json" if openapi_url is _OPENAPI_UNSET else openapi_url
-            docs_url = "/docs" if docs_url is _OPENAPI_UNSET else docs_url
-            redoc_url = "/redoc" if redoc_url is _OPENAPI_UNSET else redoc_url
+            for pair in (("servers", "openapi_servers"), ("security_schemes", "openapi_security_schemes")):
+                if all(legacy[name] is not _OPENAPI_UNSET for name in pair):
+                    raise OpenAPISchemaError(
+                        f"Pass {pair[0]}= or {pair[1]}=, not both.",
+                        detail={"reason": "conflicting_config", "options": list(pair)},
+                    )
+            info_given = [
+                name for name in ("title", "version", "description") if legacy[name] is not _OPENAPI_UNSET
+            ]
+            if info_given and opts.openapi_info is not _OPENAPI_UNSET:
+                raise OpenAPISchemaError(
+                    "Pass openapi_info= or title= / version= / description=, not both.",
+                    detail={"reason": "conflicting_config", "options": [*info_given, "openapi_info"]},
+                )
+            info = dict(opts.openapi_info) if isinstance(opts.openapi_info, Mapping) else {}
+            title = info.get("title", "lauren application") if title is _OPENAPI_UNSET else title
+            version = info.get("version", "1.0.0") if version is _OPENAPI_UNSET else version
+            description = info.get("description") if description is _OPENAPI_UNSET else description
+            openapi_url = "/openapi.json" if opts.openapi_url is _OPENAPI_UNSET else opts.openapi_url
+            docs_url = "/docs" if opts.docs_url is _OPENAPI_UNSET else opts.docs_url
+            redoc_url = "/redoc" if opts.redoc_url is _OPENAPI_UNSET else opts.redoc_url
+            servers = opts.openapi_servers if servers is _OPENAPI_UNSET else servers
             servers = None if servers is _OPENAPI_UNSET else servers
+            security_schemes = (
+                opts.openapi_security_schemes if security_schemes is _OPENAPI_UNSET else security_schemes
+            )
             security_schemes = None if security_schemes is _OPENAPI_UNSET else security_schemes
         self._openapi_config = openapi
         self._title = title
@@ -167,53 +165,24 @@ class Lauren:
         self._redoc_url = redoc_url
         self._servers = servers
         self._security_schemes = security_schemes
-        self._debug = debug
-        self._max_body_size = max_body_size
-        self._strict_lifecycle = strict_lifecycle
-        self._app_state: AppState = app_state or AppState()
-        self._logger = logger
+        #: Every other option, as the one model shared with ``LaurenFactory.create``.
+        self._options: AppOptions = opts
+        self._debug = opts.debug
+        self._app_state: AppState = opts.app_state or AppState()
 
         # Pending registrations — flushed on first compile().
         self._route_buffer: list[_PendingRoute] = []
         self._modules: list[type] = []
-        self._middleware: list[type] = list(global_middlewares or [])
-        self._guards: list[type] = list(global_guards or [])
-        self._interceptors: list[type] = list(global_interceptors or [])
-        self._exception_filters: list[Any] = list(global_exception_handlers or [])
-        self._global_providers: list[Any] = list(global_providers or [])
-        self._ws_guards: list[type] = list(global_ws_guards or [])
-        self._ws_interceptors: list[type] = list(global_ws_interceptors or [])
-        self._sessions = sessions
-        self._content = content
-        self._json_encoder = json_encoder
-        self._error_format = error_format
-        self._problem_type_base = problem_type_base
-        self._root_path = root_path
-        self._mounts: dict[str, Any] = dict(mounts or {})
-        self._signals = signals
-        self._arena = arena
-        self._arena_capacity = arena_capacity
-        self._lazy_startup = lazy_startup
-        self._hosted_services = hosted_services
-        self._scheduler = scheduler
-        self._validation = validation
-        self._strict_request_scope = strict_request_scope
-        self._response_validation = response_validation
-        self._json_fallback = json_fallback
-        self._pagination = pagination
-        self._routing = routing
-        self._proxy = proxy
-        self._public_base_url = public_base_url
-        self._url_signing = url_signing
-        self._on_disconnect = on_disconnect
-        self._default_timeout = default_timeout
-        self._trust_deadline_header = trust_deadline_header
-        self._default_cache_control = default_cache_control
-        self._auto_etag = auto_etag
-        self._asyncapi = asyncapi
-        self._asyncapi_url = asyncapi_url
-        self._asyncapi_docs_url = asyncapi_docs_url
-        self._ws_limits = ws_limits
+        self._middleware: list[type] = list(opts.global_middlewares or ())
+        self._guards: list[type] = list(opts.global_guards or ())
+        self._interceptors: list[type] = list(opts.global_interceptors or ())
+        self._exception_filters: list[Any] = list(opts.global_exception_handlers or ())
+        self._global_providers: list[Any] = list(opts.global_providers or ())
+        self._ws_guards: list[type] = list(opts.global_ws_guards or ())
+        self._ws_interceptors: list[type] = list(opts.global_ws_interceptors or ())
+        self._mounts: dict[str, Any] = dict(opts.mounts or {})
+        self._mount_lifespan: dict[str, bool] = {}
+        self._plugins: list[LaurenPlugin] = list(plugins)
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -433,16 +402,30 @@ class Lauren:
         if provider not in self._global_providers:
             self._global_providers.append(provider)
 
-    def mount(self, path: str, app: Any) -> None:
+    def mount(self, path: str, app: Any, *, lifespan: bool = True) -> None:
         """Mount an ASGI sub-application at *path* (see :meth:`LaurenApp.mount`).
 
         Buffered until the application compiles, like routes and modules;
-        calling it afterwards raises :class:`LifecycleViolationError`.
+        calling it afterwards raises :class:`LifecycleViolationError`. A mounted
+        :class:`Lauren` / ``LaurenApp`` is started and stopped with this
+        application, and a foreign ASGI app receives the lifespan protocol
+        (``lifespan=False`` keeps it out).
         """
         self._assert_not_compiled("mount a sub-application")
         if not path:
             raise ValueError("mount path must not be empty")
         self._mounts[path] = app
+        self._mount_lifespan[path] = lifespan
+
+    def add_plugin(self, plugin: LaurenPlugin) -> None:
+        """Install a :class:`~lauren.LaurenPlugin`, like ``plugins=[...]`` on the constructor.
+
+        Plugins run in the order they were added (constructor ``plugins`` first)
+        when the application compiles; calling this afterwards raises
+        :class:`LifecycleViolationError`.
+        """
+        self._assert_not_compiled("add a plugin")
+        self._plugins.append(plugin)
 
     def url_path_for(self, target: Any, /, *, route: str | None = None, **params: Any) -> Any:
         """The app-relative path of a route (see :meth:`LaurenApp.url_path_for`); compiles the app.
@@ -554,7 +537,7 @@ class Lauren:
         if self._description is not None:
             openapi_info["description"] = self._description
 
-        openapi_kwargs = (
+        docs: dict[str, Any] = (
             {"openapi": self._openapi_config}
             if self._openapi_config is not None
             else {
@@ -567,53 +550,27 @@ class Lauren:
             }
         )
         # --- Build via the canonical 7-phase pipeline ---------------------
+        # Everything not tracked here travels untouched in ``self._options``.
+        # Mounts that opt out of the lifespan are added after the build.
         app = LaurenFactory.create(
             synth_module,
-            strict_lifecycle=self._strict_lifecycle,
-            global_middlewares=list(self._middleware),
-            global_guards=list(self._guards),
-            global_interceptors=list(self._interceptors),
-            global_exception_handlers=list(self._exception_filters),
-            global_providers=list(self._global_providers),
-            global_ws_guards=list(self._ws_guards),
-            global_ws_interceptors=list(self._ws_interceptors),
-            max_body_size=self._max_body_size,
-            app_state=self._app_state,
-            logger=self._logger,
-            **openapi_kwargs,
-            sessions=self._sessions,
-            content=self._content,
-            json_encoder=self._json_encoder,
-            error_format=self._error_format,
-            problem_type_base=self._problem_type_base,
-            debug=self._debug,
-            root_path=self._root_path,
-            mounts=dict(self._mounts) or None,
-            signals=self._signals,
-            arena=self._arena,
-            arena_capacity=self._arena_capacity,
-            lazy_startup=self._lazy_startup,
-            hosted_services=self._hosted_services,
-            scheduler=self._scheduler,
-            validation=self._validation,
-            strict_request_scope=self._strict_request_scope,
-            response_validation=self._response_validation,
-            json_fallback=self._json_fallback,
-            pagination=self._pagination,
-            routing=self._routing,
-            proxy=self._proxy,
-            public_base_url=self._public_base_url,
-            url_signing=self._url_signing,
-            on_disconnect=self._on_disconnect,
-            default_timeout=self._default_timeout,
-            trust_deadline_header=self._trust_deadline_header,
-            default_cache_control=self._default_cache_control,
-            auto_etag=self._auto_etag,
-            asyncapi=self._asyncapi,
-            asyncapi_url=self._asyncapi_url,
-            asyncapi_docs_url=self._asyncapi_docs_url,
-            ws_limits=self._ws_limits,
+            options=self._options.replace(
+                global_middlewares=tuple(self._middleware),
+                global_guards=tuple(self._guards),
+                global_interceptors=tuple(self._interceptors),
+                global_exception_handlers=tuple(self._exception_filters),
+                global_providers=tuple(self._global_providers),
+                global_ws_guards=tuple(self._ws_guards),
+                global_ws_interceptors=tuple(self._ws_interceptors),
+                app_state=self._app_state,
+                mounts={p: m for p, m in self._mounts.items() if self._mount_lifespan.get(p, True)} or None,
+                **docs,
+            ),
+            plugins=tuple(self._plugins),
         )
+        for path, sub in self._mounts.items():
+            if not self._mount_lifespan.get(path, True):
+                app.mount(path, sub, lifespan=False)
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------
         app._startup_hooks.extend(self._startup_handlers)

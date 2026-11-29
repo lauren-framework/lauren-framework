@@ -164,9 +164,15 @@ class MountLifecycle:
         except Exception as exc:
             raise _mount_error(prefix, exc) from exc
         if sub is not None:
-            if sub is owner or sub.lifecycle_state is not AppLifecycleState.CREATED:
+            state = sub.lifecycle_state
+            # A sub-app that is already running (or stopped) is not ours to start; one whose
+            # own startup failed is retried, like ``LaurenApp.startup`` itself allows.
+            startable = state is AppLifecycleState.CREATED or (
+                state is AppLifecycleState.FAILED and not sub._shutdown_running
+            )
+            if sub is owner or not startable:
                 logger.verbose(
-                    f"mounted application at {prefix!r} is already {sub.lifecycle_state.value}; leaving it alone",
+                    f"mounted application at {prefix!r} is already {state.value}; leaving it alone",
                     context="Mount",
                     prefix=prefix,
                 )

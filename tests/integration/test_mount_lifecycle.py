@@ -229,3 +229,80 @@ class TestMountedForeignAsgiLifespan:
             assert client.get("/ext/x").text == "foreign"
         assert foreign.scopes == ["http"]
         assert "foreign.startup" not in events
+
+
+class TestMountedAppStates:
+    @staticmethod
+    def _run_start(sub, state, *, shutdown_running=False):
+        import asyncio
+        from unittest import mock
+
+        owner = LaurenFactory.create(_sub_module("owner", []))
+        sub._lifecycle_state = state
+        sub._shutdown_running = shutdown_running
+        calls: list[str] = []
+
+        async def fake_startup() -> None:
+            calls.append("startup")
+
+        with mock.patch.object(sub, "startup", fake_startup):
+            owner.mount("/sub", sub)
+            lifecycle = owner._mount_lifecycle
+
+            async def scenario() -> None:
+                await lifecycle.start(owner, owner._mount_log, logger=owner.logger)
+
+            asyncio.run(scenario())
+        return calls, lifecycle
+
+    def test_a_sub_app_whose_own_startup_failed_is_retried(self):
+        sub = LaurenFactory.create(_sub_module("sub", []))
+
+        calls, lifecycle = self._run_start(sub, AppLifecycleState.FAILED)
+
+        assert calls == ["startup"]
+        assert lifecycle.active
+
+    @pytest.mark.parametrize(
+        "state", [AppLifecycleState.READY, AppLifecycleState.STARTING, AppLifecycleState.STOPPED]
+    )
+    def test_a_running_or_stopped_sub_app_is_left_alone(self, state):
+        sub = LaurenFactory.create(_sub_module("sub", []))
+
+        calls, lifecycle = self._run_start(sub, state)
+
+        assert calls == []
+        assert not lifecycle.active
+
+    def test_a_failed_sub_app_that_is_shutting_down_is_left_alone(self):
+        sub = LaurenFactory.create(_sub_module("sub", []))
+
+        calls, _ = self._run_start(sub, AppLifecycleState.FAILED, shutdown_running=True)
+
+        assert calls == []
+
+    def test_an_app_mounted_into_itself_is_not_started_again(self):
+        import asyncio
+
+        app = LaurenFactory.create(_sub_module("self", []))
+        app.mount("/me", app)
+
+        async def scenario() -> None:
+            await app.startup()
+            await app.shutdown()
+
+        asyncio.run(scenario())
+
+        assert app.lifecycle_state is AppLifecycleState.STOPPED
+
+    def test_a_lauren_instance_that_fails_to_compile_fails_the_parent_with_its_prefix(self):
+        broken = Lauren()
+        broken.include_module(type("NotAModule", (), {}))  # not decorated: compiling fails
+        _, parent = _parent([])
+        parent.mount("/broken", broken)
+
+        with pytest.raises(StartupError) as caught:
+            with TestClient(parent):
+                pass
+
+        assert caught.value.detail["mount"] == "/broken"
