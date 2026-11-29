@@ -291,7 +291,8 @@ def test_a_missing_if_match_is_a_428_before_the_handler_runs() -> None:
         assert response.json()["error"]["code"] == "precondition_required"
         assert response.json()["error"]["detail"]["reason"] == "if_match_required"
     assert calls.saves == 0
-    assert client.delete("/docs/1", headers={"if-match": "*"}).status_code == 200
+    allowed = client.delete("/docs/1", headers={"if-match": "*"})
+    assert allowed.status_code == 200
 
 
 def test_if_match_star_and_lists() -> None:

@@ -22,7 +22,7 @@ from lauren import (
     use_middlewares,
 )
 from lauren.testing import TestClient
-from lauren.types import Request
+from lauren.types import Headers, Request
 
 CONTENT = bytes(range(256)) * 4  # 1024 bytes, every byte value
 
@@ -489,3 +489,84 @@ def test_a_replaced_body_is_not_sent_by_path(tmp_path: Path) -> None:
     sent = _call(_asgi(tmp_path), "GET", "/z/swapped")
     assert "http.response.pathsend" not in [m["type"] for m in sent]
     assert b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body") == b"swapped"
+
+
+# ---------------------------------------------------------------------------
+# The FileResponse value object
+# ---------------------------------------------------------------------------
+
+
+def _build_response(path: Path, **options: Any) -> FileResponse:
+    holder: list[FileResponse] = []
+
+    async def build() -> None:
+        holder.append(await Response.file(path, **options))
+
+    asyncio.run(build())
+    return holder[0]
+
+
+def _read(response: Response) -> bytes:
+    async def read() -> bytes:
+        assert response.stream_body is not None
+        return b"".join([chunk async for chunk in response.stream_body])
+
+    return asyncio.run(read())
+
+
+def test_builders_keep_a_file_response_streaming_from_disk(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_bytes(b"abcdef")
+    response = _build_response(tmp_path / "x.txt")
+
+    tagged = response.with_header("x-extra", "1").with_etag("custom").with_cache_control(max_age=5)
+
+    assert isinstance(tagged, FileResponse)
+    assert tagged.headers.get("x-extra") == "1" and tagged.headers.get("etag") == '"custom"'
+    assert tagged.size == 6 and tagged.path == response.path
+    assert _read(tagged) == b"abcdef"
+    assert _read(tagged) == b"abcdef"  # the body is re-iterable, each read opens the file again
+
+
+def test_a_narrowed_response_keeps_its_slice_through_further_builders(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_bytes(b"0123456789")
+    narrowed = _build_response(tmp_path / "x.txt", chunk_size=3).negotiate_range(
+        Headers([("range", "bytes=2-7")])
+    )
+
+    assert narrowed.status == 206 and isinstance(narrowed, FileResponse)
+    assert _read(narrowed.with_header("x-a", "1")) == b"234567"
+    assert narrowed.headers.get("content-length") == "6"
+    assert narrowed.pathsend_path() is None
+
+
+def test_an_untouched_response_exposes_its_path_for_pathsend(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_bytes(b"abc")
+    response = _build_response(tmp_path / "x.txt")
+    assert response.pathsend_path() == response.path
+    assert response.with_status(404).pathsend_path() is None
+    assert response.with_body(b"zzz").body == b"zzz"
+
+
+@pytest.mark.parametrize("name", ["a\x00b.txt", "no/such/dir/x.txt"])
+def test_an_unusable_path_is_a_file_not_found(tmp_path: Path, name: str) -> None:
+    with pytest.raises(FileNotFoundError):
+        _build_response(tmp_path / name)
+
+
+def test_the_media_type_and_extra_headers_survive(tmp_path: Path) -> None:
+    (tmp_path / "x.txt").write_bytes(b"abc")
+    response = _build_response(
+        tmp_path / "x.txt", media_type="text/x-custom", headers=Headers([("x-keep", "yes")]), etag="weak"
+    )
+    assert response.headers.get("content-type") == "text/x-custom"
+    assert response.headers.get("x-keep") == "yes"
+    assert response.headers.get("etag", "").startswith('W/"')
+
+
+def test_a_non_get_request_is_never_narrowed() -> None:
+    # Range is only defined for GET: a POST handler returning a file sends all of it.
+    from lauren._http._policy import finalize_response
+
+    request = Request(method="POST", path="/x", headers=Headers([("range", "bytes=0-1")]))
+    sentinel = Response(b"whole")
+    assert finalize_response(request, sentinel, None) is sentinel

@@ -20,7 +20,6 @@ from typing import (
     Mapping,
     Protocol,
     Sequence,
-    TYPE_CHECKING,
     TypeVar,
     Union,
     get_args,
@@ -32,12 +31,18 @@ from urllib.parse import parse_qsl, quote
 
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._validators import (
+    CONDITIONAL_HEADERS,
+    evaluate_conditions,
+    format_etag,
+    format_http_date,
+    parse_http_date,
+    precondition_failed,
+    to_utc_seconds,
+)
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
 from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
 from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
-
-if TYPE_CHECKING:
-    from ._http._conditional import Preconditions
 
 T = TypeVar("T")
 
@@ -421,6 +426,90 @@ class DebugConfig:
     include_locals: bool = False
 
 
+class Preconditions:
+    """The request's conditional headers, read lazily (``request.preconditions``).
+
+    ::
+
+        if not_modified := request.preconditions.check(etag=tag):
+            return not_modified            # a ready 304, before the expensive work
+
+    :meth:`check` is the explicit form of what the dispatcher does by itself
+    for a ``GET`` / ``HEAD`` response that carries ``ETag`` / ``Last-Modified``.
+    It also serves unsafe methods: a failed ``If-Match`` /
+    ``If-Unmodified-Since`` (and ``If-None-Match`` on a ``PUT`` that must not
+    overwrite) raises :class:`~lauren.exceptions.PreconditionFailedError`.
+    """
+
+    __slots__ = ("_headers", "_method")
+
+    def __init__(self, method: str, headers: Any) -> None:
+        self._method = method
+        self._headers = headers
+
+    @property
+    def conditional(self) -> bool:
+        """Whether the request carries any of the four conditional headers."""
+        return any(name in self._headers for name in CONDITIONAL_HEADERS)
+
+    @property
+    def if_match(self) -> str | None:
+        """The raw ``If-Match`` value, or ``None``."""
+        return self._headers.get("if-match")
+
+    @property
+    def if_none_match(self) -> str | None:
+        """The raw ``If-None-Match`` value, or ``None``."""
+        return self._headers.get("if-none-match")
+
+    @property
+    def if_modified_since(self) -> datetime | None:
+        """``If-Modified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
+        raw = self._headers.get("if-modified-since")
+        return None if raw is None else parse_http_date(raw)
+
+    @property
+    def if_unmodified_since(self) -> datetime | None:
+        """``If-Unmodified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
+        raw = self._headers.get("if-unmodified-since")
+        return None if raw is None else parse_http_date(raw)
+
+    def check(
+        self,
+        *,
+        etag: str | None = None,
+        last_modified: datetime | int | float | None = None,
+        weak: bool = False,
+        exists: bool = True,
+    ) -> "Response | None":
+        """Evaluate the preconditions against the current representation.
+
+        ``etag`` (a bare ``v42``, or a quoted / ``W/`` tag) and
+        ``last_modified`` describe what the resource looks like now;
+        ``exists=False`` says there is none yet. Returns a ready ``304``
+        (validators attached) when a ``GET`` / ``HEAD`` is not modified,
+        ``None`` when the request should go on, and raises
+        :class:`~lauren.exceptions.PreconditionFailedError` (``412``) when
+        ``If-Match`` / ``If-Unmodified-Since`` fail or an unsafe method hits
+        ``If-None-Match``.
+        """
+        tag = None if etag is None else format_etag(etag, weak=weak)
+        stamp = None if last_modified is None else to_utc_seconds(last_modified)
+        decided = evaluate_conditions(
+            self._method, self._headers, etag=tag, last_modified=stamp, exists=exists
+        )
+        if decided is None:
+            return None
+        if decided[0] == 412:
+            raise precondition_failed(decided[1])
+        response = Response(b"", status=304)
+        if tag is not None:
+            response = response.with_header("etag", tag)
+        if stamp is not None:
+            response = response.with_header("last-modified", format_http_date(stamp))
+        return response
+
+
 class Request(UrlAccess):
     """Incoming HTTP request.
 
@@ -693,8 +782,6 @@ class Request(UrlAccess):
         when the client's copy is current, so a handler can skip expensive
         work; see :class:`lauren.http_caching.Preconditions`.
         """
-        from ._http._conditional import Preconditions
-
         return Preconditions(self._method, self._headers)
 
     @property

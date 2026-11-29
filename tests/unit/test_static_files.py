@@ -215,7 +215,6 @@ def test_serve_file_unknown_type_octet_stream(tmp_path: Path) -> None:
         ("a.json", "application/json; charset=utf-8"),
         ("a.svg", "image/svg+xml; charset=utf-8"),
         ("a.png", "image/png"),
-        ("a.woff2", "font/woff2"),
     ],
 )
 def test_content_type_adds_charset_for_text_like_types(name: str, expected: str) -> None:

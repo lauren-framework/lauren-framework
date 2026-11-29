@@ -18,9 +18,15 @@ from ..decorators import CACHE_CONTROL_META, ETAG_META, REQUIRE_IF_MATCH_META
 from ..exceptions import DecoratorUsageError, PreconditionRequiredError, StartupError
 from ..types import Request, Response
 from ._cache_control import normalize_directives, serialize_directives
-from ._conditional import not_modified_response, precondition_failed
+from ._conditional import not_modified_response
 from ._file import FileResponse
-from ._validators import CONDITIONAL_HEADERS, evaluate_conditions, format_etag, parse_http_date
+from ._validators import (
+    CONDITIONAL_HEADERS,
+    evaluate_conditions,
+    format_etag,
+    parse_http_date,
+    precondition_failed,
+)
 
 _CONDITIONAL: frozenset[str] = frozenset(CONDITIONAL_HEADERS)
 

@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, NamedTuple
 
+from ..exceptions import PreconditionFailedError
+
 # ---------------------------------------------------------------------------
 # Entity-tags (RFC 9110 §8.8.3)
 # ---------------------------------------------------------------------------
@@ -224,3 +226,11 @@ def evaluate_conditions(
         if since is not None and last_modified is not None and _compare_seconds(last_modified, since) <= 0:
             return 304, "If-Modified-Since"
     return None
+
+
+def precondition_failed(header: str) -> PreconditionFailedError:
+    """The ``412`` raised when ``header`` (``If-Match`` / ``If-Unmodified-Since`` / ``If-None-Match``) fails."""
+    return PreconditionFailedError(
+        f"the {header} precondition of the request was not met",
+        detail={"precondition": header.lower()},
+    )

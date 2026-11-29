@@ -44,12 +44,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, TypeVar
 
-from ._http._conditional import (
-    Preconditions,
-    evaluate_preconditions,
-    not_modified_response,
-    precondition_failed,
-)
+from ._http._conditional import evaluate_preconditions, not_modified_response
 from ._http._disposition import content_disposition
 from ._http._file import FileResponse, stat_etag
 from ._http._policy import AUTO_ETAG_MAX_SIZE, CacheControlSpec, EtagSpec, check_directives
@@ -60,6 +55,7 @@ from ._http._validators import (
     format_http_date,
     parse_entity_tags,
     parse_http_date,
+    precondition_failed,
     strong_match,
     weak_match,
 )
@@ -67,7 +63,7 @@ from ._metadata import reject_bare_usage
 from .decorators import CACHE_CONTROL_META, ETAG_META, REQUIRE_IF_MATCH_META
 from .exceptions import DecoratorUsageError
 from .extractors import Extraction, ExtractionMarker
-from .types import ExecutionContext
+from .types import ExecutionContext, Preconditions
 
 _T = TypeVar("_T")
 

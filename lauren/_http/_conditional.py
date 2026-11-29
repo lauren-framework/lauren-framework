@@ -1,20 +1,11 @@
-"""Conditional requests: ``request.preconditions`` and the post-handler 304 / 412 step."""
+"""Conditional requests: the pure ``304`` builder and ``evaluate_preconditions``."""
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
-from ..exceptions import PreconditionFailedError
 from ..types import Headers, Response
-from ._validators import (
-    CONDITIONAL_HEADERS,
-    format_etag,
-    format_http_date,
-    parse_http_date,
-    evaluate_conditions,
-    to_utc_seconds,
-)
+from ._validators import evaluate_conditions, parse_http_date, precondition_failed
 
 #: Content headers a ``304`` must not carry (RFC 9110 §15.4.5); every other header stays.
 _BODY_HEADERS: frozenset[str] = frozenset(
@@ -45,98 +36,6 @@ def not_modified_response(response: Response | None = None) -> Response:
         return Response(b"", status=304)
     kept = [(k, v) for k, v in response.headers.raw() if k not in _BODY_HEADERS]
     return Response(b"", status=304, headers=Headers(kept))
-
-
-def precondition_failed(header: str) -> PreconditionFailedError:
-    """The ``412`` raised when ``header`` (``If-Match`` / ``If-Unmodified-Since`` / ``If-None-Match``) fails."""
-    return PreconditionFailedError(
-        f"the {header} precondition of the request was not met",
-        detail={"precondition": header.lower()},
-    )
-
-
-class Preconditions:
-    """The request's conditional headers, read lazily (``request.preconditions``).
-
-    ::
-
-        if not_modified := request.preconditions.check(etag=tag):
-            return not_modified            # a ready 304, before the expensive work
-
-    :meth:`check` is the explicit form of what the dispatcher does by itself
-    for a ``GET`` / ``HEAD`` response that carries ``ETag`` / ``Last-Modified``.
-    It also serves unsafe methods: a failed ``If-Match`` /
-    ``If-Unmodified-Since`` (and ``If-None-Match`` on a ``PUT`` that must not
-    overwrite) raises :class:`~lauren.exceptions.PreconditionFailedError`.
-    """
-
-    __slots__ = ("_headers", "_method")
-
-    def __init__(self, method: str, headers: Any) -> None:
-        self._method = method
-        self._headers = headers
-
-    @property
-    def conditional(self) -> bool:
-        """Whether the request carries any of the four conditional headers."""
-        return any(name in self._headers for name in CONDITIONAL_HEADERS)
-
-    @property
-    def if_match(self) -> str | None:
-        """The raw ``If-Match`` value, or ``None``."""
-        return self._headers.get("if-match")
-
-    @property
-    def if_none_match(self) -> str | None:
-        """The raw ``If-None-Match`` value, or ``None``."""
-        return self._headers.get("if-none-match")
-
-    @property
-    def if_modified_since(self) -> datetime | None:
-        """``If-Modified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
-        raw = self._headers.get("if-modified-since")
-        return None if raw is None else parse_http_date(raw)
-
-    @property
-    def if_unmodified_since(self) -> datetime | None:
-        """``If-Unmodified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
-        raw = self._headers.get("if-unmodified-since")
-        return None if raw is None else parse_http_date(raw)
-
-    def check(
-        self,
-        *,
-        etag: str | None = None,
-        last_modified: datetime | int | float | None = None,
-        weak: bool = False,
-        exists: bool = True,
-    ) -> Response | None:
-        """Evaluate the preconditions against the current representation.
-
-        ``etag`` (a bare ``v42``, or a quoted / ``W/`` tag) and
-        ``last_modified`` describe what the resource looks like now;
-        ``exists=False`` says there is none yet. Returns a ready ``304``
-        (validators attached) when a ``GET`` / ``HEAD`` is not modified,
-        ``None`` when the request should go on, and raises
-        :class:`~lauren.exceptions.PreconditionFailedError` (``412``) when
-        ``If-Match`` / ``If-Unmodified-Since`` fail or an unsafe method hits
-        ``If-None-Match``.
-        """
-        tag = None if etag is None else format_etag(etag, weak=weak)
-        stamp = None if last_modified is None else to_utc_seconds(last_modified)
-        decided = evaluate_conditions(
-            self._method, self._headers, etag=tag, last_modified=stamp, exists=exists
-        )
-        if decided is None:
-            return None
-        if decided[0] == 412:
-            raise precondition_failed(decided[1])
-        response = Response(b"", status=304)
-        if tag is not None:
-            response = response.with_header("etag", tag)
-        if stamp is not None:
-            response = response.with_header("last-modified", format_http_date(stamp))
-        return response
 
 
 def evaluate_preconditions(method: str, request_headers: Any, response_headers: Any) -> Response | None:

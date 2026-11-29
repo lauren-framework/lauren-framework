@@ -21,7 +21,6 @@ _FLAGS: tuple[str, ...] = (
     "immutable",
     "no_transform",
 )
-_AGES: tuple[str, ...] = ("max_age", "s_maxage", "stale_while_revalidate", "stale_if_error")
 _ORDER: tuple[str, ...] = (
     "public",
     "private",
