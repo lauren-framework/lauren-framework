@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from typing import Any, TypeVar, overload
 
 from ..reflect._plan import RoutePlan, compiled_app, plan_from_handler, resolve_route
 from ._contract import ClientContract
@@ -13,6 +13,10 @@ from ._transports import HttpxTransport, InProcessTransport, SyncHttpxTransport,
 from ._wire import RawRequest, RawResponse, SyncTransport, Transport
 
 __all__ = ["ApiClient", "SyncApiClient"]
+
+R = TypeVar("R")
+_Route = str | tuple[str, str] | None
+_Headers = Mapping[str, str] | Iterable[tuple[str, str]] | None
 
 
 class _Bound:
@@ -293,6 +297,42 @@ class ApiClient:
         """
         return self._core.plan(handler, route)
 
+    @overload
+    async def call(
+        self,
+        handler: str,
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> Any: ...
+
+    @overload
+    async def call(
+        self,
+        handler: Callable[..., Awaitable[R]],
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> R: ...
+
+    @overload
+    async def call(
+        self,
+        handler: Callable[..., R],
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> R: ...
+
     async def call(
         self,
         handler: Any,
@@ -424,6 +464,42 @@ class SyncApiClient:
     def plan(self, handler: Any, *, route: str | tuple[str, str] | None = None) -> RoutePlan:
         """The :class:`~lauren.reflect.RoutePlan` a call to ``handler`` uses."""
         return self._core.plan(handler, route)
+
+    @overload
+    def call(
+        self,
+        handler: str,
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> Any: ...
+
+    @overload
+    def call(
+        self,
+        handler: Callable[..., Awaitable[R]],
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> R: ...
+
+    @overload
+    def call(
+        self,
+        handler: Callable[..., R],
+        /,
+        *,
+        route: _Route = None,
+        headers: _Headers = None,
+        timeout: float | None = None,
+        **params: Any,
+    ) -> R: ...
 
     def call(
         self,

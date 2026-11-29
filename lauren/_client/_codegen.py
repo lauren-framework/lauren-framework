@@ -65,6 +65,11 @@ def _ident(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _nullable(ann: str) -> str:
+    """``ann`` that also accepts ``None`` (without repeating ``None``)."""
+    return ann if ann in ("None", "Any") or ann.endswith("| None") else f"{ann} | None"
+
+
 class _T:
     """A translated schema: its annotation and the expressions that decode / encode it."""
 
@@ -113,7 +118,7 @@ class _Opt(_T):
 
     def __init__(self, inner: _T) -> None:
         self.inner = inner
-        self.ann = inner.ann if inner.ann.endswith("| None") else f"{inner.ann} | None"
+        self.ann = _nullable(inner.ann)
 
     def dec(self, expr: str, depth: int = 0) -> str:
         return f"(None if {expr} is None else {self.inner.dec(expr, depth)})"
@@ -128,11 +133,13 @@ class _List(_T):
 
     def dec(self, expr: str, depth: int = 0) -> str:
         var = f"_x{depth}"
-        return f"[{self.inner.dec(var, depth + 1)} for {var} in {expr}]"
+        item = self.inner.dec(var, depth + 1)
+        return f"list({expr})" if item == var else f"[{item} for {var} in {expr}]"
 
     def enc(self, expr: str, depth: int = 0) -> str:
         var = f"_x{depth}"
-        return f"[{self.inner.enc(var, depth + 1)} for {var} in {expr}]"
+        item = self.inner.enc(var, depth + 1)
+        return f"list({expr})" if item == var else f"[{item} for {var} in {expr}]"
 
 
 class _Dict(_T):
@@ -141,11 +148,13 @@ class _Dict(_T):
 
     def dec(self, expr: str, depth: int = 0) -> str:
         k, v = f"_k{depth}", f"_v{depth}"
-        return f"{{{k}: {self.inner.dec(v, depth + 1)} for {k}, {v} in {expr}.items()}}"
+        item = self.inner.dec(v, depth + 1)
+        return f"dict({expr})" if item == v else f"{{{k}: {item} for {k}, {v} in {expr}.items()}}"
 
     def enc(self, expr: str, depth: int = 0) -> str:
         k, v = f"_k{depth}", f"_v{depth}"
-        return f"{{{k}: {self.inner.enc(v, depth + 1)} for {k}, {v} in {expr}.items()}}"
+        item = self.inner.enc(v, depth + 1)
+        return f"dict({expr})" if item == v else f"{{{k}: {item} for {k}, {v} in {expr}.items()}}"
 
 
 class _Union(_T):
@@ -348,7 +357,11 @@ def _build_ops(doc: Mapping[str, Any], types: _Types) -> list[_Op]:  # noqa: PLR
             doc=str(operation.get("summary") or f"{method.upper()} {path}"),
         )
         taken: set[str] = set()
-        for param in [*item.get("parameters", ()), *operation.get("parameters", ())]:
+        declared = {
+            (param.get("in"), param.get("name")): param
+            for param in [*item.get("parameters", ()), *operation.get("parameters", ())]
+        }  # an operation's own parameter replaces a path-level one of the same name
+        for param in declared.values():
             if param.get("in") not in ("path", "query", "header", "cookie"):
                 continue
             py = _ident(param["name"])
@@ -401,6 +414,8 @@ def _request_body(op: _Op, body: Mapping[str, Any] | None, types: _Types, taken:
             schema.get("contentMediaType") or schema.get("format") == "binary"
         ):
             op.body_kind, op.body_type, op.body_name, op.body_media = "bytes", _Prim("bytes"), "data", media
+        elif media.startswith("text/") and (not schema or schema.get("type") == "string"):
+            op.body_kind, op.body_type, op.body_name, op.body_media = "text", _Prim("str"), "body", media
         else:
             op.body_kind, op.body_type, op.body_name = "json", types.of(schema), "body"
         return
@@ -579,7 +594,7 @@ class _Render:
         ]
         for py, wire, tp, req, prop in fields:
             expr, mutable = _default(tp, prop)
-            ann = tp.ann if req or tp.is_optional or expr not in (None, "None") else f"{tp.ann} | None"
+            ann = tp.ann if req or tp.is_optional or expr not in (None, "None") else _nullable(tp.ann)
             if req:
                 lines.append(f"    {py}: {ann}")
             elif mutable:
@@ -628,7 +643,7 @@ class _Render:
         ]
         for py, wire, tp, req, prop in fields:
             expr, mutable = _default(tp, prop)
-            ann = tp.ann if req or tp.is_optional or expr not in (None, "None") else f"{tp.ann} | None"
+            ann = tp.ann if req or tp.is_optional or expr not in (None, "None") else _nullable(tp.ann)
             options: list[str] = []
             if not req:
                 options.append(f"default_factory=lambda: {expr}" if mutable else f"default={expr or 'None'}")
@@ -757,14 +772,12 @@ class _Render:
         optional: list[str] = []
         for p in op.params:
             (required if p.required else optional).append(
-                f"{p.py}: {p.type.ann}"
-                if p.required
-                else f"{p.py}: {p.type.ann if p.type.is_optional else p.type.ann + ' | None'} = None"
+                f"{p.py}: {p.type.ann}" if p.required else f"{p.py}: {_nullable(p.type.ann)} = None"
             )
-        if op.body_kind in ("json", "bytes"):
+        if op.body_kind in ("json", "bytes", "text"):
             ann = op.body_type.ann
             (required if op.body_required else optional).append(
-                f"{op.body_name}: {ann}" if op.body_required else f"{op.body_name}: {ann} | None = None"
+                f"{op.body_name}: {ann}" if op.body_required else f"{op.body_name}: {_nullable(ann)} = None"
             )
         for f in op.fields:
             ann = "_rt.FileInput" if f.file else f.type.ann
@@ -773,7 +786,7 @@ class _Render:
             if f.file and f.many:
                 ann = "list[_rt.FileInput]"
             (required if f.required else optional).append(
-                f"{f.py}: {ann}" if f.required else f"{f.py}: {ann} | None = None"
+                f"{f.py}: {ann}" if f.required else f"{f.py}: {_nullable(ann)} = None"
             )
         names = [*required, *optional]
         return ("*, " + ", ".join(names)) if names else ""
@@ -807,6 +820,13 @@ class _Render:
                 extra = f"            json=None if {op.body_name} is None else _rt.wire({op.body_name}),\n"
         elif op.body_kind == "bytes":
             extra = f"            content={op.body_name},\n            media={op.body_media!r},\n"
+        elif op.body_kind == "text":
+            encoded = (
+                f"{op.body_name}.encode('utf-8')"
+                if op.body_required
+                else f"None if {op.body_name} is None else {op.body_name}.encode('utf-8')"
+            )
+            extra = f"            content={encoded},\n            media={op.body_media!r},\n"
         elif op.body_kind in ("form", "multipart"):
             fields = ", ".join(f"({f.wire!r}, {f.py})" for f in op.fields if not f.file)
             files = ", ".join(f"({f.wire!r}, {f.py})" for f in op.fields if f.file)
@@ -945,7 +965,17 @@ def _default(tp: _T, prop: Any) -> tuple[str | None, bool]:
     if value is None:
         return "None", False
     inner = tp.inner if isinstance(tp, _Opt) else tp
-    return inner.dec(repr(value)), isinstance(value, (list, dict))
+    mutable = isinstance(value, (list, dict))
+    return (repr(value) if _plain(inner) else inner.dec(repr(value))), mutable
+
+
+def _plain(tp: _T) -> bool:
+    """The type needs no conversion: its JSON value is already the Python value."""
+    if isinstance(tp, _Prim):
+        return tp._dec is None
+    if isinstance(tp, (_List, _Dict)):
+        return _plain(tp.inner)
+    return tp is _ANY
 
 
 # ---------------------------------------------------------------------------

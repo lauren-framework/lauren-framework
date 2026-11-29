@@ -6,6 +6,7 @@ import copy
 import datetime
 import importlib
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -43,7 +44,7 @@ def _load(generated: GeneratedClient, tmp_path: Path, monkeypatch: pytest.Monkey
 
 def _mypy(directory: Path, package: str) -> str:
     result = subprocess.run(
-        [sys.executable, "-m", "mypy", "--strict", "--no-incremental", "--cache-dir", "/dev/null", package],
+        [sys.executable, "-m", "mypy", "--strict", "--no-incremental", "--cache-dir", os.devnull, package],
         cwd=directory,
         capture_output=True,
         check=False,
@@ -298,11 +299,11 @@ SHAPES: dict[str, Any] = {
     "info": {"title": "Zoo", "version": "1"},
     "paths": {
         "/pets/{pet-id}": {
+            "parameters": [{"name": "pet-id", "in": "path", "required": True, "schema": {"type": "integer"}}],
             "get": {
                 "operationId": "PetController_get_pet",
                 "x-lauren-controller": "PetController",
                 "parameters": [
-                    {"name": "pet-id", "in": "path", "required": True, "schema": {"type": "integer"}},
                     {"name": "class", "in": "query", "schema": {"type": "string"}},
                     {"name": "X-Request-Id", "in": "header", "schema": {"type": "string", "format": "uuid"}},
                 ],
