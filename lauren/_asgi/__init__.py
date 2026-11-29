@@ -3043,11 +3043,12 @@ class LaurenApp:
                 await _bg._run(signals=self._signals, logger=self._logger)
         except asyncio.CancelledError:
             # Task was cancelled — by server shutdown, or by a server that
-            # drops the connection (spec >= 2.4 servers such as newer
-            # uvicorn/granian do; spec 2.3 ones never cancel, see
-            # ``on_disconnect=``). No response can be sent — re-raise so the
-            # ASGI server can close the connection cleanly. Background tasks
-            # that never started will not run: settle their handles.
+            # cancels the app when the connection drops. Servers advertising
+            # ASGI spec 2.3 (uvicorn) never do that: the disconnect watcher and
+            # ``on_disconnect=`` exist for them. No response can be sent —
+            # re-raise so the ASGI server can close the connection cleanly.
+            # Background tasks that never started will not run: settle their
+            # handles.
             _cancel_background_tasks(request)
             raise
         except BaseException as exc:

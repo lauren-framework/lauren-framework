@@ -27,7 +27,7 @@ import anyio
 import anyio.to_thread
 
 from .._deadline import DEADLINE_HEADER, UNSET_TIMEOUT, Deadline, is_valid_timeout
-from .._disconnect import RequestLife, ensure_watcher, life_of
+from .._disconnect import ensure_watcher, life_of
 from ..decorators import ON_DISCONNECT_POLICIES
 from ..exceptions import RequestTimeoutError, StartupError
 from ..types import Request, Response
@@ -263,7 +263,6 @@ async def send_stream(
 __all__ = [
     "AppLifetime",
     "CLIENT_CLOSED_STATUS",
-    "RequestLife",
     "RoutePolicy",
     "UNBOUNDED",
     "abandon",
