@@ -9,6 +9,28 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- HTTP validators and automatic conditional requests (F17). `Response.with_etag`, `with_last_modified`,
+  `with_cache_control` and `with_vary` set validators and caching headers; a `2xx` `GET` / `HEAD` response that
+  carries `ETag` / `Last-Modified` is answered `304 Not Modified` (or `412 Precondition Failed` for a failed
+  `If-Match` / `If-Unmodified-Since`) in RFC 9110 §13.2.2 order, after the interceptors and before per-route
+  middlewares unwind. `request.preconditions.check(etag=..., last_modified=...)` is the explicit form for skipping
+  expensive work, and also serves unsafe methods.
+- `@cache_control(...)` and `@etag(auto=True | func=...)` declare a validated policy on a route or controller
+  (closest wins, then `LaurenFactory.create(default_cache_control=...)`); `auto_etag=True` tags every untagged
+  `GET`. A `public` policy on a route behind guards logs a startup warning unless it opts in with
+  `allow_authenticated=True`. Errors never get cacheable headers.
+- `IfMatch` extractor and `@require_if_match()` for optimistic concurrency: a stale tag is a `412`, a missing
+  header a `428`. New `PreconditionRequiredError` (`428`, `precondition_required`) completes the HTTP error family.
+- `FileResponse` (what `Response.file` returns): `Content-Length`, a stat-based `ETag`, `Last-Modified`,
+  `Accept-Ranges`, single byte ranges (`206` / `416`, `If-Range`), `304` before the file is opened, a body-less
+  `HEAD`, and `Response.file(..., etag=, last_modified=, accept_ranges=, max_age=)`. The ASGI
+  `http.response.pathsend` extension is used when the server offers it.
+- `StaticFilesModule.for_root(..., immutable=, index=, spa_fallback=, precompressed=, follow_symlinks=,
+  check_dir=)`: fingerprinted-asset caching, directory indexes (with a `308` to the trailing slash), a single-page-app
+  fallback for `text/html` navigations, `.br` / `.gz` / `.zst` siblings with `Vary: Accept-Encoding`, symlink refusal
+  and startup directory checks (`check_dir=True` raises `StartupError`; the default `"warn"` logs).
+- Guide: Conditional Requests & Cache-Control.
+
 - Advanced dependency injection (`docs/guides/advanced-di.md`):
   - `ModuleRef`: a module-scoped facade for dynamic resolution — `refs.get(token)`
     (a constructed singleton), `await refs.resolve(token)` (singleton or transient),
@@ -28,6 +50,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- Static files are streamed from disk with a stat-based `ETag` and `Last-Modified` instead of being read into
+  memory and MD5-hashed on every request, and `text/*`, JavaScript, JSON, XML and SVG are sent with
+  `charset=utf-8`. A buffered `304` no longer sends `Content-Length: 0`.
+
 - A constructor or function-provider parameter annotated `T | None` (a provider token) no
   longer fails startup with `MissingProviderError` when `T` has no provider: it receives
   `None`. Ambiguity and scope violations still fail startup.
@@ -37,6 +63,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `Response.file(filename=...)` with a non-Latin-1 name (`報告書.txt`) no longer turns a successful download into a
+  `500`; `Content-Disposition` is now RFC 6266 / 8187 (`filename*=UTF-8''...`) and quotes are escaped.
+- Static files honour weak `If-None-Match` tags and `*`, `If-Modified-Since` and `Range`; `HEAD` works.
+
 - A class-body field annotated `T | None` (`cache: Cache | None`) was silently skipped even
   when `T` had a provider, so the first access raised `AttributeError`; it is now injected
   (or `None`).
@@ -45,6 +75,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   requests ran N times and each request received a different "singleton". Construction is now
   single-flight for singletons and, per request, for request-scoped providers: a failure
   reaches every waiter and clears the entry, and a cancelled caller never cancels the others.
+
+### Security
+
+- `StaticFilesModule` judges a path with a NUL byte or backslash separators like its `/` form (a traversal stays a
+  `403`), and `follow_symlinks=False` refuses symlinks inside the served tree. Dotfiles stay hidden by default
+  (D03); `dotfiles="allow"` now logs a warning naming the dotfiles at the top of the directory.
 
 ## [1.13.0] - 2026-11-29
 

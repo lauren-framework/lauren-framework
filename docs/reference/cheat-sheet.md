@@ -362,7 +362,7 @@ Renders as:
 Built in: `BadRequestError` 400, `UnauthorizedError` 401, `ForbiddenError` 403,
 `NotFoundError` 404, `MethodNotAllowedError` 405, `NotAcceptableError` 406,
 `ConflictError` 409, `GoneError` 410, `PreconditionFailedError` 412,
-`UnsupportedMediaTypeError` 415, `TooManyRequestsError` 429,
+`UnsupportedMediaTypeError` 415, `PreconditionRequiredError` 428, `TooManyRequestsError` 429,
 `ServiceUnavailableError` 503, `RequestTimeoutError` 504. Problem details:
 `LaurenFactory.create(..., error_format="rfc9457")`. Dev error pages:
 `LaurenFactory.create(..., debug=True)`.

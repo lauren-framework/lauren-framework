@@ -156,3 +156,29 @@ class TaskModule:
   extra fields never leaks past the annotated `TaskResponse`.
 - `UpdateTask` uses `exclude_none=True` so only supplied fields are patched.
 - To use a real database, swap `TaskRepository` for a service that injects a DB session provider.
+
+## Optimistic concurrency: ETag + If-Match
+
+Stop two clients overwriting each other: return the version as an `ETag`, and
+make updates conditional on it. A `GET` carrying the tag is answered `304`
+automatically when the client's copy is current.
+
+```python fragment
+from lauren import IfMatch, Json, Request, Response, put, get, require_if_match
+
+@get("/{task_id}")
+async def get_task(self, task_id: int, request: Request) -> Response:
+    tag = self.repo.version_tag(task_id)                    # cheap
+    if not_modified := request.preconditions.check(etag=tag):
+        return not_modified                                 # 304, body never built
+    return Response.json(self.repo.get(task_id).model_dump()).with_etag(tag)
+
+@put("/{task_id}")
+@require_if_match()                                         # no If-Match -> 428
+async def replace_task(self, task_id: int, body: Json[CreateTask], if_match: IfMatch) -> Response:
+    if_match.ensure(self.repo.version_tag(task_id))         # stale tag -> 412
+    task = self.repo.replace(task_id, body)
+    return Response.json(task.model_dump()).with_etag(self.repo.version_tag(task_id))
+```
+
+See [Conditional Requests & Cache-Control](../../docs/guides/conditional-requests.md).

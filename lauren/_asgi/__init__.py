@@ -30,6 +30,13 @@ from .._events import EventBus, compile_events, install_events
 from .._scheduling._module import SchedulingRuntime, compile_scheduling, prepare_scheduling
 from .._health._module import compile_health, install_health
 from .._cache import compile_cache_routes, install_cache
+from .._http._file import FileResponse
+from .._http._policy import (
+    compile_http_policies,
+    finalize_response as _finalize_http,
+    parse_default_cache_control,
+    require_if_match as _require_if_match,
+)
 from .._stores import install_stores
 from ..serialization import (
     _ACTIVE_FALLBACK,
@@ -331,6 +338,9 @@ class CompiledHandler:
     form_plan: Any = None
     #: Another body extractor explicitly needs replay of the same bytes.
     form_buffer_body: bool = False
+    #: Startup-compiled ``@cache_control`` / ``@etag`` / ``@require_if_match`` policy
+    #: (:class:`lauren._http._policy.HttpPolicy`), or ``None`` when the route declares none.
+    http_policy: Any = None
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -2577,6 +2587,8 @@ class LaurenApp:
                         # is read.
                         if compiled.content_gate is not None:
                             self._enforce_content_type(req2, compiled.content_gate, compiled.path_template)
+                        if compiled.http_policy is not None and compiled.http_policy.require_if_match:
+                            _require_if_match(req2)
                         # Response negotiation (``produces=``): chosen once, before
                         # interceptors, so a response cache can key on it.
                         _negotiation = compiled.negotiation
@@ -2740,13 +2752,12 @@ class LaurenApp:
 
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
-                        return (
-                            result
-                            if isinstance(result, Response)
-                            else _coerce_to_response(
+                        if not isinstance(result, Response):
+                            result = _coerce_to_response(
                                 result, encoder=effective_encoder, pagination=self._pagination
                             )
-                        )
+                        # Cache-Control / auto ETag, 304 / 412, byte ranges (GET / HEAD).
+                        return _finalize_http(req2, result, compiled.http_policy)
 
                     async def _render_route_error(e: Exception) -> Response:
                         """The route boundary: route → controller → global handlers.
@@ -3014,7 +3025,12 @@ class LaurenApp:
         try:
             response = await self.handle(request)
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
-            await _send_response(response, send, head=head)
+            await _send_response(
+                response,
+                send,
+                head=head,
+                pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
+            )
             _response_sent = True
             if _bg is not None and _bg._has_tasks():
                 await _bg._run(signals=self._signals, logger=self._logger)
@@ -3662,12 +3678,18 @@ async def _send_response(
     send: Callable[[dict[str, Any]], Awaitable[None]],
     *,
     head: bool = False,
+    pathsend: bool = False,
 ) -> None:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
+
+    With ``pathsend=True`` (the server advertises the ASGI
+    ``http.response.pathsend`` extension) an untouched full-file
+    :class:`~lauren.http_caching.FileResponse` is handed to the server by path
+    instead of being streamed through Python.
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -3676,7 +3698,8 @@ async def _send_response(
     if stream is None:
         body = response.body
         raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
+        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+            raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
         await send(
             {
                 "type": "http.response.start",
@@ -3697,6 +3720,12 @@ async def _send_response(
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
+        if pathsend and isinstance(response, FileResponse):
+            file_path = response.pathsend_path()
+            if file_path is not None:
+                await _close_unread_stream(stream)
+                await send({"type": "http.response.pathsend", "path": file_path})
+                return
         # Once the response headers are sent we cannot send a fallback error
         # response if streaming fails.  Wrap the body loop so that:
         # - asyncio.CancelledError  → re-raised (server shutdown / client gone)
@@ -3781,6 +3810,8 @@ class LaurenFactory:
         proxy: ProxyConfig | None = None,
         public_base_url: str | None = None,
         url_signing: UrlSigningConfig | None = None,
+        default_cache_control: Mapping[str, Any] | str | None = None,
+        auto_etag: bool = False,
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -3812,6 +3843,13 @@ class LaurenFactory:
         (``malformed_body_status``). A media type named by a route's
         ``consumes=`` / ``produces=`` that no codec serves fails here
         (``reason="codec_not_registered"``).
+
+        ``default_cache_control`` (a mapping of directives such as
+        ``{"max_age": 0, "private": True}``, or a header string) is the
+        ``Cache-Control`` of every ``GET`` / ``HEAD`` 2xx response whose route
+        and controller declare no ``@cache_control`` and whose handler set
+        none; ``auto_etag=True`` gives every such response without an
+        ``ETag`` a weak body-hash tag (see :mod:`lauren.http_caching`).
 
         ``max_body_size`` is the app-wide body limit, also the ceiling for
         global middleware that reads the body before routing;
@@ -4483,6 +4521,15 @@ class LaurenFactory:
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
         compile_cache_routes(compiled_handlers, container, logger=_log)
+
+        # ``@cache_control`` / ``@etag`` / ``@require_if_match``: one compiled policy per route.
+        compile_http_policies(
+            compiled_handlers,
+            default_cache_control=parse_default_cache_control(default_cache_control),
+            auto_etag=auto_etag,
+            global_guards=effective_global_guards,
+            logger=_log,
+        )
 
         # Inverse session misconfiguration: a handler injects ``Session``
         # but ``sessions=`` was never supplied. Fail loudly at startup —

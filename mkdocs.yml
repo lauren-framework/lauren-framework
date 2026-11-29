@@ -179,6 +179,7 @@ nav:
     - File Uploads: guides/file-uploads.md
     - Content Negotiation & Body Limits: guides/content-negotiation.md
     - File Responses & XML: guides/file-responses.md
+    - Conditional Requests & Cache-Control: guides/conditional-requests.md
     - Custom Responses: guides/custom-responses.md
     - Response Contracts: guides/response-contracts.md
     - Custom Guards: guides/custom-guards.md

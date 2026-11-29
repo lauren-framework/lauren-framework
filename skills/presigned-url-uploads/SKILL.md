@@ -78,6 +78,15 @@ authorising another HTTP method. Using the guard without `url_signing=` fails
 at startup. Test expiry with `UrlSigningConfig(clock=fake_clock)` — do not
 sleep or construct signatures in test code.
 
+## Downloading what was uploaded
+
+Serve the stored file back with `await Response.file(path, filename=name)`:
+it answers `Range` requests (`206`, resumable downloads, media seeking) and
+revalidation (`ETag` / `Last-Modified` → `304`), and a non-ASCII name such as
+`報告書.pdf` is sent as an RFC 8187 `filename*` instead of failing. A signed
+download link guarded by `ValidSignature` keeps working the same way. See
+[File Responses & XML](../../docs/guides/file-responses.md).
+
 ## Direct-to-storage instead
 
 ```python fragment

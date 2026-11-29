@@ -52,13 +52,14 @@ common mistakes.
 41. [Stores & Caching](#stores--caching)
 42. [Codecs & content negotiation](#codecs--content-negotiation)
 43. [Configuration](#configuration)
-44. [Static Files](#static-files)
-45. [Request Arena](#request-arena)
-46. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-47. [AI Documentation Access](#ai-documentation-access)
-48. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-49. [Companion Packages](#companion-packages)
-50. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+44. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+45. [Static Files](#static-files)
+46. [Request Arena](#request-arena)
+47. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+48. [AI Documentation Access](#ai-documentation-access)
+49. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+50. [Companion Packages](#companion-packages)
+51. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -122,7 +123,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, default_cache_control=None, auto_etag=False)`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -493,7 +494,7 @@ with TestClient(routing_app) as routing_client:
 
 ### `Request`
 
-Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none).
+Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none), `preconditions` (the conditional headers, with `check(etag=..., last_modified=...)` — see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)).
 
 URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `host` (trusted forwarded host, else the `Host` header, else the server; IPv6 keeps brackets), `port` (the scheme's default when the host names none), `root_path` (mounts, `root_path=`, a trusted `X-Forwarded-Prefix`), `base_url` (`URL("https://api.example.com/backend/")`), `full_url` (`URL("https://api.example.com/backend/users/7?x=1")`). URL building: `request.url_path_for(target, **params)`, `request.url_for(target, **params)` (absolute), `request.ws_url_for(gateway, **params)` — see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
 
@@ -519,12 +520,13 @@ Immutable value object. All `with_*` methods return new instances.
 - `Response.redirect(location, *, status=307)`
 - `Response.stream(async_iterable, *, status=200, media_type=..., headers=None)`
 - `Response.sse(async_iterable_of_events)`
-- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None)` — async; streams a file via `anyio`; auto-detects MIME; sets `Content-Disposition`; raises `FileNotFoundError` if path absent
+- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
 
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
 - `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)`
 - `delete_cookie(key, *, path="/")`
+- `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
 
 **Subclassing:**
 `Response` has no `__slots__` and is designed to be subclassed.  Any `Response` subclass returned from a handler is passed through `_coerce_to_response` unchanged (the `isinstance` check fires immediately).  All `with_*` builders preserve the concrete subclass type via `type(self).__new__(type(self))` in `_clone`.  Add domain factory classmethods, extra instance attributes, or computed properties freely.
@@ -3534,6 +3536,7 @@ by `LaurenFactory.create` or at decoration time and are never HTTP-mapped;
 | `PreconditionFailedError` | `HTTPError` | 412 | `precondition_failed` | <span id="precondition-failed"></span>A conditional request header (`If-Match`, `If-Unmodified-Since`) evaluated to false. |
 | `RequestBodyTooLarge` | `HTTPError` | 413 | `request_body_too_large` | <span id="request-body-too-large"></span>The request body exceeds `max_body_size`. |
 | `UnsupportedMediaTypeError` | `HTTPError` | 415 | `unsupported_media_type` | <span id="unsupported-media-type"></span>The request body's `Content-Type` is not one the route accepts. |
+| `PreconditionRequiredError` | `HTTPError` | 428 | `precondition_required` | <span id="precondition-required"></span>The request must be conditional: a route that requires `If-Match` got none. |
 | `TooManyRequestsError` | `HTTPError` | 429 | `too_many_requests` | <span id="too-many-requests"></span>The client sent too many requests; `retry_after=` sets `Retry-After`. |
 | `ServiceUnavailableError` | `HTTPError` | 503 | `service_unavailable` | <span id="service-unavailable"></span>The server cannot handle the request right now; `retry_after=` sets `Retry-After`. |
 | `RequestTimeoutError` | `HTTPError` | 504 | `request_timeout` | <span id="request-timeout"></span>A server-side deadline was exceeded while handling the request (504). |
@@ -3562,7 +3565,7 @@ Raise the everyday statuses directly — never re-declare them:
 `MethodNotAllowedError` (405), `NotAcceptableError` (406), `ConflictError`
 (409), `GoneError` (410), `PreconditionFailedError` (412), `RequestBodyTooLarge`
 (413), `UnsupportedMediaTypeError` (415), `ExtractorError` (422),
-`TooManyRequestsError` (429), `ServiceUnavailableError` (503),
+`PreconditionRequiredError` (428), `TooManyRequestsError` (429), `ServiceUnavailableError` (503),
 `RequestTimeoutError` (504 — a *server-side* deadline, code `request_timeout`;
 not HTTP 408). For a domain code, subclass the matching built-in (it keeps the
 status, and `@exception_handler(NotFoundError)` claims it too):
@@ -5944,6 +5947,144 @@ mutating the process environment.
 
 ---
 
+## HTTP Caching, Conditional Requests & File Delivery
+
+Validators (`ETag`, `Last-Modified`), `Cache-Control`, preconditions and byte
+ranges (RFC 9110 / 9111). `cache_control`, `etag`, `require_if_match`,
+`IfMatch` and `FileResponse` are exported from `lauren` (the module is
+`lauren.http_caching`). A route that sets none of them behaves exactly as
+before.
+
+```python run
+from datetime import datetime, timezone
+
+from lauren import (
+    IfMatch,
+    LaurenFactory,
+    Request,
+    Response,
+    cache_control,
+    controller,
+    etag,
+    get,
+    module,
+    put,
+    require_if_match,
+)
+from lauren.testing import TestClient
+
+VERSION = {"n": 1}
+
+@controller("/articles")
+@cache_control(max_age=60, private=True)          # closest declaration wins: route, controller, app default
+class ArticleController:
+    @get("/{id:int}")
+    async def show(self, id: int, request: Request) -> Response:
+        tag = f"v{VERSION['n']}"
+        if not_modified := request.preconditions.check(etag=tag):
+            return not_modified                    # a ready 304: the expensive work is skipped
+        return (
+            Response.json({"id": id})
+            .with_etag(tag)                        # "v1"; weak=True sends W/"v1"
+            .with_last_modified(datetime(2026, 11, 1, tzinfo=timezone.utc))
+            .with_vary("Accept-Language")
+        )
+
+    @put("/{id:int}")
+    @require_if_match()                            # no If-Match header -> 428
+    async def update(self, id: int, if_match: IfMatch) -> Response:
+        if_match.ensure(f"v{VERSION['n']}")        # stale tag -> 412
+        VERSION["n"] += 1
+        return Response.json({"id": id}).with_etag(f"v{VERSION['n']}")
+
+    @get("/")
+    @etag(auto=True)                               # weak W/"<blake2b>" tag of the buffered body
+    async def listing(self) -> list[dict]:
+        return [{"id": 1}]
+
+@module(controllers=[ArticleController])
+class ArticlesModule: ...
+
+client = TestClient(LaurenFactory.create(ArticlesModule))
+first = client.get("/articles/1")
+assert first.header("etag") == '"v1"' and first.header("cache-control") == "private, max-age=60"
+again = client.get("/articles/1", headers={"if-none-match": 'W/"v1"'})
+assert again.status_code == 304 and again.body == b"" and again.header("etag") == '"v1"'
+assert client.put("/articles/1").status_code == 428
+assert client.put("/articles/1", headers={"if-match": '"v0"'}).status_code == 412
+assert client.put("/articles/1", headers={"if-match": '"v1"'}).header("etag") == '"v2"'
+listing = client.get("/articles/")
+assert client.get("/articles/", headers={"if-none-match": listing.header("etag")}).status_code == 304
+```
+
+### Validators and caching headers on a `Response`
+
+- `with_etag(tag, *, weak=False)` — `"v42"`; `weak=True` or a `W/"v42"` argument sends a weak tag; a tag with a quote, whitespace or non-Latin-1 text raises `ValueError`.
+- `with_last_modified(when)` — a `datetime` (naive means UTC) or a POSIX timestamp, sent as an IMF-fixdate.
+- `with_cache_control(**directives)` — `max_age`, `s_maxage`, `stale_while_revalidate`, `stale_if_error` (seconds or `timedelta`); `public`, `private`, `no_cache`, `no_store`, `must_revalidate`, `proxy_revalidate`, `immutable`, `no_transform` (`True`). Contradictions (`public` + `private`, `no_store` + `max_age`, negative ages) raise `ValueError`.
+- `with_vary(*names)` — merged with the existing `Vary`, case-insensitive, de-duplicated; `*` absorbs the rest.
+
+### Automatic `304` / `412` for `GET` and `HEAD`
+
+After the handler and its interceptors, **before** per-route middlewares unwind, a `2xx` `GET` / `HEAD` response that carries `ETag` and/or `Last-Modified` is checked against the request, in RFC 9110 §13.2.2 order:
+
+| Step | Request header | Outcome |
+|---|---|---|
+| 1 | `If-Match` (strong comparison; `*` matches) | no match → `412` |
+| 2 | else `If-Unmodified-Since` | modified since → `412` |
+| 3 | `If-None-Match` (weak comparison; `*` matches) | match → `304` |
+| 4 | else `If-Modified-Since` | not modified → `304` |
+| 5 | `Range` / `If-Range` (files only, `GET`) | `206` / `416` / full `200` |
+
+A `304` keeps `ETag`, `Last-Modified`, `Cache-Control`, `Expires`, `Vary`, `Content-Location`, `Date` and every other header except the ones that describe the body (`Content-Type`, `Content-Length`, `Content-Encoding`, `Content-Disposition`, ...). A `412` is `PreconditionFailedError` (so exception handlers can claim it). Malformed dates are ignored; nothing is evaluated for a response without a validator, and unsafe methods are never touched automatically. The step costs a couple of header lookups.
+
+`request.preconditions` is the explicit form: `check(*, etag=None, last_modified=None, weak=False, exists=True)` returns a ready `304` (validators attached), `None`, or raises `PreconditionFailedError`; `exists=False` makes `If-None-Match: *` pass for a create-only `PUT`. It also exposes `conditional`, `if_match`, `if_none_match`, `if_modified_since` and `if_unmodified_since`.
+
+### `@cache_control(*, allow_authenticated=False, **directives)` and `@etag(...)`
+
+`@cache_control(max_age=300, public=True, stale_while_revalidate=60)` on a route or controller adds `Cache-Control` to `2xx` and `304` responses to `GET` / `HEAD` that set none; errors never get it. Closest declaration wins (route, controller, `LaurenFactory.create(default_cache_control={...} | "header string")`); repeating it on one target merges the keywords (the outer decorator wins; `immutable=False` drops one). It must be written with parentheses, contradictions raise `DecoratorUsageError` at decoration time, and a controller's policy is not inherited by subclasses. A `public` policy on a route behind guards logs a **startup warning** unless it says `allow_authenticated=True`; a policy on a route that is not `GET` / `HEAD` logs a "no effect" warning.
+
+`@etag(auto=True, max_size=1048576)` gives a buffered `200` response without an `ETag` a weak `W/"<blake2b-128>"` of its body (streams and larger bodies are skipped); `@etag(func=fn, weak=False)` uses `fn(response) -> str | None`. `LaurenFactory.create(auto_etag=True)` applies `auto=True` to every route that declares nothing closer. A handler-set `ETag` is never replaced.
+
+### Optimistic concurrency — `IfMatch` and `@require_if_match()`
+
+`if_match: IfMatch` is a handler parameter: `present`, `star`, `tags`, `matches(tag, *, weak=False)` and `ensure(tag, *, weak=False)` (raises `PreconditionFailedError`, 412). Strong comparison only: a weak tag never matches; `*` matches any existing resource; an absent header passes. `@require_if_match()` (route or controller) answers a request without `If-Match` with `PreconditionRequiredError` (**428**, `code="precondition_required"`, `detail={"reason": "if_match_required"}`) before the handler runs.
+
+### `Response.file` — length, validators, ranges, dispositions
+
+`await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` returns a `FileResponse` (`path`, `size`) built from **one non-blocking `stat`**: `Content-Length`, a strong stat-based `ETag` (`etag="weak"`, `False`, or a callable `(path, stat) -> str` for a content hash), `Last-Modified`, `Accept-Ranges: bytes`, `Cache-Control: max-age=<max_age>`. A conditional request is a `304` before the file is opened; `HEAD` never opens it. A `GET` with one `Range` (`bytes=0-499`, `500-`, `-500`; overlapping ranges merge) is a `206` with `Content-Range`; an unsatisfiable one is a `416` with `Content-Range: bytes */size`; `If-Range` (strong tag or the exact date) that no longer matches, a multi-range request, another unit or bad syntax get the full `200`. When the server advertises the ASGI `http.response.pathsend` extension an untouched full-file `200` is handed to it by path.
+
+`Content-Disposition` follows RFC 6266 / 8187: a plain ASCII name is `filename="a.txt"`; anything else (quotes, `%`, accents, CJK, emoji) adds an ASCII fallback plus `filename*=UTF-8''...`, so any Unicode name downloads with a `200` (it used to be a `500`). A control character in `filename` raises `ValueError`. A missing path or a directory still raises `FileNotFoundError`.
+
+```python run
+import tempfile
+from pathlib import Path
+
+from lauren import FileResponse, LaurenFactory, Response, controller, get, module
+from lauren.testing import TestClient
+
+folder = Path(tempfile.mkdtemp())
+(folder / "report.txt").write_bytes(b"0123456789")
+
+@controller("/files")
+class FileController:
+    @get("/report")
+    async def report(self) -> FileResponse:
+        return await Response.file(folder / "report.txt", filename="報告書 Q3.txt")
+
+@module(controllers=[FileController])
+class FilesModule: ...
+
+client = TestClient(LaurenFactory.create(FilesModule))
+whole = client.get("/files/report")
+assert whole.body == b"0123456789" and whole.header("content-length") == "10"
+assert whole.header("content-disposition").endswith("filename*=UTF-8''%E5%A0%B1%E5%91%8A%E6%9B%B8%20Q3.txt")
+part = client.get("/files/report", headers={"range": "bytes=2-4"})
+assert (part.status_code, part.body, part.header("content-range")) == (206, b"234", "bytes 2-4/10")
+assert client.get("/files/report", headers={"range": "bytes=50-"}).status_code == 416
+assert client.get("/files/report", headers={"if-none-match": whole.header("etag")}).status_code == 304
+```
+
 ## Static Files
 
 `StaticFilesModule` serves a directory of static assets as a Lauren
@@ -5952,20 +6093,37 @@ feature module:
 ```python run
 from lauren.static_files import StaticFilesModule
 
-@module(imports=[StaticFilesModule.for_root("/assets", directory="./public")])
+@module(imports=[StaticFilesModule.for_root("/assets", directory="./public", check_dir=False)])
 class AssetsModule: ...
 ```
 
-`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known")`.
-Path traversal → 403; missing file → empty 404; ETag + `If-None-Match` → 304.
+`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn")`.
+Files are **streamed** (never read whole into memory) as a `FileResponse`
+(see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)):
+`Content-Length`, a stat-based `ETag` and `Last-Modified`, `Accept-Ranges`,
+`304` for `If-None-Match` (weak tags and `*` match) and `If-Modified-Since`,
+`206` / `416` for `Range` / `If-Range`, `HEAD` without the body, and
+`charset=utf-8` on `text/*`, JavaScript, JSON, XML and SVG. The filesystem is
+touched once per request, in a worker thread. Path traversal → 403 (a NUL byte
+or a `\` detour is judged like its `/` form); missing file → empty 404.
+
+- `max_age` — `Cache-Control: public, max-age=<max_age>` (`0` omits it).
+- `immutable=r"\.[0-9a-f]{8,}\."` — a regex searched in the request path; matches get `public, max-age=31536000, immutable`.
+- `index` — the file a directory serves (`/`, `/docs/`); `/docs` redirects (308) to `/docs/` first; `None` serves no index.
+- `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
+- `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
+- `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
+- `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
+
 **Dotfiles are not served by default:** any path segment starting with `.`
 (`/.env`, `/.git/config`, `/a/.hidden/b.txt`) gets the same empty 404 as a
 missing file — judged on the request path *and* on the resolved path, so
 `/static/../public/.env` or a symlink into a dot-directory is hidden too.
 `dotfiles="allow_well_known"` (default) still serves
 `/.well-known/**` (but not dotfiles inside it); `"deny"` hides `/.well-known/`
-too; `"allow"` serves every dotfile (the previous default). Unknown values
-raise `ValueError` from `for_root`.
+too; `"allow"` serves every dotfile (the previous default) and logs a warning
+naming the dotfiles at the top of the directory. Unknown values raise
+`ValueError` from `for_root`.
 
 ---
 
@@ -6608,6 +6766,10 @@ request.
 | Test a command | `result = await ctx.run_command("db:seed", "--count", "3")` → `result.exit_code`, `result.stdout` |
 | Serve a file (auto MIME, streamed) | `return await Response.file("/path/to/file.pdf")` |
 | Serve a file with custom name | `return await Response.file(path, filename="report.pdf")` |
+| Return 304 when unchanged | `.with_etag(tag)` on the response (automatic `304`), or `if nm := request.preconditions.check(etag=tag): return nm` before the expensive work; `@etag(auto=True)` for a body hash |
+| Prevent lost updates | `if_match: IfMatch` + `if_match.ensure(current_tag)` (412) and `@require_if_match()` (428 without the header) |
+| Declare a route's `Cache-Control` | `@cache_control(max_age=300, public=True)` (route or controller); `private=True` / `no_store=True` for authenticated data |
+| Serve a static SPA with hashed assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Serve a file inline (browser preview) | `return await Response.file(path, inline=True)` |
 | Serve XML | `return Response.xml("<root>...</root>")` |
 | Serve Server-Sent Events | `Response.sse(async_iterable_of_dicts)` |
