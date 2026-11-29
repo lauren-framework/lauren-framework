@@ -163,11 +163,15 @@ class ResponseDecoder:
             return raw.content
         if body is str:
             return raw.text()
-        data = _parse(raw, self.wire)
         if body is Any:
-            if data is _EMPTY:
-                return raw.text() or None
-            return data
+            media = raw.media_type
+            if raw.content and not (media == "application/json" or media.endswith("+json") or not media):
+                codec = self.wire.codecs.lookup(media) if self.wire.codecs is not None else None
+                if codec is None:
+                    return raw.text()
+            data = _parse(raw, self.wire)
+            return None if data is _EMPTY else data
+        data = _parse(raw, self.wire)
         if page_type(body) is not None:
             return None if data is _EMPTY else data
         return self._validate(body, None if data is _EMPTY else data, raw.status)

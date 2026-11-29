@@ -224,7 +224,7 @@ def _json_media(media_types: Iterable[str], codecs: Any) -> tuple[str, Any]:
     """``(media type, codec or None)`` the client sends a structured body as."""
     listed = tuple(media_types)
     for media in listed:
-        if media == "application/json" or media.endswith("+json"):
+        if "*" not in media and (media == "application/json" or media.endswith("+json")):
             return media, None
     if "application/*+json" in listed or not listed:
         return "application/json", None
@@ -386,14 +386,19 @@ def _form_body(
                     f"parameter {part.name!r} takes a model or a mapping, got {type(value).__name__}"
                 )
             for spec in part.fields:
-                item = data.get(spec.wire_name)
-                if spec.file:
-                    if item is not None:
+                if spec.file:  # uploads are read from the value itself: projecting would mangle them
+                    given = (
+                        value.get(spec.wire_name)
+                        if isinstance(value, Mapping)
+                        else getattr(value, spec.wire_name, None)
+                    )
+                    if given is not None:
                         files.extend(
                             (spec.wire_name, _file_spec(f))
-                            for f in (item if isinstance(item, list) else [item])
+                            for f in (given if isinstance(given, list) else [given])
                         )
                     continue
+                item = data.get(spec.wire_name)
                 for entry in item if isinstance(item, list) else [item]:
                     if entry is not None:
                         fields.append((spec.wire_name, wire_text(entry)))
