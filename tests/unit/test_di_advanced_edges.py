@@ -295,3 +295,101 @@ class TestModuleRefAliases:
         c.compile()
 
         assert isinstance(await c.module_ref(None).resolve(Annotated[Port, Keyed("a")]), PortA)
+
+
+class TestRemainingEdges:
+    async def test_compile_twice_is_a_no_op(self) -> None:
+        c = DIContainer()
+        c.register(PortA)
+        c.compile()
+        c.compile()
+
+        assert isinstance(await c.resolve(PortA), PortA)
+
+    async def test_list_of_a_token_registered_only_in_another_module_is_missing(self) -> None:
+        class ModA:
+            pass
+
+        class ModB:
+            pass
+
+        @injectable(provides=[Port], multi=True)
+        class Elsewhere(Port):
+            pass
+
+        @injectable()
+        class Needs:
+            def __init__(self, ports: list[Port]) -> None:
+                self.ports = ports
+
+        c = DIContainer()
+        c.register(Elsewhere, owning_module=ModB)
+        c.register(Needs, owning_module=ModA)
+        c.set_visible(ModA, frozenset({Needs}))
+        c.set_visible(ModB, frozenset({Elsewhere}))
+
+        with pytest.raises(MissingProviderError, match="visible from module ModA"):
+            c.compile()
+
+    async def test_resolving_a_keyed_dict_through_a_module_ref(self) -> None:
+        c = DIContainer()
+        c.register(PortA)
+        c.register(PortB)
+        c.compile()
+
+        ports = await c.module_ref(None).resolve(dict[str, Port])
+
+        assert list(ports) == ["a", "b"]
+
+    async def test_an_alias_to_an_unregistered_token_is_reported_when_resolved(self) -> None:
+        c = DIContainer()
+        c.register_custom(use_existing(provide="alias", existing="nowhere"))
+        refs = c.module_ref(None)
+
+        with pytest.raises(MissingProviderError):
+            await refs.resolve("alias")
+
+    async def test_an_optional_field_on_a_slotted_class_without_room_stays_unset(self) -> None:
+        @injectable()
+        class Slotted:
+            __slots__ = ()
+            ghost: Port | None
+
+        c = DIContainer()
+        c.register(Slotted)
+        c.compile()
+
+        assert isinstance(await c.resolve(Slotted), Slotted)
+
+    async def test_waiters_of_a_cancelled_leader_pick_up_the_new_result(self) -> None:
+        import asyncio
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[int] = []
+
+        @injectable()
+        class Slow:
+            pass
+
+        @injectable(provides=[Slow])
+        async def make_slow() -> Slow:
+            calls.append(1)
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+            return Slow()  # the second build never suspends
+
+        c = DIContainer()
+        c.register(make_slow)
+        c.compile()
+
+        leader = asyncio.ensure_future(c.resolve(make_slow))
+        await started.wait()
+        waiters = [asyncio.ensure_future(c.resolve(make_slow)) for _ in range(3)]
+        await asyncio.sleep(0)
+        leader.cancel()
+        results = await asyncio.gather(*waiters)
+
+        assert len(calls) == 2
+        assert all(r is results[0] for r in results)

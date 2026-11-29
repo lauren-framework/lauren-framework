@@ -345,3 +345,23 @@ class TestVisibilityAndExports:
 
         with TestClient(app) as client:
             assert client.get("/di/processors").json() == {"default": "fake", "all": ["stripe", "paypal"]}
+
+
+def test_scope_violation_through_a_lazy_edge_names_the_path() -> None:
+    @injectable(scope=Scope.REQUEST)
+    class PerRequest:
+        pass
+
+    @injectable()
+    class Long:
+        def __init__(self, dep: Lazy[PerRequest]) -> None:
+            self.dep = dep
+
+    @module(providers=[PerRequest, Long])
+    class ScopeModule:
+        pass
+
+    with pytest.raises(DIScopeViolationError) as excinfo:
+        LaurenFactory.create(ScopeModule)
+
+    assert [edge["parameter"] for edge in excinfo.value.detail["dependency_path"]] == ["dep"]

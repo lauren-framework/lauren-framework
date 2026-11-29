@@ -2737,10 +2737,7 @@ def _generic_spec(token: Any, *, soft: bool = False) -> DepSpec | None:
     if origin is None:
         return None
     if origin is Lazy or origin is Factory:
-        args = _typing.get_args(token)
-        if len(args) != 1:
-            return None
-        inner = _dependency_token(args[0])
+        inner = _dependency_token(_typing.get_args(token)[0])
         return LazySpec(inner) if origin is Lazy else FactorySpec(inner)
     element = _keyed_map_element(token)
     if element is not None:
