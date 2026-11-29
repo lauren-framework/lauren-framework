@@ -127,6 +127,13 @@ from .._openapi._runtime import (
     resolve_openapi as _resolve_openapi,
 )
 from ..openapi import OpenAPIConfig
+from .._asyncapi._runtime import (
+    asyncapi_document as _asyncapi_document,
+    bind_asyncapi as _bind_asyncapi,
+    resolve_asyncapi as _resolve_asyncapi,
+)
+from ..asyncapi import AsyncAPIConfig
+from .._wsproto import WsLimits
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -1132,6 +1139,7 @@ class LaurenApp:
         self._strict_content_type: bool | str = strict_content_type
         self._content: ContentRuntime | None = None  # factory binds this app's codec registry
         _bind_openapi(self, OpenAPIConfig(url=None, ui=()))
+        _bind_asyncapi(self, AsyncAPIConfig(url=None, docs_url=None))
         self._content_type_warned: dict[tuple[str, str], set[str]] = {}
         self._app_state = app_state
         self._strict_lifecycle = strict_lifecycle
@@ -1407,6 +1415,15 @@ class LaurenApp:
     def openapi_issues(self) -> tuple[Any, ...]:
         """Collected documentation issues (empty before a disabled-docs lazy build)."""
         return getattr(self, "_openapi_issues", ())
+
+    def asyncapi(self) -> dict[str, Any]:
+        """Return an independent copy of the cached AsyncAPI 3.0 document of the WebSocket gateways."""
+        return _asyncapi_document(self)
+
+    @property
+    def asyncapi_issues(self) -> tuple[Any, ...]:
+        """Issues the AsyncAPI generator collected (empty before a lazy build)."""
+        return getattr(self, "_asyncapi_issues", ())
 
     @property
     def logger(self) -> Logger:
@@ -3716,6 +3733,9 @@ class LaurenFactory:
         docs_url: Any = _OPENAPI_UNSET,
         redoc_url: Any = _OPENAPI_UNSET,
         openapi: OpenAPIConfig | None = None,
+        asyncapi: AsyncAPIConfig | None = None,
+        asyncapi_url: str | None = None,
+        asyncapi_docs_url: str | None = None,
         arena: RequestArena | None = None,
         arena_capacity: int | None = None,
         json_encoder: JSONEncoder | None = None,
@@ -3739,6 +3759,7 @@ class LaurenFactory:
         proxy: ProxyConfig | None = None,
         public_base_url: str | None = None,
         url_signing: UrlSigningConfig | None = None,
+        ws_limits: WsLimits | None = None,
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -3916,6 +3937,7 @@ class LaurenFactory:
                 "redoc_url": redoc_url,
             },
         )
+        asyncapi_config = _resolve_asyncapi(asyncapi, url=asyncapi_url, docs_url=asyncapi_docs_url)
         openapi_info = dict(openapi_config.info) if openapi_config.info is not None else None
         openapi_servers = [dict(value) for value in openapi_config.servers] or None
         openapi_security_schemes = (
@@ -4437,6 +4459,13 @@ class LaurenFactory:
         docs_controller, bind_docs = register_docs_routes(router, compiled_handlers, openapi_config)
         if docs_controller is not None:
             container.register(docs_controller)
+        from .._asyncapi._routes import register_asyncapi_routes
+
+        asyncapi_controller, bind_asyncapi_docs = register_asyncapi_routes(
+            router, compiled_handlers, asyncapi_config
+        )
+        if asyncapi_controller is not None:
+            container.register(asyncapi_controller)
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
@@ -4511,7 +4540,13 @@ class LaurenFactory:
         # instance property, so nothing process-wide changes.
         ws_router = Router(routing_config, methods=frozenset({"WEBSOCKET"}))
         ws_gateways = compile_gateways(
-            graph, container, ws_router=ws_router, logger=_log, validation=validation_runtime
+            graph,
+            container,
+            ws_router=ws_router,
+            logger=_log,
+            validation=validation_runtime,
+            ws_limits=ws_limits,
+            debug=debug_config is not None,
         )
         ws_router.freeze()
         # Startup notes from the type compiler (FieldDescriptor constraints that
@@ -4733,7 +4768,9 @@ class LaurenFactory:
         # Each docs controller closes over one app only; build after every
         # compiled route, encoder and public URL has been installed.
         bind_docs(app)
+        bind_asyncapi_docs(app)
         _bind_openapi(app, openapi_config)
+        _bind_asyncapi(app, asyncapi_config)
         _log.verbose(
             f"Phase 7/7 app built: {len(compiled_handlers)} route(s) — "
             "awaiting startup() to run lifecycle hooks",

@@ -81,9 +81,10 @@ import asyncio
 import inspect
 import secrets
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
+from ._wsproto import ControlFrame, Encode, ErrorObject, InboundFrame
 from .decorators import USE_GUARDS, USE_INTERCEPTORS, USE_MIDDLEWARES
 from .exceptions import (
     DecoratorUsageError,
@@ -346,6 +347,128 @@ class SocketIOConnection:
 
 
 # ---------------------------------------------------------------------------
+# The wire protocol — Engine.IO v4 / Socket.IO v5 on the WsProtocol seam
+# ---------------------------------------------------------------------------
+
+
+class SocketIOProtocol:
+    """Engine.IO v4 / Socket.IO v5 framing as a :class:`~lauren.websockets.WsProtocol`.
+
+    ``@ws_controller("/socket.io/", protocol=SocketIOProtocol())`` speaks the
+    wire format an official Socket.IO client expects; :func:`socketio_controller`
+    is the same gateway plus the ``@on_socketio_event`` mapping. The protocol
+
+    * greets every accepted connection with the Engine.IO ``OPEN`` and Socket.IO
+      ``CONNECT`` packets (``on_open``),
+    * sends an Engine.IO ``PING`` every ``ping_interval`` seconds and closes the
+      connection (1001) when no ``PONG`` follows within ``ping_timeout`` — the
+      server-driven heartbeat Engine.IO v4 clients rely on,
+    * answers a client ``PING`` with ``PONG`` and honours a client ``CLOSE``,
+    * hands every Socket.IO ``MESSAGE`` to the gateway's ``@on_message("*")`` handler
+      as an :class:`~lauren.websockets.InboundFrame` whose ``raw`` is the decoded
+      Engine.IO packet.
+
+    ``max_payload`` is advertised to the client in the handshake; enforce it
+    server-side with ``WsLimits(max_message_bytes=...)``.
+    """
+
+    name: ClassVar[str] = "socket.io.v5"
+    subprotocols: ClassVar[tuple[str, ...]] = ()
+
+    def __init__(
+        self,
+        *,
+        ping_interval: float = 25.0,
+        ping_timeout: float = 20.0,
+        max_payload: int = 1_000_000,
+    ) -> None:
+        for field_name, value in (
+            ("ping_interval", ping_interval),
+            ("ping_timeout", ping_timeout),
+            ("max_payload", max_payload),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise DecoratorUsageError(
+                    f"SocketIOProtocol({field_name}=...) must be a positive number, got {value!r}",
+                    detail={"decorator": "SocketIOProtocol", "field": field_name},
+                )
+        self.ping_interval = float(ping_interval)
+        self.ping_timeout = float(ping_timeout)
+        self.max_payload = int(max_payload)
+        #: The runtime sends :meth:`heartbeat` this often and waits this long for the ack.
+        self.heartbeat_interval: float | None = self.ping_interval
+        self.heartbeat_timeout: float | None = self.ping_timeout
+
+    def __repr__(self) -> str:
+        return (
+            f"SocketIOProtocol(ping_interval={self.ping_interval}, "
+            f"ping_timeout={self.ping_timeout}, max_payload={self.max_payload})"
+        )
+
+    async def on_open(self, ws: WebSocket) -> None:
+        sid = secrets.token_urlsafe(16)
+        handshake = _proto.HandshakeConfig(
+            sid=sid,
+            ping_interval=round(self.ping_interval * 1000),
+            ping_timeout=round(self.ping_timeout * 1000),
+            max_payload=self.max_payload,
+        )
+        await ws.send_text(
+            _proto.encode_engineio(
+                _proto.EngineIOPacket(type=_proto.EIO_OPEN, inner=handshake.to_open_payload())
+            )
+        )
+        await ws.send_text(
+            _proto.encode_message(_proto.SocketIOPacket(type=_proto.SIO_CONNECT, data={"sid": sid}))
+        )
+        ws.state.set("__sio_conn__", SocketIOConnection(ws, sid=sid))
+
+    def decode(self, message: str | bytes) -> InboundFrame | ControlFrame | None:
+        if isinstance(message, bytes):
+            return None
+        try:
+            eio = _proto.decode_engineio(message)
+        except _proto.SocketIOProtocolError:
+            # Malformed transport-level frames: drop.
+            return None
+        if eio.type == _proto.EIO_PING:
+            return ControlFrame("heartbeat", reply=_proto.EIO_PONG)
+        if eio.type == _proto.EIO_PONG:
+            return ControlFrame("heartbeat_ack")
+        if eio.type == _proto.EIO_CLOSE:
+            return ControlFrame("close")
+        if eio.type != _proto.EIO_MESSAGE:
+            return None  # OPEN / NOOP / UPGRADE: ignored on the server side.
+        return InboundFrame("*", message, None, False, eio)
+
+    def encode_event(self, event: str, data: Any, *, encode: Encode) -> str:
+        args = [event] if data is None else [event, data]
+        return _proto.EIO_MESSAGE + str(_proto.SIO_EVENT) + encode(args)
+
+    def encode_reply(
+        self,
+        frame: InboundFrame,
+        *,
+        ok: bool,
+        data: Any = None,
+        error: ErrorObject | None = None,
+        event: str | None = None,
+        encode: Encode,
+    ) -> str:
+        body = data if ok else {"error": dict(error or {})}
+        if isinstance(frame.ref, int):
+            return _proto.EIO_MESSAGE + str(_proto.SIO_ACK) + str(frame.ref) + encode([body])
+        return self.encode_event(event or frame.event, body, encode=encode)
+
+    def encode_error(self, error: ErrorObject, *, encode: Encode) -> str:
+        # An ``error`` event: a CONNECT_ERROR packet would make a connected client tear down.
+        return self.encode_event("error", dict(error), encode=encode)
+
+    def heartbeat(self) -> str:
+        return _proto.EIO_PING
+
+
+# ---------------------------------------------------------------------------
 # Decorators
 # ---------------------------------------------------------------------------
 
@@ -403,6 +526,26 @@ def on_socketio_event(
     return decorator
 
 
+@dataclass(frozen=True, slots=True)
+class _EventHandler:
+    """A user ``@on_socketio_event`` method with its payload arity, computed once at decoration."""
+
+    fn: Callable[..., Any]
+    #: Positional payload arguments after ``conn`` (``None``: the function takes no parameters).
+    payload_args: int | None
+
+
+def _event_handler(fn: Callable[..., Any]) -> _EventHandler:
+    """Read ``fn``'s signature once: ``(self, conn, *payload)`` binds without reflection per event."""
+    parameters = list(inspect.signature(fn).parameters.values())
+    if not parameters:
+        return _EventHandler(fn, None)
+    if parameters[0].name == "self":
+        parameters = parameters[1:]
+    # The first remaining parameter is ``conn``; the rest take the payload args.
+    return _EventHandler(fn, max(len(parameters) - 1, 0))
+
+
 def socketio_controller(
     path: str,
     *,
@@ -412,20 +555,22 @@ def socketio_controller(
 ) -> Callable[[type], type]:
     """Mount a class as a Socket.IO endpoint at ``path``.
 
-    Internally:
+    This is :func:`@ws_controller <lauren.ws_controller>` with
+    ``protocol=SocketIOProtocol(...)`` plus the event mapping: the decorator
 
-    1. Discovers every method marked with :func:`on_socketio_event`.
-    2. Synthesizes ``@on_connect`` / ``@on_message`` / ``@on_disconnect``
-       hooks on the class that drive the Socket.IO protocol state
-       machine, dispatching inbound packets to the user's
-       :func:`@on_socketio_event` methods.
-    3. Applies :func:`@ws_controller <lauren.ws_controller>` so the
-       existing WebSocket runtime (DI, lifecycle, middleware) mounts
-       the route exactly like a hand-written WS gateway.
+    1. discovers every method marked with :func:`on_socketio_event` and reads
+       each handler's arity once,
+    2. attaches ``@on_connect`` / ``@on_message("*")`` / ``@on_disconnect``
+       methods that translate the protocol's connection lifecycle and Socket.IO
+       packets into calls of those handlers,
+    3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
+       WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
+       like any hand-written gateway.
 
-    The synthesised hooks live on the class's own ``__dict__``, never
-    on a parent class, so the framework rule "inheritance does NOT
-    propagate metadata" is preserved.
+    The synthesised hooks live on the class's own ``__dict__``, never on a
+    parent class, so the framework rule "inheritance does NOT propagate
+    metadata" is preserved. The runtime holds no Socket.IO special case: the
+    wire format arrives entirely through the protocol.
     """
 
     def decorator(cls: type) -> type:
@@ -433,7 +578,7 @@ def socketio_controller(
             raise DecoratorUsageError(f"@socketio_controller must decorate a class, got {type(cls).__name__}")
 
         # Collect the user's @on_socketio_event-marked methods.
-        events: dict[str, Callable[..., Any]] = {}
+        events: dict[str, _EventHandler] = {}
         for member in cls.__dict__.values():
             meta = getattr(member, SOCKETIO_EVENT_META, None)
             if meta is None:
@@ -443,7 +588,7 @@ def socketio_controller(
                     f"Duplicate @on_socketio_event({meta.event_name!r}) on {cls.__name__}"
                 )
             _reject_event_policies(cls, member, meta.event_name)
-            events[meta.event_name] = member
+            events[meta.event_name] = _event_handler(member)
 
         sio_meta = SocketIOControllerMeta(
             path=path,
@@ -455,37 +600,19 @@ def socketio_controller(
 
         connect_hook = events.get("connect")
         disconnect_hook = events.get("disconnect")
-        event_hooks = {name: fn for name, fn in events.items() if name not in RESERVED_EVENT_NAMES}
+        event_hooks = {name: handler for name, handler in events.items() if name not in RESERVED_EVENT_NAMES}
+        protocol = SocketIOProtocol(
+            ping_interval=ping_interval_ms / 1000,
+            ping_timeout=ping_timeout_ms / 1000,
+            max_payload=max_payload_bytes,
+        )
 
-        # @on_connect: complete the Engine.IO + Socket.IO handshake,
-        # build a SocketIOConnection, attach it to ws.state, then run
-        # the user's "connect" handler if any.
+        # @on_connect: accepting runs ``SocketIOProtocol.on_open`` (Engine.IO
+        # OPEN + Socket.IO CONNECT, and the SocketIOConnection on ws.state);
+        # then the user's "connect" handler runs.
         async def _sio_on_connect(self: Any, ws: WebSocket) -> None:
-            # Accept eagerly so we can write the OPEN packet *before*
-            # the user's connect handler runs.
             await ws.accept()
-            sid = secrets.token_urlsafe(16)
-            handshake = _proto.HandshakeConfig(
-                sid=sid,
-                ping_interval=sio_meta.ping_interval_ms,
-                ping_timeout=sio_meta.ping_timeout_ms,
-                max_payload=sio_meta.max_payload_bytes,
-            )
-            await ws.send_text(
-                _proto.encode_engineio(
-                    _proto.EngineIOPacket(
-                        type=_proto.EIO_OPEN,
-                        inner=handshake.to_open_payload(),
-                    )
-                )
-            )
-            connect_packet = _proto.SocketIOPacket(
-                type=_proto.SIO_CONNECT,
-                data={"sid": sid},
-            )
-            await ws.send_text(_proto.encode_message(connect_packet))
-            conn = SocketIOConnection(ws, sid=sid)
-            ws.state.set("__sio_conn__", conn)
+            conn = ws.state.get("__sio_conn__")
             if connect_hook is not None:
                 try:
                     await _invoke_user_event_hook(self, connect_hook, conn, ())
@@ -505,36 +632,12 @@ def socketio_controller(
 
         setattr(cls, "_sio_on_connect", on_connect(_sio_on_connect))
 
-        # @on_message wildcard: parse engine.io/socket.io packets and
-        # dispatch. The handler signature deliberately omits a typed
-        # ``body`` parameter -- the framework's signature compiler
-        # would otherwise insist on a ``Json[T]`` shape, but Socket.IO
-        # frames are not bare JSON (they carry a digit prefix). The
-        # raw text reaches us via ``ws.state["__sio_last_text__"]``,
-        # which the runtime hook installs at dispatch time.
+        # @on_message wildcard: the protocol delivers every Engine.IO MESSAGE
+        # packet here as an InboundFrame (its PING / PONG / CLOSE packets are
+        # control frames the runtime handles itself).
         @on_message("*")
-        async def _sio_on_message(self: Any, ws: WebSocket) -> None:
-            raw = ws.state.get("__sio_last_text__")
-            if raw is None or not isinstance(raw, str):
-                return
-            try:
-                eio = _proto.decode_engineio(raw)
-            except _proto.SocketIOProtocolError:
-                # Malformed transport-level frames: log + drop.
-                return
-
-            if eio.type == _proto.EIO_PING:
-                await ws.send_text(_proto.EIO_PONG)
-                return
-            if eio.type == _proto.EIO_PONG:
-                # Server normally PINGs; accept inbound PONGs silently.
-                return
-            if eio.type == _proto.EIO_CLOSE:
-                await ws.close(code=1000)
-                return
-            if eio.type != _proto.EIO_MESSAGE:
-                return  # OPEN / NOOP / UPGRADE: ignore on server side.
-
+        async def _sio_on_message(self: Any, ws: WebSocket, frame: InboundFrame) -> None:
+            eio = frame.raw
             try:
                 pkt = _proto.decode_socketio(eio.inner)
             except _proto.SocketIOProtocolError as exc:
@@ -592,11 +695,8 @@ def socketio_controller(
                     else:
                         await conn.send_ack(pkt.ack_id, result)
                 return
-            if pkt.type == _proto.SIO_ACK:
-                # Server-side ack receipt: silently drop. We don't
-                # currently emit ack-tagged events from the server, so
-                # there's no callback to invoke.
-                return
+            # SIO_ACK: silently dropped — the server emits no ack-tagged events,
+            # so there is no callback to invoke.
 
         setattr(cls, "_sio_on_message", _sio_on_message)
 
@@ -610,7 +710,7 @@ def socketio_controller(
         setattr(cls, "_sio_on_disconnect", on_disconnect(_sio_on_disconnect))
 
         # Finally apply @ws_controller so the routing layer mounts us.
-        cls = ws_controller(path)(cls)
+        cls = ws_controller(path, protocol=protocol)(cls)
 
         return cls
 
@@ -654,13 +754,14 @@ def _reject_event_policies(cls: type, fn: Callable[..., Any], event: str) -> Non
 
 async def _invoke_user_event_hook(
     instance: Any,
-    fn: Callable[..., Any],
+    handler: _EventHandler,
     conn: SocketIOConnection,
     args: tuple[Any, ...],
 ) -> Any:
     """Invoke a user event handler, awaiting if it returns a coroutine.
 
-    The handler's signature drives argument binding:
+    The arity was read once at decoration time (:func:`_event_handler`), so
+    binding does no reflection per event:
 
     * ``self`` is always the controller instance.
     * The first parameter after ``self`` is ``conn``.
@@ -671,74 +772,15 @@ async def _invoke_user_event_hook(
       ``socket.emit("event")`` (no payload) still reaches a handler
       that expects one.
     """
-    sig = inspect.signature(fn)
-    parameters = list(sig.parameters.values())
-    if not parameters:
-        result = fn()
+    if handler.payload_args is None:
+        result = handler.fn()
     else:
-        if parameters[0].name == "self":
-            parameters = parameters[1:]
-        # The first remaining parameter is conn; drop it from the
-        # positional payload count.
-        if parameters:
-            parameters = parameters[1:]
-        positional: list[Any] = list(args[: len(parameters)])
-        while len(positional) < len(parameters):
-            positional.append(None)
-        result = fn(instance, conn, *positional)
+        positional: list[Any] = list(args[: handler.payload_args])
+        positional.extend([None] * (handler.payload_args - len(positional)))
+        result = handler.fn(instance, conn, *positional)
     if inspect.isawaitable(result):
         result = await result
     return result
-
-
-# Hook into the existing WebSocket runtime: when the wildcard
-# ``@on_message("*")`` handler is invoked, we need access to the raw
-# text frame. The framework's _ws_runtime.py pre-validates the frame
-# as JSON before calling the handler, but Socket.IO frames are NOT
-# bare JSON (they have a digit prefix). So we install a thin wrapper
-# around _dispatch_text: for SIO controllers, stash the raw text on
-# ws.state and route through the wildcard handler. Non-Socket.IO
-# @ws_controller classes keep the existing behaviour unchanged.
-
-
-def _install_socketio_runtime_hook() -> None:
-    """Install the runtime hook that exposes raw text frames to SIO controllers.
-
-    Idempotent: calling more than once is a no-op.
-    """
-    from . import _ws_runtime
-
-    if getattr(_ws_runtime, "__sio_hook_installed__", False):
-        return
-
-    original_dispatch_text = _ws_runtime._dispatch_text
-
-    async def _patched_dispatch_text(
-        gateway: Any,
-        run_hook: Callable[..., Awaitable[Any]],
-        text: str,
-        ws: WebSocket,
-    ) -> None:
-        controller_cls = gateway.controller_cls
-        if SOCKETIO_CONTROLLER_META in controller_cls.__dict__:
-            ws.state.set("__sio_last_text__", text)
-            wildcard = gateway.messages.get("*")
-            if wildcard is None:
-                return  # defensive -- shouldn't happen for SIO controllers
-            await run_hook(
-                wildcard.handler_fn,
-                wildcard.extractions,
-            )
-            return
-        await original_dispatch_text(gateway, run_hook, text, ws)
-
-    _ws_runtime._dispatch_text = _patched_dispatch_text
-    _ws_runtime.__sio_hook_installed__ = True  # type: ignore[attr-defined]
-
-
-# Install the hook eagerly at import time so users don't need to
-# remember to call it. It's idempotent and cheap (one attribute check).
-_install_socketio_runtime_hook()
 
 
 __all__ = [
@@ -746,6 +788,7 @@ __all__ = [
     "SocketIOControllerMeta",
     "SocketIOError",
     "SocketIOEventMeta",
+    "SocketIOProtocol",
     "RESERVED_EVENT_NAMES",
     "on_socketio_event",
     "socketio_controller",

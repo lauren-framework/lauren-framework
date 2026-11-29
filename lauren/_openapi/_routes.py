@@ -20,7 +20,6 @@ from ._runtime import openapi_response
 def register_docs_routes(
     router: Any, handlers: dict[Any, Any], config: OpenAPIConfig
 ) -> tuple[type | None, Callable[[Any], None]]:
-    from .._asgi import CompiledHandler
     from .._asgi._docs import (
         docs_init_js,
         docs_ui_css,
@@ -143,8 +142,23 @@ def register_docs_routes(
     def bind(app: Any) -> None:
         binding["app"] = app
 
+    return install_synthetic_routes(router, handlers, definitions, names), bind
+
+
+def install_synthetic_routes(
+    router: Any, handlers: dict[Any, Any], definitions: list[tuple[str, Any]], names: dict[str, str]
+) -> type | None:
+    """Mount ``definitions`` — ``(path, async handler(self, request))`` — as hidden GET routes.
+
+    The handlers belong to one synthetic singleton controller, named ``names[path]``
+    for ``url_path_for`` and kept out of the OpenAPI document. Returns the
+    controller class (to register with the DI container), or ``None`` when
+    there is nothing to mount.
+    """
+    from .._asgi import CompiledHandler
+
     if not definitions:
-        return None, bind
+        return None
 
     class _DocsController:
         def __init__(self) -> None:
@@ -190,4 +204,4 @@ def register_docs_routes(
             metadata={},
             is_coroutine=True,
         )
-    return _DocsController, bind
+    return _DocsController

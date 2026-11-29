@@ -122,7 +122,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None)`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -159,6 +159,10 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `docs_url` | `str` | `None` | Path for Swagger UI (e.g. `"/docs"`) |
 | `redoc_url` | `str` | `None` | Path for ReDoc (e.g. `"/redoc"`) |
 | `openapi` | `OpenAPIConfig` | `None` | Startup-built OpenAPI contract and docs UIs; replaces the `openapi_*` / `docs_url` / `redoc_url` options and cannot be combined with them (see [OpenAPI 3.1 Generation](#openapi-31-generation)) |
+| `asyncapi` | `AsyncAPIConfig` | `None` | Startup-built AsyncAPI 3.0 contract of the WebSocket gateways and its docs page (see [AsyncAPI 3.0](#asyncapi-30)); cannot be combined with `asyncapi_url` / `asyncapi_docs_url` |
+| `asyncapi_url` | `str` | `None` | Serve the AsyncAPI document at this path (e.g. `"/asyncapi.json"`) |
+| `asyncapi_docs_url` | `str` | `None` | Serve the AsyncAPI docs page at this path (e.g. `"/asyncapi"`; the document defaults to `/asyncapi.json`) |
+| `ws_limits` | `WsLimits` | `None` | Default per-connection limits for every gateway that sets no `limits=` of its own (see [Wire protocols, limits and heartbeats](#wire-protocols-limits-and-heartbeats)) |
 | `arena` | `RequestArena` | `None` | Custom arena for per-request object pooling |
 | `arena_capacity` | `int` | `None` | Override arena pool capacity |
 | `json_encoder` | `JSONEncoder` | `None` | Encoder for all JSON output (responses, errors, SSE, WS) |
@@ -4651,6 +4655,7 @@ instance.
 | `await ws.send_text(s)`      | Send a text frame.                       |
 | `await ws.send_bytes(b)`     | Send a binary frame.                     |
 | `await ws.send_json(obj)`    | JSON-encode and send. Handles Pydantic models, dataclasses, and standard JSON types. |
+| `await ws.emit(obj)` / `await ws.emit("event", data)` | Push a server → client event through the gateway's protocol (`@emits` registry); see [Request/reply, outbound events and the wire envelope](#replies-outbound-events-and-the-wire-envelope). |
 | `await ws.close(code=1000, reason="")` | Initiate server-side close. Idempotent. |
 
 Properties: `path`, `path_template`, `path_params`, `headers`,
@@ -4659,8 +4664,9 @@ Properties: `path`, `path_template`, `path_params`, `headers`,
 `close_reason`, and the URL model — `client` (`ClientInfo`), `scheme`
 (`"ws"` / `"wss"`), `host`, `port`, `root_path`, `base_url` — plus
 `url_for` / `url_path_for` / `ws_url_for` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
-`@ws_controller(path, *, tags=None, summary=None, description=None, name=None)`
-names the gateway for `ws_url_for` (default: the class name).
+`@ws_controller(path, *, tags=None, summary=None, description=None, host=None, name=None, protocol=None, limits=None, heartbeat=None, on_message_denied="reply", strict_events=False, validate_outbound=None, concurrency=None)`
+names the gateway for `ws_url_for` (default: the class name); the keyword options
+are explained below.
 
 ### Typed dispatch and discriminated unions
 
@@ -4782,6 +4788,297 @@ async with client.connect("/chat/42") as alice, client.connect("/chat/42") as bo
 
 The session context-manager guarantees the server task is awaited so
 any unhandled server-side exception propagates into the test harness.
+
+### Replies, outbound events and the wire envelope
+
+The default wire format (`JsonEnvelopeProtocol`, `"lauren.json.v1"`) is JSON
+objects. A frame may carry an optional `ref` (a string up to 64 characters or an
+integer) and a handler's **return value is its reply**:
+
+| Direction | Frame |
+|---|---|
+| client → server | `{"event": "chat.send", "data": {...}, "ref": "42"}` — without `data`, the whole frame is the payload |
+| reply (ok) | `{"event": "chat.send", "ref": "42", "ok": true, "data": <return value>}` — `data: null` for `None` is the acknowledgement |
+| reply (error) | `{"event": "chat.send", "ref": "42", "ok": false, "error": {"code", "message", "detail"}}` — the connection stays open |
+| server push | `{"event": "token_usage", "data": {...}}` — `await ws.emit(...)` |
+| uncorrelated error | `{"error": {"code", "message", "detail"}}` — a frame without `ref`, or `reply="never"` |
+| control (`$` prefix is reserved) | `$cancel` (with a `ref`), `$heartbeat`, `$heartbeat_ack` |
+
+`@on_message(event, *, reply="auto" | "always" | "never")` picks when a reply is
+sent: `"auto"` (default) answers frames that carry a `ref` with exactly one
+frame — the value, an ack for `None`, or the error (`WebSocketError` /
+`HTTPError` keep their own `code`; anything else is `internal_error`; a guard
+denial is `forbidden`) — and sends nothing for a frame without one (errors are
+then uncorrelated error frames, as in 1.x); `"always"` also replies without a
+`ref`; `"never"` never replies. A handler may return `WsReply(data, event="other.name")`
+to choose the reply's event name. `@on_message("$x")` fails startup
+(`StartupError`, `detail.reason="ws_reserved_event"`).
+
+```python run
+from dataclasses import dataclass
+from lauren import Json, LaurenFactory, WsReply, module, on_message, ws_controller
+from lauren.testing import WsReplyError, WsTestClient
+
+@dataclass
+class HistoryQuery:
+    limit: int
+
+@ws_controller("/history/{room_id}")
+class HistoryGateway:
+    @on_message("history.get")                          # reply="auto": frames with a ref get one reply
+    async def history(self, body: Json[HistoryQuery], room_id: str) -> list[dict]:
+        return [{"room": room_id, "n": n} for n in range(body.limit)]
+
+    @on_message("typing", reply="never")                # fire-and-forget, even with a ref
+    async def typing(self) -> None: ...
+
+    @on_message("ping", reply="always")                 # replies to frames without a ref too
+    async def ping(self) -> dict:
+        return {"pong": True}
+
+    @on_message("rename")
+    async def rename(self) -> WsReply:
+        return WsReply({"name": "new"}, event="renamed")
+
+@module(controllers=[HistoryGateway])
+class HistoryModule: ...
+
+history_app = LaurenFactory.create(HistoryModule)
+async with WsTestClient(history_app).connect("/history/r1") as ws:
+    assert await ws.request("history.get", {"limit": 2}) == [
+        {"room": "r1", "n": 0}, {"room": "r1", "n": 1},
+    ]
+    await ws.send_event("ping")                         # no ref: a bare reply frame
+    assert await ws.receive_json() == {"event": "ping", "ok": True, "data": {"pong": True}}
+    try:
+        await ws.request("nope")                        # unknown event: an ok=false reply
+    except WsReplyError as error:
+        assert error.code == "websocket_validation_error"
+```
+
+**Outbound events.** `@emits(Model, event="name")` (stackable, read from the
+gateway's own `__dict__`) declares a server → client event. `await ws.emit(obj)`
+sends the event registered for `type(obj)`; `await ws.emit("name", data)` names
+it explicitly. Both go through the gateway's protocol and the app's JSON
+encoder, work from any code holding the `WebSocket`, and the declarations feed
+the AsyncAPI document. `@ws_controller(..., strict_events=True)` makes emitting
+an undeclared event name raise `WebSocketError`;
+`@ws_controller(..., validate_outbound=True)` validates declared payloads before
+sending (default: on under `debug=` and in `WsTestClient` sessions, off in
+production). A duplicate event or a type mapped to two events fails startup
+(`detail.reason="ws_duplicate_emit"`).
+
+```python run
+from dataclasses import dataclass
+from lauren import LaurenFactory, WebSocket, emits, module, on_message, ws_controller
+from lauren.testing import WsTestClient
+
+@dataclass
+class TokenUsage:
+    model: str
+    input_tokens: int
+    output_tokens: int
+
+@emits(TokenUsage, event="token_usage")
+@ws_controller("/billing", strict_events=True)
+class BillingGateway:
+    @on_message("run")
+    async def run(self, ws: WebSocket) -> None:
+        await ws.emit(TokenUsage(model="m", input_tokens=10, output_tokens=3))
+
+@module(controllers=[BillingGateway])
+class BillingModule: ...
+
+async with WsTestClient(LaurenFactory.create(BillingModule)).connect("/billing") as ws:
+    await ws.send_event("run")
+    assert await ws.expect_event("token_usage") == {"model": "m", "input_tokens": 10, "output_tokens": 3}
+```
+
+**Test helpers.** `WsTestClient(app, timeout=2.0)` bounds every wait.
+`await ws.request(event, data=None, *, ref=None, timeout=None)` sends with a fresh
+`ref` and returns the reply's `data` (`WsReplyError` — `.code`, `.error`, `.frame` —
+on `ok: false`, `TimeoutError` when none arrives); `await ws.expect_event(event, *,
+timeout=None)` waits for a push and returns its `data`; `await ws.cancel(ref)`
+sends `$cancel`; `await ws.send_event(event, data, ref=...)`. Frames skipped while
+waiting stay buffered for the next `receive*`. `TestClient.websocket_connect`
+sessions have the same synchronous helpers.
+
+### Wire protocols, limits and heartbeats
+
+`@ws_controller(path, *, protocol=None, limits=None, heartbeat=None,
+on_message_denied="reply", strict_events=False, validate_outbound=None,
+concurrency=None)`:
+
+* `protocol` — a `WsProtocol` instance (`name`, `subprotocols`, `on_open(ws)`,
+  `decode(text) -> InboundFrame | ControlFrame | None`, `encode_event`,
+  `encode_reply`, `encode_error`, `heartbeat()`; the `encode_*` methods receive
+  the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
+  (default), `RawTextProtocol()` (every text frame goes undecoded to
+  `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`.
+  A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
+  Protocols are shared by every connection: keep per-connection state on `ws.state`.
+* **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
+  `accept()` selects the first of the protocol's `subprotocols` it offered
+  (`ws.accept(subprotocol=...)` wins). A protocol whose `subprotocols` has no
+  `""` entry rejects a client that offers none of them with close code 1002.
+* `limits=WsLimits(max_message_bytes=, messages_per_second=, burst=, idle_timeout=)`
+  — an oversized frame closes with 1009 (`message_too_big`); a token bucket per
+  connection answers frames over budget with a `rate_limited` error (correlated
+  when the frame has a `ref`) and closes with 1008 once the connection keeps going
+  `burst` frames over budget; no inbound frame for `idle_timeout` seconds closes
+  with 1001. App-wide default: `LaurenFactory.create(..., ws_limits=WsLimits(...))`;
+  a gateway's own `limits=` wins.
+* `heartbeat=30.0` — send the protocol's heartbeat frame every N seconds
+  (`{"event": "$heartbeat"}` for the JSON envelope; a client `$heartbeat` is answered
+  with `$heartbeat_ack`). Off by default for the JSON envelope. Transport-level
+  pings remain the ASGI server's job (`uvicorn --ws-ping-interval` /
+  `--ws-ping-timeout`, hypercorn, granian).
+* `on_message_denied="close"` — a per-message guard denial closes the connection
+  with 1008 (reason: the guard's `deny_error` code) instead of an error reply.
+
+`socketio_controller` is `@ws_controller(path, protocol=SocketIOProtocol(...))`
+plus the `@on_socketio_event` mapping; the protocol sends the Engine.IO `PING`
+every `ping_interval` and closes the connection with 1001 when no `PONG` follows
+within `ping_timeout`, so official v4 clients stay connected. The runtime no
+longer patches any module for Socket.IO.
+
+```python run
+from lauren import JsonEnvelopeProtocol, LaurenFactory, WsLimits, module, on_message, ws_controller
+
+@ws_controller(
+    "/limited",
+    protocol=JsonEnvelopeProtocol(),
+    limits=WsLimits(max_message_bytes=64_000, messages_per_second=20, burst=40, idle_timeout=120.0),
+    heartbeat=30.0,
+)
+class LimitedGateway:
+    @on_message("echo")
+    async def echo(self) -> str:
+        return "ok"
+
+@module(controllers=[LimitedGateway])
+class LimitedModule: ...
+
+limited_app = LaurenFactory.create(LimitedModule, ws_limits=WsLimits(idle_timeout=300.0))
+assert limited_app.asyncapi()["channels"]["LimitedGateway"]["x-lauren-limits"]["heartbeat"] == 30.0
+```
+
+### Concurrency and cancellation
+
+By default a connection handles one frame at a time: a long handler delays the
+next frame, including a "stop" request. `@ws_controller(...,
+concurrency=WsConcurrency(max_in_flight=8, ordered=("chat.send",), drain_timeout=5.0))`
+processes up to `max_in_flight` frames of the connection at once.
+
+* `{"event": "$cancel", "ref": "17"}` is read immediately and cancels the frame
+  with that `ref` — running or still queued; the handler sees `asyncio.CancelledError`
+  and the client gets `{"ok": false, "error": {"code": "cancelled", ...}}` (nothing
+  for a `reply="never"` handler). Unknown refs are ignored.
+* The reader stops reading when the limit is reached (it looks ahead by at most
+  `max_in_flight` frames), so a slow server pushes back on the transport instead
+  of buffering.
+* `ordered=("a", "b")` runs those events strictly one after another in arrival
+  order; `ordering_key=lambda event, data: data["room"]` (`data` is the decoded
+  payload) is the general form — frames with equal keys run FIFO, `None` means
+  unordered.
+* On disconnect every in-flight frame is cancelled and given `drain_timeout`
+  seconds before `@on_disconnect`, then scope teardown, run.
+* Request-scoped providers stay per **connection**, so concurrent handlers share
+  them. Sends are serialised per connection while concurrency is on.
+* `max_in_flight=1` (the default) is the sequential loop at no extra cost.
+
+```python run
+import asyncio
+from lauren import LaurenFactory, WsConcurrency, module, on_message, ws_controller
+from lauren.testing import WsReplyError, WsTestClient
+
+@ws_controller("/assistant", concurrency=WsConcurrency(max_in_flight=4))
+class AssistantGateway:
+    @on_message("generate")
+    async def generate(self) -> str:
+        await asyncio.Event().wait()                     # a stream that never ends on its own
+        return "unreachable"
+
+    @on_message("status")
+    async def status(self) -> str:
+        return "idle"
+
+@module(controllers=[AssistantGateway])
+class AssistantModule: ...
+
+async with WsTestClient(LaurenFactory.create(AssistantModule)).connect("/assistant") as ws:
+    running = asyncio.ensure_future(ws.request("generate", ref="17"))
+    assert await ws.request("status") == "idle"          # not blocked behind the generation
+    await ws.cancel("17")
+    try:
+        await running
+    except WsReplyError as error:
+        assert error.code == "cancelled"
+```
+
+### AsyncAPI 3.0
+
+`app.asyncapi()` returns the AsyncAPI 3.0 document of the WebSocket gateways,
+built **once at startup** from the compiled gateways and cached. Enable the
+served document and docs page with `LaurenFactory.create(..., asyncapi_url="/asyncapi.json",
+asyncapi_docs_url="/asyncapi")` or `asyncapi=AsyncAPIConfig(...)` (the two forms
+cannot be mixed: `OpenAPISchemaError`, `detail.reason="conflicting_config"`;
+`Lauren(...)` accepts the same options and has `app.asyncapi()` after startup).
+
+| Lauren | AsyncAPI |
+|---|---|
+| `@ws_controller("/chat/{room_id}", summary=, description=, tags=)` | a channel: `address`, `parameters`, `x-lauren-protocol`, `x-lauren-limits`, ws `bindings` (`Query[...]` / `Header[...]` of `@on_connect`) |
+| `@on_message("chat.send")` + `body: Json[ChatMessage]` | a `receive` operation; the message payload is the wire envelope with `data` → the model |
+| return annotation / `reply=` | the operation's `reply` (an `ok` / error `oneOf`; `WsError` component); none for `reply="never"` |
+| `@emits(TokenUsage, event="token_usage")` | a `send` operation |
+| guards decorated with `@openapi_security(...)` | operation `security` + `components.securitySchemes` (from `openapi_security_schemes=` / `OpenAPIConfig.security_schemes`, converted to AsyncAPI scheme types) |
+
+Schemas come from the same registry and type compiler as the OpenAPI document,
+so a model used by HTTP routes and gateways is one component with one name in
+both. `AsyncAPIConfig(info=, url="/asyncapi.json", docs_url="/asyncapi",
+strict=False, servers=, security_schemes=, component_names="short",
+assets=DocsAssets.cdn(), transformers=(), build=None)` — `strict=True` raises
+`OpenAPISchemaError` (with `detail["issues"]`) from `LaurenFactory.create` for
+anything the generator cannot describe; the default logs and keeps the issues on
+`app.asyncapi_issues`. The docs page loads the AsyncAPI web component from a
+pinned CDN URL (or `DocsAssets.urls(js=..., css=...)`) and, like the OpenAPI
+pages, carries no inline script.
+
+```python run
+from dataclasses import dataclass
+from lauren import AsyncAPIConfig, Json, LaurenFactory, emits, module, on_message, ws_controller
+
+@dataclass
+class ChatMessage:
+    text: str
+
+@dataclass
+class Typing:
+    user: str
+
+@emits(Typing, event="typing")
+@ws_controller("/rooms/{room_id}", tags=["chat"])
+class RoomGateway:
+    @on_message("chat.send")
+    async def send(self, body: Json[ChatMessage]) -> ChatMessage:
+        return body
+
+@module(controllers=[RoomGateway])
+class RoomModule: ...
+
+room_app = LaurenFactory.create(RoomModule, asyncapi=AsyncAPIConfig(strict=True))
+document = room_app.asyncapi()
+assert document["asyncapi"] == "3.0.0"
+assert document["channels"]["RoomGateway"]["address"] == "/rooms/{room_id}"
+assert document["operations"]["RoomGateway.chat.send"]["action"] == "receive"
+assert document["operations"]["RoomGateway.typing"]["action"] == "send"
+assert "ChatMessage" in document["components"]["schemas"]
+```
+
+`reflect_ws_messages(cls)` / `get_all_ws_gateways(app)` report the real types:
+`ReflectedWsMessage.payload_model` (the `Json[...]` type), `.reply_model`, `.reply`,
+`.guards`, `.interceptors`; `ReflectedWsGateway.emits`, `.protocol`, `.limits`.
 
 ### Inheritance
 
