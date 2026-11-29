@@ -39,7 +39,7 @@ from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
 from . import context as _context
-from .decorators import controller, module
+from .decorators import ROUTE_META, controller, module
 from .exceptions import LifecycleViolationError, OpenAPISchemaError
 from ._openapi._runtime import UNSET as _OPENAPI_UNSET
 from .openapi import OpenAPIConfig
@@ -815,23 +815,16 @@ def _wrap_function_as_method(fn: Callable[..., Any]) -> Callable[..., Any]:
     method.__wrapped__ = fn  # type: ignore[attr-defined]
     method.__name__ = fn.__name__
     method.__doc__ = fn.__doc__
-    # Forward lauren's marker attributes so the per-route decorators applied
-    # to the user function (@use_guards, @use_middlewares, @use_interceptors,
-    # @use_exception_handlers, @use_encoder, @set_metadata) survive the wrap
-    # and reach Phase 5.
-    for marker in (
-        "__lauren_use_guards__",
-        "__lauren_use_middlewares__",
-        "__lauren_use_interceptors__",
-        "__lauren_use_exception_handlers__",
-        "__lauren_use_encoder__",
-        "__lauren_metadata__",
-        "__lauren_metadata_keys__",
-        "__lauren_composed__",
-        "__lauren_raises__",
-    ):
-        if hasattr(fn, marker):
-            setattr(method, marker, getattr(fn, marker))
+    # Forward every ``__lauren_*`` marker the function carries so the per-route
+    # decorators applied to it (@use_guards, @use_interceptors, @use_encoder,
+    # @cache_control, @etag, @cache_response, ...) survive the wrap and reach
+    # Phase 5. Copying them all (the way ``functools.wraps`` copies ``__dict__``)
+    # means a decorator added to the framework later is never silently dropped
+    # here; only the route registration itself is excluded, because
+    # ``_route_decorator`` attaches it to the wrapper below.
+    for marker, value in getattr(fn, "__dict__", {}).items():
+        if marker.startswith("__lauren_") and marker != ROUTE_META:
+            setattr(method, marker, value)
     return method
 
 
