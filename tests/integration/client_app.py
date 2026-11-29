@@ -35,7 +35,7 @@ from lauren import (
     put,
     raises,
 )
-from lauren.exceptions import ConflictError, MethodNotAllowedError
+from lauren.exceptions import ConflictError, HTTPError, MethodNotAllowedError
 from lauren.pagination import OffsetPagination, Page
 from lauren.types import Response
 from lauren.validation import Ge, ValidationPolicy
@@ -219,6 +219,10 @@ class MiscController:
             "ident": str(ident) if ident else None,
         }
 
+    @get("/echo-list")
+    async def echo_list(self, items: Query[list[str]], ok: Header[bool] = False) -> dict[str, Any]:
+        return {"items": items, "ok": ok}
+
     @post("/echo-body")
     async def echo_body(self, body: Json[CreateUser]) -> CreateUser:
         return body
@@ -251,6 +255,10 @@ class MiscController:
     @get("/needs/{id}")
     async def needs(self, id: Path[int]) -> dict[str, int]:
         return {"id": id}
+
+    @get("/teapot")
+    async def teapot(self) -> None:
+        raise HTTPError("short and stout", code="teapot", status_code=418, detail={"spout": True})
 
     @get("/method-not-allowed")
     async def mna(self) -> None:
