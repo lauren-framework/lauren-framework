@@ -7,6 +7,45 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Advanced dependency injection (`docs/guides/advanced-di.md`):
+  - `ModuleRef`: a module-scoped facade for dynamic resolution — `refs.get(token)`
+    (a constructed singleton), `await refs.resolve(token)` (singleton or transient),
+    `await refs.create(cls)` (an unregistered class, dependencies resolved through the
+    module) and `refs.strict(False)` (every module). It enforces module visibility and
+    scope rules and replaces module-level global containers; inject it into a provider or
+    a handler parameter.
+  - `Lazy[T]` (resolved on first `await lazy.get()`, memoised, its edge excluded from
+    construction-time cycle detection) and `Factory[T]` (a fresh transient per
+    `await factory()`; a non-transient target fails startup with `DIScopeViolationError`).
+  - Keyed providers: `@injectable(provides=[T], key="stripe")`, `key=` on `use_value` /
+    `use_class` / `use_factory`, `Annotated[T, Keyed("stripe")]` and `dict[str, T]`
+    strategy registries (registration order; duplicate keys raise `DuplicateBindingError`).
+  - Optional injection `T | None` / `Optional[T]` for constructor and function-provider
+    parameters, class-body fields and handler parameters; each optional that finds no
+    provider is logged at `VERBOSE` level during startup.
+
+### Changed
+
+- A constructor or function-provider parameter annotated `T | None` (a provider token) no
+  longer fails startup with `MissingProviderError` when `T` has no provider: it receives
+  `None`. Ambiguity and scope violations still fail startup.
+- A parameter such as `cache: Cache | None = None` now receives the registered `Cache`
+  provider (the union used to be treated as an unresolvable token, so the default always won).
+- The cycle hint of `CircularDependencyError` also suggests `Lazy[T]`.
+
+### Fixed
+
+- A class-body field annotated `T | None` (`cache: Cache | None`) was silently skipped even
+  when `T` had a provider, so the first access raised `AttributeError`; it is now injected
+  (or `None`).
+- A singleton was not single under concurrent first resolution: without a lifespan
+  (`httpx.ASGITransport`, `lazy_startup=False`) an async factory hit by N concurrent first
+  requests ran N times and each request received a different "singleton". Construction is now
+  single-flight for singletons and, per request, for request-scoped providers: a failure
+  reaches every waiter and clears the entry, and a cancelled caller never cancels the others.
+
 ## [1.13.0] - 2026-11-29
 
 ### Added
