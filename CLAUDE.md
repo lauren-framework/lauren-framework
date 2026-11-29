@@ -89,7 +89,7 @@ lauren/                      — framework package
 ├── _arena/                  — per-request allocation arena (private)
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
-├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser
+├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
@@ -264,6 +264,11 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Wrap handler execution (timing, caching, transforms) | `@injectable` interceptor + `@use_interceptors` |
 | Inject a typed value into a handler parameter | Custom `Extractor` (`extractors.py`) |
 | Share state across a single request | `Scope.REQUEST` injectable |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (strict module visibility; never a global container) |
+| Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
+| A singleton that needs a fresh transient per job | `Factory[T]` (transient `T`); `await factory()` |
+| A dependency that may not exist | `sms: SmsGateway \| None` (constructor, function provider, field, handler) |
+| Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
@@ -477,6 +482,14 @@ exit).
 
 ## 8. Common Pitfalls
 
+- ❌ Storing `app.container` (or a `DIContainer`) in a module-level global to resolve providers
+  dynamically. Two apps in one process share it and `container.resolve()` without an
+  `owning_module` skips module visibility. Inject `ModuleRef` and `await refs.resolve(Token)`.
+- ❌ `Factory[T]` of a singleton or request-scoped `T` (startup `DIScopeViolationError`, `reason="factory_requires_transient"`)
+  — every call would return the same object; inject `T` directly. Break a cycle with ONE `Lazy[T]`
+  edge, not by hiding the container; a cycle with no `Lazy` edge still fails startup.
+- ❌ Expecting a keyed provider to satisfy the bare token: `@injectable(provides=[T], key="k")` binds
+  `(T, "k")` *instead of* `T`. Inject `Annotated[T, Keyed("k")]` or `dict[str, T]`.
 - ❌ Reading `request.state.<name>` or repeating string literals in guards and
   handlers for shared typed values — use one `StateKey[T]`, write
   `request.state[Key] = value`, and inject `Annotated[T, Key]`. Missing

@@ -7,6 +7,7 @@ import inspect
 from dataclasses import dataclass
 
 from .._di import DIContainer, Provider
+from .._di._advanced import FactorySpec, KeyedMapSpec, LazySpec, OptionalSpec
 from ..exceptions import (
     CircularDependencyError,
     DestructError,
@@ -57,6 +58,14 @@ class LifecycleScheduler:
             color[p.cls] = GRAY
             path.append(p.cls)
             for _, dep_type in p.deps:
+                if isinstance(dep_type, (LazySpec, FactorySpec)):
+                    continue  # built on demand, never before this provider: no ordering edge
+                if isinstance(dep_type, KeyedMapSpec):
+                    for _, keyed in self._container._keyed_providers(dep_type.token, p.owning_module):
+                        visit(keyed)
+                    continue
+                if isinstance(dep_type, OptionalSpec):
+                    dep_type = dep_type.token
                 dep = by_cls.get(dep_type)
                 if dep:
                     visit(dep)

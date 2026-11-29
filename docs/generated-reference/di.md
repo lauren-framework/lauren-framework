@@ -7,7 +7,7 @@ Custom provider recipes and DI container utilities.
 ### `use_value`
 
 ```python
-def use_value(provide: Any, value: Any, multi: bool = False) -> CustomProvider
+def use_value(provide: Any, value: Any, multi: bool = False, key: str | None = None) -> CustomProvider
 ```
 
 Bind ``provide`` to a pre-built value.
@@ -33,10 +33,13 @@ uses:
 into a list with ``list[T]`` consumers, although the more common
 multi-binding pattern is on services rather than values.
 
+``key="test"`` binds the value under ``(provide, "test")`` instead of the
+bare token — see :class:`~lauren.Keyed`.
+
 ### `use_class`
 
 ```python
-def use_class(provide: Any, use: type, scope: Scope = Scope.SINGLETON, multi: bool = False) -> CustomProvider
+def use_class(provide: Any, use: type, scope: Scope = Scope.SINGLETON, multi: bool = False, key: str | None = None) -> CustomProvider
 ```
 
 Bind ``provide`` to a class — typically *different* from the token.
@@ -55,10 +58,13 @@ the ``@injectable`` decoration: lauren auto-marks classes used in
 ``use_class`` with the matching scope so the factory machinery
 works end-to-end.
 
+``key="stripe"`` binds the class under ``(provide, "stripe")`` instead of
+the bare token — see :class:`~lauren.Keyed`.
+
 ### `use_factory`
 
 ```python
-def use_factory(provide: Any, factory: Callable[..., Any], injects: Iterable[Any] = (), scope: Scope = Scope.SINGLETON, multi: bool = False) -> CustomProvider
+def use_factory(provide: Any, factory: Callable[..., Any], injects: Iterable[Any] = (), scope: Scope = Scope.SINGLETON, multi: bool = False, key: str | None = None) -> CustomProvider
 ```
 
 Bind ``provide`` to the result of calling ``factory``.
@@ -83,6 +89,9 @@ Wrap any entry in :class:`OptionalDep` to soften the resolution::
 Async factories work transparently — lauren awaits the return value
 when it's a coroutine, so an ``async def`` factory is just a
 factory.
+
+``key="stripe"`` binds the result under ``(provide, "stripe")`` instead of
+the bare token — see :class:`~lauren.Keyed`.
 
 ### `use_existing`
 
@@ -197,6 +206,134 @@ Example::
         factory=lambda opts, optional_logger=None: ...,
         injects=[Options, OptionalDep("LOGGER")],
     )
+
+## Advanced injection
+
+### `ModuleRef`
+
+```python
+class ModuleRef(container: DIContainer, module: type | None, strict: bool = True)
+```
+
+A module-scoped, read-only facade for resolving providers at run time.
+
+Prefer constructor injection; reach for ``ModuleRef`` when the token is
+only known at run time (a runner chosen per request, a plug-in picked by
+name). Every lookup applies the owning module's visibility and the
+container's scope rules; nothing is registered, so the graph stays
+immutable after startup.
+
+======================  =====================================================
+``refs.get(token)``     sync; an already-built singleton visible from the module
+``await refs.resolve``  any singleton or transient token visible from the module
+``await refs.create``   an *unregistered* class built with DI-resolved dependencies
+``refs.strict(False)``  a view that resolves across every module
+======================  =====================================================
+
+Inject it like any dependency (``def __init__(self, refs: ModuleRef)``); a
+provider gets the reference of the module that declares it, a handler the
+reference of its controller's module.
+
+#### `ModuleRef.strict`
+
+```python
+def strict(self, enabled: bool = True) -> ModuleRef
+```
+
+Return a view that is strict (module visibility) or not (every module).
+
+``refs.strict(False)`` is for framework and library code that must
+reach a provider no module exported; the explicit call keeps it
+greppable. The original reference is unchanged.
+
+#### `ModuleRef.get`
+
+```python
+def get(self, token: Any) -> Any
+```
+
+Return the already-constructed singleton for ``token``.
+
+Raises :class:`~lauren.exceptions.MissingProviderError` when no provider
+is visible, and :class:`~lauren.exceptions.LifecycleViolationError`
+when the token is not a singleton or has not been constructed yet
+(before startup, or lazily constructed and not yet requested) — use
+:meth:`resolve` there.
+
+#### `ModuleRef.resolve`
+
+```python
+def resolve(self, token: Any) -> Any
+```
+
+Resolve ``token`` (singleton: built once, however many callers race; transient: fresh).
+
+A request-scoped token raises
+:class:`~lauren.exceptions.LifecycleViolationError`: it lives in a
+request, so inject it into a request-scoped consumer or a handler.
+
+#### `ModuleRef.create`
+
+```python
+def create(self, cls: type[T]) -> T
+```
+
+Build an instance of the unregistered class ``cls``.
+
+Its constructor (and class-body) dependencies are resolved with this
+module's visibility; the instance is not cached or registered, and the
+plan that resolves its dependencies is compiled once per class and
+remembered on this reference. ``@post_construct`` hooks run, as for a
+transient provider; ``@pre_destruct`` hooks never do (nothing tracks
+the instance).
+
+### `Lazy`
+
+```python
+class Lazy(container: DIContainer, dep: Any, module: type | None, request_cache: dict[Any, Any] | None, framework_values: Mapping[Any, Any])
+```
+
+A dependency resolved on first use, then memoised.
+
+Inject ``Lazy[BillingService]`` instead of ``BillingService`` to defer
+construction until ``await lazy.get()``. A cycle that contains at least one
+``Lazy`` edge is allowed, because nothing is constructed while the consumer
+is being built. Concurrent first ``get()`` calls share one resolution.
+
+#### `Lazy.get`
+
+```python
+def get(self) -> T
+```
+
+Return the dependency, resolving it on the first call.
+
+### `Factory`
+
+```python
+class Factory(container: DIContainer, dep: Any, module: type | None, request_cache: dict[Any, Any] | None, framework_values: Mapping[Any, Any])
+```
+
+A dependency built fresh on every call.
+
+Inject ``Factory[UnitOfWork]`` into a long-lived provider that needs a new
+short-lived collaborator per job: ``uow = await self._uow()``. The target
+must be ``Scope.TRANSIENT`` (a singleton target is the same object every
+time, so inject it directly).
+
+### `Keyed`
+
+```python
+class Keyed(key: str)
+```
+
+Select one keyed binding: ``Annotated[PaymentProcessor, Keyed("stripe")]``.
+
+A provider registered with ``key="stripe"`` is bound under the composite
+token ``(PaymentProcessor, "stripe")`` instead of the bare
+``PaymentProcessor``; this marker names that composite at the injection
+site. It mirrors :func:`~lauren.Inject`: the annotation type is for static
+checkers, the key picks the binding.
 
 ## Container
 
@@ -337,7 +474,8 @@ def register_custom(self, custom: CustomProvider, owning_module: type | None = N
 Single entry point that dispatches to the right helper.
 
 Used by :class:`LaurenFactory` so the module-graph compiler
-doesn't need to know the four-way branch.
+doesn't need to know the four-way branch. A ``key=`` on the record
+binds the provider under the composite ``(provide, key)`` token.
 
 #### `DIContainer.set_visible`
 
@@ -351,6 +489,22 @@ Called once per module during Phase 2 of startup with the module's
 own providers plus anything re-exported by a transitively imported
 module. Subsequent ``resolve(..., owning_module=module_cls)`` calls
 are restricted to bindings whose provider class is in that set.
+
+#### `DIContainer.optional_misses`
+
+```python
+def optional_misses(self) -> tuple[OptionalMiss, ...]
+```
+
+Optional (``T | None``) dependencies that resolve to ``None`` (compile + handlers).
+
+#### `DIContainer.note_handler_optional_miss`
+
+```python
+def note_handler_optional_miss(self, handler: str, parameter: str, token: Any, owning_module: type | None) -> None
+```
+
+Record a handler parameter typed ``T | None`` that found no provider (route compile).
 
 #### `DIContainer.compile`
 
@@ -381,6 +535,14 @@ Keeping the visibility check here (rather than deferring it to
 ``resolve``) lets the ASGI handler compiler distinguish a
 parameter that happens to be typed ``list[T]`` but has no
 providers at all from one whose DI path should be taken.
+
+#### `DIContainer.module_ref`
+
+```python
+def module_ref(self, module: type | None) -> ModuleRef
+```
+
+The :class:`ModuleRef` of ``module`` (one per module, ``None`` for app-wide providers).
 
 #### `DIContainer.get_provider`
 
@@ -433,6 +595,38 @@ by the runtime (e.g. ``Request``). ``owning_module`` restricts which
 bindings may be returned: only providers visible to that module are
 considered — when omitted, all bindings are eligible.
 
+#### `DIContainer.dynamic_get`
+
+```python
+def dynamic_get(self, token: Any, visibility: type | None, owner: type | None) -> Any
+```
+
+Back :meth:`ModuleRef.get`: an already-constructed singleton visible from ``visibility``.
+
+#### `DIContainer.dynamic_resolve`
+
+```python
+def dynamic_resolve(self, token: Any, visibility: type | None, owner: type | None) -> Any
+```
+
+Back :meth:`ModuleRef.resolve`: any singleton or transient visible from ``visibility``.
+
+#### `DIContainer.creation_plan`
+
+```python
+def creation_plan(self, cls: type, visibility: type | None, owner: type | None) -> Provider
+```
+
+Compile the dependency plan :meth:`ModuleRef.create` uses for the unregistered class ``cls``.
+
+#### `DIContainer.dynamic_create`
+
+```python
+def dynamic_create(self, plan: Provider) -> Any
+```
+
+Build one instance from a :meth:`creation_plan` (not cached, not registered).
+
 #### `DIContainer.singletons`
 
 ```python
@@ -484,7 +678,7 @@ as an async context manager; it is single-use.
 
 Several coroutines of one operation may share a scope. As within one HTTP
 request, two of them resolving the same request-scoped token for the
-first time concurrently may each construct an instance.
+first time concurrently share one construction (single-flight).
 
 #### `OperationScope.resolve`
 
