@@ -408,13 +408,14 @@ class TestDIInterceptorIntegration:
     async def test_request_scoped_interceptor(self, client_factory):
         from lauren.types import Scope
 
-        call_ids: list[int] = []
+        # Keep every instance alive: ``id()`` values are reused once an object is freed.
+        instances: list[Any] = []
 
         @interceptor()
         @injectable(scope=Scope.REQUEST)
         class RequestScopedInterceptor:
             async def intercept(self, ctx: ExecutionContext, ch: CallHandler) -> Any:
-                call_ids.append(id(self))
+                instances.append(self)
                 return await ch.handle()
 
         @use_interceptors(RequestScopedInterceptor)
@@ -434,8 +435,8 @@ class TestDIInterceptorIntegration:
         await c.get("/c/")
 
         # Each request should get a fresh interceptor instance.
-        assert len(call_ids) == 2
-        assert call_ids[0] != call_ids[1]
+        assert len(instances) == 2
+        assert instances[0] is not instances[1]
 
 
 # ---------------------------------------------------------------------------
