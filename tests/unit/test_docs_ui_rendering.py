@@ -208,7 +208,7 @@ def _node_json(harness: str, data: dict[str, Any]) -> dict[str, Any]:
         [node, "--input-type=module", "-e", harness],
         input=json.dumps(data),
         capture_output=True,
-        text=True,
+        encoding="utf-8",  # the platform default (cp1252 on Windows) mangles U+2028
         check=True,
         timeout=10,
     )

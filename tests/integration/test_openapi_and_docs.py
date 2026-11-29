@@ -147,8 +147,9 @@ class TestRichOpenAPI:
         assert "requestBody" in op
         body = op["requestBody"]
         ref = body["content"]["application/json"]["schema"]["$ref"]
-        assert ref == "#/components/schemas/CreatePet"
-        assert "CreatePet" in schema["components"]["schemas"]
+        # Old pydantic releases split input/output components (``-Input``).
+        assert ref in ("#/components/schemas/CreatePet", "#/components/schemas/CreatePet-Input")
+        assert ref.rsplit("/", 1)[1] in schema["components"]["schemas"]
 
     @pytest.mark.asyncio
     async def test_response_model_referenced_in_200(self):
@@ -156,7 +157,7 @@ class TestRichOpenAPI:
         schema = app.openapi()
         op = schema["paths"]["/pets/{pet_id}"]["get"]
         ok = op["responses"]["200"]
-        assert ok["content"]["application/json"]["schema"]["$ref"].endswith("/Pet")
+        assert ok["content"]["application/json"]["schema"]["$ref"].endswith(("/Pet", "/Pet-Output"))
         # Extra responses declared on the route are preserved.
         assert "404" in op["responses"]
 

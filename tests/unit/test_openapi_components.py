@@ -13,7 +13,9 @@ from lauren.validation import TypeCompiler
 
 
 def _native(name: str, module: str, field: str = "id", tp: Any = int) -> type:
-    return dataclasses.make_dataclass(name, [(field, tp)], namespace={"__module__": module})
+    cls = dataclasses.make_dataclass(name, [(field, tp)])
+    cls.__module__ = module  # make_dataclass derives it from the caller on 3.12+
+    return cls
 
 
 def _model(backend: str, name: str, module: str, field: str, tp: Any) -> type:
@@ -349,9 +351,14 @@ def test_recursive_backend_definitions_are_objects_not_self_references(backend: 
 
     document, registry = _build([Tree])
 
-    assert registry.schemas["Tree"]["type"] == "object"
-    assert registry.schemas["Tree"]["properties"]["children"]["items"] == {
-        "$ref": "#/components/schemas/Tree"
+    # Pydantic < 2.4 marks defaulted fields required when serializing, so the
+    # registry may legitimately split the component into -Input / -Output.
+    name = (
+        "Tree" if "Tree" in registry.schemas else next(n for n in registry.schemas if n.startswith("Tree-"))
+    )
+    assert registry.schemas[name]["type"] == "object"
+    assert registry.schemas[name]["properties"]["children"]["items"] == {
+        "$ref": f"#/components/schemas/{name}"
     }
     _assert_refs(document)
 
