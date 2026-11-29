@@ -29,6 +29,7 @@ from typing import (
 )
 from urllib.parse import parse_qsl, quote
 
+from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
 from ._http._validators import (
@@ -530,6 +531,15 @@ class Request(UrlAccess):
     persist. Copy anything you need to keep.
     """
 
+    # Client-disconnect state (F32). Class-level defaults: ``reset()`` clears the
+    # instance ``__dict__``, so an unset attribute reads as "no" and neither
+    # ``__init__`` nor ``reset`` pays a store for a request that never needs them.
+    _disconnected: bool = False
+    _body_complete: bool = False
+    _body_truncated: bool = False
+    _body_waiter: Any = None
+    _life: Any = None
+
     def __init__(
         self,
         *,
@@ -866,9 +876,102 @@ class Request(UrlAccess):
                 detail={"max_body_size": self._max_body_size},
             )
 
+    # -- Client disconnect ---------------------------------------------------
+
+    @property
+    def disconnected(self) -> bool:
+        """``True`` once the client is known to be gone — a plain flag, safe to read from sync handlers.
+
+        It is set by the disconnect watcher (``on_disconnect="cancel"``, a
+        streaming response, :meth:`wait_disconnected`), by :meth:`is_disconnected`
+        and by a request body that ends in ``http.disconnect``. It never
+        becomes ``True`` on its own: something has to be listening.
+        """
+        return self._disconnected
+
+    async def is_disconnected(self) -> bool:
+        """Has the client gone away? Never blocks and never consumes body bytes.
+
+        While the request body is incomplete this returns the current flag
+        without touching ``receive()`` — peeking then could swallow a body
+        chunk. Once the body is complete it asks the server (and starts no task).
+        """
+        if self._disconnected:
+            return True
+        life = self._life
+        if life is not None and life.watcher is not None:
+            return False  # the watcher is the one reader of receive(); its flag is the answer
+        if not self._body_is_complete():
+            return False
+        return await peek_disconnect(self)
+
+    async def wait_disconnected(self) -> None:
+        """Wait until the client goes away.
+
+        Starts the request's disconnect watcher on first use; the watcher
+        begins reading only after the request body is complete. A handler that
+        declares a body it never reads is therefore not watched.
+        """
+        if self._disconnected:
+            return
+        await ensure_watcher(self).wait()
+
+    def shield(self) -> Shield:
+        """A block that a client disconnect or an expired deadline cannot cancel.
+
+        Works as ``with`` and ``async with``; the cancellation takes effect at
+        the first ``await`` after the block.
+        """
+        return Shield()
+
+    def _body_is_complete(self, trust_headers: bool = True) -> bool:
+        """``True`` when no body byte can still arrive on ``receive()``.
+
+        A body counts as complete once ``body()`` / ``stream()`` / ``ByteStream``
+        read its final chunk, or when the headers prove there is none: no
+        ``Transfer-Encoding`` and ``Content-Length: 0`` — or no length at all on a
+        method that carries no body (``GET``, ``HEAD``, ``OPTIONS``, ``DELETE``,
+        ``TRACE``). A ``POST`` without a length is not provable (HTTP/2 omits it).
+        """
+        if self._body_complete or self._body is not None:
+            return True
+        if not trust_headers:
+            return False
+        headers = self._headers
+        if headers.get("transfer-encoding") is not None:
+            return False
+        length = headers.get("content-length")
+        if length is None:
+            return self._method in _METHODS_WITHOUT_BODY
+        length = length.strip()
+        return bool(length) and not length.strip("0")
+
+    def _mark_body_complete(self) -> None:
+        """Record that the final body chunk was read; wake a watcher waiting for it."""
+        self._body_complete = True
+        waiter = self._body_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _note_disconnect(self) -> None:
+        """Record ``http.disconnect``: set the flag and let a running watcher act on it."""
+        life = self._life
+        if life is not None and life.watcher is not None:
+            life.watcher.fire()
+        else:
+            self._disconnected = True
+
+    def _truncated_body(self) -> ConnectionResetError:
+        """The error for a body that ended in ``http.disconnect`` (the client is gone)."""
+        self._body_truncated = True
+        self._note_disconnect()
+        return ConnectionResetError(TRUNCATED_BODY_MESSAGE)
+
     async def body(self) -> bytes:
         if self._body is not None:
             return self._body
+        if self._body_truncated:
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._body_consumed:
             raise RuntimeError("request body has already been consumed as a stream")
         self._reject_declared_oversize()
@@ -889,9 +992,10 @@ class Request(UrlAccess):
                 if not msg.get("more_body", False):
                     break
             elif msg["type"] == "http.disconnect":
-                break
+                raise self._truncated_body()
         self._body = b"".join(chunks)
         self._body_consumed = True
+        self._mark_body_complete()
         return self._body
 
     async def text(self, encoding: str = "utf-8") -> str:
@@ -925,6 +1029,8 @@ class Request(UrlAccess):
         if self._body is not None:
             yield self._body
             return
+        if self._body_truncated:
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._body_consumed:
             raise RuntimeError("request body has already been consumed as a stream")
         self._reject_declared_oversize()
@@ -941,12 +1047,17 @@ class Request(UrlAccess):
                         detail={"max_body_size": self._max_body_size},
                     )
                 self.__dict__["__lauren_body_bytes_read__"] = total
+                if not msg.get("more_body", False):
+                    # Final chunk: complete *before* yielding it, so a consumer that
+                    # stops at the last chunk still leaves a complete body behind.
+                    self._mark_body_complete()
+                    if chunk:
+                        yield chunk
+                    break
                 if chunk:
                     yield chunk
-                if not msg.get("more_body", False):
-                    break
             elif msg["type"] == "http.disconnect":
-                break
+                raise self._truncated_body()
 
     # -- Route introspection ----------------------------------------------
 
@@ -964,6 +1075,8 @@ class Request(UrlAccess):
 
 
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
+#: Methods whose request carries no body unless a length header says otherwise.
+_METHODS_WITHOUT_BODY = frozenset({"GET", "HEAD", "OPTIONS", "DELETE", "TRACE"})
 _EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
 
 
@@ -1060,6 +1173,10 @@ class ByteStream:
     client cannot defeat the body-size cap by switching from
     ``Bytes`` to ``ByteStream``.
 
+    If the client disconnects before the final chunk, iteration raises
+    :class:`ConnectionResetError` (and sets ``request.disconnected``) after
+    the chunks that did arrive: a truncated upload must never look complete.
+
     If :meth:`Request.body` has already buffered the body (e.g. a
     middleware peeked at it), iteration yields that single buffered
     chunk and completes — the handler still sees the full payload,
@@ -1103,6 +1220,9 @@ class ByteStream:
             if req._body:
                 return req._body
             raise StopAsyncIteration
+        if req._body_truncated:
+            self._consumed = True
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._total == 0:
             try:
                 req._reject_declared_oversize()
@@ -1128,6 +1248,7 @@ class ByteStream:
                     # returning so the next ``__anext__`` call
                     # cleanly reports StopAsyncIteration.
                     self._consumed = True
+                    req._mark_body_complete()
                 # Empty trailing chunks are skipped — consistent with
                 # ``Request.stream`` — so consumers don't see a
                 # ``b''`` as a significant event.
@@ -1138,8 +1259,10 @@ class ByteStream:
                 # Empty intermediate chunk: loop to the next message.
                 continue
             if mtype == "http.disconnect":
+                # The client left before the final chunk: a short body must not
+                # look like a complete one.
                 self._consumed = True
-                raise StopAsyncIteration
+                raise req._truncated_body()
 
     # -- Convenience helpers ----------------------------------------------
 

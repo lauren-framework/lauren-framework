@@ -48,6 +48,27 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     parameters, class-body fields and handler parameters; each optional that finds no
     provider is logged at `VERBOSE` level during startup.
 
+- Client-disconnect detection on any ASGI server, including those that advertise spec 2.3 (uvicorn),
+  which never cancel the app: `request.disconnected` (a plain flag), `await request.is_disconnected()`
+  (non-blocking; never consumes body bytes), `await request.wait_disconnected()` and
+  `request.shield()`. One watcher task per request that needs it reads `receive()` only after the
+  request body is complete.
+- `on_disconnect="continue" | "cancel"` on routes and controllers and
+  `LaurenFactory.create(on_disconnect=...)` / `Lauren(on_disconnect=...)` (route > controller > app;
+  `"continue"`, today's behaviour, stays the default). `"cancel"` cancels the guards, interceptors and
+  handler of a request whose client left, sends nothing, discards its `BackgroundTasks` (handles
+  `"cancelled"`) and reports `RequestComplete(status=499, client_disconnected=True)` plus an `INFO`
+  log line. Sync handlers are abandoned, not interrupted (startup warning).
+- `timeout=` (seconds) on routes and controllers and `default_timeout=` on the factory bound a route's
+  request stage; expiry answers 504 `request_timeout` through the normal error pipeline
+  (`RequestTimeoutError`). `timeout=None` opts a route out of the level above.
+- `Deadline`, a handler parameter exposing the request's budget: `remaining()` (`math.inf` without a
+  budget), `expires_at`, `expired`, `child(seconds)`, `shield()`, `as_header()` and `cancel_scope`.
+  `trust_deadline_header=True` adopts an inbound `X-Request-Deadline-Ms` budget.
+- `RequestComplete.client_disconnected`; `on_disconnect` / `timeout` on `ReflectedRoute`,
+  `ManifestRoute` and `lauren routes`.
+- Guide: `docs/guides/request-deadlines.md`.
+
 ### Changed
 
 - Static files are streamed from disk with a stat-based `ETag` and `Last-Modified` instead of being read into
@@ -60,6 +81,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A parameter such as `cache: Cache | None = None` now receives the registered `Cache`
   provider (the union used to be treated as an unresolvable token, so the default always won).
 - The cycle hint of `CircularDependencyError` also suggests `Lazy[T]`.
+
+- A request body that ends in `http.disconnect` before its last chunk now raises
+  `ConnectionResetError` from `Request.body()`, `Request.stream()` and `ByteStream` instead of looking
+  like a complete, shorter body (the dispatcher treats it as a vanished client: no response, status 499
+  in telemetry). `StreamReader[T]` still ends its iteration on a disconnect.
 
 ### Fixed
 
@@ -75,6 +101,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   requests ran N times and each request received a different "singleton". Construction is now
   single-flight for singletons and, per request, for request-scoped providers: a failure
   reaches every waiter and clears the entry, and a cancelled caller never cancels the others.
+
+- Streaming responses (`EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file`) now
+  stop producing when the client disconnects, as `lauren/sse.py` always documented: the producer is
+  cancelled (its `finally` runs) instead of running to completion into a closed connection.
 
 ### Security
 

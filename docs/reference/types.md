@@ -18,6 +18,12 @@ Core request/response types and state containers.
 
 ::: lauren.URL
 
+## Deadlines
+
+The request's time budget, injected as a handler parameter
+(see [Request Deadlines & Client Disconnects](../guides/request-deadlines.md)).
+
+::: lauren.Deadline
 ## HTTP caching & file delivery
 
 Validators, conditional requests and ranges — see

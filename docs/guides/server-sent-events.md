@@ -188,7 +188,7 @@ The browser handles the rest — automatic reconnect with exponential backoff, r
 
 `EventStream` finishes when its producer's iterator is exhausted. After that the browser sees the connection close and `EventSource` fires its standard reconnect logic — which is usually exactly what you want.
 
-If the client disconnects first, the runtime cancels the producer's coroutine. Wrap any cleanup in a `try`/`finally`:
+If the client disconnects first, the runtime cancels the producer: it reads the ASGI `http.disconnect` message itself (uvicorn never cancels the app, and its `send()` silently drops the data), so the producer gets `CancelledError` at its next `await` — or `aclose()` while suspended at a `yield` — within a tick of the disconnect. This is what keeps an abandoned LLM stream from spending tokens for nobody; see [Request Deadlines & Client Disconnects](request-deadlines.md). Wrap any cleanup in a `try`/`finally`:
 
 ```python
 async def producer():

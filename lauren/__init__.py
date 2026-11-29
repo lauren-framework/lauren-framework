@@ -85,6 +85,7 @@ from __future__ import annotations
 from . import docs, logging, serialization, signals
 from .background import BackgroundTasks, TaskHandle
 from ._app import Lauren
+from ._deadline import Deadline
 from ._arena import RequestAllocation, RequestArena
 from ._asgi import LaurenApp, LaurenFactory
 from .commands import CommandContext, CommandResult, Opt, command
@@ -395,6 +396,8 @@ __all__ = [
     # background tasks
     "BackgroundTasks",
     "TaskHandle",
+    # request deadlines & client disconnects
+    "Deadline",
     "BackgroundTaskStarted",
     "BackgroundTaskComplete",
     "BackgroundTaskFailed",

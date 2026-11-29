@@ -88,6 +88,8 @@ lauren/                      — framework package
 ├── _app.py                  — high-level orchestration (Lauren class)
 ├── _arena/                  — per-request allocation arena (private)
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
+├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
+├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
 ├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
@@ -303,6 +305,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Override JSON encoder per route or controller | `@use_encoder(OrjsonEncoder())` on method or class |
 | Accept a non-JSON body / serve MessagePack | `consumes=` / `produces=` on the route or controller + `ContentConfig(codecs=[MsgpackCodec()])` |
 | Allow a large body on one route only | `@post(..., max_body_size=...)` (or `@controller(..., max_body_size=...)`) — keep the app `max_body_size` small |
+| Stop work for a client that disconnected / protect a critical section | `@post(..., on_disconnect="cancel")` (route, controller or `LaurenFactory.create`); `async with request.shield():` around the part that must finish |
+| Bound a route's runtime / pass the remaining budget downstream | `@get(..., timeout=2.0)` (route, controller or `default_timeout=`) → 504 `request_timeout`; a `deadline: Deadline` parameter (`remaining()`, `child(0.5)`, `as_header()`) |
 | Declare a route's success status | `@post("/", status_code=201)` or a typed result `-> Created[T]` (`Ok` / `Accepted` / `NoContent` / `Annotated[T, Status(206)]`) |
 | Keep internal fields off the wire (declare the output shape) | Annotate the public type and set `response_validation="filter"` (app or route; `"strict"` also validates) |
 | Document the errors a route raises | `@raises(NotFoundError, ...)` on the method or controller |
@@ -466,9 +470,12 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   The runtime tracks connection state internally and never emits a
   duplicate `websocket.close` ASGI frame regardless of which pattern
   you use.
-- **SSE mid-stream client disconnect.** The runtime wraps the streaming
-  body loop in a try/except so a client disconnecting mid-stream is
-  handled silently. Generators should use `try/finally` for cleanup:
+- **SSE mid-stream client disconnect.** uvicorn (ASGI spec 2.3) never cancels
+  the app when the client leaves and silently drops what `send()` gets, so the
+  runtime reads `http.disconnect` itself (`lauren/_disconnect.py`) and cancels
+  the streaming body loop: the producer gets `CancelledError` (or `aclose()` at a
+  `yield`) within a tick, whatever the route's `on_disconnect` policy.
+  Generators should use `try/finally` for cleanup:
   ```python
   async def producer():
       resource = await acquire()
@@ -512,6 +519,17 @@ exit).
 - ❌ Reading a static file (or hashing it) in a handler to compute an `ETag`:
   `Response.file` / `StaticFilesModule` tag from one `stat` and answer `304`,
   `206` and `HEAD` without opening the file.
+- ❌ Assuming the ASGI server cancels your handler when the client disconnects —
+  it doesn't (uvicorn advertises spec 2.3: `send()` silently drops, the app task
+  is never cancelled). Use `on_disconnect="cancel"` or
+  `await request.wait_disconnected()`; streaming responses are cancelled for you.
+- ❌ Wrapping a payment / commit in a cancellable route (`on_disconnect="cancel"`
+  or `timeout=`) without `request.shield()` — the handler stops at the next
+  `await`, possibly half-done. Sync handlers are *abandoned*, not interrupted
+  (their thread runs on); poll `request.disconnected` from the thread.
+- ❌ Expecting `request.body()` to return a short body when the client drops
+  mid-upload — it raises `ConnectionResetError` (so does `ByteStream`); the
+  dispatcher maps that to the client-gone outcome (no response, telemetry 499).
 - ❌ Reading `request.state.<name>` or repeating string literals in guards and
   handlers for shared typed values — use one `StateKey[T]`, write
   `request.state[Key] = value`, and inject `Annotated[T, Key]`. Missing
@@ -941,6 +959,12 @@ exit).
 - `lauren/decorators.py` — `propagate_metadata`, `compose`, typed key exports;
   `lauren/_metadata.py` owns the merge engine, `StateKey` and the Phase-5
   `@provides_state` provenance checker.
+- `lauren/_disconnect.py` / `lauren/_deadline.py` / `lauren/_asgi/_lifetime.py` —
+  client-disconnect detection (`Watcher`, `Shield`, `RequestLife`), `Deadline`,
+  the compiled per-route `RoutePolicy` (`on_disconnect=` / `timeout=`, resolved in
+  Phase 5 into `CompiledHandler.disconnect_policy` / `.timeout` / `.lifetime`) and
+  `send_stream` (stream cancellation). The dispatcher only asks
+  `compiled.lifetime is not None`; routes that neither opt in nor stream pay nothing.
 - `lauren/sse.py` — `EventStream`, `ServerSentEvent`, framing.
 - `lauren/streaming.py` — `StreamingResponse[T]`, `Stream`,
   `StreamReader`, content-negotiation logic.

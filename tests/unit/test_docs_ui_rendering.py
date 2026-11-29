@@ -210,7 +210,7 @@ def _node_json(harness: str, data: dict[str, Any]) -> dict[str, Any]:
         capture_output=True,
         encoding="utf-8",  # the platform default (cp1252 on Windows) mangles U+2028
         check=True,
-        timeout=10,
+        timeout=60,  # node start-up can exceed 10 s on a loaded Windows runner
     )
     return json.loads(result.stdout)
 

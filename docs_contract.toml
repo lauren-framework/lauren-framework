@@ -49,7 +49,12 @@
 "lauren.types.Request" = [
     "extensions", "host_params", "scheme", "host", "port", "root_path", "base_url", "full_url",
     "path_with_query", "url_for", "url_path_for", "ws_url_for", "form", "multipart", "preconditions",
+    "disconnected", "is_disconnected", "wait_disconnected", "shield",
 ]
+"lauren.Deadline" = [
+    "remaining", "expires_at", "expired", "child", "shield", "as_header", "cancel_scope", "after", "unbounded",
+]
+"lauren.signals.RequestComplete" = ["request", "response", "status", "duration_s", "error", "client_disconnected"]
 "lauren.types.UploadFile" = [
     "filename", "content_type", "headers", "name", "size", "file", "safe_filename",
     "read", "read_sync", "seek", "write", "stream", "save", "close", "__aenter__", "__aexit__",
@@ -115,7 +120,7 @@
 "lauren.decorators.RaisesSpec" = ["exc_type", "description", "status_code", "code"]
 "lauren.ReflectedRoute" = [
     "status_code", "responses_typed", "raises", "response_model", "handler", "name", "consumes",
-    "produces", "max_body_size", "host", "guards", "interceptors", "middlewares",
+    "produces", "max_body_size", "host", "guards", "interceptors", "middlewares", "on_disconnect", "timeout",
 ]
 "lauren.AppManifest" = [
     "manifest_version", "lauren_version", "app", "globals", "modules", "providers", "routes",
@@ -125,6 +130,7 @@
 "lauren.reflect.ManifestRoute" = [
     "method", "path", "name", "handler", "module", "params", "guards", "interceptors",
     "middlewares", "exception_handlers", "metadata_keys", "status_code", "metadata_values", "host",
+    "on_disconnect", "timeout",
 ]
 "lauren.ReflectedWsGateway" = ["cls", "path_template", "meta", "owning_module", "name"]
 "lauren._routing.RouteEntry" = ["method", "path_template", "handler", "name"]
