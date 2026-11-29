@@ -72,7 +72,6 @@ class LaurenPlugin(Protocol):
 
     def on_app_init(self, app: AppBuilder) -> None:
         """Contribute to the application through ``app``; runs before the module graph is built."""
-        raise NotImplementedError
 
     def on_app_built(self, app: LaurenApp) -> None:
         """Optional: use the finished application (default: nothing)."""

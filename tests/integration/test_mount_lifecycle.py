@@ -306,3 +306,77 @@ class TestMountedAppStates:
                 pass
 
         assert caught.value.detail["mount"] == "/broken"
+
+
+class TestForeignLifespanRelay:
+    """The relay's edge cases, driven directly (no parent app)."""
+
+    @staticmethod
+    def _run(coro):
+        import asyncio
+
+        return asyncio.run(coro)
+
+    def test_stopping_an_app_that_already_returned_is_a_no_op(self):
+        from lauren._asgi._mounts import ForeignLifespan
+
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})  # then it just returns
+
+        async def scenario() -> bool:
+            relay = ForeignLifespan(app)
+            assert await relay.start() is True
+            await relay._task  # type: ignore[misc]
+            await relay.stop(timeout=1.0)
+            return True
+
+        assert self._run(scenario())
+
+    def test_an_app_that_ignores_shutdown_is_cancelled_after_the_timeout(self):
+        import asyncio
+
+        from lauren._asgi._mounts import ForeignLifespan
+
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await asyncio.Event().wait()  # never reads the shutdown message, never returns
+
+        async def scenario() -> bool:
+            relay = ForeignLifespan(app)
+            await relay.start()
+            await relay.stop(timeout=0.05)
+            return relay._task.cancelled()  # type: ignore[union-attr]
+
+        assert self._run(scenario()) is True
+
+    def test_a_shutdown_failure_is_logged_not_raised(self):
+        events: list[str] = []
+
+        async def app(scope, receive, send):
+            if scope["type"] != "lifespan":
+                return
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            await send({"type": "lifespan.shutdown.failed", "message": "disk full"})
+
+        _, parent = _parent(events, mounts={"/ext": app})
+
+        with TestClient(parent):
+            pass  # leaving the block runs the parent's shutdown; it must not raise
+
+        assert "parent.down" in events
+
+    def test_an_unexpected_message_on_a_lifespan_scope_makes_the_app_unsupported(self):
+        from lauren._asgi._mounts import ForeignLifespan
+
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "http.response.start", "status": 200})
+
+        async def scenario() -> bool:
+            return await ForeignLifespan(app).start()
+
+        assert self._run(scenario()) is False  # it raised before startup.complete: lifespan unsupported

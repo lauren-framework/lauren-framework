@@ -160,10 +160,9 @@ def is_default(name: str, value: Any) -> bool:
         return True
     if default is None and type(value) in (list, tuple, dict) and not value:
         return True
-    try:
-        return bool(type(value) is type(default) and value == default)
-    except Exception:  # an exotic ``__eq__`` (arrays, proxies): treat as explicitly set
-        return False
+    # Only exact builtin types compare equal to a default: their ``==`` cannot raise,
+    # while an exotic value (an array, a proxy) is never "the default".
+    return type(value) is type(default) and bool(value == default)
 
 
 def explicit_options(flat: Mapping[str, Any]) -> dict[str, Any]:

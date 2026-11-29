@@ -453,3 +453,63 @@ class TestEnrichedDuplicateConfiguration:
 
         assert "template" not in caught.value.detail
         assert "declare it once" in caught.value.detail["hints"][0]
+
+
+class TestEdges:
+    def test_an_extra_generic_base_does_not_hide_the_options_type(self):
+        from typing import Generic, TypeVar
+
+        extra = TypeVar("extra")
+
+        @module()
+        class Mixed(ConfigurableModule[MailerOptions], Generic[extra]): ...
+
+        assert Mixed.for_root({"host": "mixed"}).__lauren_module_options__.host == "mixed"
+
+    def test_an_unresolvable_string_options_type_is_reported(self):
+        @module()
+        class Ghost(ConfigurableModule["NoSuchOptionsClass"]): ...
+
+        with pytest.raises(DecoratorUsageError) as caught:
+            Ghost.for_root({})
+
+        assert caught.value.detail["reason"] == "unresolvable_options_type"
+
+    def test_a_non_dataclass_options_instance_is_trusted(self):
+        class Plain:
+            def __init__(self, host: str) -> None:
+                self.host = host
+
+        @module()
+        class PlainModule(ConfigurableModule[Plain]): ...
+
+        value = Plain("p")
+        assert PlainModule.for_root(value).__lauren_module_options__ is value
+
+    def test_a_generic_alias_options_type_rejects_a_foreign_value_with_a_type_error(self):
+        @module()
+        class ListModule(ConfigurableModule[list[str]]): ...
+
+        with pytest.raises(TypeError, match="expects list"):
+            ListModule.for_root(5)
+
+    def test_for_root_async_without_an_options_provider_still_merges_imports(self):
+        @module()
+        class Support: ...
+
+        @module(providers=[MailerService])
+        class Quiet(ConfigurableModule[MailerOptions]):
+            provide_options = False
+
+        configured = Quiet.for_root_async(use_factory=lambda: MailerOptions(), imports=[Support])
+
+        assert Support in _meta(configured).imports
+        assert all(not isinstance(p, CustomProvider) for p in _meta(configured).providers)
+
+    def test_call_site_falls_back_when_every_frame_is_the_framework(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        inner = SimpleNamespace(f_globals={"__name__": "lauren._modules.configurable"}, f_back=None)
+        with mock.patch("lauren._modules.configurable.sys._getframe", return_value=inner):
+            assert call_site() == "?"

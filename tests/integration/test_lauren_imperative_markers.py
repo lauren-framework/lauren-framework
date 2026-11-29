@@ -193,3 +193,18 @@ def test_the_route_marker_of_the_original_function_is_not_duplicated():
 
     assert len(controller_cls.handler.__lauren_route__) == 1
     assert not hasattr(handler, "__lauren_route__")
+
+
+def test_a_route_registered_with_the_library_decorator_is_not_registered_twice():
+    from lauren import get
+
+    app = Lauren()
+
+    @app.get("/imperative")
+    @get("/declarative")
+    async def both() -> dict:
+        return {"ok": True}
+
+    with _client(app) as client:
+        assert client.get("/imperative").status_code == 200
+        assert client.get("/declarative").status_code == 404

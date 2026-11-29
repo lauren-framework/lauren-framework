@@ -421,3 +421,25 @@ class TestRunPlugins:
 
         assert app.module_graph.root is _AppModule
         assert Extra in app.module_graph.modules
+
+
+class TestWebSocketContributions:
+    def test_ws_guards_and_interceptors_append_after_the_users(self):
+        @injectable()
+        class WsGuard:
+            async def can_activate(self, ctx) -> bool:
+                return True
+
+        @injectable()
+        class WsInterceptor:
+            async def intercept(self, ctx, call_handler):
+                return await call_handler.handle()
+
+        def init(app):
+            app.add_global_ws_guard(WsGuard)
+            app.add_global_ws_interceptor(WsInterceptor)
+
+        app = LaurenFactory.create(_AppModule, plugins=[Plugin("ws", init)])
+
+        assert app._global_ws_guards == [WsGuard]
+        assert app._global_ws_interceptors == [WsInterceptor]

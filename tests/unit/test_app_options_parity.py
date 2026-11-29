@@ -208,7 +208,7 @@ class TestFoldingFlatKwargsAndOptions:
     def test_is_default(self, name, value, expected):
         assert is_default(name, value) is expected
 
-    def test_a_value_whose_equality_raises_counts_as_explicit(self):
+    def test_an_exotic_value_is_never_the_default(self):
         class Hostile:
             def __eq__(self, other):
                 raise RuntimeError("no")

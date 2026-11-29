@@ -13,6 +13,7 @@ Nothing here runs on the request path.
 from __future__ import annotations
 
 import asyncio
+import functools
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
@@ -56,7 +57,7 @@ class ForeignLifespan:
         finally:
             started.cancel()
         if self._failure is not None:
-            await self._reap()
+            await self._reap(self._task)
             raise _LifespanFailed(self._failure)
         if self._started.is_set():
             return True
@@ -77,14 +78,12 @@ class ForeignLifespan:
             await asyncio.wait({stopped, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
             stopped.cancel()
-        await self._reap(timeout=timeout)
+        await self._reap(task, timeout=timeout)
         if self._failure is not None:
             raise _LifespanFailed(self._failure)
 
-    async def _reap(self, *, timeout: float = 1.0) -> None:
-        task = self._task
-        if task is None:
-            return
+    @staticmethod
+    async def _reap(task: asyncio.Task[None], *, timeout: float = 1.0) -> None:
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if not done:
             task.cancel()
@@ -115,8 +114,8 @@ class _Started:
     """One mounted application this parent started (and therefore stops)."""
 
     prefix: str
-    lauren: Any | None = None  # the LaurenApp
-    relay: ForeignLifespan | None = None
+    #: ``await stop(drain_timeout)`` shuts the application down again.
+    stop: Callable[[float], Awaitable[None]]
 
 
 def lauren_app_of(app: Any) -> Any | None:
@@ -181,7 +180,7 @@ class MountLifecycle:
                 await sub.startup()
             except Exception as exc:
                 raise _mount_error(prefix, exc) from exc
-            self._started.append(_Started(prefix, lauren=sub))
+            self._started.append(_Started(prefix, functools.partial(_shutdown_lauren, sub)))
             logger.log(f"Started mounted application at {prefix!r}", context="Mount", prefix=prefix)
             return
         if not relay_lifespan:
@@ -198,7 +197,7 @@ class MountLifecycle:
                 prefix=prefix,
             )
             return
-        self._started.append(_Started(prefix, relay=relay))
+        self._started.append(_Started(prefix, functools.partial(_stop_relay, relay)))
         logger.log(
             f"Started mounted ASGI application at {prefix!r} (lifespan)", context="Mount", prefix=prefix
         )
@@ -208,10 +207,7 @@ class MountLifecycle:
         started, self._started = self._started, []
         for entry in reversed(started):
             try:
-                if entry.lauren is not None:
-                    await entry.lauren.shutdown(drain_timeout=drain_timeout)
-                elif entry.relay is not None:
-                    await entry.relay.stop(timeout=drain_timeout)
+                await entry.stop(drain_timeout)
             except Exception as exc:
                 logger.error(
                     f"mounted application at {entry.prefix!r} failed to stop: {type(exc).__name__}: {exc}",
@@ -223,6 +219,14 @@ class MountLifecycle:
                 logger.log(
                     f"Stopped mounted application at {entry.prefix!r}", context="Mount", prefix=entry.prefix
                 )
+
+
+async def _shutdown_lauren(sub: Any, drain_timeout: float) -> None:
+    await sub.shutdown(drain_timeout=drain_timeout)
+
+
+async def _stop_relay(relay: ForeignLifespan, drain_timeout: float) -> None:
+    await relay.stop(timeout=drain_timeout)
 
 
 def _mount_error(prefix: str, exc: BaseException) -> StartupError:
