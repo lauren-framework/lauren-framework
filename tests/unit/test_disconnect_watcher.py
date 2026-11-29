@@ -199,6 +199,13 @@ async def test_peek_replays_a_stray_message_instead_of_swallowing_it() -> None:
     assert await asyncio.wait_for(request.body(), 5) == b""
 
 
+async def test_peek_ignores_messages_of_an_unknown_type() -> None:
+    receive = FakeReceive([{"type": "http.something.new"}])
+    request = make_request(receive, method="GET")
+    assert await peek_disconnect(request) is False
+    assert request.disconnected is False
+
+
 async def test_is_disconnected_defers_to_a_running_watcher() -> None:
     receive = FakeReceive([])
     request = make_request(receive, method="GET")
