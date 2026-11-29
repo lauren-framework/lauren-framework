@@ -640,6 +640,8 @@ def test_non_json_protocols_are_documented_as_raw_text() -> None:
     assert document["channels"]["Raw"]["messages"]["wildcard"]["contentType"] == "text/plain"
     assert document["channels"]["Raw"]["messages"]["wildcard"]["payload"] == {"type": "string"}
     assert document["channels"]["Raw"]["x-lauren-protocol"] == {"name": "lauren.raw.v1"}
+    assert "reply" not in document["operations"]["Raw.wildcard"]  # no ref on the wire, so no correlated reply
+    assert "components" not in document
     assert asyncapi_errors(document) == []
 
 

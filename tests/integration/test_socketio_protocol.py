@@ -275,6 +275,28 @@ def test_socketio_protocol_framing() -> None:
     assert pushed == '42["renamed", 1]'
 
 
+async def test_a_handler_without_parameters_is_called_bare() -> None:
+    @socketio_controller("/sio/")
+    class Gateway:
+        @on_socketio_event("bare")
+        async def bare() -> str:  # type: ignore[misc]
+            return "no self, no conn"
+
+    async with WsTestClient(_app(Gateway)).connect("/sio/") as ws:
+        await _handshake(ws)
+        await ws.send_text('425["bare"]')
+
+        packet = decode_socketio(decode_engineio(await _text(ws)).inner)
+
+    assert (packet.type, packet.ack_id, packet.data) == (SIO_ACK, 5, ["no self, no conn"])
+
+
+def test_socketio_protocol_repr() -> None:
+    assert repr(SocketIOProtocol(ping_interval=1, ping_timeout=2, max_payload=3)) == (
+        "SocketIOProtocol(ping_interval=1.0, ping_timeout=2.0, max_payload=3)"
+    )
+
+
 async def test_the_protocol_works_without_socketio_controller() -> None:
     seen: list[str] = []
 

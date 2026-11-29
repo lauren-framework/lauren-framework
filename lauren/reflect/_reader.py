@@ -4,7 +4,7 @@ class without importing internal attribute-name strings directly.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, TYPE_CHECKING, TypeVar, overload
+from typing import Any, ForwardRef, NamedTuple, TYPE_CHECKING, TypeVar, overload
 
 from .._metadata import _UNSET, composed_records, own_metadata, read_metadata
 from .._metadata import MetadataKey, MetadataSetKey
@@ -308,7 +308,8 @@ def _handler_models(fn: Any) -> tuple[Any | None, Any | None]:
             payload = inner
             break
     reply = hints.get("return")
-    return payload, None if reply is None or reply is type(None) else reply
+    # The lenient resolver leaves an unresolvable name as a ForwardRef: no type to report.
+    return payload, None if reply is None or reply is type(None) or isinstance(reply, ForwardRef) else reply
 
 
 def reflect_exception_handlers(cls_or_fn: Any) -> tuple[Any, ...]:

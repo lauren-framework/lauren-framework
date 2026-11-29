@@ -540,10 +540,8 @@ def _event_handler(fn: Callable[..., Any]) -> _EventHandler:
     parameters = list(inspect.signature(fn).parameters.values())
     if not parameters:
         return _EventHandler(fn, None)
-    if parameters[0].name == "self":
-        parameters = parameters[1:]
-    # The first remaining parameter is ``conn``; the rest take the payload args.
-    return _EventHandler(fn, max(len(parameters) - 1, 0))
+    # Past ``self``, the first parameter is ``conn``; the rest take the payload args.
+    return _EventHandler(fn, max(sum(1 for p in parameters if p.name != "self") - 1, 0))
 
 
 def socketio_controller(

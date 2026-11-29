@@ -284,8 +284,6 @@ class WebSocketTestSession:
                 return inbox.popleft()
             if self._closed:
                 raise RuntimeError("session is closed")
-            if self._puller is None:
-                return await self._pull()
             await self._advance()
 
     def _inbox(self) -> deque[dict[str, Any]]:

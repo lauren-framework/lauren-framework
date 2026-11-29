@@ -1694,8 +1694,6 @@ class _Reader:
         self._stopper: asyncio.Future[Any] = asyncio.ensure_future(stop.wait())
 
     async def next(self) -> Any:
-        if self._stop.is_set():
-            return None
         receiving = asyncio.ensure_future(self._ws.receive())
         try:
             done, _ = await asyncio.wait(
@@ -1726,7 +1724,7 @@ async def _heartbeat_loop(
     ack = ws._heartbeat_ack
     assert ack is not None
     try:
-        while ws.connected:
+        while True:
             await asyncio.sleep(interval)
             frame = protocol.heartbeat()
             if frame is None or not ws.connected:
@@ -1865,10 +1863,7 @@ class _FrameRunner:
         except WebSocketDisconnect:
             return
         except Exception as exc:
-            try:
-                await self._on_error(exc)
-            except Exception:
-                _stdlib_logging.getLogger("lauren").exception("Error reporting a failed WebSocket frame")
+            await self._on_error(exc)
 
     async def _reply_cancelled(self, frame: InboundFrame) -> None:
         compiled = self._gateway.messages.get(frame.event) or self._gateway.messages.get(WILDCARD_EVENT)
@@ -2137,11 +2132,16 @@ async def _send_error_reply(ws: WebSocket, protocol: Any, frame: InboundFrame, e
     """Send the single error reply to ``frame`` (a silent no-op once the socket is gone)."""
     if not ws.connected:
         return
+    payload = error.to_payload()["error"]
     try:
-        await ws.send_frame(
-            protocol.encode_reply(frame, ok=False, error=error.to_payload()["error"], encode=ws._encode_json)
-        )
-    except Exception:
+        try:
+            out = protocol.encode_reply(frame, ok=False, error=payload, encode=ws._encode_json)
+        except Exception:
+            # An error detail the encoder cannot serialise must not leave the request unanswered.
+            payload = {"code": payload["code"], "message": payload["message"], "detail": {}}
+            out = protocol.encode_reply(frame, ok=False, error=payload, encode=ws._encode_json)
+        await ws.send_frame(out)
+    except Exception:  # the transport is gone: there is nobody to answer
         pass
 
 

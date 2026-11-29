@@ -270,3 +270,19 @@ def test_asyncapi_must_be_an_asyncapi_config() -> None:
 def test_decorator_errors_are_decoration_time_errors() -> None:
     with pytest.raises(DecoratorUsageError):
         ws_controller("/x", limits=object())  # type: ignore[arg-type]
+
+
+def test_emits_compile_without_a_validation_runtime() -> None:
+    from lauren._ws_runtime import _compile_emits
+
+    @emits(Usage, event="usage")
+    @ws_controller("/x", validate_outbound=True)
+    class Gateway: ...
+
+    registry, checked = _compile_emits(
+        Gateway, Gateway.__dict__["__lauren_ws_controller__"], validation=None, debug=False
+    )
+
+    assert registry.validate and registry is checked
+    assert dict(registry.validators) == {}
+    assert registry.types == {Usage: "usage"}

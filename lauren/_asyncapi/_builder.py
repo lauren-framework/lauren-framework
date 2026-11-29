@@ -227,10 +227,12 @@ class _AsyncAPIBuilder:
                 parts[slot].append(simple)
         binding: dict[str, Any] = {}
         for slot, schemas in parts.items():
-            if len(schemas) == 1:
+            if len(schemas) == 1 and "$ref" not in schemas[0]:
                 binding[slot] = schemas[0]
             elif schemas:
-                binding[slot] = {"allOf": schemas}
+                # A bare ``$ref`` would also read as an AsyncAPI Reference Object, which the
+                # binding's ``oneOf`` rejects as ambiguous: wrap it.
+                binding[slot] = {"type": "object", "allOf": schemas}
         if not binding:
             return None
         return {"bindingVersion": _WS_BINDING_VERSION, **binding}
@@ -330,12 +332,16 @@ class _AsyncAPIBuilder:
                 security = self._security((*connection_guards, *compiled.guards))
                 if security:
                     operation["security"] = security
-                if compiled.reply_mode != "never" and event != "__binary__":
+                # Replies are correlated by ``ref``, which only the JSON envelope carries.
+                if (
+                    compiled.reply_mode != "never"
+                    and event != "__binary__"
+                    and isinstance(protocol, JsonEnvelopeProtocol)
+                ):
                     reply_key = _unique(f"{message_key}.reply", used_messages)
                     reply_data = self._reply_data(compiled, event)
                     reply_payload, reply_type = self._envelope(protocol, "reply", event, reply_data)
-                    if isinstance(protocol, JsonEnvelopeProtocol):
-                        self.components.setdefault("WsError", copy.deepcopy(_ERROR_SCHEMA))
+                    self.components.setdefault("WsError", copy.deepcopy(_ERROR_SCHEMA))
                     messages[reply_key] = {
                         "name": f"{event}.reply",
                         "contentType": reply_type,
@@ -416,16 +422,14 @@ class _AsyncAPIBuilder:
                 f"AsyncAPI document has {len(self.issues)} issue(s)",
                 detail={"issues": [issue.to_dict() for issue in self.issues]},
             )
-        logger = getattr(app, "logger", None)
-        if logger is not None:
-            if self.issues:
-                logger.warn(
-                    f"AsyncAPI: {len(self.issues)} issue(s); set strict=True to fail", context="AsyncAPI"
-                )
-            for issue in self.issues:
-                logger.verbose(
-                    f"{issue.route} {issue.location}: {issue.reason}: {issue.message}", context="AsyncAPI"
-                )
+        if self.issues:
+            app.logger.warn(
+                f"AsyncAPI: {len(self.issues)} issue(s); set strict=True to fail", context="AsyncAPI"
+            )
+        for issue in self.issues:
+            app.logger.verbose(
+                f"{issue.route} {issue.location}: {issue.reason}: {issue.message}", context="AsyncAPI"
+            )
         return doc
 
     def _reply_data(self, compiled: Any, event: str) -> dict[str, Any]:

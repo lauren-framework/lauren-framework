@@ -124,9 +124,9 @@ def get_all_ws_gateways(app: Any) -> tuple[ReflectedWsGateway, ...]:
             # happen in practice but is defensive).
             compiled_msgs: dict[str, Any] = getattr(gw, "messages", {})
             cm = compiled_msgs.get(mm.event)
-            payload_model = mm.payload_model
-            if payload_model is None and cm is not None:
-                payload_model = next((ext.inner_type for ext in cm.extractions if ext.source == "json"), None)
+            payload_model = mm.payload_model or (
+                next((ext.inner_type for ext in cm.extractions if ext.source == "json"), None) if cm else None
+            )
             messages.append(
                 ReflectedWsMessage(
                     event=mm.event,
