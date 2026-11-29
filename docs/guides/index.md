@@ -145,6 +145,16 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Typed domain events between modules: `@on_event` handlers discovered and validated at startup, `EventBus` / request-scoped `EventPublisher`, inline / concurrent / background delivery, priorities, error policies, after-commit emission, testing aids.
 
+-   :material-power-plug: [__Plugins & Application Options__](plugins.md)
+
+    ---
+    Install a companion package with one line: `LaurenFactory.create(AppModule, plugins=[...])`. A `LaurenPlugin` adds global middlewares (ordered around the session engine), guards, providers, modules, mounts, lifecycle callbacks and OpenAPI / manifest sections through a validated `AppBuilder`; `AppOptions` is the one options model of `LaurenFactory.create` and `Lauren(...)`; mounted sub-apps start and stop with their parent.
+
+-   :material-view-module: [__Configurable & Global Modules__](configurable-modules.md)
+
+    ---
+    `ConfigurableModule[Options]` for `for_root` / `for_root_async` / `feature_module`: validated options, one module per configuration, services with ordinary lifecycle, a precise error when a template is configured twice; `@module(is_global=True)` for infrastructure exports.
+
 -   :material-puzzle: [__Socket.IO__](socketio.md)
 
     ---

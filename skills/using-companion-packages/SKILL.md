@@ -28,6 +28,21 @@ See [auth.md](auth.md) for `jwt_bearer`, `api_key`, and the public-route bypass 
 
 See [logging.md](logging.md) for `LoggingConfig` presets, request-log middleware, and `Logger` injection.
 
+## Installing with plugins
+
+A companion that ships a `LaurenPlugin` installs with one entry in `plugins=[...]`; the
+plugin adds its middleware, provider and module in the right place (the order of
+`plugins` is the order of installation, and a plugin may `require` earlier ones):
+
+```python fragment
+app = LaurenFactory.create(
+    AppModule,
+    plugins=[LoggingPlugin(LoggingConfig.for_production(...)), CorsPlugin(allow_origins=["https://myapp.com"])],
+)
+```
+
+The manual wiring below keeps working for every companion.
+
 ## Wiring all three together
 
 ```python

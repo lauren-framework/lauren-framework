@@ -27,7 +27,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 | [testing-lauren-apps](testing-lauren-apps/) | Lifespan-managed `TestClient` / `AsyncTestClient`, cookies & sessions, uploads, streams, `Test.create_testing_module` overrides, pytest plugin, startup-failure assertions |
 | [migrating-from-fastapi](migrating-from-fastapi/) | Side-by-side FastAPI → lauren equivalents (routing, DI, middleware, errors) |
 | [using-companion-packages](using-companion-packages/) | CORS, auth guards (`jwt_bearer`, `api_key`), structured logging with `lauren-logging` |
-| [building-companion-packages](building-companion-packages/) | Package structure, DI/module integration, CI/CD, `llms*.txt`, and publishing for Lauren ecosystem packages |
+| [building-companion-packages](building-companion-packages/) | Package structure, DI/module integration, `LaurenPlugin` / `ConfigurableModule`, CI/CD, `llms*.txt`, and publishing for Lauren ecosystem packages |
 | [common-patterns](common-patterns/) | Copy-paste complete patterns: auth CRUD, health check, background job, typed SSE stream, module composition from examples |
 
 ## Quick nav by error
