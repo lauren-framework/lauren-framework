@@ -7,6 +7,35 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `lauren.client` — typed API clients (F07). `ApiClient.in_process(app)` drives an app through ASGI on
+  the current event loop and `await api.call(UserController.get_user, id=42)` calls a handler **by
+  reference**, binding parameters by handler parameter name through the compiled extraction plan (list
+  parameters repeat their key, header / cookie wire names, percent-encoded paths, projected model bodies,
+  forms and multipart uploads), and returns the declared type: models, `Created` / `Accepted` / `Ok` /
+  `NoContent` rebuilt from the response contract (the `Location` header becomes `.location`), streams as
+  `ApiStream`, `ServerSentEvent`s for `EventStream` routes. Error envelopes (default, `rfc7807`,
+  `rfc9457`) are re-raised as the server's own error class; an unknown code raises `ApiError`, which is
+  not a `LaurenError`. `validate_params=True` validates arguments with the app's validators first.
+- `ApiClient.http(base_url, app=...)` / `SyncApiClient` (`ApiClient.sync_in_process`) and
+  `ApiClient.from_contract(...)`: the same calls over `httpx` (optional: `pip install "lauren[client]"`),
+  from a blocking test, or for consumers that cannot import the server (`build_contract(app)` /
+  `ClientContract`, with a stable SHA-256). `Transport` is one method, so retries and fakes are small
+  wrappers.
+- `lauren.reflect.get_route_plan(app, handler, route=None)` returns the read-only `RoutePlan` /
+  `ParamPlan` / `BodyPlan` / `ResultPlan` of a route — wire names, body kind, declared results, `@raises`
+  classes, server-filled parameters — before startup.
+- `LaurenError.from_payload(payload, status=..., headers=...)` rebuilds an error from its default or RFC
+  9457 / 7807 envelope without calling its `__init__`, restoring `MethodNotAllowedError.allow`,
+  `retry_after` and `ExtractorError.issues`.
+- `generate_python_client(app_or_document, package=..., models="dataclass" | "pydantic")` writes a
+  standalone, `mypy --strict`-clean client package (sync and async over `httpx`, one error class per
+  `x-lauren-error-codes` code, `py.typed`) and a `.lauren-client.json` whose `contract_sha256` feeds
+  `GeneratedClient.check(directory)` drift detection. `lauren_extensions` is an `OpenAPIConfig`
+  transformer adding `x-lauren-route-name` and `x-lauren-controller` to each operation.
+- The `client` extra (`lauren[client]`) installs `httpx` for the HTTP transport.
+
 ## [1.13.0] - 2026-11-29
 
 ### Added

@@ -160,6 +160,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Named routes, `request.url_for` / `url_path_for` from a name or a handler reference, the injectable `UrlBuilder`, the request URL model behind trusted proxies (`ProxyConfig`), and expiring signed links (`ValidSignature`).
 
+-   :material-api: [__Typed API Clients__](typed-clients.md)
+
+    ---
+    `ApiClient.in_process(app)` / `.http(...)` call route handlers by reference and return the declared types, typed results and the server's own error classes; contracts for consumers that cannot import the server, a sync facade, and `generate_python_client` with a drift check.
+
 -   :material-lightning-bolt: [__Background Tasks__](background-tasks.md)
 
     ---

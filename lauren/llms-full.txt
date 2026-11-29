@@ -38,27 +38,28 @@ common mistakes.
 27. [Error Catalog](#error-catalog)
 28. [Debug Error Pages](#debug-error-pages)
 29. [Testing](#testing)
-30. [Strict Decorator Inheritance](#strict-decorator-inheritance)
-31. [OpenAPI 3.1 Generation](#openapi-31-generation)
-32. [Logging](#logging)
-33. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
-34. [Health & Readiness](#health--readiness)
-35. [Application Events](#application-events)
-36. [WebSockets](#websockets)
-37. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
-38. [Typed Streaming](#typed-streaming)
-39. [Socket.IO Compatibility](#socketio-compatibility)
-40. [Sessions](#sessions)
-41. [Stores & Caching](#stores--caching)
-42. [Codecs & content negotiation](#codecs--content-negotiation)
-43. [Configuration](#configuration)
-44. [Static Files](#static-files)
-45. [Request Arena](#request-arena)
-46. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-47. [AI Documentation Access](#ai-documentation-access)
-48. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-49. [Companion Packages](#companion-packages)
-50. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+30. [Typed Clients](#typed-clients)
+31. [Strict Decorator Inheritance](#strict-decorator-inheritance)
+32. [OpenAPI 3.1 Generation](#openapi-31-generation)
+33. [Logging](#logging)
+34. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
+35. [Health & Readiness](#health--readiness)
+36. [Application Events](#application-events)
+37. [WebSockets](#websockets)
+38. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
+39. [Typed Streaming](#typed-streaming)
+40. [Socket.IO Compatibility](#socketio-compatibility)
+41. [Sessions](#sessions)
+42. [Stores & Caching](#stores--caching)
+43. [Codecs & content negotiation](#codecs--content-negotiation)
+44. [Configuration](#configuration)
+45. [Static Files](#static-files)
+46. [Request Arena](#request-arena)
+47. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+48. [AI Documentation Access](#ai-documentation-access)
+49. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+50. [Companion Packages](#companion-packages)
+51. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -3860,6 +3861,151 @@ def disable_pydantic():
 
 The `_preload_lauren` session fixture is critical: if any Lauren module is first imported while pydantic is blocked, the module-level `_PYDANTIC_AVAILABLE` flag is set to `False` permanently for that session — even after pydantic is restored. Pre-importing with all deps available prevents this contamination.
 
+### Typed assertions with `ApiClient.in_process`
+
+Instead of `client.get(f"/users/{id}").json()` (a URL string and a `dict`), call the handler by reference
+and assert on the declared type — see **Typed Clients**:
+
+```python
+async with ApiClient.in_process(app) as api:          # lauren.client; current event loop, lifespan included
+    user = await api.call(UserController.get_user, id=42)      # -> UserOut
+    created = await api.call(UserController.create, body=CreateUser(name="Ada"))
+    assert isinstance(created, Created) and created.location == f"/users/{created.value.id}"
+    with pytest.raises(UserNotFound):                          # the class the server raised
+        await api.call(UserController.get_user, id=999)
+# synchronous tests: with ApiClient.sync_in_process(app) as api: api.call(...)
+```
+
+---
+
+## Typed Clients
+
+`lauren.client` (not re-exported from the root) calls a Lauren app's route
+handlers **by reference** and returns the declared types. It reads the compiled
+extraction plans, response contracts (F01), type compiler (F02), error classes
+(F05) and URL templates (F10) of the app — never starting it — so what it sends is
+what the server's extractors read back. Public names: `ApiClient`,
+`SyncApiClient`, `ApiError`, `ApiStream`, `Transport`, `RawRequest`,
+`RawResponse`, `InProcessTransport`, `HttpxTransport`, `ClientContract`,
+`build_contract`, `generate_python_client`, `GeneratedClient`, `ClientDrift`,
+`lauren_extensions`; the read-only route view is `lauren.reflect.get_route_plan`
+(`RoutePlan`, `ParamPlan`, `BodyPlan`, `ResultPlan`, `WireField`).
+
+```python run
+from dataclasses import dataclass
+
+from lauren import Created, LaurenFactory, NotFoundError, Query, controller, get, module, post, raises
+from lauren.client import ApiClient, ApiError, build_contract, generate_python_client
+
+
+@dataclass
+class AccountOut:
+    id: int
+    owner: str
+
+
+@dataclass
+class OpenAccount:
+    owner: str
+
+
+class AccountNotFound(NotFoundError):
+    code = "account_not_found"
+
+
+@controller("/accounts")
+class AccountController:
+    @get("/{id}")
+    @raises(AccountNotFound)
+    async def show(self, id: int) -> AccountOut:
+        if id == 404:
+            raise AccountNotFound("no such account", detail={"id": id})
+        return AccountOut(id, "ada")
+
+    @post("/")
+    async def open(self, body: OpenAccount) -> Created[AccountOut]:
+        return Created(AccountOut(9, body.owner), location="/accounts/9")
+
+    @get("/")
+    async def by_owner(self, owners: Query[list[str]]) -> list[AccountOut]:
+        return [AccountOut(i, o) for i, o in enumerate(owners)]
+
+
+@module(controllers=[AccountController])
+class AccountModule:
+    pass
+
+
+account_app = LaurenFactory.create(AccountModule)
+
+async with ApiClient.in_process(account_app) as api:        # no sockets; lifespan runs on async with
+    assert await api.call(AccountController.show, id=7) == AccountOut(7, "ada")
+    opened = await api.call(AccountController.open, body=OpenAccount("grace"))
+    assert isinstance(opened, Created) and opened.location == "/accounts/9"
+    listed = await api.call(AccountController.by_owner, owners=["a,b", "c"])   # ?owners=a%2Cb&owners=c
+    assert [a.owner for a in listed] == ["a,b", "c"]
+    try:
+        await api.call(AccountController.show, id=404)
+    except AccountNotFound as exc:                           # the class the server raised
+        assert exc.code == "account_not_found" and exc.detail == {"id": 404}
+    try:
+        await api.call(AccountController.show)               # TypeError before anything is sent
+    except TypeError as exc:
+        assert "missing required parameter 'id'" in str(exc)
+
+contract = build_contract(account_app)                       # JSON for consumers that cannot import the app
+assert contract.sha256 == build_contract(account_app).sha256
+generated = generate_python_client(account_app, package="accounts_client")
+assert "def show(self, *, id: int) -> AccountOut:" in generated.files["client.py"]
+```
+
+### ApiClient
+
+- `ApiClient.in_process(app, *, client=None, validate_params=False, timeout=None, errors=(), **options)`
+  — ASGI on the current event loop through `AsyncTestClient`; `async with` starts and stops the app.
+  `client=` shares an existing `AsyncTestClient` (one driver per app: a second one raises).
+- `ApiClient.http(base_url, *, app=None, contract=None, client=None, ...)` — `httpx` (optional:
+  `pip install "lauren[client]"`; a missing install raises `ImportError` naming the extra). `app` is the
+  remote service's app, imported but **not started**; `contract` replaces it.
+- `ApiClient.from_contract(contract, *, base_url=None, transport=None, ...)` — no server types: operations
+  are called by route name or `operationId`, bodies decode to plain JSON data.
+- `ApiClient(transport, *, app=None, contract=None, ...)` — any `Transport` (`async send(RawRequest) ->
+  RawResponse`); `SyncApiClient` / `ApiClient.sync_in_process(app)` are the blocking twins
+  (`TestClient` portal loop, `httpx.Client`).
+- `await api.call(handler, /, *, route=None, headers=None, timeout=None, **params)`; `api.plan(handler)`
+  returns the `RoutePlan`.
+
+### Binding and decoding
+
+- Parameters bind by **handler parameter name**: path (percent-encoded through the route's URL template),
+  query (`list` repeats the key; a model query parameter spreads over its wire fields), header / cookie
+  (wire names; `_` → `-`), the body parameter, form fields and uploads (`(filename, bytes[, type])`).
+  Model bodies are projected onto the declared type, encoded with the app's encoder / codecs.
+- `Request`, `ExecutionContext`, `BackgroundTasks`, `Session`, DI and state parameters are server-filled:
+  passing them, unknown names or omitting required ones raises `TypeError` listing the accepted names. A
+  handler on several routes needs `route=` (route name or `(method, path_template)`), else `LookupError`.
+- Results: the status picks the declared F01 result — `Created(value, location=)`, `Accepted`, `Ok`,
+  `NoContent()` are rebuilt; the body is validated into the declared type. Undeclared success status →
+  `ApiError(code="undeclared_status")`; a body that does not fit → `ApiError(code="response_decode_error")`
+  (`detail["issues"]`). `StreamingResponse[T]` → `ApiStream` of items; `EventStream` → `ServerSentEvent`s;
+  `Page[T]` → the JSON envelope.
+- Errors: default / `rfc7807` / `rfc9457` envelopes are re-raised as the server's class
+  (`@raises` classes, then `error_catalog()`, then `errors=[...]`) through `LaurenError.from_payload`;
+  an unknown `code` raises `ApiError(status, code, message, detail)` — **not** a `LaurenError`.
+- `validate_params=True` validates arguments (constraints included) with the app's validators before
+  sending and raises `ValidationFailed`.
+
+### Contracts, generators and drift
+
+- `build_contract(app)` → `ClientContract` (`data`, `sha256`, `to_json()`, `from_json()`): every route's
+  wire plan, results, `@raises` codes and the OpenAPI hash.
+- `generate_python_client(app_or_document, *, package, models="dataclass" | "pydantic", client_name=None)` →
+  `GeneratedClient` (`files`, `contract_sha256`, `write(dir)`, `check(dir) -> ClientDrift`): a standalone
+  package (`httpx` only) with models, one error class per `x-lauren-error-codes` code, keyword-only typed
+  sync / async methods, `py.typed` and `.lauren-client.json`. `ClientDrift.ok` / `.summary()` gate CI.
+- `OpenAPIConfig(transformers=[lauren_extensions])` adds `x-lauren-route-name` and `x-lauren-controller`
+  to every operation. A TypeScript generator belongs to `lauren-cli`; any OpenAPI 3.1 generator also works.
+
 ---
 
 ## Strict Decorator Inheritance
@@ -6026,6 +6172,7 @@ route = get_route_metadata(app, "GET", "/users/{id}")  # ReflectedRoute | None
 | `get_all_routes(app)` | `tuple[ReflectedRoute, ...]` |
 | `get_all_ws_gateways(app)` | `tuple[ReflectedWsGateway, ...]` |
 | `get_route_metadata(app, method, path)` | `ReflectedRoute \| None` |
+| `get_route_plan(app, handler, *, route=None)` | `RoutePlan` — works **before** startup (see Typed Clients) |
 
 ### Compiled application manifest (no lifecycle startup)
 

@@ -162,6 +162,9 @@ nox -s ver_dec -- --patch
 |                                   | the optional `lauren-logging` companion)     |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
+| `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
+| `lauren/_client/`                 | Client internals: request binding + wire encoding (`_encode`), response / error / stream decoding (`_decode`), transports (`_transports`), contract (`_contract`), Python code generator (`_codegen`, `_codegen_runtime`), vendor extensions (`_extensions`) |
+| `lauren/reflect/_plan.py`         | `get_route_plan` / `RoutePlan` / `ParamPlan` / `BodyPlan` / `ResultPlan`: the read-only compiled route view (works before startup) |
 | `lauren/_di/_overrides.py`        | Build-time override plan read by `LaurenFactory.create` (only set by `lauren.testing`) |
 | `lauren/docs.py`                  | Programmatic access to llms*.txt             |
 | `lauren/llms-full.txt`            | Public-API reference for AI ingestion        |
@@ -333,6 +336,7 @@ Welcome aboard.
 | Add WebSocket / SSE / streaming | `lauren/websockets.py`, `lauren/sse.py` | `skills/building-lauren-streaming/` |
 | Serve static files | `lauren/_staticfiles.py` | `skills/building-lauren-apps/` §Static files |
 | Write unit or integration tests | `tests/integration/test_di.py` | `skills/testing-lauren-apps/` |
+| Call a Lauren API from Python (typed), generate a client | `lauren/client.py`, `lauren/reflect/_plan.py` | `skills/generating-lauren-clients/` |
 | Mock / replace a provider in tests | `lauren/testing/_module.py` | `Test.create_testing_module(...)` in `skills/testing-lauren-apps/` |
 | Add a background task | `lauren/background.py` | `skills/building-lauren-background-tasks/` |
 | Decouple modules with domain events | `lauren/events.py` | `skills/building-lauren-events/` |
@@ -369,6 +373,7 @@ Welcome aboard.
 | Redis behind the cache / sessions (a `Store` over `redis.asyncio`) | `skills/redis-caching/` |
 | Typed configuration: `ConfigModule`, sources, profiles, `Secret[T]` | `skills/building-lauren-config/` |
 | `TestClient`, async tests, mock providers | `skills/testing-lauren-apps/` |
+| Typed clients: `ApiClient`, `build_contract`, `generate_python_client`, drift checks | `skills/generating-lauren-clients/` |
 | FastAPI → lauren side-by-side equivalents | `skills/migrating-from-fastapi/` |
 | CORS, auth guards, structured logging | `skills/using-companion-packages/` |
 | Copy-paste: CRUD, health check, background job, SSE | `skills/common-patterns/` |
@@ -405,6 +410,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Custom response subclasses and response factories | `docs/guides/custom-responses.md` / `docs/guides/file-responses.md` |
 | Status codes, typed results, response filtering, `@raises`, `json_fallback` | `docs/guides/response-contracts.md` |
 | Testing playbook | `skills/testing-lauren-apps/SKILL.md` |
+| Typed clients (in-process, HTTP, contract, generated package) | `docs/guides/typed-clients.md` |
 | Release / versioning process | `docs/development/release.md` / `docs/development/versioning.md` |
 
 ## Common Startup Errors

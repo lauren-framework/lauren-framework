@@ -355,6 +355,14 @@ Starting an app that a client already drives on a *different* loop raises a
 `RuntimeError` naming both clients. With pytest-asyncio, give session-scoped
 async clients `loop_scope="session"`.
 
+### Typed assertions
+
+For assertions on the declared types instead of URL strings and dicts, call the
+handler by reference with `lauren.client.ApiClient.in_process(app)` (async) or
+`ApiClient.sync_in_process(app)`: `await api.call(UserController.get_user, id=42)`
+returns a `UserOut`, a `Created` keeps its `location`, and the server's own error
+classes are re-raised. See the [typed clients guide](typed-clients.md).
+
 ---
 
 ## Drivers without lifespan events

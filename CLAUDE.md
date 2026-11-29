@@ -148,6 +148,8 @@ lauren/                      — framework package
 ├── urls.py                  — URL, UrlBuilder, ProxyConfig, UrlSigningConfig, ValidSignature (named routes, proxies, signed URLs)
 ├── socketio.py              — public Socket.IO controller surface
 ├── testing/                 — TestClient / AsyncTestClient, Test.create_testing_module, pytest_plugin
+├── client.py                — public typed clients: ApiClient / SyncApiClient, ApiError, transports, build_contract, generate_python_client
+├── _client/                 — client internals: binding / wire encoding, decoding + error mapping, transports, contract, Python codegen (private)
 ├── types.py                 — Request, Response, State, Headers, Scope, Discriminated, …
 ├── validation.py            — public validation surface: markers, ValidationPolicy, ValidationIssue, TypeCompiler, validate
 ├── websockets.py            — @ws_controller, @on_message, WebSocket, BroadcastGroup
@@ -299,6 +301,7 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Validate a payload outside a request (service, job, command) | `app.type_compiler.compile(T).validate(data)` |
 | Copy Lauren metadata (guards, interceptors, …) to another class/fn | `@propagate_metadata(source)` |
 | Read all routes declared on a controller | `reflect_routes(cls)` → `tuple[ReflectedRoute, ...]` |
+| Call my API from Python tests / services with types | `lauren.client.ApiClient` — `await api.call(UserController.get_user, id=42)` via `ApiClient.in_process(app)` (tests) or `.http(base_url, app=...)` (services); `generate_python_client(app, package=...)` for a standalone package + drift check |
 | Replace a provider / guard / middleware in a test | `Test.create_testing_module(AppModule).override_provider(X).use_value(fake).compile()` |
 | Query the compiled route table of a running app | `get_all_routes(app)`, `get_route_metadata(app, method, path)` |
 | Read any `@use_*` metadata from a class without `__dict__` access | `reflect_guards`, `reflect_interceptors`, `reflect_exception_handlers`, … |
@@ -784,6 +787,11 @@ exit).
   factory warns whenever they are on, and a production `Profile` from the typed
   configuration module makes `debug=` a `StartupError`
   (`reason="debug_in_production"`).
+- ❌ Hand-writing client code for a Lauren API: `client.get(f"/users/{id}").json()` in tests, comma-joined list
+  parameters, hand-synced types and one `except Exception` for every error. Use `lauren.client.ApiClient`
+  (`api.call(UserController.get_user, id=42)` returns the declared type, repeats list keys like the server
+  reads them and re-raises the server's own error class); generate shipped clients with
+  `generate_python_client` and gate drift with `GeneratedClient.check`. `ApiError` is not a `LaurenError`.
 - ❌ Treating `/docs` as a best-effort runtime view of an app. OpenAPI consumes
   compiled route/extraction/response plans, builds once per app when docs are
   enabled, and serves cached bytes. Use `OpenAPIConfig(strict=True)` in CI to

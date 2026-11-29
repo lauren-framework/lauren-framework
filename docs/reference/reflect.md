@@ -137,6 +137,37 @@ For CI and command-line use, see the [tooling guide](../guides/tooling.md).
 
 ---
 
+## Route plans (before startup)
+
+`get_route_plan(app, handler, route=None)` returns one route's compiled shape as a read-only
+`RoutePlan`: method, path template, F10 name, client-facing parameters (source, wire name, array,
+required), the request body (`json` / `form` / `multipart` / `bytes` / `stream`), the declared results with
+their typed wrappers, `@raises` classes, streaming kind and the parameters the server fills itself. It
+works as soon as `LaurenFactory.create()` returns; the [typed client](../guides/typed-clients.md) is
+built on it.
+
+```python fragment
+from lauren.reflect import get_route_plan
+
+plan = get_route_plan(app, UserController.get_user)
+print(plan.method, plan.path_template, plan.name)       # GET /users/{id} users.show
+print([(p.name, p.source, p.wire_name) for p in plan.params])
+```
+
+::: lauren.reflect.get_route_plan
+
+::: lauren.reflect.RoutePlan
+
+::: lauren.reflect.ParamPlan
+
+::: lauren.reflect.BodyPlan
+
+::: lauren.reflect.ResultPlan
+
+::: lauren.reflect.WireField
+
+---
+
 ## Result types
 
 ### `ReflectedRoute`

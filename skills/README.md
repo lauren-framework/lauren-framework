@@ -25,6 +25,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 | [building-lauren-config](building-lauren-config/) | Typed settings validated in `LaurenFactory.create`: `ConfigModule.for_root`/`for_feature`, `.env`/TOML/environment sources, profiles, `Secret[T]`, `load_settings`, `ConfigValidationError` |
 | [health-check-probes](health-check-probes/) | Liveness / readiness / startup probes: `HealthModule.for_root()`, `@health_check`, details policy, `app.lifecycle_state`, `begin_draining()`, Kubernetes manifests |
 | [testing-lauren-apps](testing-lauren-apps/) | Lifespan-managed `TestClient` / `AsyncTestClient`, cookies & sessions, uploads, streams, `Test.create_testing_module` overrides, pytest plugin, startup-failure assertions |
+| [generating-lauren-clients](generating-lauren-clients/) | Typed clients: `ApiClient.in_process` / `.http` / `.from_contract` / `SyncApiClient`, calling handlers by reference, error classes rebuilt from envelopes, `build_contract`, `generate_python_client` with a drift check, `get_route_plan` |
 | [migrating-from-fastapi](migrating-from-fastapi/) | Side-by-side FastAPI → lauren equivalents (routing, DI, middleware, errors) |
 | [using-companion-packages](using-companion-packages/) | CORS, auth guards (`jwt_bearer`, `api_key`), structured logging with `lauren-logging` |
 | [building-companion-packages](building-companion-packages/) | Package structure, DI/module integration, CI/CD, `llms*.txt`, and publishing for Lauren ecosystem packages |
