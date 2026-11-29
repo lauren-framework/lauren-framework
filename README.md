@@ -144,6 +144,11 @@ core ideas:
 * **Three-scope DI** — `SINGLETON`, `REQUEST`, and `TRANSIENT` scopes with
   Protocol bindings, multi-bindings (`list[T]`), and NestJS-style custom
   providers (`use_value` / `use_class` / `use_factory` / `use_existing`).
+* **Advanced DI** — optional injection (`T | None`), `ModuleRef` for runtime
+  resolution with module visibility (no global container), `Lazy[T]` to break a
+  provider cycle, `Factory[T]` for a fresh instance per call, keyed providers
+  (`key=`, `Keyed`, `dict[str, T]` strategy registries) and singletons built
+  exactly once under concurrency. See [Advanced DI](docs/guides/advanced-di.md).
 * **Pipes** — Post-extraction value transforms: validate, coerce, or enrich
   parameters before they reach the handler. Function-based, class-based,
   chainable, and DI-aware.

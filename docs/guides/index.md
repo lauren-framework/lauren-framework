@@ -14,6 +14,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `use_value`, `use_class`, `use_factory`, `use_existing`, `Token`, and `Inject` — when `@injectable` isn't enough.
 
+-   :material-transit-connection-variant: [__Advanced Dependency Injection__](advanced-di.md)
+
+    ---
+    `T | None` optional injection, `ModuleRef` for dynamic resolution without a global container, `Lazy[T]` to break cycles, `Factory[T]` for a fresh instance per call, keyed providers and `dict[str, T]` registries, and single-flight singletons.
+
 -   :material-auto-fix: [__Implicit Parameter Extraction__](implicit-params.md)
 
     ---

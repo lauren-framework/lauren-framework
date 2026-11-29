@@ -166,6 +166,7 @@ nav:
     - Declaring an Injectable: guides/declaring-injectables.md
     - Custom Providers: guides/custom-providers.md
     - Dependency Injection — Complete Reference: guides/dependency-injection.md
+    - Advanced Dependency Injection: guides/advanced-di.md
     - Implicit Parameter Extraction: guides/implicit-params.md
     - Validation: guides/validation.md
     - Pagination: guides/pagination.md

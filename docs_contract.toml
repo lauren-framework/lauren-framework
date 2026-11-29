@@ -27,6 +27,10 @@
     "aiter_bytes", "aiter_text", "aiter_lines", "aiter_sse", "aread", "aclose",
 ]
 "lauren.testing.CookieJar" = ["get", "set", "delete", "clear", "as_dict"]
+"lauren.ModuleRef" = ["get", "resolve", "create", "strict", "module", "is_strict"]
+"lauren.Lazy" = ["get"]
+"lauren.Factory" = ["__call__"]
+"lauren.Keyed" = ["key"]
 "lauren.testing.StoredCookie" = ["name", "value", "domain", "path", "expires", "secure", "http_only", "same_site", "host_only"]
 "lauren.testing.Test" = ["create_testing_module"]
 "lauren.testing.TestingModuleBuilder" = [

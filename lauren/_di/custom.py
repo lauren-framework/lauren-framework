@@ -39,6 +39,7 @@ from ..exceptions import (
     DecoratorUsageError,
 )
 from ..types import Scope
+from ._advanced import KeyedToken
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +219,10 @@ class CustomProvider:
         multi: When ``True``, the token participates in lauren's
             multi-binding collection so consumers requesting
             ``list[T]`` see this provider alongside others.
+        key: When set, the provider is bound under the composite token
+            ``(provide, key)`` instead of the bare ``provide``: consumers
+            inject it with ``Annotated[T, Keyed(key)]`` or collect every
+            key of ``T`` with ``dict[str, T]``.
     """
 
     provide: Any
@@ -230,6 +235,7 @@ class CustomProvider:
     scope: Scope = Scope.SINGLETON
     multi: bool = False
     name: str = ""  # human-readable label used in errors / logs
+    key: str | None = None
 
     def __post_init__(self) -> None:  # pragma: no cover - defensive guard
         valid = {"value", "class", "factory", "existing"}
@@ -283,11 +289,29 @@ def _validate_token(token: Any, *, where: str) -> None:
         )
 
 
+def _validate_key(key: str | None, *, multi: bool, where: str) -> None:
+    """Reject an unusable ``key=`` (not a non-empty string, or combined with ``multi``)."""
+    if key is None:
+        return
+    if not isinstance(key, str) or not key:
+        raise DecoratorUsageError(
+            f"{where}: key must be a non-empty string; got {key!r}.",
+            detail={"reason": "invalid_key", "key": repr(key)},
+        )
+    if multi:
+        raise DecoratorUsageError(
+            f"{where}: key= and multi=True cannot be combined; a keyed provider is collected with "
+            "dict[str, T], a multi-bound one with list[T].",
+            detail={"reason": "key_with_multi"},
+        )
+
+
 def use_value(
     *,
     provide: Any,
     value: Any,
     multi: bool = False,
+    key: str | None = None,
 ) -> CustomProvider:
     """Bind ``provide`` to a pre-built value.
 
@@ -311,14 +335,19 @@ def use_value(
     :func:`use_value` registrations sharing a token can be assembled
     into a list with ``list[T]`` consumers, although the more common
     multi-binding pattern is on services rather than values.
+
+    ``key="test"`` binds the value under ``(provide, "test")`` instead of the
+    bare token — see :class:`~lauren.Keyed`.
     """
     _validate_token(provide, where="use_value")
+    _validate_key(key, multi=multi, where="use_value")
     return CustomProvider(
         provide=provide,
         kind="value",
         value=value,
         multi=multi,
         name="useValue",
+        key=key,
     )
 
 
@@ -328,6 +357,7 @@ def use_class(
     use: type,
     scope: Scope = Scope.SINGLETON,
     multi: bool = False,
+    key: str | None = None,
 ) -> CustomProvider:
     """Bind ``provide`` to a class — typically *different* from the token.
 
@@ -344,8 +374,12 @@ def use_class(
     the ``@injectable`` decoration: lauren auto-marks classes used in
     ``use_class`` with the matching scope so the factory machinery
     works end-to-end.
+
+    ``key="stripe"`` binds the class under ``(provide, "stripe")`` instead of
+    the bare token — see :class:`~lauren.Keyed`.
     """
     _validate_token(provide, where="use_class")
+    _validate_key(key, multi=multi, where="use_class")
     if not isinstance(use, type):
         raise DecoratorUsageError(
             f"use_class.use must be a class; got {use!r}",
@@ -358,6 +392,7 @@ def use_class(
         scope=scope,
         multi=multi,
         name="useClass",
+        key=key,
     )
 
 
@@ -368,6 +403,7 @@ def use_factory(
     injects: Iterable[Any] = (),
     scope: Scope = Scope.SINGLETON,
     multi: bool = False,
+    key: str | None = None,
 ) -> CustomProvider:
     """Bind ``provide`` to the result of calling ``factory``.
 
@@ -391,8 +427,12 @@ def use_factory(
     Async factories work transparently — lauren awaits the return value
     when it's a coroutine, so an ``async def`` factory is just a
     factory.
+
+    ``key="stripe"`` binds the result under ``(provide, "stripe")`` instead of
+    the bare token — see :class:`~lauren.Keyed`.
     """
     _validate_token(provide, where="use_factory")
+    _validate_key(key, multi=multi, where="use_factory")
     if not callable(factory):
         raise DecoratorUsageError(
             f"use_factory.factory must be callable; got {factory!r}",
@@ -412,6 +452,7 @@ def use_factory(
         scope=scope,
         multi=multi,
         name="useFactory",
+        key=key,
     )
 
 
@@ -452,12 +493,18 @@ def use_existing(
 # ---------------------------------------------------------------------------
 
 
+def custom_token(custom: CustomProvider) -> Any:
+    """The token a custom provider is bound under: ``provide``, or ``(provide, key)`` when keyed."""
+    return custom.provide if custom.key is None else KeyedToken(custom.provide, custom.key)
+
+
 def normalise_provider_token(p: Any) -> Any:
     """Return the DI token a ``providers=[...]`` entry exposes.
 
     * a class           → the class itself
     * a function        → the function (function-provider token)
-    * a CustomProvider  → its :attr:`CustomProvider.provide` field
+    * a CustomProvider  → its :attr:`CustomProvider.provide` field (the
+      composite ``(provide, key)`` token when it is keyed)
     * any other hashable → returned untouched
 
     Used during module-graph construction so the export validator and
@@ -466,7 +513,7 @@ def normalise_provider_token(p: Any) -> Any:
     programming error and surface a typed exception.
     """
     if isinstance(p, CustomProvider):
-        return p.provide
+        return custom_token(p)
     return p
 
 
@@ -485,6 +532,7 @@ __all__ = [
     "use_class",
     "use_factory",
     "use_existing",
+    "custom_token",
     "normalise_provider_token",
     "is_custom_provider",
 ]

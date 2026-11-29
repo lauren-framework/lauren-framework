@@ -282,7 +282,7 @@ Any ASGI callable (not just `LaurenApp`) can be mounted — this includes Starle
 
 ## Decorators
 
-### `@injectable(*, scope=Scope.SINGLETON, provides=None, multi=False)`
+### `@injectable(*, scope=Scope.SINGLETON, provides=None, multi=False, key=None)`
 
 Marks a class as a DI provider.
 
@@ -304,6 +304,7 @@ class DbSession:
   - `Scope.TRANSIENT` — new instance every resolution
 - `provides=[Protocol, ...]` — register the class as an implementation of one or more Protocols.
 - `multi=True` — permit multiple providers for the same token; resolution returns a list.
+- `key="stripe"` (needs `provides=[...]`) — bind under `(token, "stripe")` instead of the bare token; inject with `Annotated[T, Keyed("stripe")]` or `dict[str, T]` (see Advanced injection).
 
 **Rule:** subclasses of `@injectable` classes are NOT automatically injectable. You must re-decorate explicitly:
 
@@ -1240,6 +1241,7 @@ class LegacyUser(ExtractionMarker):
 - `container.get_provider(token)` — get the `Provider` metadata.
 - `container.has_provider(token)` — membership test.
 - `container.set_singleton(cls, instance)` — manually install a singleton (useful for tests).
+- `container.module_ref(module)` — the `ModuleRef` of a module (one per module; see Advanced injection).
 
 ### Scopes and their constraints
 
@@ -1353,6 +1355,107 @@ class Settings:
 ```
 
 
+### Advanced injection: optional, `ModuleRef`, `Lazy`, `Factory`, keyed
+
+Prefer constructor injection; reach for these when the graph needs them. Everything is validated in `LaurenFactory.create` (cycles, scope narrowing, visibility, ambiguity, duplicate keys), except `ModuleRef` lookups, which apply the same rules at run time. Full guide: `docs/guides/advanced-di.md`.
+
+**Optional injection — `T | None`.** A constructor parameter, function-provider parameter, class-body field or handler parameter annotated `T | None` (or `Optional[T]`) resolves to the visible provider of `T`, or to `None` when there is none. Only a provider token is optional (`str | None` and `A | B | None` are unchanged). Ambiguity and scope violations still fail startup; a parameter default wins over `None`; an optional field with no provider is `None` unless `__init__` already assigned it; a handler `Model | None` that is a JSON body type keeps its optional-body rule (DI wins only when `T` is a provider visible from the controller's module). Each optional that found no provider is logged at `VERBOSE` during startup.
+
+```python run
+from lauren import LaurenFactory, injectable, module
+
+class SmsGateway: ...        # not registered anywhere
+
+@injectable()
+class Cache: ...
+
+@injectable()
+class Notifier:
+    cache: Cache | None                      # injected (formerly skipped silently)
+
+    def __init__(self, sms: SmsGateway | None) -> None:
+        self.sms = sms                       # None: no provider is visible
+
+@module(providers=[Cache, Notifier])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+notifier = await app.container.resolve(Notifier)
+assert notifier.sms is None and isinstance(notifier.cache, Cache)
+```
+
+**Single-flight construction.** A singleton is built once however many callers resolve it concurrently (the first constructs, the rest await it); a failure reaches every waiter and a later call retries; a request-scoped provider is built once per request cache. A provider that resolves itself while being built raises `CircularDependencyError` (`detail["reason"] == "reentrant_resolution"`).
+
+**`ModuleRef`** — a module-scoped facade that replaces a global container. Inject it (`def __init__(self, refs: ModuleRef)`); a provider gets the reference of its declaring module, a handler parameter typed `ModuleRef` its controller's module.
+
+- `refs.get(token)` — sync; an already-constructed singleton visible from the module (`MissingProviderError` when absent / invisible, `LifecycleViolationError` when not a singleton or not constructed yet).
+- `await refs.resolve(token)` — any singleton or transient token visible from the module; a `REQUEST` token raises `LifecycleViolationError`.
+- `await refs.create(cls)` — builds an **unregistered** class with DI-resolved dependencies; not cached or registered; `@post_construct` runs.
+- `refs.strict(False)` — a view that resolves across every module (explicit, for framework code).
+
+```python run
+import asyncio
+from lauren import LaurenFactory, ModuleRef, injectable, module
+
+@injectable()
+class Clock:
+    now = 1
+
+@injectable()
+class Locator:
+    def __init__(self, refs: ModuleRef) -> None:
+        self.refs = refs
+
+@module(providers=[Clock, Locator])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+refs = (await app.container.resolve(Locator)).refs
+clocks = await asyncio.gather(*(refs.resolve(Clock) for _ in range(4)))
+assert all(c is clocks[0] for c in clocks) and refs.get(Clock) is clocks[0]
+```
+
+**`Lazy[T]` and `Factory[T]`:**
+
+| | `Lazy[T]` | `Factory[T]` |
+|---|---|---|
+| Resolves | once, on the first `await lazy.get()` (memoised, single-flight) | on every `await factory()` |
+| `T` must be | any visible provider, normal scope narrowing | `Scope.TRANSIENT` (else `DIScopeViolationError`, hint: inject `T` directly) |
+| Cycle detection | the edge is **excluded**: a cycle with a `Lazy` edge is allowed | included; a cycle without a `Lazy` edge raises `CircularDependencyError` |
+
+**Keyed providers.** `@injectable(provides=[T], key="stripe")` (and `use_value` / `use_class` / `use_factory(..., key="stripe")`) binds under `(T, "stripe")` **instead of** bare `T`. Inject one with `Annotated[T, Keyed("stripe")]`, or all with `dict[str, T]` (registration order; no keyed provider fails startup; a duplicate key raises `DuplicateBindingError`). Keyed providers never appear in `list[T]`; `key=` cannot be combined with `multi=True`; exporting bare `T` exports its keyed providers.
+
+```python run
+from typing import Annotated
+from lauren import Keyed, LaurenFactory, injectable, module
+
+class PaymentProcessor:
+    name = "base"
+
+@injectable(provides=[PaymentProcessor], key="stripe")
+class Stripe(PaymentProcessor):
+    name = "stripe"
+
+@injectable(provides=[PaymentProcessor], key="paypal")
+class Paypal(PaymentProcessor):
+    name = "paypal"
+
+@injectable()
+class Checkout:
+    def __init__(self, default: Annotated[PaymentProcessor, Keyed("stripe")],
+                 processors: dict[str, PaymentProcessor]) -> None:
+        self.default, self.processors = default, processors
+
+@module(providers=[Stripe, Paypal, Checkout])
+class PaymentsModule: ...
+
+app = LaurenFactory.create(PaymentsModule)
+checkout = await app.container.resolve(Checkout)
+assert checkout.default.name == "stripe" and list(checkout.processors) == ["stripe", "paypal"]
+```
+
+Not available yet: `when=Profile(...)` / `when=Setting(...)` conditional providers and request-scoped `ModuleRef.resolve` / `Factory[RequestScoped]`.
+
 ### Operation scopes (`app.scope()`)
 
 `app.scope(name="operation", *, values=None) -> OperationScope` opens the request scope without a request, for scripts, scheduled work and other non-HTTP code. Use it as an `async with` block while the app is running (after `await app.startup()`, or inside an `ApplicationContext`, whose `ctx.scope()` is the same); `Lauren()` apps have the same method once compiled (before that it raises `LifecycleViolationError`). Commands run in a scope of their own.
@@ -1412,7 +1515,7 @@ Rules:
 - `values={Type: obj}` seeds framework values: `scope.resolve(Type)` returns `obj`, and a provider constructor parameter of that type receives it. Startup validation only accepts such a parameter for registered providers and for context types the framework declares; give your own types a provider or a default.
 - On exit, every request-scoped instance is torn down newest first: `@pre_destruct`, then `aclose()` (generator providers' teardown). HTTP requests and WebSocket connections use the same finaliser. Teardown errors are logged on the `lauren` logger and collected, never raised; an exception from the block propagates unchanged after teardown.
 - Scopes are single-use (entering twice raises `LifecycleViolationError`), do not nest or inherit, and belong to the app's container, so two apps never share instances.
-- Several coroutines of one operation may share a scope; two of them resolving the same request-scoped token for the first time concurrently may each build an instance, exactly as within one HTTP request.
+- Several coroutines of one operation may share a scope; two of them resolving the same request-scoped token for the first time concurrently share one construction (single-flight), exactly as within one HTTP request.
 - **Outside any request or scope**, resolving a `Scope.REQUEST` provider through the container (`await app.container.resolve(DbSession)`) is a leak: by default it falls back to transient behaviour — a new instance per call that is never torn down — and logs a WARN on the `lauren` logger once per provider: *"DbSession is request-scoped but was resolved outside a request or `app.scope()`; it will never be torn down. Use `app.scope()` or enable `strict_request_scope=True`."* With `LaurenFactory.create(..., strict_request_scope=True)` (also `Lauren(strict_request_scope=True)`) the same resolution raises `DIScopeViolationError` with `detail={"token": "DbSession", "reason": "no_active_scope"}`. Requests, WebSocket connections and `app.scope()` blocks are unaffected. Lauren 2.0 makes strict the default. **Rule:** resolve request-scoped providers only inside a request or `app.scope()`.
 
 | Mode | `Scope.REQUEST` provider resolved outside any scope |
@@ -6394,6 +6497,18 @@ class B(A):  # NO - not a controller, startup raises MetadataInheritanceError
 
 Decorate B explicitly with `@controller(...)` to opt in.
 
+### Anti-pattern: storing `app.container` in a global
+
+```python
+# Don't: a module-level container is shared by every app in the process and
+# bypasses module visibility.
+_container = None
+def register_container(container): ...
+def resolve_runner(agent_cls): return _container.resolve(AgentRunner[agent_cls])
+```
+
+Inject `ModuleRef` and `await refs.resolve(AgentRunner[agent_cls])` — one reference per module, strict visibility by default, no global state. Likewise do not inject `Factory[T]` for a singleton `T` (every call returns the same object — inject `T`).
+
 ### Anti-pattern: singleton depending on request-scoped
 
 ```python
@@ -6615,6 +6730,11 @@ request.
 | Task | Pattern |
 |---|---|
 | Register a dependency | `@injectable()` on the class; add to `@module(providers=[...])` |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (never a global container) |
+| Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
+| A fresh transient inside a singleton | `Factory[T]`; `await factory()` |
+| A dependency that may be absent | `sms: SmsGateway \| None` |
+| Pick a strategy by name | `@injectable(provides=[T], key="k")` + `dict[str, T]` / `Annotated[T, Keyed("k")]` |
 | Declare a route | `@controller("/p")` on class, `@get("/x")` on method |
 | Extract URL param | `id: Path[int]` |
 | Extract query param | `q: Query[str] = QueryField(default="", ge=..., le=...)` |

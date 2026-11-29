@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, ForwardRef, Literal, Mapping, Union, get_args, get_origin
 
 from .._config._secret import Secret
+from .._di._advanced import DepSpec, KeyedToken
 from .._di.custom import Token
 
 
@@ -195,6 +196,10 @@ def _name(value: Any) -> str:
     """Render a token, callable, class or annotation without object addresses."""
     if isinstance(value, Token):
         return f"Token({value.name})"
+    if isinstance(value, DepSpec):
+        return value.render(_name)
+    if isinstance(value, KeyedToken):
+        return f"{_name(value.base)}[key={value.key!r}]"
     if isinstance(value, str):
         return repr(value)
     if isinstance(value, ForwardRef):

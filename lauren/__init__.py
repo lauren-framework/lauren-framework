@@ -91,6 +91,7 @@ from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
 from ._di import DIContainer
+from ._di._advanced import Factory, Keyed, Lazy, ModuleRef
 from ._di.custom import (
     Inject,
     OptionalDep,
@@ -426,6 +427,11 @@ __all__ = [
     "Token",
     "Inject",
     "OptionalDep",
+    # Advanced DI: dynamic resolution, deferred / per-call / keyed injection
+    "ModuleRef",
+    "Lazy",
+    "Factory",
+    "Keyed",
     "use_value",
     "use_class",
     "use_factory",
