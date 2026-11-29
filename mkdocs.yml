@@ -190,6 +190,7 @@ nav:
     - WebSockets: guides/websockets.md
     - Server-Sent Events: guides/server-sent-events.md
     - Typed Streaming: guides/typed-streaming.md
+    - Request Deadlines & Client Disconnects: guides/request-deadlines.md
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md

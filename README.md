@@ -190,6 +190,12 @@ core ideas:
   `request.client` / `scheme` / `host` honour forwarding headers from trusted
   proxies only, and `UrlSigningConfig` + `ValidSignature` give expiring,
   tamper-proof links.
+* **Request deadlines & client disconnects** — streams stop producing when the
+  client leaves (even on uvicorn, which never cancels the app);
+  `on_disconnect="cancel"` cancels a handler for a vanished client with
+  `request.shield()` for critical sections; `timeout=` bounds a route (504
+  `request_timeout`) and an injectable `Deadline` carries the remaining budget
+  to downstream calls.
 * **Custom responses & file delivery** — Return your own `Response` subclasses,
   stream downloads with `await Response.file(...)`, or emit XML with
   `Response.xml(...)` while keeping the dispatch pipeline untouched.

@@ -100,6 +100,9 @@ nox -s ver_dec -- --patch
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
+| `lauren/_asgi/_lifetime.py`       | Request lifetime: `RoutePolicy` (`on_disconnect=` / `timeout=` compiled in Phase 5, run around the request stage), `send_stream` (streams stop on disconnect), the 499 outcome. To bound a route's runtime or stop work for vanished clients, start here |
+| `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
+| `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
 | `lauren/_di/custom.py`            | `use_value` / `use_class` / `use_factory` /  |
 |                                   | `use_existing` / `Token` / `Inject`          |

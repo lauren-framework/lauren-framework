@@ -115,6 +115,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `StreamingResponse[T]` for outbound content-negotiated streams and `Stream[T]` for inbound typed iterators. SSE / NDJSON / JSON Lines, discriminated unions, bidirectional pipelines.
 
+-   :material-timer-sand: [__Request Deadlines & Client Disconnects__](request-deadlines.md)
+
+    ---
+    Stop work for clients that left: streams are cancelled on disconnect, `on_disconnect="cancel"` cancels handlers (with `request.shield()` for critical sections), and `timeout=` bounds a route (504) with an injectable `Deadline` that passes the remaining budget downstream.
+
 -   :material-signal: [__Signals & Lifecycle Events__](signals.md)
 
     ---
