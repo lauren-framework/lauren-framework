@@ -1030,42 +1030,69 @@ app = LaurenFactory.create(
 
 `dev` is the integration branch and `main` the release branch. The version
 comes from the git tag through setuptools-scm, so there is no version string to
-edit. Pushing a `v<major>.<minor>.<patch>` tag runs
-`.github/workflows/release.yml`, which builds the distributions, runs
-`nox -s llms_check`, publishes to PyPI (Trusted Publishing) and creates the
-GitHub Release. **The tag is the release** — create it only at the end of the
-steps below, and only when the maintainer asks you to release.
+edit. **The tag is the release**: pushing a `v<major>.<minor>.<patch>` tag runs
+`.github/workflows/release.yml` (the file is `.yml`), which builds the
+distributions, runs `nox -s llms_check`, publishes to PyPI (Trusted Publishing)
+and creates the GitHub Release. Release only when the maintainer asks, and never
+tag a red build.
+
+The short version, once `main` holds everything to ship:
+
+```bash
+git switch main && git pull --ff-only && git fetch --tags
+nox -s ver_inc -- --minor      # 1. update the tag: prints the next tag + the commands
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z         # 2. push the tag
+gh run list --workflow release.yml --limit 1
+gh run watch <run-id> --exit-status   # 3. watch the release workflow to the end
+```
+
+`nox -s ver_inc` is read-only: it looks at the newest `v*` tag (so
+`git fetch --tags` first) and prints the next one. Pass `--minor` for new public
+API or a behaviour change, `--patch` (the default) for fixes only, `--major` for
+a breaking release. `nox -s ver_dec` prints the previous tag if you need to
+inspect it.
+
+### Full procedure
 
 1. **Prepare the release on `dev`.**
-   - Pick the version: `git fetch --tags`, then `nox -s ver_inc -- --minor`
-     (new public API or a behaviour change) or `-- --patch` (fixes only, the
-     default) prints the next tag after the latest `v*` tag.
+   - Pick the version with `nox -s ver_inc -- --minor` (or `--patch`).
    - `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`
      (the release date) and add a new empty `## [Unreleased]` above it. Check
-     the list against `git log v<previous>..dev` so every user-visible change
-     is there. At the bottom, point `[Unreleased]` at `compare/vX.Y.Z...HEAD`
-     and add the `[X.Y.Z]` link.
+     the list against `git log v<previous>..dev` (and against anything that
+     reached `main` directly) so every user-visible change is there. At the
+     bottom, point `[Unreleased]` at `compare/vX.Y.Z...HEAD` and add the
+     `[X.Y.Z]` link.
    - Bring README.md, `docs/`, `skills/`, `lauren/llms.txt` and
      `lauren/llms-full.txt` up to date with the release: new APIs, changed
      defaults, removed behaviour. Regenerate what is generated:
      `python scripts/sync_doc_facts.py`, and `nox -s docs`, which also rewrites
      `docs/generated-reference/`. Never write the version number into prose.
-   - Run the gates: `nox -s tests docs_contract llms_check lint typecheck docs`.
+   - Run the gates: `nox -s tests docs_contract llms_check lint typecheck docs`
+     (add `build build_check` to dry-run the distributions).
    - Commit to `dev` (`meta: prepare release vX.Y.Z`) and push `dev`.
 2. **Open the release PR from `dev` into `main`**
    (`gh pr create --base main --head dev`) and wait until every GitHub Actions
-   check on it passes. Fix failures on `dev`; never tag a red build.
-3. **After the PR is merged, tag the merge commit on `main` and push the tag:**
-
-   ```bash
-   git switch main && git pull --ff-only && git fetch --tags
-   nox -s ver_inc -- --minor     # prints the tag and the exact commands below
-   git tag -a vX.Y.Z -m "Release vX.Y.Z"
-   git push origin vX.Y.Z
-   ```
-
-4. **Watch the `release` workflow** (`gh run list --workflow release.yml`,
-   then `gh run watch <id>`). When it succeeds the package is on PyPI and the
-   GitHub Release exists. If the release contains security fixes, publish the
-   GitHub Security Advisory (with its CVE) at the same time, as `SECURITY.md`
-   requires.
+   check on it passes (`gh pr checks <n> --watch`). Fix failures on `dev`.
+   `main` can carry commits `dev` lacks (hotfix and docs PRs target it): check
+   `git merge-tree --write-tree origin/main origin/dev` is conflict-free, and
+   merge `main` into `dev` first if it is not. Merge with a merge commit
+   (`meta: merge release vX.Y.Z`).
+3. **Update the tag and push it, from `main`** — the commands in "the short
+   version" above. The tag must point at the merge commit on `main`; confirm
+   with `git log -1 --oneline` before `git tag`, and with
+   `git ls-remote --tags origin vX.Y.Z` afterwards.
+4. **Watch the `release` workflow** with `gh run list --workflow release.yml`
+   then `gh run watch <id> --exit-status`. Its jobs are `build` (llms check,
+   sdist + wheel, `twine check`) then `publish-pypi` (PyPI + GitHub Release).
+   When it succeeds, confirm the version is live
+   (`pip index versions lauren` or https://pypi.org/project/lauren/) and that
+   `gh release view vX.Y.Z` exists. If the release contains security fixes,
+   publish the GitHub Security Advisory (with its CVE) at the same time, as
+   `SECURITY.md` requires.
+5. **If the workflow fails before `publish-pypi`,** nothing was published: fix
+   the cause on `dev`, merge to `main`, and move the tag only if the maintainer
+   agrees (`git push --delete origin vX.Y.Z`, retag, push). A version already on
+   PyPI can never be re-uploaded — cut the next patch instead. To rehearse
+   without a tag, run the workflow by hand against TestPyPI:
+   `gh workflow run release.yml -f target=testpypi`.

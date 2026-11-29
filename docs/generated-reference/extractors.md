@@ -65,7 +65,7 @@ Describe a text form field's alias, default and validation constraints.
 ### `UploadField`
 
 ```python
-class UploadField(default: object = ..., alias: str | None = None, ge: float | None = None, le: float | None = None, gt: float | None = None, lt: float | None = None, min_length: int | None = None, max_length: int | None = None, pattern: str | None = None, description: str | None = None, example: object | None = None, max_size: int | None = None, content_types: Sequence[str] = (), sniff: bool | Callable[[bytes], str | None] = False, max_files: int | None = None, min_files: int = 0)
+class UploadField(default: object = ..., alias: str | None = None, ge: float | None = None, le: float | None = None, gt: float | None = None, lt: float | None = None, min_length: int | None = None, max_length: int | None = None, pattern: str | None = None, description: str | None = None, example: object | None = None, deprecated: bool = False, examples: Mapping[str, Any] | Sequence[Any] | None = None, max_size: int | None = None, content_types: Sequence[str] = (), sniff: bool | Callable[[bytes], str | None] = False, max_files: int | None = None, min_files: int = 0)
 ```
 
 Describe one uploaded file or a repeated upload field.
@@ -398,7 +398,7 @@ which raises :class:`~lauren.MissingStateError` (500) instead.
 ### `FieldDescriptor`
 
 ```python
-class FieldDescriptor(default: object = ..., alias: str | None = None, ge: float | None = None, le: float | None = None, gt: float | None = None, lt: float | None = None, min_length: int | None = None, max_length: int | None = None, pattern: str | None = None, description: str | None = None, example: object | None = None)
+class FieldDescriptor(default: object = ..., alias: str | None = None, ge: float | None = None, le: float | None = None, gt: float | None = None, lt: float | None = None, min_length: int | None = None, max_length: int | None = None, pattern: str | None = None, description: str | None = None, example: object | None = None, deprecated: bool = False, examples: Mapping[str, Any] | Sequence[Any] | None = None)
 ```
 
 #### `FieldDescriptor.validate`

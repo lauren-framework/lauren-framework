@@ -7,8 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-11-29
+
 ### Added
 
+- Python 3.15 is declared as a supported interpreter and exercised in CI.
+- Deployment examples under `examples/deployment/` for Docker, Google Cloud Run, Azure Container
+  Apps, AWS Lambda and Cloudflare Workers.
 - `OpenAPIConfig` (`openapi=` on `LaurenFactory.create` and `Lauren`) builds the
   OpenAPI 3.1 document once at startup from the compiled route plans and serves
   cached bytes with an `ETag` (`If-None-Match` → 304). It configures `info`,
@@ -1221,7 +1226,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.13.0
 [1.12.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.12.0
 [1.11.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.11.0
 [1.10.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.10.0

@@ -259,9 +259,24 @@ A change is ready for merge when:
 ## Releasing
 
 Releases go `dev` → PR → `main` → tag → PyPI. The version comes from the git
-tag (setuptools-scm); pushing a `vX.Y.Z` tag runs the `release` workflow, which
+tag (setuptools-scm), so there is nothing to edit; **the tag is the release**.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds,
 publishes to PyPI and creates the GitHub Release. Only release when the
 maintainer asks. Full procedure: `CLAUDE.md` §13.
+
+Update the tag with nox, push it, watch the workflow (from `main`, after the
+release PR is merged):
+
+```bash
+git switch main && git pull --ff-only && git fetch --tags
+nox -s ver_inc -- --minor   # or --patch / --major: prints the next tag and the commands
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z
+gh run list --workflow release.yml --limit 1
+gh run watch <run-id> --exit-status
+```
+
+Checklist:
 
 - [ ] On `dev`: `git fetch --tags` and `nox -s ver_inc -- --minor` (or
       `--patch` for fixes only) to get the next version.
@@ -273,12 +288,17 @@ maintainer asks. Full procedure: `CLAUDE.md` §13.
       `python scripts/sync_doc_facts.py` and `nox -s docs`.
 - [ ] `nox -s tests docs_contract llms_check lint typecheck docs` passes;
       commit (`meta: prepare release vX.Y.Z`) and push `dev`.
-- [ ] Open the PR from `dev` into `main`; wait for every GitHub Actions check
-      to pass, then merge.
-- [ ] On `main`: `git tag -a vX.Y.Z -m "Release vX.Y.Z"` and
-      `git push origin vX.Y.Z` (the commands `ver_inc` prints).
-- [ ] Watch the `release` workflow until PyPI has the new version; publish
-      any security advisory together with the release.
+- [ ] Open the PR from `dev` into `main` (check
+      `git merge-tree --write-tree origin/main origin/dev` is clean first);
+      wait for every GitHub Actions check to pass, then merge.
+- [ ] On `main`: update the tag with `nox -s ver_inc`, `git tag -a`, and
+      `git push origin vX.Y.Z`. Never tag a red build or a commit that is not on
+      `main`.
+- [ ] Watch `release.yml` (`gh run watch <id> --exit-status`) until it is green,
+      then confirm PyPI and `gh release view vX.Y.Z`; publish any security
+      advisory together with the release.
+- [ ] A version already on PyPI cannot be re-uploaded: if a release is bad, ship
+      the next patch.
 
 ## A Quick Tour for New Agents
 
