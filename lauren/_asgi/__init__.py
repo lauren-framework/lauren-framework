@@ -194,6 +194,7 @@ from .._urls._registry import UrlBuilder
 from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
     AppLifetime,
     abandon as _abandon,
@@ -1313,6 +1314,10 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # The same mounts in registration order (with their lifespan flag) and
+        # the sub-applications this app started — see ``_mounts.py``.
+        self._mount_log: list[tuple[str, Any, bool]] = []
+        self._mount_lifecycle = _MountLifecycle()
         # Provider-discovery index (Phase 6a of LaurenFactory.create).
         self._discovery: DiscoveryIndex = DiscoveryIndex.empty()
         # App-wide pagination config (``pagination=``); renders pages built
@@ -1534,7 +1539,7 @@ class LaurenApp:
 
     # -- Sub-application mounting ------------------------------------------
 
-    def mount(self, path: str, app: Any) -> None:
+    def mount(self, path: str, app: Any, *, lifespan: bool = True) -> None:
         """Mount an ASGI sub-application at *path*.
 
         All requests whose path starts with *path* (or equals it exactly) are
@@ -1553,6 +1558,15 @@ class LaurenApp:
 
         The same result can be achieved at build time via
         ``LaurenFactory.create(..., mounts={"/legacy": legacy_asgi_app})``.
+
+        The sub-application shares this app's lifetime: :meth:`startup` starts a
+        mounted :class:`LaurenApp` / :class:`~lauren.Lauren` (unless it is already
+        running) before this app reports ready, and :meth:`shutdown` stops it
+        again before this app's own ``@pre_destruct`` hooks. A foreign ASGI
+        application receives the ASGI lifespan protocol the same way — one that
+        does not speak lifespan is tolerated; pass ``lifespan=False`` to keep it
+        out of the lifespan altogether. Mount before :meth:`startup`: an
+        application mounted later is routed to but never started.
         """
         if not path:
             raise ValueError("mount path must not be empty")
@@ -1560,6 +1574,7 @@ class LaurenApp:
             path = "/" + path
         # Normalise: drop trailing slashes so prefix matching is uniform.
         path = path.rstrip("/")
+        self._mount_log.append((path, app, lifespan))
         self._mounts.append((path, app))
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
@@ -1717,12 +1732,17 @@ class LaurenApp:
             await self._lifecycle.run_post_construct()
             if self._startup_hooks:
                 await self._run_startup_hooks()
+            if self._mount_log:
+                # Mounted Lauren apps (and the lifespan of foreign ASGI apps) start
+                # before this app reports ready; a failure names the mount prefix.
+                await self._mount_lifecycle.start(self, self._mount_log, logger=self._logger)
             if self._scheduling is not None:
                 # Hosted services start in dependency order, then the scheduler
                 # is armed; nothing fires before StartupComplete.
                 await self._scheduling.start()
             self._app_state.seal()
         except Exception as exc:
+            await self._mount_lifecycle.stop(drain_timeout=1.0, logger=self._logger)
             await self._transition(AppLifecycleState.FAILED, f"{type(exc).__name__}: {exc}")
             raise
         except BaseException as exc:  # cancelled: do not await listeners
@@ -1827,6 +1847,10 @@ class LaurenApp:
         # services, so events emitted while they stop are delivered.
         if self._events is not None:
             await self._events._on_drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
+        # Mounted sub-applications stop with their parent, before its callbacks
+        # and ``@pre_destruct`` hooks (they started before the parent was ready).
+        if self._mount_lifecycle.active:
+            await self._mount_lifecycle.stop(drain_timeout=drain_timeout, logger=self._logger)
         # 2. User callbacks (reverse registration order).
         if self._on_shutdown_callbacks:
             self._logger.log(
