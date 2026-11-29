@@ -696,9 +696,23 @@ class WebSocketSession:
     def send_json(self, payload: Any) -> None:
         self._call(lambda: self._session.send_json(payload))
 
-    def send_event(self, event: str, data: Any = None) -> None:
-        """Send Lauren's ``{"event": ..., "data": ...}`` envelope."""
-        self._call(lambda: self._session.send_event(event, data))
+    def send_event(self, event: str, data: Any = None, *, ref: str | int | None = None) -> None:
+        """Send Lauren's ``{"event": ..., "data": ...}`` envelope (with a ``ref`` when given)."""
+        self._call(lambda: self._session.send_event(event, data, ref=ref))
+
+    def request(
+        self, event: str, data: Any = None, *, ref: str | int | None = None, timeout: float | None = None
+    ) -> Any:
+        """Send ``event`` with a fresh ``ref`` and return its reply's ``data`` (``WsReplyError`` on ``ok: false``)."""
+        return self._call(lambda: self._session.request(event, data, ref=ref, timeout=timeout))
+
+    def expect_event(self, event: str, *, timeout: float | None = None) -> Any:
+        """Wait for the server push ``event`` and return its ``data``; other frames stay buffered."""
+        return self._call(lambda: self._session.expect_event(event, timeout=timeout))
+
+    def cancel(self, ref: str | int) -> None:
+        """Send the ``$cancel`` control frame for the in-flight frame ``ref``."""
+        self._call(lambda: self._session.cancel(ref))
 
     def receive(self) -> dict[str, Any]:
         return self._call(self._session.receive)

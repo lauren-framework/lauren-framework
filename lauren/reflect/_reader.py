@@ -4,8 +4,9 @@ class without importing internal attribute-name strings directly.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, TYPE_CHECKING, TypeVar, overload
+from typing import Any, ForwardRef, NamedTuple, TYPE_CHECKING, TypeVar, overload
 
+from .._deadline import UNSET_TIMEOUT
 from .._metadata import _UNSET, composed_records, own_metadata, read_metadata
 from .._metadata import MetadataKey, MetadataSetKey
 from ._responses import static_route_responses
@@ -72,6 +73,15 @@ _USE_ENCODER = "__lauren_use_encoder__"
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _declared_timeout(route_meta: Any, controller_meta: Any) -> float | None:
+    """The route's ``timeout=`` (else the controller's); ``None`` when none is declared or it is ``None``."""
+    for level in (route_meta, controller_meta):
+        value = getattr(level, "timeout", UNSET_TIMEOUT)
+        if value is not UNSET_TIMEOUT:
+            return value  # type: ignore[no-any-return]
+    return None
 
 
 def _join_path(*parts: str) -> str:
@@ -250,6 +260,9 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
                     host=getattr(ctrl_meta, "host", None),
                     max_body_size=getattr(rm, "max_body_size", None)
                     or getattr(ctrl_meta, "max_body_size", None),
+                    on_disconnect=getattr(rm, "on_disconnect", None)
+                    or getattr(ctrl_meta, "on_disconnect", None),
+                    timeout=_declared_timeout(rm, ctrl_meta),
                 )
             )
     return tuple(result)
@@ -266,17 +279,50 @@ def reflect_ws_messages(cls: type) -> tuple[ReflectedWsMessage, ...]:
         msg_metas: list[Any] | None = getattr(val, _WS_ON_MESSAGE, None)
         if not msg_metas:
             continue
+        payload_model, reply_model = _handler_models(val)
         for mm in msg_metas:
             result.append(
                 ReflectedWsMessage(
                     event=mm.event,
-                    payload_model=mm.payload_model,
+                    payload_model=mm.payload_model or payload_model,
                     summary=mm.summary,
                     description=mm.description,
                     handler=val,
+                    reply_model=reply_model,
+                    reply=mm.reply,
+                    guards=tuple(getattr(val, _USE_GUARDS, ())),
+                    interceptors=tuple(getattr(val, _USE_INTERCEPTORS, ())),
                 )
             )
     return tuple(result)
+
+
+def _handler_models(fn: Any) -> tuple[Any | None, Any | None]:
+    """``(payload, reply)`` types of an ``@on_message`` handler, read from its annotations.
+
+    The payload is the inner type of the ``Json[...]`` parameter, the reply the
+    return annotation (``None`` for ``-> None``). Unresolvable annotations give
+    ``None`` rather than failing an introspection call.
+    """
+    from .._typing import resolve_type_hints  # noqa: PLC0415
+    from ..extractors import parse_extractor_hint  # noqa: PLC0415
+
+    fn = getattr(fn, "__func__", fn)
+    try:
+        hints = resolve_type_hints(fn, include_extras=True)
+    except Exception:
+        return None, None
+    payload = None
+    for name, annotation in hints.items():
+        if name == "return":
+            continue
+        source, inner, *_ = parse_extractor_hint(annotation)
+        if source == "json":
+            payload = inner
+            break
+    reply = hints.get("return")
+    # The lenient resolver leaves an unresolvable name as a ForwardRef: no type to report.
+    return payload, None if reply is None or reply is type(None) or isinstance(reply, ForwardRef) else reply
 
 
 def reflect_exception_handlers(cls_or_fn: Any) -> tuple[Any, ...]:

@@ -76,6 +76,30 @@ async def stream(self) -> EventStream:
     ...
 ```
 
+### Producers stop when the client leaves
+
+uvicorn never cancels the app when a browser tab closes, so Lauren reads `http.disconnect`
+itself and cancels the stream (`EventStream`, `StreamingResponse[T]`, `Response.stream`,
+`Response.file`) within a tick: the producer gets `CancelledError` at its next `await`, or
+`aclose()` at a `yield`. Always put cleanup in `try`/`finally` — it runs on completion *and*
+on disconnect:
+
+```python
+async def producer():
+    stream = await llm.stream(prompt)        # tokens are billed as they are generated
+    try:
+        async for token in stream:
+            yield ServerSentEvent(data=token)
+    finally:
+        await stream.aclose()                # stops the model call for a client that left
+```
+
+For an LLM endpoint this is the difference between paying for a whole completion and paying
+for the tokens the user saw. A POST that is not an `EventStream` can opt in with
+`@post(..., on_disconnect="cancel")`, protect a commit with `async with request.shield():` and
+bound itself with `timeout=` / a `deadline: Deadline` parameter
+(`deadline.remaining()` for the provider call). See `docs/guides/request-deadlines.md`.
+
 ### Typed streaming alternative
 
 For a single typed schema (Pydantic, dataclass, `msgspec.Struct`, or `Discriminated[A|B,"key"]`), use `StreamingResponse[T]` (content-negotiated SSE / NDJSON):
@@ -137,6 +161,50 @@ class ChatModule:
 When you call `ws.send_json(...)`, the gateway uses the app-wide encoder from
 `LaurenFactory.create(..., json_encoder=...)` rather than silently falling back
 to the stdlib JSON path.
+
+### Replies, typed pushes, limits and AsyncAPI
+
+A handler's return value is its reply: give a frame a `ref` and it gets exactly one
+correlated `{"event", "ref", "ok", "data" | "error"}` frame (`reply="auto" | "always" |
+"never"` on `@on_message`; `WsReply(data, event=...)` renames the reply). Declare pushes with
+`@emits` and send them with `ws.emit`; bound a gateway with `WsLimits` / `heartbeat=`; let one
+connection handle frames concurrently (and cancel them with `$cancel`) with `WsConcurrency`.
+
+```python
+from dataclasses import dataclass
+
+from lauren import Json, WebSocket, WsConcurrency, WsLimits, emits, on_message, ws_controller
+
+
+@dataclass
+class Prompt:
+    text: str
+
+
+@dataclass
+class Usage:
+    tokens: int
+
+
+@emits(Usage, event="usage")
+@ws_controller(
+    "/assistant",
+    limits=WsLimits(max_message_bytes=64_000, messages_per_second=20, idle_timeout=120.0),
+    heartbeat=30.0,
+    concurrency=WsConcurrency(max_in_flight=4),
+)
+class AssistantGateway:
+    @on_message("generate")                                  # reply="auto": answers frames that carry a ref
+    async def generate(self, ws: WebSocket, body: Json[Prompt]) -> dict:
+        await ws.emit(Usage(tokens=len(body.text)))           # typed push, event name from @emits
+        return {"text": body.text.upper()}                    # the reply's data
+```
+
+Test it with `await ws.request("generate", {"text": "hi"})`, `await ws.expect_event("usage")` and
+`await ws.cancel("17")` on a `WsTestClient` session. **Class-level `@use_guards` run once at connect;
+put per-message authorization on the `@on_message` method.** `app.asyncapi()` is the generated
+AsyncAPI 3.0 contract of every gateway (`AsyncAPIConfig(strict=True)` in CI; `asyncapi_docs_url="/asyncapi"`
+serves a docs page) — see the [AsyncAPI guide](../../docs/guides/asyncapi.md).
 
 ## Socket.IO adapter
 

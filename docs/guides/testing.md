@@ -220,6 +220,12 @@ observable immediately. Closing a stream (`response.close()`, leaving the
 `with`, or cancelling an async stream) aborts the same way; an app that does not
 stop by itself is then cancelled, like a dropped connection.
 
+A real server never cancels the app for you, so what stops a handler or a stream
+is Lauren itself — `on_disconnect="cancel"` and the stream watcher. These tests
+exercise exactly that: a route with `on_disconnect="cancel"` is cancelled by
+`client.post(..., disconnect_after=0.05)` and an `EventStream` producer's
+`finally` runs; see [Request Deadlines & Client Disconnects](request-deadlines.md).
+
 ---
 
 ## Overriding providers: `Test.create_testing_module`

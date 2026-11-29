@@ -196,6 +196,27 @@ async def test_redis_store_contract(redis_url: str) -> None:
         await store.aclose()
 ```
 
+## Combine with HTTP validators
+
+`@cache_response` stores responses on the server; the HTTP validators save the
+network leg to the client. They compose: a stored response keeps its `ETag`, and
+the dispatcher turns a matching `If-None-Match` into a body-less `304` after the
+cache interceptor returns.
+
+```python fragment
+from lauren import Response, cache_control, get
+from lauren.cache import cache_response
+
+@get("/catalog")
+@cache_response(ttl=30)
+@cache_control(max_age=30, public=True)      # CDN / browser lifetime; `private=True` for per-user data
+async def catalog(self) -> Response:
+    products = await self.repo.list()
+    return Response.json(products).with_etag(self.repo.catalog_version())
+```
+
+See [Conditional Requests & Cache-Control](../../docs/guides/conditional-requests.md).
+
 ## Common mistakes
 
 - A synchronous `redis.Redis` client inside `async def` handlers — it blocks the

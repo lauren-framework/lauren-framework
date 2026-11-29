@@ -112,14 +112,18 @@ def test_disconnect_while_body_streams_truncates_the_body() -> None:
     assert response.aborted is True
 
 
-def test_request_body_on_lauren_stops_at_disconnect() -> None:
-    seen: dict[str, bytes] = {}
+def test_request_body_on_lauren_raises_at_disconnect() -> None:
+    seen: dict[str, Any] = {}
 
     @controller("/")
     class Upload:
         @post("/upload")
         async def upload(self, request: Request) -> dict:
-            seen["body"] = await request.body()
+            try:
+                seen["body"] = await request.body()
+            except ConnectionResetError as exc:
+                seen["error"] = exc
+                raise
             return {}
 
     @module(controllers=[Upload])
@@ -133,7 +137,10 @@ def test_request_body_on_lauren_stops_at_disconnect() -> None:
 
     with TestClient(LaurenFactory.create(UploadModule)) as client:
         response = client.post("/upload", content=endless(), disconnect_after=0.05)
-    assert seen["body"] == b"part-1;"  # Request.body() treats http.disconnect as end of body
+    # A body that ends in http.disconnect is an error, not a short body: the
+    # dispatcher maps it to the client-gone outcome (no response, nothing raised).
+    assert "body" not in seen
+    assert isinstance(seen["error"], ConnectionResetError)
     assert response.aborted is True
 
 

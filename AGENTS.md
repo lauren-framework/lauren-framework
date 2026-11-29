@@ -100,7 +100,14 @@ nox -s ver_dec -- --patch
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
+| `lauren/_asgi/_lifetime.py`       | Request lifetime: `RoutePolicy` (`on_disconnect=` / `timeout=` compiled in Phase 5, run around the request stage), `send_stream` (streams stop on disconnect), the 499 outcome. To bound a route's runtime or stop work for vanished clients, start here |
+| `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
+| `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
+| `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
+| `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
+| `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
+| `lauren/_di/_advanced.py`         | `ModuleRef`, `Lazy`, `Factory`, `Keyed`, the `T \| None` / `Lazy` / `Factory` / `dict[str, T]` dependency specs, keyed tokens and `single_flight` |
 | `lauren/_di/custom.py`            | `use_value` / `use_class` / `use_factory` /  |
 |                                   | `use_existing` / `Token` / `Inject`          |
 | `lauren/_di/_scope.py`            | Shared request-scope finaliser (`finalize_scope`) used by HTTP, WebSocket and `OperationScope`; `register_framework_value` |
@@ -329,6 +336,7 @@ Welcome aboard.
 | Add a new route / controller | `lauren/_asgi/__init__.py` | `skills/building-lauren-controllers/` |
 | Shape a response (status, typed results, output filtering, declared errors) | `lauren/responses.py`, `lauren/_asgi/_contracts.py` | `docs/guides/response-contracts.md` |
 | Wire DI / providers / lifecycle | `lauren/_di/__init__.py` | `skills/building-lauren-services/` |
+| Optional / lazy / keyed injection, `ModuleRef`, runtime resolution | `lauren/_di/_advanced.py` | `docs/guides/advanced-di.md` |
 | Add a guard, middleware, or interceptor | `lauren/decorators.py` | `skills/building-lauren-guards/` |
 | Define a custom route decorator | `compose`, `reject_bare_usage`, `MetadataKey` in `lauren/decorators.py` | `docs/guides/typed-metadata-and-state.md` |
 | Pass typed guard state to a handler | `StateKey`, `@provides_state`, `Annotated[T, Key]` | `docs/guides/typed-metadata-and-state.md` |
@@ -388,6 +396,7 @@ Full index: [`skills/README.md`](skills/README.md)
 |---|---|
 | First app, guided & step-by-step | `docs/tutorial/` (companion app: `docs/tutorial/hero_hq/`) |
 | Dependency injection deep-dive | `docs/guides/dependency-injection.md` |
+| `T \| None`, `ModuleRef`, `Lazy`, `Factory`, keyed providers, single-flight | `docs/guides/advanced-di.md` |
 | Custom extractor plugin API | `docs/guides/custom-extractors.md` |
 | Guard vs middleware vs interceptor | `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` |
 | Strict inheritance rules (why subclasses must re-decorate) | `docs/core-concepts/inheritance.md` |
@@ -419,7 +428,9 @@ Full index: [`skills/README.md`](skills/README.md)
 |---|---|---|
 | `MetadataInheritanceError` | Subclass of `@controller` / `@injectable` / `@module` not re-decorated | Re-apply the decorator on the subclass |
 | `ModuleExportViolation` | Provider injected across module boundary but not listed in `exports=[]` | Add the type to `exports=` in the owning module |
-| `CircularDependencyError` | A → B → A in the DI graph | Break with `use_factory` or restructure modules |
+| `CircularDependencyError` | A → B → A in the DI graph | Defer one edge with `Lazy[T]`, break with `use_factory`, or restructure modules |
+| `DIScopeViolationError` (`reason="factory_requires_transient"`) | `Factory[T]` of a singleton / request-scoped `T` | Inject `T` directly, or declare `T` `Scope.TRANSIENT` |
+| `DuplicateBindingError` (`reason="duplicate_key"`) / `MissingProviderError` (`reason="no_keyed_providers"`) | Two providers share one `key=` for a token / `dict[str, T]` with no keyed provider | One provider per `(token, key)`; register at least one keyed provider |
 | `DecoratorUsageError` | `@middleware` / `@injectable` used bare without `()` | Change to `@middleware()` / `@injectable()` |
 | `DuplicateRouteError` | Two handlers registered on the same method + path | Rename one route |
 | `UnresolvableProviderError` | Type not registered anywhere, or owning module not imported | Import the owning module in the consumer module |
@@ -442,6 +453,11 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="codec_not_registered"`) | A route's `consumes=` (on a `Json[T]` body) or `produces=`, or `ContentConfig.default_produces`, names a media type no codec serves — `detail["media_type"]` / `["route"]` | Add the codec to `ContentConfig(codecs=[...])`, or read the body as `Bytes` |
 | `StartupError` (`reason="codec_conflict"` / `"invalid_content_config"`) | Two codecs claim one media type, or a `ContentConfig` field is invalid | Register each media type once; fix the field named in `detail` |
 | `DecoratorUsageError` (`reason="invalid_max_body_size"` / `"invalid_consumes"` / `"invalid_produces"`) | `max_body_size=` not a positive int (`"10MB"`, `0`), a media type with parameters, or a wildcard in `produces=` | `max_body_size=10 * 1024 * 1024`; bare `type/subtype` entries |
+| `StartupError` (`reason="ws_reserved_event"`) | `@on_message("$x")` / `@emits(..., event="$x")` — the `$` prefix is reserved for control frames (`$cancel`, `$heartbeat`) | Rename the event |
+| `StartupError` (`reason="ws_duplicate_emit"`) | Two `@emits` share an event name, or one type is declared under two events on a gateway | Declare each event and each type once |
+| `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
+| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
+| `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
 | `StartupError` (generic) | Missing required parameter in constructor injection | Add the type as a `@module` provider or import its module |
 
 ## Interceptor `CallHandler.handle()` contract (v1.4.2+)

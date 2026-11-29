@@ -9,10 +9,29 @@ a synchronous API running on the client's own loop.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json as jsonlib
-from typing import Any, Iterable, Mapping
+from collections import deque
+from typing import Any, Callable, Iterable, Mapping
 
+from .._ws_runtime import TEST_SESSION_KEY
 from ._transport import asgi_paths
+
+
+class WsReplyError(Exception):
+    """A reply with ``ok: false`` — raised by :meth:`WebSocketTestSession.request`.
+
+    ``error`` is the reply's error object (``{"code", "message", "detail"}``),
+    ``frame`` the whole reply frame, ``event`` / ``ref`` the request it answers.
+    """
+
+    def __init__(self, event: str, ref: Any, frame: dict[str, Any]) -> None:
+        self.event = event
+        self.ref = ref
+        self.frame = frame
+        self.error: dict[str, Any] = dict(frame.get("error") or {})
+        self.code: str | None = self.error.get("code")
+        super().__init__(f"{event!r} (ref={ref!r}) failed: {self.code}: {self.error.get('message', '')}")
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +62,11 @@ class WebSocketTestSession:
 
     __test__ = False  # pytest: not a test class
 
+    #: Seconds ``request`` / ``expect_event`` wait by default (``timeout=`` of the client).
+    _timeout: float = 2.0
+    #: The task currently reading the next server message into the inbox (see ``_advance``).
+    _puller: asyncio.Future[None] | None = None
+
     def __init__(
         self,
         app: Any,
@@ -55,12 +79,16 @@ class WebSocketTestSession:
         scheme: str = "ws",
         server: tuple[str, int] = ("testserver", 80),
         client: tuple[str, int] | None = ("127.0.0.1", 12345),
+        timeout: float | None = None,
     ) -> None:
         self._app = app
         self._path = path
         self._query_string = query_string
         #: Seconds the session waits for the server coroutine to finish on exit.
         self._server_timeout = server_timeout
+        #: Default seconds ``request`` / ``expect_event`` wait for their frame.
+        self._timeout = server_timeout if timeout is None else timeout
+        self._refs = itertools.count(1)
         self._scheme = scheme
         self._server = server
         self._client = client
@@ -99,6 +127,8 @@ class WebSocketTestSession:
             "client": getattr(self, "_client", ("127.0.0.1", 12345)),
             "server": getattr(self, "_server", ("testserver", 80)),
             "subprotocols": list(self._subprotocols),
+            # Asks the runtime to validate outbound events declared with ``@emits``.
+            TEST_SESSION_KEY: True,
         }
 
         async def receive() -> dict[str, Any]:
@@ -135,6 +165,8 @@ class WebSocketTestSession:
         raise RuntimeError(f"unexpected first server message: {msg.get('type')!r}")
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._puller is not None:
+            self._puller.cancel()
         # Initiate a client-side close if the connection is still open
         # so the server loop unblocks and the server task can finish.
         if self._accepted and not self._closed:
@@ -157,9 +189,83 @@ class WebSocketTestSession:
     async def send_json(self, payload: Any) -> None:
         await self.send_text(jsonlib.dumps(payload))
 
-    async def send_event(self, event: str, data: Any = None) -> None:
-        """Send Lauren's ``{"event": ..., "data": ...}`` message envelope."""
-        await self.send_json({"event": event, "data": data})
+    async def send_event(self, event: str, data: Any = None, *, ref: str | int | None = None) -> None:
+        """Send Lauren's ``{"event": ..., "data": ...}`` message envelope (with a ``ref`` when given)."""
+        frame: dict[str, Any] = {"event": event, "data": data}
+        if ref is not None:
+            frame["ref"] = ref
+        await self.send_json(frame)
+
+    async def request(
+        self,
+        event: str,
+        data: Any = None,
+        *,
+        ref: str | int | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Send ``event`` with a fresh ``ref`` and return the ``data`` of its reply.
+
+        Waits for the reply carrying that ``ref``; frames that arrive meanwhile
+        stay buffered for later ``receive*`` calls. A reply with ``ok: false``
+        raises :class:`WsReplyError`; no reply within ``timeout`` seconds (the
+        client's ``timeout=`` by default) raises :class:`TimeoutError`.
+        """
+        ref = str(next(self._refs)) if ref is None else ref
+        await self.send_event(event, data, ref=ref)
+
+        def is_reply(frame: dict[str, Any]) -> bool:
+            return frame.get("ref") == ref and "ok" in frame
+
+        frame = await self._expect(is_reply, timeout, f"a reply to {event!r} (ref={ref!r})")
+        if not frame["ok"]:
+            raise WsReplyError(event, ref, frame)
+        return frame.get("data")
+
+    async def expect_event(self, event: str, *, timeout: float | None = None) -> Any:
+        """Wait for the server push ``event`` and return its ``data``.
+
+        Frames of other events are skipped but stay buffered, so a following
+        ``receive*`` still sees them in order. No such push within ``timeout``
+        seconds raises :class:`TimeoutError`.
+        """
+
+        def is_push(frame: dict[str, Any]) -> bool:
+            return frame.get("event") == event and "ok" not in frame
+
+        frame = await self._expect(is_push, timeout, f"the {event!r} event")
+        return frame.get("data")
+
+    async def cancel(self, ref: str | int) -> None:
+        """Ask the server to cancel the in-flight frame ``ref`` (the ``$cancel`` control frame)."""
+        await self.send_json({"event": "$cancel", "ref": ref})
+
+    async def _expect(
+        self, matches: Callable[[dict[str, Any]], bool], timeout: float | None, what: str
+    ) -> dict[str, Any]:
+        """Return the first buffered-or-incoming JSON frame ``matches`` accepts, leaving the rest buffered.
+
+        Several waiters may look at once (a ``request`` running in the background
+        while the test waits for events): they share one buffer and one reader.
+        """
+        limit = self._timeout if timeout is None else timeout
+
+        async def scan() -> dict[str, Any]:
+            while True:
+                inbox = self._inbox()
+                for index, candidate in enumerate(inbox):
+                    frame = _json_frame(candidate)
+                    if frame is not None and matches(frame):
+                        del inbox[index]
+                        return frame
+                if self._closed:
+                    raise RuntimeError(f"the connection closed before {what} arrived")
+                await self._advance()
+
+        try:
+            return await asyncio.wait_for(scan(), limit)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"no WebSocket frame for {what} within {limit} seconds") from None
 
     # -- Reception --------------------------------------------------------
 
@@ -169,10 +275,40 @@ class WebSocketTestSession:
         Handles ``websocket.close`` by marking the session closed and
         returning the message so callers who care about close codes can
         inspect them without catching exceptions. Further ``receive()``
-        calls after a close raise :class:`RuntimeError`.
+        calls after a close raise :class:`RuntimeError`. Messages that
+        ``request`` / ``expect_event`` skipped come first, in arrival order.
         """
-        if self._closed:
-            raise RuntimeError("session is closed")
+        while True:
+            inbox = self._inbox()
+            if inbox:
+                return inbox.popleft()
+            if self._closed:
+                raise RuntimeError("session is closed")
+            await self._advance()
+
+    def _inbox(self) -> deque[dict[str, Any]]:
+        """Frames received while looking for another one, in arrival order."""
+        if not hasattr(self, "_buffer"):
+            self._buffer: deque[dict[str, Any]] = deque()
+        return self._buffer
+
+    async def _advance(self) -> None:
+        """Wait until one more message is in the inbox; exactly one waiter reads the transport."""
+        puller = self._puller
+        if puller is None:
+            puller = self._puller = asyncio.ensure_future(self._buffer_next())
+            # A reader nobody waits for any more must not log "exception was never retrieved".
+            puller.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await asyncio.shield(puller)
+
+    async def _buffer_next(self) -> None:
+        try:
+            self._inbox().append(await self._pull())
+        finally:
+            self._puller = None
+
+    async def _pull(self) -> dict[str, Any]:
+        """Take the next message off the server queue, noting a close."""
         msg = await self._to_client.get()
         if msg["type"] == "websocket.close":
             self._closed = True
@@ -246,22 +382,37 @@ class WebSocketTestSession:
             self._server_task = None
 
 
+def _json_frame(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """The JSON object a ``websocket.send`` text message carries, else ``None``."""
+    if msg.get("type") != "websocket.send" or msg.get("text") is None:
+        return None
+    try:
+        frame = jsonlib.loads(msg["text"])
+    except ValueError:
+        return None
+    return frame if isinstance(frame, dict) else None
+
+
 class WsTestClient:
     """Factory for :class:`WebSocketTestSession` bound to an ASGI app.
 
     Mirrors the ergonomic pattern of :class:`TestClient` — one client
     instance per app, one :class:`WebSocketTestSession` per connection.
-    Use as::
+    ``timeout`` (seconds, default 2) bounds how long a session waits for the
+    server to wind down on exit and for the reply / event ``request`` and
+    ``expect_event`` look for. Sessions also ask the runtime to validate
+    outbound events declared with ``@emits``. Use as::
 
-        client = WsTestClient(app)
+        client = WsTestClient(app, timeout=5.0)
         async with client.connect("/chat/42", headers={...}) as ws:
-            ...
+            history = await ws.request("history.get", {"limit": 10})
     """
 
     __test__ = False
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, *, timeout: float = 2.0) -> None:
         self._app = app
+        self._timeout = timeout
 
     def connect(
         self,
@@ -270,17 +421,23 @@ class WsTestClient:
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
         subprotocols: Iterable[str] | None = None,
         query_string: str = "",
-        server_timeout: float = 2.0,
+        server_timeout: float | None = None,
+        timeout: float | None = None,
     ) -> WebSocketTestSession:
-        """Open a session; ``server_timeout`` bounds the server's wind-down on exit."""
+        """Open a session; ``server_timeout`` bounds the server's wind-down on exit.
+
+        Both timeouts default to the client's ``timeout``; ``timeout`` here
+        overrides the wait of ``request`` / ``expect_event`` for this session only.
+        """
         return WebSocketTestSession(
             self._app,
             path,
             headers=headers,
             subprotocols=subprotocols,
             query_string=query_string,
-            server_timeout=server_timeout,
+            server_timeout=self._timeout if server_timeout is None else server_timeout,
+            timeout=self._timeout if timeout is None else timeout,
         )
 
 
-__all__ = ["WsTestClient", "WebSocketTestSession"]
+__all__ = ["WsTestClient", "WebSocketTestSession", "WsReplyError"]

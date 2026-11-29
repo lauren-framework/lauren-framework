@@ -241,6 +241,12 @@ class StreamReader(Generic[T]):
             mtype = msg.get("type")
             if mtype == "http.disconnect":
                 self._done = True
+                # An endless client stream legitimately ends when the client
+                # closes the connection, so this still ends the iteration; the
+                # request just learns the client is gone.
+                note = getattr(self._request, "_note_disconnect", None)
+                if note is not None:
+                    note()
                 # Flush any trailing fragment as a final record.
                 if self._buffer.strip():
                     line = self._buffer
@@ -253,6 +259,9 @@ class StreamReader(Generic[T]):
                     self._buffer += chunk
                 if not msg.get("more_body", False):
                     self._done = True
+                    complete = getattr(self._request, "_mark_body_complete", None)
+                    if complete is not None:
+                        complete()
                     # Drain full lines first; any trailing partial line is
                     # still yielded on the next loop iteration via
                     # ``_pop_line`` or the disconnect branch above.

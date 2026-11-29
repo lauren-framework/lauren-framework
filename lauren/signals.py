@@ -204,6 +204,12 @@ class RequestComplete(LifecycleEvent):
     #: ``None`` on success. Listeners can use this for error-budget
     #: tracking without having to hook a separate ``on_error`` path.
     error: BaseException | None = None
+    #: ``True`` when the client is known to have gone away while the request was
+    #: handled. With ``on_disconnect="cancel"`` (or a truncated request body) the
+    #: request ends before a response starts: :attr:`status` is ``499`` ("client
+    #: closed request") and nothing is sent. A handler that finished anyway
+    #: (``on_disconnect="continue"``, a shielded section) keeps its real status.
+    client_disconnected: bool = False
 
 
 @dataclass

@@ -144,6 +144,11 @@ core ideas:
 * **Three-scope DI** — `SINGLETON`, `REQUEST`, and `TRANSIENT` scopes with
   Protocol bindings, multi-bindings (`list[T]`), and NestJS-style custom
   providers (`use_value` / `use_class` / `use_factory` / `use_existing`).
+* **Advanced DI** — optional injection (`T | None`), `ModuleRef` for runtime
+  resolution with module visibility (no global container), `Lazy[T]` to break a
+  provider cycle, `Factory[T]` for a fresh instance per call, keyed providers
+  (`key=`, `Keyed`, `dict[str, T]` strategy registries) and singletons built
+  exactly once under concurrency. See [Advanced DI](docs/guides/advanced-di.md).
 * **Pipes** — Post-extraction value transforms: validate, coerce, or enrich
   parameters before they reach the handler. Function-based, class-based,
   chainable, and DI-aware.
@@ -168,7 +173,11 @@ core ideas:
 * **WebSockets** — First-class `@ws_controller` gateways with typed validated
   frames, discriminated-union dispatch (`Discriminated[A | B, "key"]`),
   `BroadcastGroup` rooms, and native guard/interceptor enforcement via
-  `WsConnectionContext`.
+  `WsConnectionContext` (per connection) and `WsMessageContext` (per message).
+  A handler's return value is its reply (`ref` correlation, acks, error
+  replies), `@emits` + `ws.emit` push typed events, `WsLimits` / `heartbeat=`
+  bound frames, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
+  document (`AsyncAPIConfig`) with a docs page.
 * **Server-Sent Events** — `EventStream` with keep-alive heartbeats and
   `Last-Event-ID` resumability for AI token-streaming patterns.
 * **Typed streaming** — `StreamingResponse[T]` auto-negotiates between SSE,
@@ -190,9 +199,22 @@ core ideas:
   `request.client` / `scheme` / `host` honour forwarding headers from trusted
   proxies only, and `UrlSigningConfig` + `ValidSignature` give expiring,
   tamper-proof links.
+* **Request deadlines & client disconnects** — streams stop producing when the
+  client leaves (even on uvicorn, which never cancels the app);
+  `on_disconnect="cancel"` cancels a handler for a vanished client with
+  `request.shield()` for critical sections; `timeout=` bounds a route (504
+  `request_timeout`) and an injectable `Deadline` carries the remaining budget
+  to downstream calls.
 * **Custom responses & file delivery** — Return your own `Response` subclasses,
-  stream downloads with `await Response.file(...)`, or emit XML with
+  stream downloads with `await Response.file(...)` (`Content-Length`, `ETag` /
+  `304`, `Range` → `206`, Unicode-safe filenames), or emit XML with
   `Response.xml(...)` while keeping the dispatch pipeline untouched.
+* **Conditional requests & HTTP caching** — `.with_etag(...)` /
+  `.with_last_modified(...)` make a `GET` answer `304 Not Modified` by itself,
+  `@cache_control(...)` / `@etag(auto=True)` declare a validated policy (with a
+  startup warning for `public` on a guarded route), and `IfMatch` +
+  `@require_if_match()` stop lost updates with `412` / `428`. See
+  [Conditional Requests](docs/guides/conditional-requests.md).
 * **Background tasks** — `BackgroundTasks` extractor fires work after the
   response is sent. `TaskHandle` exposes `status`, `done`, `cancel()` (before
   the task starts) and `await result()` (from another coroutine). Signals
@@ -256,7 +278,9 @@ core ideas:
   go multipart, and `generate_python_client` writes a standalone typed package
   with a `--check`-style drift gate.
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
-  with ETag caching, `Cache-Control`, path-traversal protection, and dotfiles
+  streams files with `ETag` / `Last-Modified` validators and `Range`,
+  `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
+  `.br` / `.gz` siblings, path-traversal protection, and dotfiles
   (`.env`, `.git/`) hidden by default (`/.well-known/` still served).
 * **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter via `@socketio_controller`.
 * **Stable error contract** — A closed error catalog with stable `code`s and
@@ -492,6 +516,17 @@ from lauren.static_files import StaticFilesModule
 @module(imports=[StaticFilesModule.for_root("/assets", directory="./public")])
 class AppModule:
     pass
+```
+
+Fingerprinted bundles and single-page apps:
+
+```python
+StaticFilesModule.for_root(
+    "/", directory="./dist",
+    immutable=r"\.[0-9a-f]{8,}\.",   # app.3f9a1c2b.js → max-age=31536000, immutable
+    spa_fallback="index.html",       # browser navigations to unknown paths get the shell
+    precompressed=("br", "gzip"),    # serve app.js.br / app.js.gz per Accept-Encoding
+)
 ```
 
 Or mount any ASGI sub-app:

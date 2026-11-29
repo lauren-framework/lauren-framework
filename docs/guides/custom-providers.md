@@ -223,6 +223,35 @@ DB_URL = Token("DB_URL")               # unique by default
 SHARED_NAME = Token("X", unique=False) # shared by name across modules
 ```
 
+## `key=` — several bindings of one token
+
+`use_value`, `use_class` and `use_factory` take `key="..."`. A keyed provider is
+bound under `(provide, key)` **instead of** the bare token, so several of them
+coexist and the unkeyed token is not satisfied by any of them:
+
+```python
+from typing import Annotated
+
+from lauren import Keyed, use_class, use_value
+
+providers = [
+    use_class(provide=PaymentProcessor, use=StripeProcessor, key="stripe"),
+    use_value(provide=PaymentProcessor, value=FakeProcessor(), key="test"),
+]
+
+class Checkout:
+    def __init__(
+        self,
+        default: Annotated[PaymentProcessor, Keyed("stripe")],   # one binding
+        everything: dict[str, PaymentProcessor],                 # {"stripe": ..., "test": ...}
+    ) -> None: ...
+```
+
+Exporting the bare token from a module (`exports=[PaymentProcessor]`) exports
+every keyed provider of it. A repeated key for one token raises
+`DuplicateBindingError`; `key=` cannot be combined with `multi=True`. See
+[Advanced Dependency Injection](advanced-di.md#keyed-providers-and-dictstr-t).
+
 ## Errors raised at startup
 
 | Error | Meaning |
@@ -230,7 +259,7 @@ SHARED_NAME = Token("X", unique=False) # shared by name across modules
 | `DecoratorUsageError` | A custom-provider helper was called incorrectly (e.g. `use_class.use` is not a class). |
 | `MissingProviderError` | A factory's `inject` token has no provider. |
 | `CircularDependencyError` | A `use_existing` chain forms a cycle. |
-| `DuplicateBindingError` | Same token registered twice without `multi=True`. |
+| `DuplicateBindingError` | Same token registered twice without `multi=True`, or the same `key=` twice for one token. |
 
 ## Best practices
 
@@ -244,3 +273,4 @@ SHARED_NAME = Token("X", unique=False) # shared by name across modules
 * [Declaring an Injectable](declaring-injectables.md) — the basic case.
 * [Core Concepts → Injectables & Providers](../core-concepts/injectables.md) — scopes, Protocols, multi-bindings.
 * [Modules](../core-concepts/modules.md) — how `providers=` and `exports=` interact.
+* [Advanced Dependency Injection](advanced-di.md) — `key=`, `Lazy`, `Factory`, `ModuleRef`, optional injection.

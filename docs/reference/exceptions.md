@@ -82,6 +82,8 @@ returns it as data.
 
 ::: lauren.UnsupportedMediaTypeError
 
+::: lauren.PreconditionRequiredError
+
 ::: lauren.TooManyRequestsError
 
 ::: lauren.ServiceUnavailableError

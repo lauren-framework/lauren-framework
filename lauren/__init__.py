@@ -85,12 +85,14 @@ from __future__ import annotations
 from . import docs, logging, serialization, signals
 from .background import BackgroundTasks, TaskHandle
 from ._app import Lauren
+from ._deadline import Deadline
 from ._arena import RequestAllocation, RequestArena
 from ._asgi import LaurenApp, LaurenFactory
 from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
 from ._di import DIContainer
+from ._di._advanced import Factory, Keyed, Lazy, ModuleRef
 from ._di.custom import (
     Inject,
     OptionalDep,
@@ -104,6 +106,7 @@ from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
 from .routing import PathConverter, RoutingConfig
+from .asyncapi import AsyncAPIConfig
 from .openapi import OpenAPIConfig
 from .serialization import (
     JSONEncoder,
@@ -183,6 +186,7 @@ from .exceptions import (
     NotFoundError,
     OpenAPISchemaError,
     PreconditionFailedError,
+    PreconditionRequiredError,
     ProtocolAmbiguityError,
     RequestBodyTooLarge,
     RequestTimeoutError,
@@ -261,16 +265,25 @@ from .streaming import (
 )
 from .socketio import (
     SocketIOConnection,
+    SocketIOProtocol,
     on_socketio_event,
     socketio_controller,
 )
 from .websockets import (
     BroadcastGroup,
+    InboundFrame,
+    JsonEnvelopeProtocol,
+    RawTextProtocol,
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
     WebSocketRouteNotFoundError,
     WebSocketValidationError,
+    WsConcurrency,
+    WsLimits,
+    WsProtocol,
+    WsReply,
+    emits,
     on_connect,
     on_disconnect,
     on_error,
@@ -320,6 +333,7 @@ from .reflect import (
     error_catalog,
 )
 from ._staticfiles import StaticFilesModule
+from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
 from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
 from .pagination import (
@@ -392,6 +406,8 @@ __all__ = [
     # background tasks
     "BackgroundTasks",
     "TaskHandle",
+    # request deadlines & client disconnects
+    "Deadline",
     "BackgroundTaskStarted",
     "BackgroundTaskComplete",
     "BackgroundTaskFailed",
@@ -406,6 +422,7 @@ __all__ = [
     "Lauren",
     "LaurenApp",
     "OpenAPIConfig",
+    "AsyncAPIConfig",
     "LaurenFactory",
     "DIContainer",
     "OperationScope",
@@ -424,6 +441,11 @@ __all__ = [
     "Token",
     "Inject",
     "OptionalDep",
+    # Advanced DI: dynamic resolution, deferred / per-call / keyed injection
+    "ModuleRef",
+    "Lazy",
+    "Factory",
+    "Keyed",
     "use_value",
     "use_class",
     "use_factory",
@@ -491,6 +513,12 @@ __all__ = [
     "raises",
     # static files
     "StaticFilesModule",
+    # HTTP caching, conditional requests and file delivery (lauren.http_caching)
+    "cache_control",
+    "etag",
+    "require_if_match",
+    "IfMatch",
+    "FileResponse",
     # pagination (lauren.pagination)
     "OffsetPagination",
     "PageNumberPagination",
@@ -620,6 +648,14 @@ __all__ = [
     "on_message",
     "on_error",
     "WebSocket",
+    "emits",
+    "WsReply",
+    "WsConcurrency",
+    "WsLimits",
+    "WsProtocol",
+    "InboundFrame",
+    "JsonEnvelopeProtocol",
+    "RawTextProtocol",
     # reflect — context types
     "WsConnectionContext",
     "WsMessageContext",
@@ -666,6 +702,7 @@ __all__ = [
     "WebSocketRouteNotFoundError",
     # socket.io adapter
     "SocketIOConnection",
+    "SocketIOProtocol",
     "socketio_controller",
     "on_socketio_event",
     # errors
@@ -704,6 +741,7 @@ __all__ = [
     "PreconditionFailedError",
     "RequestBodyTooLarge",
     "UnsupportedMediaTypeError",
+    "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
     "RequestTimeoutError",

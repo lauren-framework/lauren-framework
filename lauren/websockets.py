@@ -64,6 +64,23 @@ from .exceptions import (
     StartupError,
 )
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
+from ._wsproto import (
+    DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
+    EMPTY_EMITS,
+    REPLY_MODES,
+    WS_EMITS,
+    ControlFrame,
+    EmitRegistry,
+    InboundFrame,
+    JsonEnvelopeProtocol,
+    RawTextProtocol,
+    WsConcurrency,
+    WsEmitMeta,
+    WsLimits,
+    WsProtocol,
+    WsReply,
+    emits,
+)
 from .types import ClientInfo, Headers, State
 
 from ._validation import is_pydantic_model as _is_pydantic_model  # noqa: F401
@@ -71,6 +88,9 @@ from ._validation import is_pydantic_model as _is_pydantic_model  # noqa: F401
 
 F = TypeVar("F", bound=Callable[..., Any])
 C = TypeVar("C", bound=type)
+
+#: Sentinel: ``ws.emit(event)`` was called without a ``data`` argument.
+_NO_DATA: Any = object()
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +214,20 @@ class WsControllerMeta:
     host: str | None = None
     #: Gateway name for ``ws_url_for`` (``None``: the class name).
     name: str | None = None
+    #: The wire protocol instance (``None``: :class:`JsonEnvelopeProtocol`).
+    protocol: Any = None
+    #: Per-connection limits (``None``: the app's ``ws_limits=`` default, if any).
+    limits: WsLimits | None = None
+    #: Seconds between application heartbeat frames (``None``: the protocol's own, if any).
+    heartbeat: float | None = None
+    #: What a denied ``@on_message`` guard does: ``"reply"`` (error frame) or ``"close"`` (1008).
+    on_message_denied: str = "reply"
+    #: ``True`` rejects :meth:`WebSocket.emit` of events the gateway never declared with ``@emits``.
+    strict_events: bool = False
+    #: Validate outbound payloads of declared events (``None``: only under ``debug=`` and in tests).
+    validate_outbound: bool | None = None
+    #: Per-connection concurrency policy (``None``: one frame at a time).
+    concurrency: WsConcurrency | None = None
 
 
 @dataclass(frozen=True)
@@ -207,12 +241,14 @@ class WsMessageMeta:
     """
 
     event: str
-    #: Reserved — ``@on_message`` does not populate it yet, so it is always
-    #: ``None``. The payload type is taken from the handler's ``Json[...]``
-    #: parameter at startup.
+    #: The handler's ``Json[...]`` payload type. The decorator cannot know it, so
+    #: it is ``None`` here; ``reflect_ws_messages`` and ``get_all_ws_gateways``
+    #: fill it in from the handler signature.
     payload_model: Any = None
     summary: str | None = None
     description: str | None = None
+    #: ``"auto"`` (reply when the frame carries a ``ref``), ``"always"`` or ``"never"``.
+    reply: str = "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +278,39 @@ def _reject_bare_usage(name: str, arg: Any) -> None:
         )
 
 
+def _check_ws_controller_options(
+    *,
+    limits: Any,
+    heartbeat: Any,
+    on_message_denied: Any,
+    strict_events: Any,
+    validate_outbound: Any,
+    concurrency: Any,
+) -> None:
+    """Validate ``@ws_controller`` keyword options at decoration time."""
+
+    def bad(option: str, message: str) -> DecoratorUsageError:
+        return DecoratorUsageError(
+            f"@ws_controller({option}=...) {message}",
+            detail={"decorator": "ws_controller", "option": option},
+        )
+
+    if limits is not None and not isinstance(limits, WsLimits):
+        raise bad("limits", f"must be a WsLimits, got {type(limits).__name__}")
+    if heartbeat is not None and (
+        isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or heartbeat <= 0
+    ):
+        raise bad("heartbeat", f"must be a positive number of seconds, got {heartbeat!r}")
+    if on_message_denied not in ("reply", "close"):
+        raise bad("on_message_denied", f"must be 'reply' or 'close', got {on_message_denied!r}")
+    if not isinstance(strict_events, bool):
+        raise bad("strict_events", "must be a bool")
+    if validate_outbound is not None and not isinstance(validate_outbound, bool):
+        raise bad("validate_outbound", "must be a bool or None")
+    if concurrency is not None and not isinstance(concurrency, WsConcurrency):
+        raise bad("concurrency", f"must be a WsConcurrency, got {type(concurrency).__name__}")
+
+
 def ws_controller(
     path: str = "",
     *,
@@ -250,6 +319,13 @@ def ws_controller(
     description: str | None = None,
     host: str | None = None,
     name: str | None = None,
+    protocol: WsProtocol | None = None,
+    limits: WsLimits | None = None,
+    heartbeat: float | None = None,
+    on_message_denied: str = "reply",
+    strict_events: bool = False,
+    validate_outbound: bool | None = None,
+    concurrency: WsConcurrency | None = None,
 ) -> Callable[[C], C]:
     """Mark a class as a WebSocket gateway mounted at ``path``.
 
@@ -271,12 +347,32 @@ def ws_controller(
     ``name`` names the gateway for ``request.ws_url_for(...)`` (namespaced
     by ``@module(name=...)``); without it the gateway is reachable by its
     class name or by the class itself.
+
+    ``protocol`` selects the wire format (a :class:`WsProtocol` instance; the
+    default is :class:`JsonEnvelopeProtocol`). ``limits`` (:class:`WsLimits`)
+    bounds frame size, rate and idleness per connection, and ``heartbeat`` sends
+    the protocol's heartbeat frame every N seconds. ``on_message_denied="close"``
+    closes the connection (1008) when a per-message guard denies a frame instead
+    of answering with an error. ``strict_events=True`` makes
+    :meth:`WebSocket.emit` reject events not declared with :func:`emits`;
+    ``validate_outbound`` validates declared payloads before sending (default:
+    on under ``debug=`` and in :class:`~lauren.testing.WsTestClient`).
+    ``concurrency`` (:class:`WsConcurrency`) opts in to handling several frames
+    of one connection at once, with ``$cancel`` and FIFO lanes.
     """
     _reject_bare_usage("ws_controller", path)
     from .decorators import _check_host, _check_path
 
     if host is not None:
         _check_host("ws_controller", host)
+    _check_ws_controller_options(
+        limits=limits,
+        heartbeat=heartbeat,
+        on_message_denied=on_message_denied,
+        strict_events=strict_events,
+        validate_outbound=validate_outbound,
+        concurrency=concurrency,
+    )
 
     def decorator(cls: C) -> C:
         _check_path("ws_controller", cls, path)
@@ -289,6 +385,13 @@ def ws_controller(
             description=description,
             host=host,
             name=check_name(name, decorator="ws_controller", target=cls),
+            protocol=protocol,
+            limits=limits,
+            heartbeat=heartbeat,
+            on_message_denied=on_message_denied,
+            strict_events=strict_events,
+            validate_outbound=validate_outbound,
+            concurrency=concurrency,
         )
         # Attach to the class's own __dict__ ONLY — never to a parent.
         setattr(cls, WS_CONTROLLER_META, meta)
@@ -344,6 +447,7 @@ def on_message(
     *,
     summary: str | None = None,
     description: str | None = None,
+    reply: str = "auto",
 ) -> Callable[[F], F]:
     """Route one inbound frame event to this method.
 
@@ -365,9 +469,21 @@ def on_message(
     specific handler — useful for a catch-all logger. The special name
     ``"__binary__"`` captures binary frames (``bytes``) rather than
     JSON-decoded text frames.
+
+    The handler's return value is the frame's reply. ``reply="auto"`` (the
+    default) answers a frame that carries a ``ref`` with exactly one correlated
+    frame — the value, an acknowledgement for ``None``, or the error — and sends
+    nothing for a frame without one; ``"always"`` also replies to frames
+    without a ``ref``; ``"never"`` never replies. Names starting with ``$`` are
+    reserved for framework control frames and are rejected at startup.
     """
     if callable(event) and not isinstance(event, str):
         _reject_bare_usage("on_message", event)
+    if reply not in REPLY_MODES:
+        raise DecoratorUsageError(
+            f"@on_message({event!r}, reply={reply!r}): reply must be one of {', '.join(map(repr, REPLY_MODES))}",
+            detail={"decorator": "on_message", "event": event, "option": "reply"},
+        )
 
     def decorator(fn: F) -> F:
         if not _is_method_target(fn):
@@ -382,6 +498,7 @@ def on_message(
                 event=event,
                 summary=summary,
                 description=description,
+                reply=reply,
             )
         )
         setattr(fn, WS_ON_MESSAGE, existing)
@@ -482,6 +599,17 @@ class WebSocket(UrlAccess):
         # client list here for introspection.
         self._client_subprotocols: tuple[str, ...] = tuple(scope.get("subprotocols") or ())
         self._selected_subprotocol: str | None = None
+        #: The subprotocol ``accept()`` selects when the caller names none (set by the runtime).
+        self._negotiated_subprotocol: str | None = None
+        #: Wire protocol and ``@emits`` table; the runtime binds the gateway's own.
+        self._protocol: Any = _DEFAULT_PROTOCOL
+        self._emits: EmitRegistry = EMPTY_EMITS
+        #: Set by the runtime when the protocol's heartbeat is on; a peer ack sets it.
+        self._heartbeat_ack: asyncio.Event | None = None
+        #: ``True`` while the frame loop is inside a handler (it cannot read frames then).
+        self._busy = False
+        #: Serialises sends when frames are handled concurrently (the runtime sets it).
+        self._send_lock: asyncio.Lock | None = None
         # Close code + reason are filled in by :meth:`close` or by
         # handling of the ``websocket.disconnect`` message.
         self.close_code: int | None = None
@@ -612,6 +740,8 @@ class WebSocket(UrlAccess):
         if self._state_code != self.STATE_CONNECTING:
             raise WebSocketError(f"cannot accept(): connection is in state {self._state_code!r}")
         msg: dict[str, Any] = {"type": "websocket.accept"}
+        if subprotocol is None:
+            subprotocol = self._negotiated_subprotocol
         if subprotocol is not None:
             msg["subprotocol"] = subprotocol
             self._selected_subprotocol = subprotocol
@@ -622,6 +752,9 @@ class WebSocket(UrlAccess):
         # ``websocket.connect`` frame, which our runtime has already
         # awaited before calling user hooks. Mark the socket open.
         self._state_code = self.STATE_OPEN
+        # Handshake frames of the gateway's wire protocol (Engine.IO ``OPEN``),
+        # sent whether the runtime or ``@on_connect`` accepted.
+        await self._protocol.on_open(self)
 
     # -- Reception --------------------------------------------------------
 
@@ -686,11 +819,11 @@ class WebSocket(UrlAccess):
 
     async def send_text(self, data: str) -> None:
         self._ensure_open("send_text")
-        await self._send({"type": "websocket.send", "text": data})
+        await self._send_message({"type": "websocket.send", "text": data})
 
     async def send_bytes(self, data: bytes) -> None:
         self._ensure_open("send_bytes")
-        await self._send({"type": "websocket.send", "bytes": data})
+        await self._send_message({"type": "websocket.send", "bytes": data})
 
     async def send_json(self, data: Any) -> None:
         """Serialize ``data`` and send it as a text frame.
@@ -702,7 +835,68 @@ class WebSocket(UrlAccess):
         """
         self._ensure_open("send_json")
         payload = _encode_json(data, encoder=self._json_encoder)
-        await self._send({"type": "websocket.send", "text": payload})
+        await self._send_message({"type": "websocket.send", "text": payload})
+
+    async def _send_message(self, message: dict[str, Any]) -> None:
+        """Hand one ASGI message to the server; one at a time when frames run concurrently."""
+        lock = self._send_lock
+        if lock is None:
+            await self._send(message)
+        else:
+            async with lock:
+                await self._send(message)
+
+    def _encode_json(self, data: Any) -> str:
+        """The app's JSON encoder as ``data -> str`` (what protocols encode frames with)."""
+        return _encode_json(data, encoder=self._json_encoder)
+
+    async def send_frame(self, frame: str | bytes) -> None:
+        """Send an encoded protocol frame: text as a text frame, bytes as a binary one."""
+        if isinstance(frame, bytes):
+            await self.send_bytes(frame)
+        else:
+            await self.send_text(frame)
+
+    async def emit(self, event: Any, data: Any = _NO_DATA) -> None:
+        """Push a server-to-client event through the gateway's wire protocol.
+
+        ``await ws.emit(TokenUsage(...))`` sends the event ``@emits`` registered
+        for the object's type; ``await ws.emit("balance_changed", {...})``
+        names the event explicitly (declared payloads are validated when the
+        gateway validates outbound events; an undeclared name is refused under
+        ``strict_events=True``). The frame is encoded exactly like a reply
+        (``{"event", "data"}`` for the default protocol).
+        """
+        registry = self._emits
+        if isinstance(event, str):
+            name = event
+            payload = None if data is _NO_DATA else data
+            declared = registry.declared.get(name)
+            if declared is None and registry.strict:
+                raise WebSocketError(
+                    f"event {name!r} is not declared with @emits and the gateway uses strict_events=True",
+                    detail={"event": name, "declared": sorted(registry.declared)},
+                )
+        else:
+            if data is not _NO_DATA:
+                raise TypeError(
+                    "ws.emit(obj) takes no data argument; use ws.emit('event', data) for that form"
+                )
+            name = next(
+                (registry.types[klass] for klass in type(event).__mro__ if klass in registry.types),
+                "",
+            )
+            if not name:
+                raise WebSocketError(
+                    f"no @emits declaration for {type(event).__qualname__}; declare it on the gateway "
+                    "with @emits(Model, event='name') or call ws.emit('name', data)",
+                    detail={"type": type(event).__qualname__, "declared": sorted(registry.declared)},
+                )
+            payload = event
+            declared = registry.declared[name]
+        if registry.validate and declared is not None:
+            _check_outbound(registry, declared, name, payload)
+        await self.send_frame(self._protocol.encode_event(name, payload, encode=self._encode_json))
 
     # -- Termination ------------------------------------------------------
 
@@ -718,7 +912,7 @@ class WebSocket(UrlAccess):
         self.close_code = code
         self.close_reason = reason
         try:
-            await self._send(
+            await self._send_message(
                 {
                     "type": "websocket.close",
                     "code": code,
@@ -736,6 +930,25 @@ class WebSocket(UrlAccess):
                 f"cannot {op}(): connection is in state {self._state_code!r}",
                 close_code=1011,
             )
+
+
+def _check_outbound(registry: EmitRegistry, declared: WsEmitMeta, event: str, payload: Any) -> None:
+    """Fail when ``payload`` is not what ``@emits`` declared for ``event``."""
+    if isinstance(declared.model, type) and isinstance(payload, declared.model):
+        return
+    validator = registry.validators.get(event)
+    if validator is None:
+        return
+    from ._schema._issues import ValidationFailed
+
+    try:
+        validator.validate(payload)
+    except ValidationFailed as failure:
+        raise WebSocketValidationError.from_issues(
+            failure.issues,
+            event=event,
+            message=f"outbound payload for event {event!r} does not match its declared type",
+        ) from failure
 
 
 def _encode_json(data: Any, encoder: Any = None) -> str:
@@ -1010,6 +1223,15 @@ def discover_ws_hooks(cls: type) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def __getattr__(name: str) -> Any:
+    """Serve the per-connection context types, which live in the runtime module."""
+    if name in ("WsConnectionContext", "WsMessageContext", "WsUpgradeRequest"):
+        from . import _ws_runtime
+
+        return getattr(_ws_runtime, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     # Decorators
     "ws_controller",
@@ -1017,9 +1239,20 @@ __all__ = [
     "on_disconnect",
     "on_message",
     "on_error",
+    "emits",
     # Runtime
     "WebSocket",
     "BroadcastGroup",
+    # Wire protocol, replies and limits
+    "ControlFrame",
+    "InboundFrame",
+    "JsonEnvelopeProtocol",
+    "RawTextProtocol",
+    "WsConcurrency",
+    "WsEmitMeta",
+    "WsLimits",
+    "WsProtocol",
+    "WsReply",
     # Errors
     "WebSocketError",
     "WebSocketDisconnect",
@@ -1034,6 +1267,7 @@ __all__ = [
     "WS_ON_DISCONNECT",
     "WS_ON_MESSAGE",
     "WS_ON_ERROR",
+    "WS_EMITS",
     # Metadata helpers
     "is_ws_controller",
     "own_ws_controller_meta",

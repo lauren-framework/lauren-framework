@@ -9,7 +9,8 @@
   .use_value(fake).compile()``: startup-validated provider, guard,
   interceptor, middleware, exception-handler and module overrides.
 * :func:`lifespan` — startup / shutdown around a third-party client.
-* :class:`WsTestClient` — async WebSocket sessions on the caller's loop.
+* :class:`WsTestClient` — async WebSocket sessions on the caller's loop, with
+  ``request`` (send with a ``ref``, get the reply), ``expect_event`` and ``cancel``.
 * ``lauren.testing.pytest_plugin`` — opt-in fixtures
   (``pytest_plugins = ["lauren.testing.pytest_plugin"]``).
 """
@@ -21,7 +22,7 @@ from ._cookies import CookieJar, StoredCookie
 from ._encoding import _flatten_params  # noqa: F401 — 1.x import path kept for compatibility
 from ._module import Test, TestingModuleBuilder
 from ._response import HTTPStatusAssertionError, ResponseHeaders, StreamingTestResponse, TestResponse
-from ._ws import WebSocketTestSession, WsTestClient
+from ._ws import WebSocketTestSession, WsReplyError, WsTestClient
 
 __all__ = [
     "AsyncTestClient",
@@ -36,6 +37,7 @@ __all__ = [
     "TestingModuleBuilder",
     "WebSocketSession",
     "WebSocketTestSession",
+    "WsReplyError",
     "WsTestClient",
     "lifespan",
 ]

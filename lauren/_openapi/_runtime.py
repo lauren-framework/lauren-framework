@@ -78,17 +78,7 @@ def _documents(app: Any) -> dict[str | None, _CachedDocument]:
         docs: dict[str | None, _CachedDocument] = {}
         for spec in (None, *config.documents):
             document = generate_openapi(app, config=config, document=spec)
-            try:
-                body = json.dumps(
-                    document, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-                ).encode("utf-8")
-            except (TypeError, ValueError) as exc:
-                raise OpenAPISchemaError(
-                    f"OpenAPI document is not JSON serializable: {exc}",
-                    detail={"reason": "invalid_document"},
-                ) from exc
-            cached = _CachedDocument(document, body, '"' + hashlib.sha256(body).hexdigest() + '"')
-            docs[config.url if spec is None else spec.url] = cached
+            docs[config.url if spec is None else spec.url] = encode_document(document, kind="OpenAPI")
         app._openapi_documents = docs
         app._openapi_document = docs[config.url].document
         return docs
@@ -103,7 +93,29 @@ def openapi_document(app: Any, document: str | None = None) -> dict[str, Any]:
 
 def openapi_response(app: Any, request: Request, document: str) -> Response:
     """Serve pre-encoded bytes and perform weak conditional GET comparison."""
-    cached = _documents(app)[document]
+    return cached_document_response(_documents(app)[document], request)
+
+
+def encode_document(document: dict[str, Any], *, kind: str) -> _CachedDocument:
+    """Encode a built document once: compact UTF-8 JSON plus its strong ``ETag``.
+
+    ``kind`` names the contract in the :class:`OpenAPISchemaError` raised for a
+    value JSON cannot carry (``"OpenAPI"``, ``"AsyncAPI"``).
+    """
+    try:
+        body = json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError) as exc:
+        raise OpenAPISchemaError(
+            f"{kind} document is not JSON serializable: {exc}",
+            detail={"reason": "invalid_document"},
+        ) from exc
+    return _CachedDocument(document, body, '"' + hashlib.sha256(body).hexdigest() + '"')
+
+
+def cached_document_response(cached: _CachedDocument, request: Request) -> Response:
+    """Answer a GET from a cached document: ``304`` when the client's ``If-None-Match`` matches."""
     supplied = request.headers.get("if-none-match", "")
     tags = {value.strip().removeprefix("W/") for value in supplied.split(",")}
     response = (

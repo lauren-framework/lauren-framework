@@ -52,6 +52,7 @@ LaurenError
 │   ├── PreconditionFailedError  → 412  code=precondition_failed
 │   ├── RequestBodyTooLarge  → 413  code=request_body_too_large
 │   ├── UnsupportedMediaTypeError  → 415  code=unsupported_media_type
+│   ├── PreconditionRequiredError  → 428  code=precondition_required
 │   ├── TooManyRequestsError  → 429  code=too_many_requests
 │   ├── ServiceUnavailableError  → 503  code=service_unavailable
 │   ├── RequestTimeoutError  → 504  code=request_timeout
@@ -116,6 +117,7 @@ best-effort, so they are collected rather than aborting shutdown.
 | `PreconditionFailedError` | `HTTPError` | 412 | `precondition_failed` | <span id="precondition-failed"></span>A conditional request header (`If-Match`, `If-Unmodified-Since`) evaluated to false. |
 | `RequestBodyTooLarge` | `HTTPError` | 413 | `request_body_too_large` | <span id="request-body-too-large"></span>The request body exceeds `max_body_size`. |
 | `UnsupportedMediaTypeError` | `HTTPError` | 415 | `unsupported_media_type` | <span id="unsupported-media-type"></span>The request body's `Content-Type` is not one the route accepts. |
+| `PreconditionRequiredError` | `HTTPError` | 428 | `precondition_required` | <span id="precondition-required"></span>The request must be conditional: a route that requires `If-Match` got none. |
 | `TooManyRequestsError` | `HTTPError` | 429 | `too_many_requests` | <span id="too-many-requests"></span>The client sent too many requests; `retry_after=` sets `Retry-After`. |
 | `ServiceUnavailableError` | `HTTPError` | 503 | `service_unavailable` | <span id="service-unavailable"></span>The server cannot handle the request right now; `retry_after=` sets `Retry-After`. |
 | `RequestTimeoutError` | `HTTPError` | 504 | `request_timeout` | <span id="request-timeout"></span>A server-side deadline was exceeded while handling the request (504). |

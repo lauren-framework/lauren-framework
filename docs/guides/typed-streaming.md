@@ -299,7 +299,9 @@ The default (when `Content-Type` / `Accept` is absent or `*/*`) is **JSON Lines*
 
 ### `try/finally` in the producer
 
-If the client disconnects mid-stream, the outbound generator is cancelled. Wrap
+If the client disconnects mid-stream, the outbound generator is cancelled (Lauren
+reads `http.disconnect` itself; see
+[Request Deadlines & Client Disconnects](request-deadlines.md)). Wrap
 resource cleanup in `try/finally`:
 
 ```python

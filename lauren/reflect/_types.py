@@ -107,6 +107,16 @@ class ReflectedRoute:
     max_body_size: int | None = None
     """The route's body limit in bytes (route, else controller); ``None`` means the app's
     ``max_body_size``."""
+    on_disconnect: str | None = None
+    """The route's ``on_disconnect`` policy (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective policy (``"continue"`` unless
+    something sets ``"cancel"``); ``None`` from :func:`~lauren.reflect.reflect_routes`
+    when neither level declares one (the app default applies)."""
+    timeout: float | None = None
+    """The route's time budget in seconds (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective budget including the app's
+    ``default_timeout``; ``None`` means no budget (or none declared, from
+    :func:`~lauren.reflect.reflect_routes`)."""
     name: str | None = None
     """The route's full name for URL building (``"users.show"``, or the derived
     ``"UserController.show"``); ``None`` from :func:`~lauren.reflect.reflect_routes`
@@ -123,12 +133,21 @@ class ReflectedWsMessage:
 
     event: str
     payload_model: Any | None
-    """Reserved: always ``None`` today (``@on_message`` does not record it);
-    read the handler's ``Json[...]`` annotation for the payload type."""
+    """The type of the handler's ``Json[...]`` parameter (what a frame's ``data``
+    is validated against), or ``None`` when the handler declares none."""
     summary: str | None
     description: str | None
     handler: Any
     """The unbound method function that handles this event."""
+    reply_model: Any | None = None
+    """The handler's return annotation — the ``data`` of its reply — or ``None``
+    for ``-> None`` / an unannotated handler."""
+    reply: str = "auto"
+    """The reply mode: ``"auto"``, ``"always"`` or ``"never"``."""
+    guards: tuple[type, ...] = ()
+    """Guard classes from ``@use_guards`` on the handler: they run for every frame."""
+    interceptors: tuple[type, ...] = ()
+    """Interceptor classes from ``@use_interceptors`` on the handler."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +202,12 @@ class ReflectedWsGateway:
     host: str | None = None
     name: str | None = None
     """The gateway's full name for ``ws_url_for`` (``None`` when ambiguous)."""
+    emits: tuple[Any, ...] = ()
+    """The gateway's ``@emits`` declarations (:class:`~lauren.websockets.WsEmitMeta`)."""
+    protocol: Any = None
+    """The gateway's :class:`~lauren.websockets.WsProtocol` instance."""
+    limits: Any = None
+    """The effective :class:`~lauren.websockets.WsLimits`, or ``None``."""
 
 
 @dataclass(frozen=True, slots=True)

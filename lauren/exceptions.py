@@ -657,6 +657,18 @@ class UnsupportedMediaTypeError(HTTPError):
     code = "unsupported_media_type"
 
 
+class PreconditionRequiredError(HTTPError):
+    """The request must be conditional: a route that requires ``If-Match`` got none.
+
+    RFC 6585 §3 — the answer to an unconditional ``PUT`` / ``PATCH`` / ``DELETE``
+    on a route declared with ``@require_if_match()``, which would otherwise be
+    able to overwrite a concurrent update without noticing.
+    """
+
+    status_code = 428
+    code = "precondition_required"
+
+
 class TooManyRequestsError(HTTPError):
     """The client sent too many requests; ``retry_after=`` sets ``Retry-After``.
 
@@ -879,6 +891,7 @@ __all__ = [
     "PreconditionFailedError",
     "RequestBodyTooLarge",
     "UnsupportedMediaTypeError",
+    "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
     "RequestTimeoutError",

@@ -93,6 +93,8 @@ def _reflected(method: str, path_template: str, ch: Any, name: str | None = None
         consumes=tuple(getattr(ch, "consumes", ())),
         produces=tuple(getattr(ch, "produces", ())),
         max_body_size=getattr(ch, "body_limit", None),
+        on_disconnect=getattr(ch, "disconnect_policy", None),
+        timeout=getattr(ch, "timeout", None),
         host=ch.host,
         name=name,
     )
@@ -124,13 +126,20 @@ def get_all_ws_gateways(app: Any) -> tuple[ReflectedWsGateway, ...]:
             # happen in practice but is defensive).
             compiled_msgs: dict[str, Any] = getattr(gw, "messages", {})
             cm = compiled_msgs.get(mm.event)
+            payload_model = mm.payload_model or (
+                next((ext.inner_type for ext in cm.extractions if ext.source == "json"), None) if cm else None
+            )
             messages.append(
                 ReflectedWsMessage(
                     event=mm.event,
-                    payload_model=mm.payload_model,
+                    payload_model=payload_model,
                     summary=mm.summary,
                     description=mm.description,
                     handler=cm.handler_fn if cm is not None else None,
+                    reply_model=cm.reply_type if cm is not None else None,
+                    reply=mm.reply,
+                    guards=cm.guards if cm is not None else (),
+                    interceptors=cm.interceptors if cm is not None else (),
                 )
             )
         result.append(
@@ -145,6 +154,9 @@ def get_all_ws_gateways(app: Any) -> tuple[ReflectedWsGateway, ...]:
                 owning_module=gw.owning_module,
                 host=gw.host,
                 name=names.get(("WEBSOCKET", path_template)),
+                emits=tuple(gw.emits.declared.values()),
+                protocol=gw.protocol,
+                limits=gw.limits,
             )
         )
     return tuple(result)
