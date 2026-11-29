@@ -850,8 +850,10 @@ def test_get_all_ws_gateways_reports_the_compiled_contract() -> None:
     app = _create()
 
     with TestClient(app):
-        (gateway,) = get_all_ws_gateways(app)
+        gateways = get_all_ws_gateways(app)
 
+    assert len(gateways) == 1
+    gateway = gateways[0]
     by_event = {message.event: message for message in gateway.messages}
     assert by_event["chat.send"].payload_model is ChatMessage
     assert by_event["chat.send"].reply_model == list[ChatMessage]
