@@ -170,13 +170,16 @@ def test_openapi_documents_the_declared_status(paths: dict) -> None:
 
 
 def test_openapi_documents_none_as_204_without_content(paths: dict) -> None:
-    assert paths["/items/{id}"]["delete"]["responses"] == {"204": {"description": "No Content"}}
+    responses = paths["/items/{id}"]["delete"]["responses"]
+
+    assert responses["204"] == {"description": "No Content"}
+    assert sorted(responses) == ["204", "422"]  # 422: automatic path-parameter validation
 
 
 def test_openapi_documents_every_member_of_a_result_union(paths: dict) -> None:
     responses = paths["/items/{id}"]["put"]["responses"]
 
-    assert sorted(responses) == ["200", "201"]
+    assert sorted(responses) == ["200", "201", "422"]
     assert "Location" in responses["201"]["headers"]
 
 
@@ -185,7 +188,10 @@ def test_openapi_uses_the_status_description(paths: dict) -> None:
 
 
 def test_openapi_documents_no_content_results(paths: dict) -> None:
-    assert paths["/items/gone/{id}"]["delete"]["responses"] == {"204": {"description": "No Content"}}
+    responses = paths["/items/gone/{id}"]["delete"]["responses"]
+
+    assert responses["204"] == {"description": "No Content"}
+    assert sorted(responses) == ["204", "422"]
 
 
 @controller("/docs-extra")
@@ -235,7 +241,7 @@ def test_openapi_documents_declared_response_headers(extra_paths: dict) -> None:
 def test_openapi_documents_dict_bodies_as_objects(extra_paths: dict) -> None:
     content = extra_paths["/docs-extra"]["post"]["responses"]["201"]["content"]
 
-    assert content == {"application/json": {"schema": {"type": "object"}}}
+    assert content == {"application/json": {"schema": {"type": "object", "additionalProperties": True}}}
 
 
 def test_openapi_leaves_unresolved_annotations_undescribed(extra_paths: dict) -> None:

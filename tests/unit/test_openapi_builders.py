@@ -156,13 +156,13 @@ class TestPythonTypeToSchema:
         from lauren._asgi._openapi import _python_type_to_schema
 
         schema = _python_type_to_schema(Literal["cat"])
-        assert schema == {"const": "cat"}
+        assert schema == {"const": "cat", "type": "string"}
 
     def test_literal_multiple_produces_enum(self):
         from lauren._asgi._openapi import _python_type_to_schema
 
         schema = _python_type_to_schema(Literal["cat", "dog"])
-        assert schema == {"enum": ["cat", "dog"]}
+        assert schema == {"enum": ["cat", "dog"], "type": "string"}
 
     def test_list_int_produces_array(self):
         from lauren._asgi._openapi import _python_type_to_schema
@@ -193,7 +193,7 @@ class TestPythonTypeToSchema:
         from lauren._asgi._openapi import _python_type_to_schema
 
         schema = _python_type_to_schema(int | str)
-        assert "oneOf" in schema
+        assert schema == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
 
     def test_dict_with_value_type(self):
         from lauren._asgi._openapi import _python_type_to_schema

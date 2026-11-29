@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import types
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
@@ -274,8 +274,17 @@ class _FieldBinding:
         except _Invalid as exc:
             raise _Invalid([issue.prefixed(self.wire) for issue in exc.issues]) from None
 
-    def schema(self, components: dict[str, Any] | None) -> dict[str, Any]:
-        result = emit(self.node, dialect="openapi-3.1", components=components)
+    def schema(
+        self,
+        components: dict[str, Any] | None,
+        *,
+        schema_factory: Callable[[Any, Node], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        result = (
+            schema_factory(Any, self.node)
+            if schema_factory is not None
+            else emit(self.node, dialect="openapi-3.1", components=components)
+        )
         if self.file:
             target = result
             if "anyOf" in target:
@@ -290,13 +299,16 @@ class _FieldBinding:
             allowed = next((spec.content_types for spec in self.uploads if spec.content_types), ())
             # A media range or several accepted types cannot truthfully be
             # represented as one concrete JSON-Schema contentMediaType.
-            if len(allowed) == 1 and "*" not in allowed[0]:
+            if allowed:
                 while "anyOf" in target or "items" in target:
                     if "anyOf" in target:
                         target = next(v for v in target["anyOf"] if v.get("type") != "null")
                     else:
                         target = target["items"]
-                target["contentMediaType"] = allowed[0]
+                if len(allowed) == 1 and "*" not in allowed[0]:
+                    target["contentMediaType"] = allowed[0]
+                else:
+                    target.pop("contentMediaType", None)
         if self.description:
             result["description"] = self.description
         return result
@@ -515,12 +527,17 @@ class RouteFormPlan:
                         await upload.seek(position)
                     _check_sniff(upload, rule.uploads, prefix)
 
-    def schema(self, components: dict[str, Any] | None = None) -> dict[str, Any]:
+    def schema(
+        self,
+        components: dict[str, Any] | None = None,
+        *,
+        schema_factory: Callable[[Any, Node], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         properties: dict[str, Any] = {}
         required: list[str] = []
         for binding in self.bindings:
             for field in binding.fields:
-                item = field.schema(components)
+                item = field.schema(components, schema_factory=schema_factory)
                 if field.wire in properties and properties[field.wire] != item:
                     item = {"allOf": [properties[field.wire], item]}
                 properties[field.wire] = item

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, ForwardRef, TypeVar
@@ -225,6 +227,7 @@ class ControllerMeta:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        include_in_schema: bool = True,
         security: list[dict[str, Any]] | None = None,
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
@@ -237,6 +240,7 @@ class ControllerMeta:
         self.summary = summary
         self.description = description
         self.deprecated = deprecated
+        self.include_in_schema = include_in_schema
         self.security = tuple(security or [])
         #: Default ``consumes`` / ``produces`` / ``max_body_size`` of the controller's routes.
         self.consumes = consumes
@@ -256,6 +260,7 @@ def controller(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    include_in_schema: bool = True,
     security: list[dict[str, Any]] | None = None,
     consumes: Sequence[str] | str | None = None,
     produces: Sequence[str] | str | None = None,
@@ -307,7 +312,12 @@ def controller(
         content_options = _validate_route_options(
             "controller",
             cls,
-            {"consumes": consumes, "produces": produces, "max_body_size": max_body_size},
+            {
+                "consumes": consumes,
+                "produces": produces,
+                "max_body_size": max_body_size,
+                "include_in_schema": include_in_schema,
+            },
         )
 
         _check_path("controller", cls, prefix)
@@ -352,6 +362,8 @@ class RouteMeta:
         status_code: int | None = None,
         response_validation: str | None = None,
         response_headers: Mapping[str, Any] | None = None,
+        openapi_extra: Mapping[str, Any] | None = None,
+        examples: Mapping[str, Any] | None = None,
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
         max_body_size: int | None = None,
@@ -373,6 +385,8 @@ class RouteMeta:
         self.response_validation = response_validation
         #: Documentation-only response headers: name → description or OpenAPI Header Object.
         self.response_headers: dict[str, Any] = dict(response_headers or {})
+        self.openapi_extra = copy.deepcopy(dict(openapi_extra or {}))
+        self.examples = copy.deepcopy(dict(examples or {}))
         #: Accepted request media types (``None``: inferred from the body parameters).
         self.consumes = consumes
         #: Response media types, negotiated from ``Accept`` (``None``: controller / app default).
@@ -510,6 +524,38 @@ def _check_route_name(value: Any) -> str:
     return str(value)
 
 
+def _check_include_in_schema(value: Any) -> bool:
+    if type(value) is not bool:
+        raise _RouteOptionError("invalid_include_in_schema", "include_in_schema must be a bool")
+    return value
+
+
+def _check_openapi_mapping(value: Any, *, option: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or any(not isinstance(key, str) or not key for key in value):
+        raise _RouteOptionError(f"invalid_{option}", f"{option} must map nonempty names to JSON data")
+    try:
+        snapshot = copy.deepcopy(dict(value))
+        json.dumps(snapshot, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise _RouteOptionError(f"invalid_{option}", f"{option} must contain JSON data: {exc}") from None
+    return snapshot
+
+
+def _check_openapi_extra(value: Any) -> dict[str, Any]:
+    return _check_openapi_mapping(value, option="openapi_extra")
+
+
+def _check_examples(value: Any) -> dict[str, Any]:
+    examples = _check_openapi_mapping(value, option="examples")
+    return {
+        name: entry
+        if isinstance(entry, dict)
+        and set(entry).intersection({"value", "summary", "description", "externalValue", "$ref"})
+        else {"value": entry}
+        for name, entry in examples.items()
+    }
+
+
 #: Route-decorator option validators: keyword name → ``validate(value)``.
 #:
 #: Every verb decorator (``@get`` … ``@options``, and ``Lauren``'s ``@app.get``
@@ -530,6 +576,9 @@ _ROUTE_OPTION_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "max_body_size": _check_max_body_size,
     "methods": _check_route_methods,
     "name": _check_route_name,
+    "include_in_schema": _check_include_in_schema,
+    "openapi_extra": _check_openapi_extra,
+    "examples": _check_examples,
 }
 
 
@@ -606,6 +655,8 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
         status_code: int | None = None,
         response_validation: str | None = None,
         response_headers: Mapping[str, Any] | None = None,
+        openapi_extra: Mapping[str, Any] | None = None,
+        examples: Mapping[str, Any] | None = None,
         consumes: Sequence[str] | str | None = None,
         produces: Sequence[str] | str | None = None,
         max_body_size: int | None = None,
@@ -626,6 +677,9 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
                     "status_code": status_code,
                     "response_validation": response_validation,
                     "response_headers": response_headers,
+                    "include_in_schema": include_in_schema,
+                    "openapi_extra": openapi_extra,
+                    "examples": examples,
                     "consumes": consumes,
                     "produces": produces,
                     "max_body_size": max_body_size,
@@ -643,7 +697,6 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
                     responses=responses,
                     deprecated=deprecated,
                     operation_id=operation_id,
-                    include_in_schema=include_in_schema,
                     tags=tags,
                     **options,
                 )

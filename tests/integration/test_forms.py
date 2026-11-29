@@ -124,7 +124,7 @@ def test_openapi_merges_form_parameters_and_models_into_binary_object_schemas() 
     assert set(files) == {"multipart/form-data"}
     attachment = files["multipart/form-data"]["schema"]["properties"]["attachments"]
     assert attachment["type"] == "array"
-    assert attachment["items"] == {"type": "string", "format": "binary"}
+    assert attachment["items"] == {"type": "string", "contentMediaType": "application/octet-stream"}
     mixed = paths["/forms/mixed"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]
     assert set(mixed["properties"]) == {"name", "avatar"}
     text = paths["/forms/details"]["post"]["requestBody"]["content"]

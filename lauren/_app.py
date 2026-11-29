@@ -40,7 +40,9 @@ from typing import Any, Awaitable, Callable
 
 from . import context as _context
 from .decorators import controller, module
-from .exceptions import LifecycleViolationError
+from .exceptions import LifecycleViolationError, OpenAPISchemaError
+from ._openapi._runtime import UNSET as _OPENAPI_UNSET
+from .openapi import OpenAPIConfig
 from .signals import AppLifecycleState
 from ._urls._module import APP_ROUTES_FLAG
 from .types import AppState, DebugConfig
@@ -63,14 +65,15 @@ class Lauren:
     def __init__(
         self,
         *,
-        title: str = "lauren application",
-        version: str = "1.0.0",
-        description: str | None = None,
-        openapi_url: str | None = "/openapi.json",
-        docs_url: str | None = "/docs",
-        redoc_url: str | None = "/redoc",
-        servers: list[dict[str, Any]] | None = None,
-        security_schemes: dict[str, Any] | None = None,
+        title: Any = _OPENAPI_UNSET,
+        version: Any = _OPENAPI_UNSET,
+        description: Any = _OPENAPI_UNSET,
+        openapi_url: Any = _OPENAPI_UNSET,
+        docs_url: Any = _OPENAPI_UNSET,
+        redoc_url: Any = _OPENAPI_UNSET,
+        servers: Any = _OPENAPI_UNSET,
+        security_schemes: Any = _OPENAPI_UNSET,
+        openapi: OpenAPIConfig | None = None,
         debug: bool | DebugConfig = False,
         max_body_size: int = 1_048_576,
         strict_lifecycle: bool = True,
@@ -106,6 +109,47 @@ class Lauren:
         public_base_url: str | None = None,
         url_signing: Any | None = None,
     ) -> None:
+        legacy = {
+            "title": title,
+            "version": version,
+            "description": description,
+            "openapi_url": openapi_url,
+            "docs_url": docs_url,
+            "redoc_url": redoc_url,
+            "servers": servers,
+            "security_schemes": security_schemes,
+        }
+        if openapi is not None:
+            if not isinstance(openapi, OpenAPIConfig):
+                raise OpenAPISchemaError(
+                    "openapi= expects OpenAPIConfig", detail={"reason": "invalid_config"}
+                )
+            supplied = [name for name, value in legacy.items() if value is not _OPENAPI_UNSET]
+            if supplied:
+                raise OpenAPISchemaError(
+                    "Pass openapi= or legacy OpenAPI kwargs, not both.",
+                    detail={"reason": "conflicting_config", "options": supplied},
+                )
+            title = (openapi.info or {}).get("title", "lauren application")
+            version = (openapi.info or {}).get("version", "1.0.0")
+            description = (openapi.info or {}).get("description")
+            openapi_url = openapi.url
+            docs_url = next((ui.path for ui in openapi.ui if ui.kind == "swagger"), None)
+            redoc_url = next((ui.path for ui in openapi.ui if ui.kind == "redoc"), None)
+            servers = [dict(value) for value in openapi.servers] or None
+            security_schemes = (
+                dict(openapi.security_schemes) if openapi.security_schemes is not None else None
+            )
+        else:
+            title = "lauren application" if title is _OPENAPI_UNSET else title
+            version = "1.0.0" if version is _OPENAPI_UNSET else version
+            description = None if description is _OPENAPI_UNSET else description
+            openapi_url = "/openapi.json" if openapi_url is _OPENAPI_UNSET else openapi_url
+            docs_url = "/docs" if docs_url is _OPENAPI_UNSET else docs_url
+            redoc_url = "/redoc" if redoc_url is _OPENAPI_UNSET else redoc_url
+            servers = None if servers is _OPENAPI_UNSET else servers
+            security_schemes = None if security_schemes is _OPENAPI_UNSET else security_schemes
+        self._openapi_config = openapi
         self._title = title
         self._version = version
         self._description = description
@@ -492,6 +536,18 @@ class Lauren:
         if self._description is not None:
             openapi_info["description"] = self._description
 
+        openapi_kwargs = (
+            {"openapi": self._openapi_config}
+            if self._openapi_config is not None
+            else {
+                "openapi_info": openapi_info,
+                "openapi_servers": self._servers,
+                "openapi_security_schemes": self._security_schemes,
+                "openapi_url": self._openapi_url,
+                "docs_url": self._docs_url,
+                "redoc_url": self._redoc_url,
+            }
+        )
         # --- Build via the canonical 7-phase pipeline ---------------------
         app = LaurenFactory.create(
             synth_module,
@@ -506,12 +562,7 @@ class Lauren:
             max_body_size=self._max_body_size,
             app_state=self._app_state,
             logger=self._logger,
-            openapi_info=openapi_info,
-            openapi_servers=self._servers,
-            openapi_security_schemes=self._security_schemes,
-            openapi_url=self._openapi_url,
-            docs_url=self._docs_url,
-            redoc_url=self._redoc_url,
+            **openapi_kwargs,
             sessions=self._sessions,
             content=self._content,
             json_encoder=self._json_encoder,
