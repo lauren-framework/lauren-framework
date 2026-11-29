@@ -62,6 +62,7 @@ from ..context import ApplicationContext, OperationScope
 from .._lifecycle import LifecycleScheduler
 from .._modules import ModuleGraph
 from .._routing import RouteEntry, RouteRedirect, Router, raw_routing_path
+from .._routing._compose import RouteComposer, check_global_prefix, describe_conflict
 from .._routing._config import RoutingConfig
 from .._routing._converters import is_builtin_converter
 from ..decorators import (
@@ -365,6 +366,10 @@ class CompiledHandler:
     #: Startup-compiled ``@cache_control`` / ``@etag`` / ``@require_if_match`` policy
     #: (:class:`lauren._http._policy.HttpPolicy`), or ``None`` when the route declares none.
     http_policy: Any = None
+    #: The owning module's effective policy (:class:`lauren._modules._routing.ModulePolicies`,
+    #: tree ancestors included). Its guards / interceptors / middlewares / exception handlers are
+    #: already inside this handler's chains; OpenAPI tags, caching and reflection read the rest.
+    module_policies: Any = None
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -875,20 +880,6 @@ def _check_converter_annotation(
             "reason": "converter_mismatch",
         },
     )
-
-
-def _route_path(prefix: str, path: str) -> str:
-    """Join a controller prefix and a route path, keeping a declared trailing slash.
-
-    A route path of ``"/"`` (or ``""``) names the prefix itself, so the
-    trailing slash then comes from the prefix. The router drops it again
-    under ``trailing_slash="ignore"`` (the default).
-    """
-    full = _normalize_path(prefix, path)
-    declared = path if path.strip("/") else prefix
-    if full != "/" and declared.endswith("/") and declared.strip("/"):
-        full += "/"
-    return full
 
 
 def _infer_converters(path: str, fn: Callable[..., Any]) -> str:
@@ -3934,6 +3925,8 @@ class LaurenFactory:
         default_cache_control: Mapping[str, Any] | str | None = None,
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
+        global_prefix: str | None = None,
+        global_prefix_exclude: Iterable[Any] | None = None,
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -4059,6 +4052,16 @@ class LaurenFactory:
         budget); an exhausted budget answers 504 ``request_timeout``.
         ``trust_deadline_header=True`` lets a caller shorten a route's budget
         with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
+
+        ``global_prefix`` (``"/api"``) prefixes every HTTP route and WebSocket
+        gateway compiled from the module graph, outside the routing-tree path,
+        module prefix, controller prefix and route path. The documentation
+        routes (``docs_url`` and friends), ``mounts=`` and ``HealthModule``
+        probes keep their own absolute URLs. ``global_prefix_exclude`` lists
+        what to keep unprefixed besides: module classes (every route of the
+        module's own controllers), controller classes, or exact pre-prefix path
+        templates; an entry that names nothing fails startup
+        (``reason="unknown_prefix_exclusion"``).
         """
         _log: Logger = logger or NullLogger()
         app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
@@ -4087,6 +4090,7 @@ class LaurenFactory:
                 f"problem_type_base must be a non-empty string, got {problem_type_base!r}",
                 detail={"reason": "invalid_problem_type_base", "got": repr(problem_type_base)},
             )
+        effective_global_prefix = check_global_prefix(global_prefix)
         debug_config: DebugConfig | None = None
         if debug is not False and debug is not None:
             from ._debug import resolve_config as _resolve_debug_config
@@ -4178,6 +4182,9 @@ class LaurenFactory:
             controllers=len(graph.all_controllers),
             providers=len(graph.all_providers),
         )
+
+        # Effective paths: global prefix, routing-tree path, module prefix (computed once).
+        composer = RouteComposer(graph, effective_global_prefix, global_prefix_exclude)
 
         # ---- Phase 2: Provider collection ----
         # Each provider is registered together with the module that declared
@@ -4298,6 +4305,12 @@ class LaurenFactory:
                 _ensure_injectable(ef)
                 container.register(ef)
 
+        # Module-level policies (``@module(guards=[...], ...)``): registered exactly like
+        # controller-level ones, so a class used at several levels binds once.
+        from .._ws_runtime import _register_policy_providers
+
+        _register_policy_providers(container, graph.policy_classes())
+
         # Global providers — same treatment as global middleware/guards but
         # for the DI container. owning_module=None makes every provider
         # universally visible without requiring module imports or exports.
@@ -4390,6 +4403,8 @@ class LaurenFactory:
             ctrl_interceptors = list(ctrl_cls.__dict__.get(USE_INTERCEPTORS, []))
             ctrl_exc_handlers = list(ctrl_cls.__dict__.get(USE_EXCEPTION_HANDLERS, []))
             ctrl_meta_values, ctrl_meta_keys = own_metadata(ctrl_cls)
+            # The owning module's policies (its tree ancestors included): outside the controller's.
+            module_policies = graph.policies_for(graph.module_for_controller(ctrl_cls))
 
             # Register controller's guards/middleware/interceptors as providers
             for cls in ctrl_mw + ctrl_guards + ctrl_interceptors:
@@ -4453,6 +4468,7 @@ class LaurenFactory:
                 # keys apply their merge policy, string keys most-specific-wins.
                 route_metadata = merge_metadata_levels(
                     [
+                        *module_policies.metadata_levels,
                         (f"controller {ctrl_cls.__qualname__}", ctrl_meta_values, ctrl_meta_keys),
                         (f"route {ctrl_cls.__qualname__}.{fn.__name__}", fn_meta_values, fn_meta_keys),
                     ]
@@ -4480,7 +4496,7 @@ class LaurenFactory:
                     None,
                 )
                 for rmeta in route_metas:
-                    full_path = _route_path(ctrl_meta.prefix, rmeta.path)
+                    full_path = composer.http_path(ctrl_cls, ctrl_meta.prefix, rmeta.path)
                     if routing_config.infer_converters:
                         full_path = _infer_converters(full_path, fn)
                     try:
@@ -4500,13 +4516,24 @@ class LaurenFactory:
                     except RouterConflictError as exc:
                         from .._diagnostics import enrich_startup_error
 
-                        previous = next(
+                        previous_entry = next(
                             (
-                                r.handler
+                                r
                                 for r in router.routes()
                                 if r.method == rmeta.method and r.path_template == full_path
                             ),
                             None,
+                        )
+                        previous = previous_entry.handler if previous_entry is not None else None
+                        describe_conflict(
+                            exc,
+                            graph,
+                            handler_class=ctrl_cls,
+                            handler=fn,
+                            existing_class=previous_entry.handler_class
+                            if previous_entry is not None
+                            else None,
+                            existing_handler=previous,
                         )
                         raise enrich_startup_error(
                             exc, graph=graph, container=container, handler=fn, conflicting_handler=previous
@@ -4590,7 +4617,7 @@ class LaurenFactory:
                     # ``on_disconnect=`` / ``timeout=``: route > controller > app, resolved
                     # once so the request path reads plain fields.
                     route_disconnect, route_timeout, route_lifetime = compile_policy(
-                        rmeta, ctrl_meta, app_lifetime
+                        rmeta, ctrl_meta, app_lifetime, module_policies
                     )
                     if route_lifetime is not None and not inspect.iscoroutinefunction(fn):
                         _log.warn(
@@ -4607,18 +4634,26 @@ class LaurenFactory:
                         path_template=entry.path_template,
                         host=entry.host,
                         extractions=extractions,
-                        middleware_chain=tuple(ctrl_mw + fn_mw),
-                        guards=tuple(ctrl_guards + fn_guards),
-                        # Controller-level interceptors first, then method-level;
+                        # Module-level policies are the outermost layer (ancestors first).
+                        middleware_chain=(*module_policies.middlewares, *ctrl_mw, *fn_mw),
+                        guards=(*module_policies.guards, *ctrl_guards, *fn_guards),
+                        # Module-level, controller-level, then method-level;
                         # global interceptors are prepended at dispatch time.
-                        interceptors=tuple(ctrl_interceptors + fn_interceptors),
+                        interceptors=(*module_policies.interceptors, *ctrl_interceptors, *fn_interceptors),
                         # Route handlers are most specific so they sit
-                        # at the front of the chain; controller-level
-                        # handlers fall through next; globals are
-                        # appended at dispatch time.
-                        exception_handlers=tuple(fn_exc_handlers + ctrl_exc_handlers),
+                        # at the front of the chain; controller-level, then
+                        # module-level handlers (inner module first) fall
+                        # through next; globals are appended at dispatch time.
+                        exception_handlers=(
+                            *fn_exc_handlers,
+                            *ctrl_exc_handlers,
+                            *module_policies.exception_handlers,
+                        ),
                         metadata=route_metadata,
-                        metadata_key_defs=tuple({**ctrl_meta_keys, **fn_meta_keys}.values()),
+                        metadata_key_defs=tuple(
+                            {**module_policies.metadata_keys, **ctrl_meta_keys, **fn_meta_keys}.values()
+                        ),
+                        module_policies=module_policies,
                         owning_module=ctrl_owning_module,
                         streaming_item_type=streaming_item,
                         streaming_adapter=streaming_adapter,
@@ -4765,7 +4800,9 @@ class LaurenFactory:
             validation=validation_runtime,
             ws_limits=ws_limits,
             debug=debug_config is not None,
+            composer=composer,
         )
+        composer.verify()
         ws_router.freeze()
         # Startup notes from the type compiler (FieldDescriptor constraints that
         # do not apply, parameters left on the legacy path) — logged once.

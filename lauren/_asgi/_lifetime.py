@@ -164,20 +164,36 @@ def _adopt_inbound_budget(request: Request, own: float | None) -> float | None:
     return seconds if own is None else min(own, seconds)
 
 
+class _NoModuleDefaults:
+    """The module level of a route whose module declares no ``on_disconnect=`` / ``timeout=``."""
+
+    on_disconnect: str | None = None
+    timeout: Any = UNSET_TIMEOUT
+
+
 def compile_policy(
-    route_meta: Any, controller_meta: Any, app: AppLifetime
+    route_meta: Any, controller_meta: Any, app: AppLifetime, module_meta: Any = _NoModuleDefaults
 ) -> tuple[str, float | None, RoutePolicy | None]:
-    """Resolve route > controller > app into ``(on_disconnect, timeout, policy)``.
+    """Resolve route > controller > module > app into ``(on_disconnect, timeout, policy)``.
+
+    ``module_meta`` is anything with ``on_disconnect`` / ``timeout`` attributes: the
+    owning module's effective :class:`~lauren._modules._routing.ModulePolicies` (the
+    closest module of its routing tree that declares one).
 
     ``policy`` is ``None`` when the route needs nothing around its request
     stage: it neither cancels on disconnect nor has a time budget (nor adopts
-    an inbound one). A ``timeout=None`` on the route or the controller opts
-    out of the app default *and* of an inbound budget.
+    an inbound one). A ``timeout=None`` on the route, the controller or the
+    module opts out of the app default *and* of an inbound budget.
     """
-    on_disconnect = route_meta.on_disconnect or controller_meta.on_disconnect or app.on_disconnect
+    on_disconnect = (
+        route_meta.on_disconnect
+        or controller_meta.on_disconnect
+        or module_meta.on_disconnect
+        or app.on_disconnect
+    )
     opted_out = False
     timeout: float | None = app.default_timeout
-    for level in (route_meta, controller_meta):
+    for level in (route_meta, controller_meta, module_meta):
         declared = level.timeout
         if declared is not UNSET_TIMEOUT:
             timeout = declared

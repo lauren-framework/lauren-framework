@@ -124,7 +124,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, global_prefix=None, global_prefix_exclude=None)`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -191,6 +191,8 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: no budget; a route or controller `timeout=None` opts out); exhausting it answers 504 `request_timeout` |
 | `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only: the header is client-chosen) |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for` + the `ValidSignature` guard); `ValidSignature` without it fails with `reason="url_signing_disabled"` |
+| `global_prefix` | `str` | `None` | Prefix of every HTTP route and WebSocket gateway compiled from the module graph (`"/api"`): outside the routing-tree path, module `prefix=`, controller prefix and route path. Documentation routes (`docs_url` …), `mounts=` and `HealthModule` probes stay absolute; `StartupError` with `reason="invalid_global_prefix"` for anything that is not `""` or a path starting with `/` (see [Module routing composition](#module-routing-composition)) |
+| `global_prefix_exclude` | `Iterable[Any]` | `None` | What `global_prefix` skips: module classes (every route of the module's own controllers), controller classes, or exact pre-prefix path templates (`"/ping"`); an entry that names nothing fails with `reason="unknown_prefix_exclusion"` |
 
 `LaurenFactory.create_context(root_module, *, hosted_services=False, scheduler=False, drain_timeout=10.0, **create_kwargs)` builds the same app and wraps it in an `ApplicationContext` — the DI graph and lifecycle without HTTP, for scripts, commands and workers (see [Standalone Context & Commands](#standalone-context--commands)).
 
@@ -243,6 +245,11 @@ served; a failing hook raises `StartupError` (`detail={"handler": name}`).
 before it compiles). `app.url_path_for(target, **params)` compiles the app and
 builds a path; `@app.get` routes are named after their function
 (`app.url_path_for("read_item", item_id=1)`) unless they pass `name=`.
+`Lauren(global_prefix="/api", global_prefix_exclude=[...])` prefixes every route (the
+`@app.get` ones too), and `app.include_module(AdminModule, prefix="/admin")` mounts a module
+at a path exactly like `Route("/admin", AdminModule)` in a routing tree (see
+[Module routing composition](#module-routing-composition)); `include_router` keeps its
+buffered-function-route semantics.
 
 ### `LaurenApp`
 
@@ -328,7 +335,7 @@ class Child(Base):  # explicit opt-in
     pass
 ```
 
-### `@module(*, controllers=None, providers=None, imports=None, exports=None, host=None, name=None)`
+### `@module(*, controllers=None, providers=None, imports=None, exports=None, host=None, name=None, prefix="", guards=None, interceptors=None, middlewares=None, exception_handlers=None, tags=None, metadata=None, on_disconnect=None, timeout=<unset>)`
 
 Declares a module boundary (NestJS-style).
 
@@ -349,10 +356,16 @@ class AppModule:
 - `exports` — subset of providers/imports re-exported to modules that import this one.
 - `host` — optional host pattern for the module’s own controllers/gateways, overridden by a controller’s `host=`; see [HTTP Routing](#http-routing).
 - `name` — namespace prefixed to the explicit route names of the module's controllers (`"accounts"` → `accounts.users.show`).
+- `prefix` — URL prefix of the module's own controllers and gateways (`"/admin"`, `"/tenants/{tenant_id}"`; no wildcard — `DecoratorUsageError` at decoration).
+- `guards`, `interceptors`, `middlewares`, `exception_handlers` — module-level policy, validated like `@use_guards` / `@use_interceptors` / `@use_middlewares` / `@use_exception_handlers`; it wraps every route of the module's own controllers *outside* the controller's and the route's.
+- `tags` — default OpenAPI tags; `metadata` — default `@set_metadata` values; `on_disconnect` / `timeout` — the module's defaults (a controller's or route's own wins). `@cache_control(...)`, `@etag(...)` and `@require_if_match()` placed on the module class are the default caching policy of its routes.
+
+See [Module routing composition](#module-routing-composition) for the path pipeline, the merge rules and the routing tree.
 
 Violations raised at startup:
 - `CircularModuleError` — an import cycle exists.
 - `ModuleExportViolation` — an export is neither declared nor imported.
+- `StartupError` (`reason="controller_declared_twice"`) — a controller is listed in two modules' `controllers=[...]` (`detail["modules"]` names both).
 
 ### `@controller(prefix="", *, tags=None, summary=None, description=None, deprecated=False, security=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, host=None, name=None)`
 
@@ -1667,6 +1680,92 @@ class AppModule: ...
 Resolution rules:
 - A provider is visible inside a module if it's declared there, or imported from an `exports`-listed module.
 - Imports propagate: `A imports B` + `B imports C` makes C's exports visible to A only if B re-exports them.
+- A controller belongs to exactly one module; listing it in two fails startup with `StartupError` (`reason="controller_declared_twice"`).
+
+### Module routing composition
+
+A module is a DI boundary **and** the owner of a URL namespace and a policy stack. `@module(prefix=..., guards=..., ...)` makes "everything in the admin area is guarded" a property of the module, so a controller added to it later is covered with no decorator beyond `@controller`. `imports=` stays a DI edge and never routes: a module imported by two parents must not end up with two prefixes, so nesting is declared separately with a routing tree.
+
+The effective template of an HTTP route (and of a WebSocket gateway, with `@ws_controller(path)` in place of the last two) is composed once at startup:
+
+```
+global_prefix + routing-tree path + module prefix + controller prefix + route path
+```
+
+```python run
+from lauren import ExecutionContext, LaurenFactory, Route, RouterModule, controller, get, module
+from lauren.testing import TestClient
+
+class AdminGuard:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        return ctx.request.headers.get("x-role") == "admin"
+
+@controller("/users")
+class AdminUsers:
+    @get("/{user_id}")
+    async def show(self, user_id: int) -> dict:
+        return {"id": user_id, "area": "admin"}
+
+@controller("/invoices")
+class Invoices:
+    @get("/")
+    async def index(self) -> list[dict]:
+        return []
+
+@controller("/ping")
+class Ping:
+    @get("/")
+    async def ping(self) -> dict:
+        return {"ok": True}
+
+@module(controllers=[AdminUsers], prefix="/admin", guards=[AdminGuard], tags=["admin"])
+class AdminModule: ...
+
+@module(controllers=[Invoices])  # a child of AdminModule in the tree: inherits its guard
+class BillingModule: ...
+
+@module(controllers=[Ping])
+class PingModule: ...
+
+@module(
+    imports=[
+        PingModule,
+        RouterModule.register(
+            [Route("/backoffice", AdminModule, children=[Route("/billing", BillingModule)])]
+        ),
+    ]
+)
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule, global_prefix="/api", global_prefix_exclude=[PingModule])
+with TestClient(app) as client:
+    assert client.get("/ping").json() == {"ok": True}                        # excluded: unprefixed
+    assert client.get("/api/backoffice/admin/users/7").status_code == 403    # tree path + module prefix
+    admin = {"x-role": "admin"}
+    assert client.get("/api/backoffice/admin/users/7", headers=admin).json() == {"id": 7, "area": "admin"}
+    assert client.get("/api/backoffice/billing/invoices").status_code == 403  # the ancestor's guard
+    assert client.get("/api/backoffice/billing/invoices", headers=admin).json() == []
+```
+
+**Prefixes.** `prefix` is `""` or starts with `/`, may hold `{param}` segments (guards read `ctx.request.path_params`, handlers declare the parameter, OpenAPI documents it even when no handler reads it) and may not hold a wildcard. A module's `prefix=` applies to its **own** `controllers=[...]` only. `global_prefix_exclude=` takes module classes, controller classes or exact pre-prefix templates; `HealthModule` probes are never prefixed, and documentation routes and `mounts=` are absolute.
+
+**Routing tree.** `RouterModule.register([Route(path, Module, children=[...])])` returns a generated `@module` that imports every routed module (list each feature module once). A module's tree path is the concatenation of `Route.path` from the root of its tree, followed by its own `prefix=`; an ancestor contributes its `Route.path` and its policies to its descendants, not its own `prefix=`. A module holds at most one tree position across the whole app (`StartupError`, `reason="module_routed_twice"`); a module outside every tree is routed at `global_prefix + module prefix`. `Lauren.include_module(M, prefix="/admin")` is `Route("/admin", M)` in the root tree.
+
+**Layered policies.** Every concern has one rule; stacking accumulates and never overwrites (a module guard never replaces a controller guard):
+
+| Concern | Order / rule |
+|---|---|
+| Guards | global → ancestors → module → controller → route; the first `False` / raise short-circuits |
+| Interceptors | global (outermost) → ancestors → module → controller → route (innermost) |
+| Route middlewares | ancestors → module → controller → route (global middlewares still run before routing; module middlewares are HTTP-only route layers) |
+| Exception handlers | route → controller → module → ancestors (inner to outer) → global; the first match wins (HTTP only) |
+| `metadata` | module defaults ← controller ← route per key, the closest wins (typed keys apply their own merge policy; ancestors are outer levels) |
+| OpenAPI `tags` | route, else controller, else module, else the closest ancestor module |
+| OpenAPI `security` | derived from the full guard chain, module guards included, unless a controller sets `security=` |
+| `on_disconnect` / `timeout` | route > controller > module (the closest ancestor that sets one) > app default; a module `timeout=None` opts out of the app default |
+| `@cache_control` / `@etag` / `@require_if_match` | route > controller > module (the closest ancestor) > the app default (`default_cache_control=`, `auto_etag=`) |
+
+Opt a route out of a module policy with metadata the guard reads (`@set_metadata("public", True)` or a typed `MetadataKey`), never with a removal decorator, so the effective chain stays auditable. `get_all_routes(app)` reports each route's effective `full_path`, `guards`, `interceptors`, `middlewares` and `owning_module`; `reflect_routes(cls)` stays controller-relative. A conflict after composition raises `RouterConflictError` with `detail["handlers"]` and `detail["modules"]`.
 
 ---
 

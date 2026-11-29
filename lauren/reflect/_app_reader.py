@@ -97,6 +97,7 @@ def _reflected(method: str, path_template: str, ch: Any, name: str | None = None
         timeout=getattr(ch, "timeout", None),
         host=ch.host,
         name=name,
+        owning_module=getattr(ch, "owning_module", None),
     )
 
 

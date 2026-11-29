@@ -117,6 +117,8 @@ class Lauren:
         asyncapi_url: str | None = None,
         asyncapi_docs_url: str | None = None,
         ws_limits: Any | None = None,
+        global_prefix: str | None = None,
+        global_prefix_exclude: Any | None = None,
     ) -> None:
         legacy = {
             "title": title,
@@ -214,6 +216,10 @@ class Lauren:
         self._asyncapi_url = asyncapi_url
         self._asyncapi_docs_url = asyncapi_docs_url
         self._ws_limits = ws_limits
+        self._global_prefix = global_prefix
+        self._global_prefix_exclude = global_prefix_exclude
+        #: ``include_module(M, prefix=...)`` positions; unprefixed inclusions are absent.
+        self._module_prefixes: dict[type, str] = {}
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -326,17 +332,47 @@ class Lauren:
     # Structured registration \u2014 modules & middleware
     # ------------------------------------------------------------------
 
-    def include_module(self, module_cls: type) -> None:
+    def include_module(self, module_cls: type, *, prefix: str | None = None) -> None:
         """Merge a NestJS-style ``@module`` class into this application.
 
         Every provider declared inside the included module (and anything it
         re-exports) becomes visible to the synthetic app-level module. Call
         as many times as needed before :meth:`startup`.
+
+        ``prefix="/admin"`` mounts the module's own controllers and gateways
+        under that path (before the module's own ``prefix=``), exactly like
+        ``Route("/admin", module_cls)`` in a :class:`~lauren.RouterModule`
+        tree, so the module's policies apply to everything under it. A module
+        holds one position: including it again with a different prefix raises
+        ``StartupError`` (``reason="module_routed_twice"``).
         """
         self._assert_not_compiled("include a module")
+        if prefix is not None:
+            from ._routing._compose import check_global_prefix
+
+            prefix = check_global_prefix(prefix)
+            if module_cls in self._modules and self._module_prefixes.get(module_cls) != prefix:
+                self._raise_routed_twice(module_cls, prefix)
+            self._module_prefixes[module_cls] = prefix
+        elif module_cls in self._module_prefixes:
+            self._raise_routed_twice(module_cls, None)
         if module_cls in self._modules:
             return
         self._modules.append(module_cls)
+
+    def _raise_routed_twice(self, module_cls: type, prefix: str | None) -> None:
+        from .exceptions import StartupError
+
+        first = self._module_prefixes.get(module_cls)
+        paths = [
+            "(no prefix)" if first is None else first or "/",
+            "(no prefix)" if prefix is None else prefix or "/",
+        ]
+        raise StartupError(
+            f"module {module_cls.__name__} is included twice with different prefixes ({paths[0]} and "
+            f"{paths[1]}); a module holds one position, so include it once",
+            detail={"reason": "module_routed_twice", "module": module_cls.__name__, "paths": paths},
+        )
 
     def include_router(self, other: "Lauren", *, prefix: str = "") -> None:
         """Merge another :class:`Lauren` instance's routes and modules.
@@ -361,8 +397,10 @@ class Lauren:
                 _PendingRoute(method=r.method, path=merged_path, fn=r.fn, kwargs=dict(r.kwargs))
             )
         for m in other._modules:
-            if m not in self._modules:
-                self._modules.append(m)
+            if m in other._module_prefixes:
+                self.include_module(m, prefix=other._module_prefixes[m])
+            else:
+                self.include_module(m)
         for mw in other._middleware:
             if mw not in self._middleware:
                 self._middleware.append(mw)
@@ -544,7 +582,13 @@ class Lauren:
 
         # --- Build the synthetic root module ------------------------------
         synth_module = type("_LaurenAppModule", (), {})
-        module(controllers=[AppController], imports=list(self._modules))(synth_module)
+        imports: list[Any] = [m for m in self._modules if m not in self._module_prefixes]
+        if self._module_prefixes:
+            # ``include_module(M, prefix=...)`` is ``Route(prefix, M)`` in the root routing tree.
+            from ._routing._tree import Route, RouterModule
+
+            imports.append(RouterModule.register([Route(p, m) for m, p in self._module_prefixes.items()]))
+        module(controllers=[AppController], imports=imports)(synth_module)
 
         # --- Compose OpenAPI info -----------------------------------------
         openapi_info: dict[str, Any] = {
@@ -613,6 +657,8 @@ class Lauren:
             asyncapi_url=self._asyncapi_url,
             asyncapi_docs_url=self._asyncapi_docs_url,
             ws_limits=self._ws_limits,
+            global_prefix=self._global_prefix,
+            global_prefix_exclude=self._global_prefix_exclude,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------

@@ -12,11 +12,33 @@ routing=RoutingConfig(...))``. Templates use ``{name:converter}`` segments::
 
 Subclass :class:`PathConverter` for a custom converter and register an
 instance with ``RoutingConfig(converters={"isbn": IsbnConverter()})``.
+
+:class:`RouterModule` and :class:`Route` declare the **routing tree**: which
+feature module lives under which path, and which module policies (guards,
+interceptors, middlewares, exception handlers, tags, metadata) its children
+inherit::
+
+    @module(
+        imports=[
+            RouterModule.register(
+                [Route("/admin", AdminModule, children=[Route("/reports", ReportsModule)])]
+            )
+        ]
+    )
+    class AppModule: ...
 """
 
 from __future__ import annotations
 
 from ._routing._config import TRAILING_SLASH_POLICIES, RoutingConfig
 from ._routing._converters import BUILTIN_CONVERTERS, PathConverter
+from ._routing._tree import Route, RouterModule
 
-__all__ = ["BUILTIN_CONVERTERS", "PathConverter", "RoutingConfig", "TRAILING_SLASH_POLICIES"]
+__all__ = [
+    "BUILTIN_CONVERTERS",
+    "PathConverter",
+    "Route",
+    "RouterModule",
+    "RoutingConfig",
+    "TRAILING_SLASH_POLICIES",
+]

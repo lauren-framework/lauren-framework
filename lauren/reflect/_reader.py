@@ -177,6 +177,11 @@ def reflect_module(cls: type) -> ModuleMeta | None:
     """Return the :class:`~lauren.decorators.ModuleMeta` for *cls*, or
     ``None`` if the class is not decorated with ``@module()``.
 
+    Besides the structure (``controllers``, ``providers``, ``imports``,
+    ``exports``) it carries the module's routing section: ``prefix``,
+    ``guards``, ``interceptors``, ``middlewares``, ``exception_handlers``,
+    ``tags``, ``metadata``, ``on_disconnect`` and ``timeout``.
+
     Reads from ``cls.__dict__`` only.
     """
     return cls.__dict__.get(_MODULE_META)
@@ -207,6 +212,12 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
     controller prefix (from ``@controller(prefix)``) with the route-relative
     path.  For classes without ``@controller`` the prefix is treated as
     empty, so ``full_path`` equals ``path``.
+
+    The result is **controller-relative**: a controller cannot know its module
+    before the module graph is compiled, so a module prefix, a routing-tree path
+    and the global prefix are not in ``full_path``. Use
+    :func:`~lauren.reflect.get_all_routes` on a built app for effective paths
+    and the effective guard / interceptor / middleware chains.
 
     Returns an empty tuple for undecorated classes or classes with no route
     methods.  Reads only from ``cls.__dict__`` — inherited routes from a

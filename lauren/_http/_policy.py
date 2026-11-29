@@ -188,6 +188,11 @@ def _own(cls: type, name: str) -> Any:
     return cls.__dict__.get(name)
 
 
+def _module(policies: Any, name: str) -> Any:
+    """The closest module declaration (the owning module, then its routing-tree ancestors), or ``None``."""
+    return policies.nearest(name) if policies is not None else None
+
+
 def compile_http_policies(
     compiled_handlers: dict[tuple[str, str], Any],
     *,
@@ -198,23 +203,31 @@ def compile_http_policies(
 ) -> None:
     """Phase 5: attach each route's :class:`HttpPolicy` and warn about risky combinations.
 
-    Closest declaration wins for ``Cache-Control`` (route, then controller,
-    then the app default) and for ``@etag`` (route, controller, then
-    ``auto_etag=``); ``@require_if_match()`` applies when declared on either.
-    A ``public`` policy on a route behind guards is logged once as a warning.
+    Closest declaration wins for ``Cache-Control`` (route, controller, the
+    owning module and its routing-tree ancestors, then the app default) and for
+    ``@etag`` (route, controller, module, then ``auto_etag=``);
+    ``@require_if_match()`` applies when declared on any of them. A ``public``
+    policy on a route behind guards (module guards included) is logged once as a
+    warning.
     """
     public_on_guarded: list[str] = []
     ineffective: list[str] = []
     for (method, path), ch in compiled_handlers.items():
         fn = ch.handler_fn
         cls = ch.controller_cls
+        module_policies = getattr(ch, "module_policies", None)
         route_cc = getattr(fn, CACHE_CONTROL_META, None)
         route_etag = getattr(fn, ETAG_META, None)
-        spec = route_cc or _own(cls, CACHE_CONTROL_META) or default_cache_control
-        etag_spec = route_etag or _own(cls, ETAG_META)
+        spec = route_cc or _own(cls, CACHE_CONTROL_META) or _module(module_policies, CACHE_CONTROL_META)
+        spec = spec or default_cache_control
+        etag_spec = route_etag or _own(cls, ETAG_META) or _module(module_policies, ETAG_META)
         if etag_spec is None and auto_etag:
             etag_spec = EtagSpec(auto=True)
-        needs_if_match = bool(getattr(fn, REQUIRE_IF_MATCH_META, False) or _own(cls, REQUIRE_IF_MATCH_META))
+        needs_if_match = bool(
+            getattr(fn, REQUIRE_IF_MATCH_META, False)
+            or _own(cls, REQUIRE_IF_MATCH_META)
+            or _module(module_policies, REQUIRE_IF_MATCH_META)
+        )
         if spec is None and etag_spec is None and not needs_if_match:
             continue
         ch.http_policy = HttpPolicy(
