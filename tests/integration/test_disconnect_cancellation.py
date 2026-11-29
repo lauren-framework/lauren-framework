@@ -578,6 +578,24 @@ async def test_cancel_stream_regardless_of_the_handler_policy(tmp_path: Path) ->
     assert probe.cleaned_up and probe.produced < 40
 
 
+async def test_a_text_chunk_from_a_raw_stream_is_encoded_as_utf8() -> None:
+    @controller("/s")
+    class Raw:
+        @get("/text")
+        async def text(self) -> Response:
+            async def chunks() -> AsyncIterator[Any]:
+                yield "h\u00e9llo "
+                yield b"w\xc3\xb6rld"
+
+            return Response.stream(chunks(), media_type="text/plain")
+
+    app = build(Raw)
+    harness = Harness(app, "GET", "/s/text")
+    await harness.run()
+    assert harness.body == "h\u00e9llo w\u00f6rld".encode()
+    assert harness.response_complete is True
+
+
 async def test_stream_that_finishes_normally_is_untouched() -> None:
     probe = Probe.new()
 

@@ -348,6 +348,22 @@ async def test_stream_reader_notes_a_disconnect_but_still_ends_the_stream() -> N
     assert request.disconnected is True
 
 
+async def test_stream_reader_works_with_a_request_double_that_has_no_disconnect_hooks() -> None:
+    class Double:
+        def __init__(self, messages: list[dict[str, Any]]) -> None:
+            self.messages = messages
+
+        async def _receive(self) -> dict[str, Any]:
+            return self.messages.pop(0)
+
+    done = Double([{"type": "http.request", "body": b'{"x":1}\n', "more_body": False}])
+    reader: StreamReader[Any] = StreamReader(request=done, inner_type=Any, format="jsonlines", field_name="x")
+    assert [item async for item in reader] == [{"x": 1}]
+    gone = Double([{"type": "http.disconnect"}])
+    reader = StreamReader(request=gone, inner_type=Any, format="jsonlines", field_name="x")
+    assert [item async for item in reader] == []
+
+
 async def test_stream_reader_marks_the_body_complete() -> None:
     receive = FakeReceive([{"type": "http.request", "body": b'{"x":1}\n', "more_body": False}])
     request = make_request(receive, headers=[("transfer-encoding", "chunked")])
@@ -438,6 +454,20 @@ async def test_a_receive_that_fails_otherwise_is_logged_and_does_not_flag_a_disc
         await ticks()
     assert request.disconnected is False and watcher.fired is False
     assert any("disconnect watcher failed" in record.getMessage() for record in caplog.records)
+    await watcher.aclose()
+
+
+async def test_the_watcher_ignores_messages_of_an_unknown_type() -> None:
+    receive = FakeReceive(
+        [{"type": "http.something.new"}, {"type": "http.request", "body": b"", "more_body": False}]
+    )
+    request = make_request(receive, method="GET")
+    watcher = ensure_watcher(request)
+    await ticks()
+    assert watcher.fired is False
+    assert receive.calls == 3  # it kept reading past both: the unknown message and the empty request
+    receive.disconnect()
+    await asyncio.wait_for(watcher.wait(), 5)
     await watcher.aclose()
 
 

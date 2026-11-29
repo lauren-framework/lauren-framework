@@ -112,6 +112,7 @@ class RoutePolicy:
         scope = anyio.CancelScope(
             deadline=anyio.current_time() + timeout if timeout is not None else math.inf
         )
+        response: Response | None = None
         with scope:
             if timeout is not None:
                 life.deadline = Deadline(time.monotonic() + timeout, scope=scope)
@@ -120,12 +121,13 @@ class RoutePolicy:
             if watcher is not None:
                 watcher.on_fire(cancel)
             try:
-                return await call(request)
+                response = await call(request)
             finally:
                 if watcher is not None:
                     watcher.discard(cancel)
-        # Only a cancellation the scope absorbed gets here (a normal return or
-        # another exception leaves the ``with`` above through ``return`` / raise).
+        if response is not None:
+            return response
+        # No response: the scope absorbed a cancellation (another exception would have propagated).
         if request._disconnected:
             return abandon(request)
         budget = "a time budget" if timeout is None else f"its {timeout:g}s time budget"

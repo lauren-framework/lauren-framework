@@ -18,14 +18,25 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable, Protocol
 
 import anyio
 
-if TYPE_CHECKING:
-    from .types import Request
-
 logger = logging.getLogger("lauren")
+
+
+class RequestLike(Protocol):
+    """What this module needs of :class:`lauren.types.Request` (which imports this module, not the reverse)."""
+
+    _receive: Any
+    _life: Any
+    _disconnected: bool
+    _body_waiter: Any
+
+    def _body_is_complete(self, trust_headers: bool = True) -> bool: ...
+
+    def _note_disconnect(self) -> None: ...
+
 
 #: The message of the ``ConnectionResetError`` raised for a truncated request body.
 TRUNCATED_BODY_MESSAGE = "client disconnected before the request body was complete"
@@ -89,13 +100,13 @@ class _Replay:
         return message
 
 
-def underlying_receive(request: "Request") -> Callable[[], Any]:
+def underlying_receive(request: RequestLike) -> Callable[[], Any]:
     """The server's own ``receive`` (what readers of ``request._receive`` are built on)."""
     receive = request._receive
     return receive.original if isinstance(receive, _Replay) else receive
 
 
-def replay_message(request: "Request", message: dict[str, Any]) -> None:
+def replay_message(request: RequestLike, message: dict[str, Any]) -> None:
     """Give an ``http.request`` message the watcher read ahead back to the body readers."""
     receive = request._receive
     if not isinstance(receive, _Replay):
@@ -115,7 +126,7 @@ class Watcher:
 
     __slots__ = ("_request", "_task", "_event", "_callbacks", "fired")
 
-    def __init__(self, request: "Request") -> None:
+    def __init__(self, request: RequestLike) -> None:
         self._request = request
         self._event = asyncio.Event()
         self._callbacks: list[Callable[[], None]] = []
@@ -133,10 +144,8 @@ class Watcher:
 
     def discard(self, callback: Callable[[], None]) -> None:
         """Forget ``callback`` (a scope that already exited)."""
-        try:
+        if callback in self._callbacks:
             self._callbacks.remove(callback)
-        except ValueError:
-            pass
 
     def fire(self) -> None:
         """Record the disconnect and wake whoever waits for it (idempotent)."""
@@ -226,7 +235,7 @@ class RequestLife:
             await watcher.aclose()
 
 
-def life_of(request: "Request") -> RequestLife:
+def life_of(request: RequestLike) -> RequestLife:
     """The request's :class:`RequestLife`, created on first use."""
     life = request._life
     if life is None:
@@ -234,7 +243,7 @@ def life_of(request: "Request") -> RequestLife:
     return life
 
 
-def ensure_watcher(request: "Request") -> Watcher:
+def ensure_watcher(request: RequestLike) -> Watcher:
     """The request's disconnect :class:`Watcher`, started on first use (needs a running loop)."""
     life = life_of(request)
     watcher = life.watcher
@@ -243,7 +252,7 @@ def ensure_watcher(request: "Request") -> Watcher:
     return watcher
 
 
-async def peek_disconnect(request: "Request") -> bool:
+async def peek_disconnect(request: RequestLike) -> bool:
     """``True`` if ``receive()`` reports the client gone right now; never blocks.
 
     Starlette's technique: ``receive()`` runs inside an already-cancelled scope,

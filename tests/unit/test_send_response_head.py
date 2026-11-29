@@ -119,3 +119,13 @@ async def test_head_strips_an_error_envelope_body() -> None:
     assert send.messages[0]["status"] == 404
     assert int(send.headers()[b"content-length"]) > 0
     assert send.body() == b""
+
+
+async def test_streaming_without_a_request_still_sends_every_chunk() -> None:
+    """``request=None`` (a caller without a watcher) keeps the plain body loop."""
+    send = _Recorder()
+
+    await _send_response(Response.stream(_TrackedStream(), media_type="text/plain"), send)
+
+    assert send.body() == b"chunkchunk"
+    assert send.messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
