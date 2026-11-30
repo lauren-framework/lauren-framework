@@ -170,7 +170,8 @@ async def test_the_generated_async_client_calls_the_app(
                 "tags": ["x", "y"],
                 "limit": 2,
             }
-            assert await api.remove(id=1) is None
+            removed = await api.remove(id=1)
+            assert removed is None
             assert await api.text() == "hello" and await api.blob() == b"\x00\x01blob"
             echoed = await api.echo(
                 name="n",
@@ -273,7 +274,8 @@ def test_the_sync_client_works_on_mock_transport(
     ) as api:
         assert api.get_user(id=1).name == "x"
         assert [t.n for t in api.ticks()] == [1, 2]
-        assert api.remove(id=9) is None
+        removed = api.remove(id=9)
+        assert removed is None
     assert str(seen[0].url) == "http://svc/users/1"
     assert seen[0].headers["accept"] == "application/json"
 

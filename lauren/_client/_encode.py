@@ -23,7 +23,6 @@ from urllib.parse import urlencode
 from ..reflect._plan import ParamPlan, RoutePlan
 from ._wire import RawRequest
 
-_UNSET: Any = object()
 #: ``{name}`` / ``{name:conv}`` / ``{*name}`` placeholders of a host or path template.
 _PLACEHOLDER = re.compile(r"\{\*?([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}")
 
