@@ -186,6 +186,7 @@ class ModuleMeta:
         exports: list[type] | None = None,
         host: str | None = None,
         name: str | None = None,
+        is_global: bool = False,
     ) -> None:
         self.controllers = tuple(controllers or [])
         self.providers = tuple(providers or [])
@@ -197,6 +198,8 @@ class ModuleMeta:
         self.host = host
         #: Namespace prefixed to the explicit route names of the module's controllers.
         self.name = name
+        #: Whether the module's exports are visible to every module without an import.
+        self.is_global = is_global
 
 
 def module(
@@ -207,6 +210,7 @@ def module(
     exports: list[type] | None = None,
     host: str | None = None,
     name: str | None = None,
+    is_global: bool = False,
 ) -> Callable[[C], C]:
     """Declare a module boundary.
 
@@ -222,11 +226,21 @@ def module(
     of the module's controllers: ``@module(name="accounts")`` +
     ``@controller(name="users")`` + ``@get(name="show")`` is
     ``"accounts.users.show"``.
+    ``is_global=True`` makes the module's **exports** (never its private
+    providers) visible to every module without an import — for infrastructure
+    such as configuration or logging. The module must still be reachable from
+    the root graph (imported once, or added by a plugin); two global modules
+    exporting one token raise the usual ambiguity error.
     """
     if args:
         _reject_bare_usage("module", args[0])
     if host is not None:
         _check_host("module", host)
+    if not isinstance(is_global, bool):
+        raise DecoratorUsageError(
+            f"@module(is_global=...) expects a bool, got {is_global!r}",
+            detail={"decorator": "module", "reason": "invalid_is_global", "got": repr(is_global)},
+        )
 
     def decorator(cls: C) -> C:
         setattr(
@@ -239,6 +253,7 @@ def module(
                 exports=exports,
                 host=host,
                 name=check_name(name, decorator="module", target=cls),
+                is_global=is_global,
             ),
         )
         return cls

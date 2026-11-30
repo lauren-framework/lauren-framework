@@ -236,7 +236,7 @@ def enrich_startup_error(
         if name and token:
             hints = [f"Declare {token} in {name}'s providers=[...] or import a module exporting it."]
         declaring = error.detail.get("modules", ())
-        if declaring:
+        if declaring and not hints:
             token = error.detail.get("provider", "the provider")
             hints = [
                 f"{token} is declared in {' and '.join(declaring)}; declare it once, export it there and import that module elsewhere."

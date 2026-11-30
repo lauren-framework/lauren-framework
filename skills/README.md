@@ -28,7 +28,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 | [generating-lauren-clients](generating-lauren-clients/) | Typed clients: `ApiClient.in_process` / `.http` / `.from_contract` / `SyncApiClient`, calling handlers by reference, error classes rebuilt from envelopes, `build_contract`, `generate_python_client` with a drift check, `get_route_plan` |
 | [migrating-from-fastapi](migrating-from-fastapi/) | Side-by-side FastAPI → lauren equivalents (routing, DI, middleware, errors) |
 | [using-companion-packages](using-companion-packages/) | CORS, auth guards (`jwt_bearer`, `api_key`), structured logging with `lauren-logging` |
-| [building-companion-packages](building-companion-packages/) | Package structure, DI/module integration, CI/CD, `llms*.txt`, and publishing for Lauren ecosystem packages |
+| [building-companion-packages](building-companion-packages/) | Package structure, DI/module integration, `LaurenPlugin` / `ConfigurableModule`, CI/CD, `llms*.txt`, and publishing for Lauren ecosystem packages |
 | [common-patterns](common-patterns/) | Copy-paste complete patterns: auth CRUD, health check, background job, typed SSE stream, module composition from examples |
 
 ## Quick nav by error

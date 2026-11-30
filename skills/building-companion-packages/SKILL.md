@@ -39,6 +39,7 @@ the full multi-model transport layer.
 | [`05-github-workflows.md`](05-github-workflows.md) | The six-workflow CI/CD pattern, `nox` sessions ↔ jobs, OIDC publishing, Codecov |
 | [`06-llms-txt.md`](06-llms-txt.md) | `llms.txt`, `llms-full.txt`, `scripts/check_llms_full.py`, `CLAUDE.md`, `AGENTS.md`, `nox -s llms_check` |
 | [`07-publishing.md`](07-publishing.md) | Semantic versioning, OIDC Trusted Publishing, GitHub Releases, `skills/` distribution |
+| [`08-plugins-and-configurable-modules.md`](08-plugins-and-configurable-modules.md) | The preferred install surface: `LaurenPlugin` / `AppBuilder` (one-line `plugins=[...]`) and `ConfigurableModule` (`for_root`, `for_root_async`, `feature_module`) instead of a hand-rolled factory |
 
 ---
 
