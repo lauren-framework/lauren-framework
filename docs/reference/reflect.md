@@ -111,7 +111,8 @@ Require a started `LaurenApp` (return empty / `None` before startup).
 `LaurenFactory.create()` — **no** lifecycle hooks or external connections.
 Unlike `get_all_routes(app)`, it works before `app.startup()`:
 
-```python fragment
+<!-- docs-contract: fragment -->
+```python
 from lauren.reflect import describe_app
 
 app = LaurenFactory.create(AppModule)
@@ -134,6 +135,38 @@ wrappers. `to_dict()` and `to_json(indent=2)` produce deterministic snapshots.
 ::: lauren.AppManifest
 
 For CI and command-line use, see the [tooling guide](../guides/tooling.md).
+
+---
+
+## Route plans (before startup)
+
+`get_route_plan(app, handler, route=None)` returns one route's compiled shape as a read-only
+`RoutePlan`: method, path template, F10 name, client-facing parameters (source, wire name, array,
+required), the request body (`json` / `form` / `multipart` / `bytes` / `stream`), the declared results with
+their typed wrappers, `@raises` classes, streaming kind and the parameters the server fills itself. It
+works as soon as `LaurenFactory.create()` returns; the [typed client](../guides/typed-clients.md) is
+built on it.
+
+<!-- docs-contract: fragment -->
+```python
+from lauren.reflect import get_route_plan
+
+plan = get_route_plan(app, UserController.get_user)
+print(plan.method, plan.path_template, plan.name)       # GET /users/{id} users.show
+print([(p.name, p.source, p.wire_name) for p in plan.params])
+```
+
+::: lauren.reflect.get_route_plan
+
+::: lauren.reflect.RoutePlan
+
+::: lauren.reflect.ParamPlan
+
+::: lauren.reflect.BodyPlan
+
+::: lauren.reflect.ResultPlan
+
+::: lauren.reflect.WireField
 
 ---
 

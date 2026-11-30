@@ -327,6 +327,33 @@
     "query", "allow_authenticated", "per_caller",
 ]
 "lauren.cache.IdempotencyPolicy" = ["ttl", "header", "required", "scope", "lock_ttl"]
+"lauren.exceptions.LaurenError" = ["to_payload", "from_payload"]
+"lauren.client.ApiClient" = [
+    "call", "plan", "in_process", "http", "from_contract", "sync_in_process", "aclose", "transport",
+]
+"lauren.client.SyncApiClient" = ["call", "plan", "in_process", "http", "close", "transport"]
+"lauren.client.ApiError" = ["to_payload"]
+"lauren.client.ApiStream" = ["aclose"]
+"lauren.client.SyncApiStream" = ["close"]
+"lauren.client.RawRequest" = ["method", "path", "query", "headers", "body", "timeout", "stream", "target", "header"]
+"lauren.client.RawResponse" = [
+    "status", "headers", "content", "media_type", "header", "headers_all", "text", "json",
+    "read", "aread", "iter_bytes", "aiter_bytes", "close", "aclose",
+]
+"lauren.client.ClientContract" = ["data", "sha256", "error_format", "operations", "to_json", "from_json", "from_dict"]
+"lauren.client.GeneratedClient" = ["package", "files", "contract_sha256", "write", "check"]
+"lauren.client.ClientDrift" = [
+    "stale", "ok", "missing", "changed", "extra", "operations_added", "operations_removed",
+    "operations_changed", "schemas_changed", "summary",
+]
+"lauren.reflect.RoutePlan" = [
+    "method", "path_template", "name", "handler", "params", "body", "results", "responses", "raises",
+    "status_code", "consumes", "produces", "host", "stream", "stream_item", "server_params", "key", "accepted",
+]
+"lauren.reflect.ParamPlan" = ["name", "source", "wire_name", "type", "required", "array", "fields", "check", "is_model"]
+"lauren.reflect.BodyPlan" = ["kind", "media_types", "type", "required", "name", "params", "check"]
+"lauren.reflect.ResultPlan" = ["status", "body_type", "wrapper"]
+"lauren.reflect.WireField" = ["wire_name", "array", "required", "file"]
 "lauren.AppBuilder" = [
     "add_global_middleware", "add_global_guard", "add_global_interceptor", "add_global_exception_handler",
     "add_global_ws_guard", "add_global_ws_interceptor", "add_provider", "add_module", "mount",

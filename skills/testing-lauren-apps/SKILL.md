@@ -9,6 +9,8 @@ description: Tests Lauren apps with TestClient (sync, lifespan-managed) and Asyn
 
 # Testing Lauren Apps
 
+> **Typed assertions:** prefer `async with ApiClient.in_process(app) as api:` (`lauren.client`) and `await api.call(UserController.get_user, id=42)` over `client.get(f"/users/{id}").json()` — you assert on the declared type (`UserOut`, `Created`, the server's error class) instead of URL strings and dicts. Synchronous tests: `with ApiClient.sync_in_process(app) as api:`. See `skills/generating-lauren-clients/`.
+
 ## Conftest — env vars MUST come before app imports
 
 ```python
