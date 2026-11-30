@@ -464,8 +464,10 @@ def test_describe_routing_lists_effective_prefixes_and_chains_for_the_startup_lo
 
     assert lines == [
         "Module Admin: prefix=/admin, guards=[G1], interceptors=[I1]",
-        "Module Reports: prefix=/admin/reports/v1, guards=[G1, G2], interceptors=[I1], "
-        "exception_handlers=[H1], inherits from Admin",
+        (
+            "Module Reports: prefix=/admin/reports/v1, guards=[G1, G2], interceptors=[I1], "
+            "exception_handlers=[H1], inherits from Admin"
+        ),
     ]
 
 

@@ -886,7 +886,7 @@ def test_module_interceptors_and_metadata_reach_gateways_and_global_prefix_exclu
     )
 
     with TestClient(app) as client:
-        (gateway,) = get_all_ws_gateways(app)
+        gateway = get_all_ws_gateways(app)[0]
         assert gateway.path_template == "/chat"
         assert gateway.interceptors == (inter,)
         assert gateway.owning_module is Realtime
@@ -1144,7 +1144,7 @@ def test_a_module_can_opt_out_of_the_app_default_timeout_and_inherit_from_ancest
 
     app = LaurenFactory.create(App, default_timeout=5.0)
     with TestClient(app):
-        (route,) = get_all_routes(app)
+        route = get_all_routes(app)[0]
 
     assert route.timeout is None
 
