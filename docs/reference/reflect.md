@@ -111,7 +111,8 @@ Require a started `LaurenApp` (return empty / `None` before startup).
 `LaurenFactory.create()` — **no** lifecycle hooks or external connections.
 Unlike `get_all_routes(app)`, it works before `app.startup()`:
 
-```python fragment
+<!-- docs-contract: fragment -->
+```python
 from lauren.reflect import describe_app
 
 app = LaurenFactory.create(AppModule)
@@ -146,7 +147,8 @@ their typed wrappers, `@raises` classes, streaming kind and the parameters the s
 works as soon as `LaurenFactory.create()` returns; the [typed client](../guides/typed-clients.md) is
 built on it.
 
-```python fragment
+<!-- docs-contract: fragment -->
+```python
 from lauren.reflect import get_route_plan
 
 plan = get_route_plan(app, UserController.get_user)
