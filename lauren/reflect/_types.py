@@ -15,6 +15,7 @@ __all__ = [
     "ReflectedWsMessage",
     "ReflectedController",
     "ReflectedModule",
+    "ReflectedConfiguredModule",
     "ReflectedWsGateway",
     "ReflectedError",
     "ReflectedComposition",
@@ -189,6 +190,25 @@ class ReflectedModule:
     cls: type
     meta: Any
     """The raw :class:`~lauren.decorators.ModuleMeta` instance."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedConfiguredModule:
+    """What a ``ConfigurableModule.for_root(...)`` / ``for_root_async(...)`` call recorded on its module class.
+
+    Returned by :func:`~lauren.reflect.reflect_configured_module`; ``None`` for a
+    class that is not a configured module.
+    """
+
+    cls: type
+    template: type
+    """The ``ConfigurableModule`` subclass the module was built from."""
+    options: Any
+    """The validated options value (``None`` when the options come from ``for_root_async``)."""
+    is_async: bool
+    is_global: bool
+    configured_at: str
+    """``"file:line"`` of the ``for_root`` call (shown by the duplicate-configuration error)."""
 
 
 @dataclass(frozen=True, slots=True)

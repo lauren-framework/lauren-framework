@@ -196,6 +196,7 @@ class ModuleMeta:
         metadata: Mapping[str, Any] | None = None,
         on_disconnect: str | None = None,
         timeout: Any = UNSET_TIMEOUT,
+        is_global: bool = False,
     ) -> None:
         self.controllers = tuple(controllers or [])
         self.providers = tuple(providers or [])
@@ -222,6 +223,8 @@ class ModuleMeta:
         #: Default ``on_disconnect`` / ``timeout`` of the module's routes (``None`` / unset: inherit).
         self.on_disconnect = on_disconnect
         self.timeout = timeout
+        #: Whether the module's exports are visible to every module without an import.
+        self.is_global = is_global
 
 
 def _check_module_path(decorator: str, target: Any, value: Any, *, option: str = "prefix") -> str:
@@ -298,6 +301,7 @@ def module(
     metadata: Mapping[str, Any] | None = None,
     on_disconnect: str | None = None,
     timeout: float | None = UNSET_TIMEOUT,
+    is_global: bool = False,
 ) -> Callable[[C], C]:
     """Declare a module boundary.
 
@@ -340,6 +344,11 @@ def module(
     prefixed module is not a module until re-decorated and never inherits the
     prefix. ``@cache_control(...)``, ``@etag(...)`` and ``@require_if_match()``
     placed on the module class are the default caching policy of its routes.
+    ``is_global=True`` makes the module's **exports** (never its private
+    providers) visible to every module without an import — for infrastructure
+    such as configuration or logging. The module must still be reachable from
+    the root graph (imported once, or added by a plugin); two global modules
+    exporting one token raise the usual ambiguity error.
     """
     if args:
         _reject_bare_usage("module", args[0])
@@ -350,6 +359,11 @@ def module(
     module_interceptors = _checked_interceptors(_policy_entries("interceptors", interceptors))
     module_middlewares = _checked_middlewares(_policy_entries("middlewares", middlewares))
     module_handlers = _checked_exception_handlers(_policy_entries("exception_handlers", exception_handlers))
+    if not isinstance(is_global, bool):
+        raise DecoratorUsageError(
+            f"@module(is_global=...) expects a bool, got {is_global!r}",
+            detail={"decorator": "module", "reason": "invalid_is_global", "got": repr(is_global)},
+        )
 
     def decorator(cls: C) -> C:
         checked_prefix = _check_module_path("module", cls, prefix)
@@ -395,6 +409,7 @@ def module(
                 tags=module_tags,
                 metadata=declared,
                 **lifetime,
+                is_global=is_global,
             ),
         )
         return cls

@@ -490,6 +490,9 @@ app = LaurenFactory.create(AppModule, global_prefix="/api")   # /api/admin/users
 `RouterModule.register([Route("/admin", AdminModule, children=[...])])` nests
 areas explicitly (`imports=` never routes); see the
 [module routing guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/module-routing.md).
+A module that is configured per application is a `ConfigurableModule`
+(`MailerModule.for_root(options)`, `for_root_async(...)`), and infrastructure
+modules can expose their exports app-wide with `@module(is_global=True)`.
 
 ## SSE / streaming
 
@@ -829,6 +832,19 @@ full tables, the method and the pinned dependency set are on the
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 
 ## Companion packages
+
+A companion installs itself with one line: each ships a `LaurenPlugin` (global
+middlewares, providers, modules and lifecycle callbacks behind one validated
+`AppBuilder`) and/or a `ConfigurableModule`:
+
+```python
+app = LaurenFactory.create(
+    AppModule,
+    plugins=[CorsPlugin(allow_origins=["https://app.example.com"]), LoggingPlugin(LoggingConfig.for_production())],
+)
+```
+
+See [Plugins & Application Options](https://lauren-py.dev/guides/plugins/).
 
 | Package | Purpose |
 |---|---|

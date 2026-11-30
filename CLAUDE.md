@@ -81,6 +81,11 @@ When fixing a logging, middleware or auth concern, **first check whether
 the right home is the companion package**, not core. The framework stays
 small on purpose; cross-cutting concerns live next door.
 
+Companions install themselves through the core extension surface: each ships a
+`LaurenPlugin` (one entry in `plugins=[...]`) and/or a `ConfigurableModule`
+(`for_root` / `for_root_async`); see `docs/guides/plugins.md`,
+`docs/guides/configurable-modules.md` and `skills/building-companion-packages/`.
+
 ## 2. Repository Layout
 
 ```
@@ -100,6 +105,8 @@ lauren/                      — framework package
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
+├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics
+├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
 ├── _metadata.py             — typed metadata / state keys, merge policy, decorator composition, provenance checks (private)
 ├── _pagination/             — pagination: PaginationConfig resolution, paging plans ("pagination" source), cursor codec, Link URLs, Page rendering, OpenAPI contribution
 ├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details
@@ -275,6 +282,10 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
+| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
+| Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |
+| Make a module's exports visible everywhere | `@module(..., exports=[X], is_global=True)` (infrastructure only) or `for_root(opts, is_global=True)` |
+| Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
 | Decouple modules with domain events | `EventBus` / `EventPublisher` + `@on_event` (`lauren.events`) |
 | Expose liveness / readiness / startup probes | `HealthModule.for_root()` + `@health_check("name")` on a singleton method (`lauren.health`) |
@@ -911,6 +922,22 @@ exit).
   default) logs it once per type; set `json_fallback="error"` to turn it into a
   500, or declare a response type.
 
+- ❌ Importing a `ConfigurableModule` template itself (`imports=[MailerModule]`) — startup fails with
+  `reason="unconfigured_module"`; import `MailerModule.for_root(...)`.
+- ❌ Configuring one template twice with different options in one graph (two feature modules each calling
+  `MailerModule.for_root(...)` differently): `ModuleExportViolation` with both call sites. Configure once with
+  `is_global=True` (and `feature_module(...)` for per-feature providers), or share one variable. Equal options are
+  fine: they are one module.
+- ❌ Hand-rolling `for_root` with a fresh `@module` per call, `use_value` of pre-built services (their
+  `@post_construct` never runs) or `__signature__` / `__globals__` mutation — subclass `ConfigurableModule`.
+- ❌ Reaching into a plugin's internals or registering on the default signal bus from a plugin: use `AppBuilder`
+  and, in `on_app_built(app)`, `app.signals`. Plugin hooks are synchronous; async work goes in
+  `app.on_startup(...)`.
+- ❌ Expecting `app.mount("/x", sub)` to leave `sub` unstarted: the parent now starts and stops mounted Lauren
+  apps and relays the ASGI lifespan to foreign ones (`lifespan=False` opts out). Mount before `startup()`.
+- ❌ Adding a `LaurenFactory.create` option without the matching `AppOptions` field — `tests/unit/test_app_options_parity.py`
+  fails; `Lauren(...)` needs no change.
+
 ## 9. Testing Playbook
 
 - **Unit** (`tests/unit/`) — import the specific module, call directly.
@@ -993,6 +1020,13 @@ exit).
 - `lauren/_ws_runtime.py` — `WsConnectionContext`, `WsUpgradeRequest`, `CompiledGateway`, `handle_websocket`.
 - `lauren/websockets.py` — gateway runtime + `BroadcastGroup`.
 - `lauren/reflect/` — full metadata introspection API: `reflect_routes`, `reflect_controller`, `get_all_routes`, `get_controller_metadata`, `propagate_metadata` targets this module's readers.
+- `lauren/plugins.py` / `lauren/_plugins/` — `LaurenPlugin`, `AppBuilder` and the plugin phase (`run_plugins`, called at
+  the top of `LaurenFactory.create`; the factory applies the resulting `PluginRun` at fixed seams: middleware order,
+  global lists, synthetic root, OpenAPI transformers, post-build wiring), and `AppOptions` (the one options model;
+  `create()` folds its flat keywords into it, `Lauren(**options)` builds it).
+- `lauren/_modules/configurable.py` — `ConfigurableModule` (`for_root`, `for_root_async`, `feature_module`,
+  `module_parts`), the per-template memo, `unconfigured_template_error` and `duplicate_ownership_detail` used by
+  `ModuleGraph`. `lauren/_asgi/_mounts.py` — mounted sub-application lifecycle (`MountLifecycle`, `ForeignLifespan`).
 - `lauren/decorators.py` — `propagate_metadata`, `compose`, typed key exports;
   `lauren/_metadata.py` owns the merge engine, `StateKey` and the Phase-5
   `@provides_state` provenance checker.

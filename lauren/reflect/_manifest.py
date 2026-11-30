@@ -440,6 +440,13 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
         profile=profile.name if profile is not None else None,
         debug=app._debug is not None,
     )
+    # Plugin / global-module sections exist only for apps that use them, so the
+    # manifest of every other app is unchanged.
+    sections: dict[str, Any] = {}
+    if graph.global_modules:
+        sections["global_modules"] = sorted(_name(cls) for cls in graph.global_modules)
+    if app._plugin_run is not None:
+        sections.update(app._plugin_run.manifest_sections(app, _safe_value))
     return AppManifest(
         manifest_version=1,
         lauren_version=__version__,
@@ -451,6 +458,7 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
         websocket_gateways=gateways,
         mounts=mounts,
         openapi=_openapi_details(app),
+        sections=sections,
     )
 
 

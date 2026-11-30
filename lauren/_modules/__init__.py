@@ -42,6 +42,11 @@ from ._routing import (
     join_prefix,
     place_modules,
 )
+from .configurable import (
+    configured_from,
+    duplicate_ownership_detail,
+    unconfigured_template_error,
+)
 
 
 def _describe_token(tok: Any) -> str:
@@ -205,28 +210,44 @@ class ModuleGraph:
         self._placements: dict[type, ModulePlacement] = {}
         #: Effective module-level policy of every module (its tree ancestors included).
         self._policies: dict[type, ModulePolicies] = {}
+        #: Modules whose exports are visible everywhere (``@module(is_global=True)``
+        #: and the modules a plugin added as global), and those exports.
+        self.global_modules: frozenset[type] = frozenset()
+        self._global_exports: frozenset[Any] = frozenset()
 
     @property
     def applied_substitutions(self) -> frozenset[type]:
         """Module classes that ``compile(substitutions=...)`` actually replaced."""
         return frozenset(self._applied_substitutions)
 
-    def compile(self, root: type, *, substitutions: Mapping[type, type] | None = None) -> None:
+    def compile(
+        self,
+        root: type,
+        *,
+        substitutions: Mapping[type, type] | None = None,
+        global_modules: Iterable[type] = (),
+    ) -> None:
         """Build and validate the module DAG rooted at ``root``.
 
         ``substitutions`` maps a module class to the one that replaces it
         wherever it is imported (or used as the root) — the hook behind
         ``lauren.testing.Test...override_module(Old).with_module(New)``. The
         replacement is visited instead of the original, so its own imports,
-        providers and exports are validated like any other module.
+        providers and exports are validated like any other module. Overriding a
+        configurable-module template replaces every configured instance of it.
+
+        ``global_modules`` names modules that are global in this graph in
+        addition to the ones declared ``@module(is_global=True)`` (plugins add
+        modules that way).
         """
         subs = substitutions or {}
 
         def _substitute(mod_cls: type) -> type:
-            replacement = subs.get(mod_cls)
-            if replacement is None:
+            key = mod_cls if mod_cls in subs else configured_from(mod_cls)
+            replacement = subs.get(key) if key is not None else None
+            if key is None or replacement is None:
                 return mod_cls
-            self._applied_substitutions.add(mod_cls)
+            self._applied_substitutions.add(key)
             return replacement
 
         root = _substitute(root)
@@ -241,6 +262,9 @@ class ModuleGraph:
         def visit(mod_cls: type) -> CompiledModule:
             if mod_cls in self.modules:
                 return self.modules[mod_cls]
+            unconfigured = unconfigured_template_error(mod_cls)
+            if unconfigured is not None:
+                raise unconfigured
             meta = _own_module_meta(mod_cls)
             c = color.get(mod_cls, WHITE)
             if c == GRAY:
@@ -315,6 +339,12 @@ class ModuleGraph:
 
         visit(root)
 
+        extra_global = {subs.get(cls, cls) for cls in global_modules}
+        self.global_modules = frozenset(
+            cls for cls, compiled in self.modules.items() if compiled.meta.is_global or cls in extra_global
+        )
+        self._global_exports = frozenset().union(*(self.modules[cls].exported for cls in self.global_modules))
+
         # Collect flat lists for easy consumption + record ownership.
         for m in self.modules.values():
             for p in m.meta.providers:
@@ -328,16 +358,16 @@ class ModuleGraph:
                 # ambiguous and rejected here so errors surface at
                 # startup rather than at resolution.
                 if token in self._provider_owner and self._provider_owner[token] is not m.cls:
+                    first = self._provider_owner[token]
                     raise ModuleExportViolation(
                         f"Provider {_describe_token(token)} is declared in both "
-                        f"{self._provider_owner[token].__name__} and {m.cls.__name__}; "
+                        f"{first.__name__} and {m.cls.__name__}; "
                         "a provider may only belong to one module.",
                         detail={
                             "provider": _describe_token(token),
-                            "modules": [
-                                self._provider_owner[token].__name__,
-                                m.cls.__name__,
-                            ],
+                            "modules": [first.__name__, m.cls.__name__],
+                            # Two configurations of one template: both call sites + the way out.
+                            **duplicate_ownership_detail(first, m.cls),
                         },
                     )
                 self._provider_owner[token] = m.cls
@@ -460,7 +490,8 @@ class ModuleGraph:
         The visible set contains the module's own providers, its own
         controllers, and everything re-exported by a transitively imported
         module. Controllers are always private to their declaring module —
-        they are never exported.
+        they are never exported. The exports of global modules
+        (``@module(is_global=True)``) are visible everywhere.
         """
         compiled = self.modules.get(module_cls)
         if compiled is None:
@@ -468,7 +499,7 @@ class ModuleGraph:
         # Own controllers are visible inside their module (e.g. when a
         # controller depends on another controller via Depends or DI), but
         # never visible to other modules.
-        return frozenset(compiled.providers | set(compiled.controllers))
+        return frozenset(compiled.providers | set(compiled.controllers) | self._global_exports)
 
 
 def _own_module_meta(cls: type) -> ModuleMeta:

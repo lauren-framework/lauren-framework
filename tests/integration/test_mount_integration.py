@@ -21,10 +21,16 @@ class RecordingApp:
 
     def __init__(self, status: int = 200, body: bytes = b"ok"):
         self.calls: list[dict] = []
+        self.lifespan_offers = 0
         self._status = status
         self._body = body
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            # Like most ASGI test doubles it only speaks HTTP: a mounted app is
+            # offered the lifespan protocol and must be tolerated when it refuses.
+            self.lifespan_offers += 1
+            raise RuntimeError("RecordingApp does not support lifespan")
         self.calls.append(dict(scope))
         await send(
             {
@@ -304,13 +310,13 @@ class TestMountEdgeCases:
 
 
 # ---------------------------------------------------------------------------
-# Lifespan is never forwarded to mounted apps
+# Lifespan is offered to mounted foreign apps (a refusal is tolerated)
 # ---------------------------------------------------------------------------
 
 
 class TestMountLifespan:
-    def test_lifespan_not_forwarded_to_sub_app(self):
-        """Lifespan events belong exclusively to the lauren app."""
+    def test_sub_app_without_lifespan_support_does_not_block_the_parent(self):
+        """The parent answers the lifespan itself; a mounted app that refuses it is tolerated."""
         recording = RecordingApp()
         app = LaurenFactory.create(_AppMod, mounts={"/sub": recording})
 
@@ -342,6 +348,7 @@ class TestMountLifespan:
             return sent
 
         sent = asyncio.run(drive_lifespan())
-        # Lauren should handle lifespan — sub-app never called
+        # The sub-app was offered the lifespan once, refused it, and no request reached it.
+        assert recording.lifespan_offers == 1
         assert len(recording.calls) == 0
         assert any(m.get("type") == "lifespan.startup.complete" for m in sent)
