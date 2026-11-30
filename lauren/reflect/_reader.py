@@ -4,13 +4,15 @@ class without importing internal attribute-name strings directly.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, TYPE_CHECKING, TypeVar, overload
+from typing import Any, ForwardRef, NamedTuple, TYPE_CHECKING, TypeVar, overload
 
+from .._deadline import UNSET_TIMEOUT
 from .._metadata import _UNSET, composed_records, own_metadata, read_metadata
 from .._metadata import MetadataKey, MetadataSetKey
 from ._responses import static_route_responses
 from ._types import (
     ReflectedComposition,
+    ReflectedConfiguredModule,
     ReflectedController,
     ReflectedModule,
     ReflectedRoute,
@@ -39,6 +41,7 @@ __all__ = [
     "reflect_exception_handlers",
     "get_controller_metadata",
     "get_module_metadata",
+    "reflect_configured_module",
     # Phase 3 — user metadata + encoder
     "reflect_user_metadata",
     "reflect_encoder",
@@ -72,6 +75,15 @@ _USE_ENCODER = "__lauren_use_encoder__"
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _declared_timeout(route_meta: Any, controller_meta: Any) -> float | None:
+    """The route's ``timeout=`` (else the controller's); ``None`` when none is declared or it is ``None``."""
+    for level in (route_meta, controller_meta):
+        value = getattr(level, "timeout", UNSET_TIMEOUT)
+        if value is not UNSET_TIMEOUT:
+            return value  # type: ignore[no-any-return]
+    return None
 
 
 def _join_path(*parts: str) -> str:
@@ -167,6 +179,11 @@ def reflect_module(cls: type) -> ModuleMeta | None:
     """Return the :class:`~lauren.decorators.ModuleMeta` for *cls*, or
     ``None`` if the class is not decorated with ``@module()``.
 
+    Besides the structure (``controllers``, ``providers``, ``imports``,
+    ``exports``) it carries the module's routing section: ``prefix``,
+    ``guards``, ``interceptors``, ``middlewares``, ``exception_handlers``,
+    ``tags``, ``metadata``, ``on_disconnect`` and ``timeout``.
+
     Reads from ``cls.__dict__`` only.
     """
     return cls.__dict__.get(_MODULE_META)
@@ -197,6 +214,12 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
     controller prefix (from ``@controller(prefix)``) with the route-relative
     path.  For classes without ``@controller`` the prefix is treated as
     empty, so ``full_path`` equals ``path``.
+
+    The result is **controller-relative**: a controller cannot know its module
+    before the module graph is compiled, so a module prefix, a routing-tree path
+    and the global prefix are not in ``full_path``. Use
+    :func:`~lauren.reflect.get_all_routes` on a built app for effective paths
+    and the effective guard / interceptor / middleware chains.
 
     Returns an empty tuple for undecorated classes or classes with no route
     methods.  Reads only from ``cls.__dict__`` — inherited routes from a
@@ -250,6 +273,9 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
                     host=getattr(ctrl_meta, "host", None),
                     max_body_size=getattr(rm, "max_body_size", None)
                     or getattr(ctrl_meta, "max_body_size", None),
+                    on_disconnect=getattr(rm, "on_disconnect", None)
+                    or getattr(ctrl_meta, "on_disconnect", None),
+                    timeout=_declared_timeout(rm, ctrl_meta),
                 )
             )
     return tuple(result)
@@ -266,17 +292,50 @@ def reflect_ws_messages(cls: type) -> tuple[ReflectedWsMessage, ...]:
         msg_metas: list[Any] | None = getattr(val, _WS_ON_MESSAGE, None)
         if not msg_metas:
             continue
+        payload_model, reply_model = _handler_models(val)
         for mm in msg_metas:
             result.append(
                 ReflectedWsMessage(
                     event=mm.event,
-                    payload_model=mm.payload_model,
+                    payload_model=mm.payload_model or payload_model,
                     summary=mm.summary,
                     description=mm.description,
                     handler=val,
+                    reply_model=reply_model,
+                    reply=mm.reply,
+                    guards=tuple(getattr(val, _USE_GUARDS, ())),
+                    interceptors=tuple(getattr(val, _USE_INTERCEPTORS, ())),
                 )
             )
     return tuple(result)
+
+
+def _handler_models(fn: Any) -> tuple[Any | None, Any | None]:
+    """``(payload, reply)`` types of an ``@on_message`` handler, read from its annotations.
+
+    The payload is the inner type of the ``Json[...]`` parameter, the reply the
+    return annotation (``None`` for ``-> None``). Unresolvable annotations give
+    ``None`` rather than failing an introspection call.
+    """
+    from .._typing import resolve_type_hints  # noqa: PLC0415
+    from ..extractors import parse_extractor_hint  # noqa: PLC0415
+
+    fn = getattr(fn, "__func__", fn)
+    try:
+        hints = resolve_type_hints(fn, include_extras=True)
+    except Exception:
+        return None, None
+    payload = None
+    for name, annotation in hints.items():
+        if name == "return":
+            continue
+        source, inner, *_ = parse_extractor_hint(annotation)
+        if source == "json":
+            payload = inner
+            break
+    reply = hints.get("return")
+    # The lenient resolver leaves an unresolvable name as a ForwardRef: no type to report.
+    return payload, None if reply is None or reply is type(None) or isinstance(reply, ForwardRef) else reply
 
 
 def reflect_exception_handlers(cls_or_fn: Any) -> tuple[Any, ...]:
@@ -353,6 +412,26 @@ def get_module_metadata(cls: type) -> ReflectedModule | None:
     if mod_meta is None:
         return None
     return ReflectedModule(cls=cls, meta=mod_meta)
+
+
+def reflect_configured_module(cls: type) -> ReflectedConfiguredModule | None:
+    """Return what ``for_root`` / ``for_root_async`` recorded on *cls*, or ``None``.
+
+    *cls* is the class a ``ConfigurableModule`` call returned. Reads from
+    ``cls.__dict__`` only.
+    """
+    template = cls.__dict__.get("__lauren_configured_from__")
+    if template is None:
+        return None
+    meta = cls.__dict__.get(_MODULE_META)
+    return ReflectedConfiguredModule(
+        cls=cls,
+        template=template,
+        options=cls.__dict__.get("__lauren_module_options__"),
+        is_async=bool(cls.__dict__.get("__lauren_module_async__", False)),
+        is_global=bool(getattr(meta, "is_global", False)),
+        configured_at=str(cls.__dict__.get("__lauren_configured_at__", "")),
+    )
 
 
 # ---------------------------------------------------------------------------

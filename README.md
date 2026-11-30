@@ -112,6 +112,9 @@ core ideas:
 * **HTTP-correct routing.** GET routes serve HEAD automatically (headers only);
   typed path converters, host routing, trailing-slash policies and optional
   OPTIONS are configured once with `RoutingConfig`.
+* **Modules own their URLs and policies.** `@module(prefix=..., guards=[...])`,
+  `RouterModule` / `Route` for nested areas and `global_prefix=` put a whole
+  feature area under one prefix and one guard stack, validated at startup.
 * **AI-ready by default.** Public surface is mirrored in
   [`llms.txt` / `llms-full.txt`](https://lauren-py.dev/llms.txt) and exported
   in `__all__` — a CI hook keeps the two in lock-step.
@@ -144,6 +147,11 @@ core ideas:
 * **Three-scope DI** — `SINGLETON`, `REQUEST`, and `TRANSIENT` scopes with
   Protocol bindings, multi-bindings (`list[T]`), and NestJS-style custom
   providers (`use_value` / `use_class` / `use_factory` / `use_existing`).
+* **Advanced DI** — optional injection (`T | None`), `ModuleRef` for runtime
+  resolution with module visibility (no global container), `Lazy[T]` to break a
+  provider cycle, `Factory[T]` for a fresh instance per call, keyed providers
+  (`key=`, `Keyed`, `dict[str, T]` strategy registries) and singletons built
+  exactly once under concurrency. See [Advanced DI](docs/guides/advanced-di.md).
 * **Pipes** — Post-extraction value transforms: validate, coerce, or enrich
   parameters before they reach the handler. Function-based, class-based,
   chainable, and DI-aware.
@@ -168,7 +176,11 @@ core ideas:
 * **WebSockets** — First-class `@ws_controller` gateways with typed validated
   frames, discriminated-union dispatch (`Discriminated[A | B, "key"]`),
   `BroadcastGroup` rooms, and native guard/interceptor enforcement via
-  `WsConnectionContext`.
+  `WsConnectionContext` (per connection) and `WsMessageContext` (per message).
+  A handler's return value is its reply (`ref` correlation, acks, error
+  replies), `@emits` + `ws.emit` push typed events, `WsLimits` / `heartbeat=`
+  bound frames, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
+  document (`AsyncAPIConfig`) with a docs page.
 * **Server-Sent Events** — `EventStream` with keep-alive heartbeats and
   `Last-Event-ID` resumability for AI token-streaming patterns.
 * **Typed streaming** — `StreamingResponse[T]` auto-negotiates between SSE,
@@ -190,9 +202,22 @@ core ideas:
   `request.client` / `scheme` / `host` honour forwarding headers from trusted
   proxies only, and `UrlSigningConfig` + `ValidSignature` give expiring,
   tamper-proof links.
+* **Request deadlines & client disconnects** — streams stop producing when the
+  client leaves (even on uvicorn, which never cancels the app);
+  `on_disconnect="cancel"` cancels a handler for a vanished client with
+  `request.shield()` for critical sections; `timeout=` bounds a route (504
+  `request_timeout`) and an injectable `Deadline` carries the remaining budget
+  to downstream calls.
 * **Custom responses & file delivery** — Return your own `Response` subclasses,
-  stream downloads with `await Response.file(...)`, or emit XML with
+  stream downloads with `await Response.file(...)` (`Content-Length`, `ETag` /
+  `304`, `Range` → `206`, Unicode-safe filenames), or emit XML with
   `Response.xml(...)` while keeping the dispatch pipeline untouched.
+* **Conditional requests & HTTP caching** — `.with_etag(...)` /
+  `.with_last_modified(...)` make a `GET` answer `304 Not Modified` by itself,
+  `@cache_control(...)` / `@etag(auto=True)` declare a validated policy (with a
+  startup warning for `public` on a guarded route), and `IfMatch` +
+  `@require_if_match()` stop lost updates with `412` / `428`. See
+  [Conditional Requests](docs/guides/conditional-requests.md).
 * **Background tasks** — `BackgroundTasks` extractor fires work after the
   response is sent. `TaskHandle` exposes `status`, `done`, `cancel()` (before
   the task starts) and `await result()` (from another coroutine). Signals
@@ -248,8 +273,17 @@ core ideas:
   .override_provider(X).use_value(fake).compile()` swaps any provider, guard,
   middleware or module and is validated by the real factory. `AsyncTestClient`
   and an opt-in pytest plugin round it out.
+* **Typed clients** — `await api.call(UserController.get_user, id=42)` with
+  `lauren.client.ApiClient` calls a handler **by reference** (in-process for
+  tests, `httpx` between services) and returns the declared type: models,
+  `Created(value, location=...)`, streams of items, and the server's own error
+  classes rebuilt from the envelope. List parameters repeat their key, uploads
+  go multipart, and `generate_python_client` writes a standalone typed package
+  with a `--check`-style drift gate.
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
-  with ETag caching, `Cache-Control`, path-traversal protection, and dotfiles
+  streams files with `ETag` / `Last-Modified` validators and `Range`,
+  `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
+  `.br` / `.gz` siblings, path-traversal protection, and dotfiles
   (`.env`, `.git/`) hidden by default (`/.well-known/` still served).
 * **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter via `@socketio_controller`.
 * **Stable error contract** — A closed error catalog with stable `code`s and
@@ -270,8 +304,15 @@ core ideas:
   per-check timeouts, concurrency, single-flight and caching, details hidden by
   default, and `app.begin_draining()` to fail readiness before the socket closes.
 * **Lifecycle signals** — `SignalBus` with `StartupBegin`, `StartupComplete`,
-  `ShutdownBegin`, `RequestReceived`, `RequestComplete`, `LifecycleStateChanged`,
-  and more.
+  `ShutdownBegin`, `RequestReceived`, `RequestRouted`, `RequestComplete`,
+  `RequestFinished`, `LifecycleStateChanged`, and more.
+* **Request context & observability hooks** — `current_context()` / an injectable
+  `RequestContext` give any code the request id, the route *template*, the W3C trace
+  and `baggage` (tenant, user) of the request, WebSocket connection or background task
+  it runs in; `RequestFinished` reports the real end of a request (streamed bytes,
+  `499` abandoned, `504` timed out), `ObservabilityConfig` adds request-id echo, phase
+  timings and `Server-Timing`. Exporters live in companions. See
+  [Request Context & Observability](docs/guides/observability.md).
 * **Standards-based** — Built on [ASGI](https://asgi.readthedocs.io/) and
   [anyio](https://anyio.readthedocs.io/). Pydantic is optional (`pip install
   "lauren[pydantic]"`).
@@ -444,6 +485,29 @@ class UsersModule:
 Circular dependency detection, missing export errors, and scope violations
 are all caught at startup — before your first request.
 
+A module also owns a URL prefix and a policy stack, so "everything in the admin
+area is guarded" is a property of the module, not of thirteen decorators:
+
+```python
+@module(
+    controllers=[AdminUsersController, AdminBillingController],
+    prefix="/admin",              # /admin/users, /admin/billing/...
+    guards=[AdminGuard],          # every route of those controllers
+    tags=["admin"],
+)
+class AdminModule:
+    pass
+
+app = LaurenFactory.create(AppModule, global_prefix="/api")   # /api/admin/users
+```
+
+`RouterModule.register([Route("/admin", AdminModule, children=[...])])` nests
+areas explicitly (`imports=` never routes); see the
+[module routing guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/module-routing.md).
+A module that is configured per application is a `ConfigurableModule`
+(`MailerModule.for_root(options)`, `for_root_async(...)`), and infrastructure
+modules can expose their exports app-wide with `@module(is_global=True)`.
+
 ## SSE / streaming
 
 ```python
@@ -485,6 +549,17 @@ from lauren.static_files import StaticFilesModule
 @module(imports=[StaticFilesModule.for_root("/assets", directory="./public")])
 class AppModule:
     pass
+```
+
+Fingerprinted bundles and single-page apps:
+
+```python
+StaticFilesModule.for_root(
+    "/", directory="./dist",
+    immutable=r"\.[0-9a-f]{8,}\.",   # app.3f9a1c2b.js → max-age=31536000, immutable
+    spa_fallback="index.html",       # browser navigations to unknown paths get the shell
+    precompressed=("br", "gzip"),    # serve app.js.br / app.js.gz per Accept-Encoding
+)
 ```
 
 Or mount any ASGI sub-app:
@@ -651,6 +726,26 @@ One event loop per client keeps startup-created resources (pools, `asyncio`
 primitives, background tasks) alive across requests. See the
 [testing guide](https://lauren-py.dev/guides/testing/).
 
+## Typed clients
+
+```python
+from lauren.client import ApiClient
+
+async with ApiClient.in_process(app) as api:               # no sockets; lifespan runs on enter / exit
+    user = await api.call(UserController.get_user, id=42)  # -> UserOut, not a dict
+    created = await api.call(UserController.create, body=CreateUser(name="Ada"))  # -> Created[UserOut]
+    assert created.location == f"/users/{created.value.id}"
+    try:
+        await api.call(UserController.get_user, id=999)
+    except NotFoundError as exc:                           # the class the server raised
+        assert exc.code == "not_found"
+```
+
+Parameters bind by handler parameter name through the compiled extraction plan, so the client
+sends exactly what the server reads. `ApiClient.http(base_url, app=...)` does the same over `httpx`
+between services, and `generate_python_client(app, package="users_client")` writes a standalone
+typed package. See the [typed clients guide](https://lauren-py.dev/guides/typed-clients/).
+
 ## Hosted services & scheduling
 
 ```python
@@ -766,16 +861,30 @@ full tables, the method and the pinned dependency set are on the
 | `orjson` | Faster JSON via `OrjsonEncoder` — opt in with `json_encoder=OrjsonEncoder()` or `json_encoder=auto_encoder()` |
 | `msgspec` | Alternative fast JSON encoder via `MsgspecEncoder` |
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
-| `httpx` | Only if you prefer `httpx.ASGITransport` in tests — `lauren.testing.TestClient` needs nothing extra |
+| `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 
 ## Companion packages
 
+A companion installs itself with one line: each ships a `LaurenPlugin` (global
+middlewares, providers, modules and lifecycle callbacks behind one validated
+`AppBuilder`) and/or a `ConfigurableModule`:
+
+```python
+app = LaurenFactory.create(
+    AppModule,
+    plugins=[CorsPlugin(allow_origins=["https://app.example.com"]), LoggingPlugin(LoggingConfig.for_production())],
+)
+```
+
+See [Plugins & Application Options](https://lauren-py.dev/guides/plugins/).
+
 | Package | Purpose |
 |---|---|
 | [`lauren-middlewares`](https://github.com/lauren-framework/lauren-middlewares) | CORS, rate-limit, GZip, security headers, request-id, trusted hosts, HTTPS redirect, body-size limit, timeout |
 | [`lauren-logging`](https://github.com/lauren-framework/lauren-logging) | Structured logging module with processor pipeline, contextvars binding, pluggable backends (stdlib, structlog, file, fan-out) |
+| `lauren-otel` (planned) | OpenTelemetry spans and HTTP-semantic-convention metrics built on `RequestRouted` / `RequestFinished`; optional Prometheus endpoint |
 | [`lauren-guards`](https://github.com/lauren-framework/lauren-guards) | Auth guards: JWT bearer, API key, basic auth, OAuth2 introspection, session cookie, RBAC/ABAC, CSRF, IP allowlist |
 
 ## Deployment

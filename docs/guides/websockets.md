@@ -53,6 +53,7 @@ That's it. A WebSocket client connecting to `ws://localhost:8000/echo` receives 
 * Each WebSocket connection gets its own gateway instance.
 * The constructor can take any DI dependency — singletons, request-scoped services, the `BroadcastGroup` provider — exactly like an HTTP controller.
 * The `path` may contain `{name}` parameters; they're parsed out and made available via `ws.path_params`.
+* `@ws_controller` also takes `protocol=`, `limits=`, `heartbeat=`, `on_message_denied=`, `strict_events=`, `validate_outbound=` and `concurrency=` — see [Wire protocols](#wire-protocols-and-subprotocols), [Limits](#limits-and-heartbeats) and [Concurrency](#concurrency-and-cancellation) below.
 
 ```python
 @ws_controller("/chat/{room_id}")
@@ -205,6 +206,8 @@ await ws.send_json({"event": "chat.recv", "text": "hi"})
 ```
 
 `send_json` handles Pydantic models, dataclasses, datetimes, UUIDs, and the rest of Lauren's permissive JSON encoder set.
+
+`await ws.emit(...)` sends a protocol-framed server push — `await ws.emit(TokenUsage(...))` for a type declared with [`@emits`](#outbound-events), `await ws.emit("event", data)` for an explicit name.
 
 Unlike early releases, `send_json(...)` also respects the app-wide encoder you
 pass to `LaurenFactory.create(..., json_encoder=...)`. If the rest of your app
@@ -655,6 +658,23 @@ async def test_ping_pong():
 
 Connection options include `headers={...}`, `subprotocols=[...]`, and `query_string="..."`, mirroring what a real client would send. The session context-manager guarantees the server task is awaited at exit, so any unhandled server-side exception propagates into the test harness instead of getting silently swallowed.
 
+Sessions have helpers for the [request/reply](#replies-and-acknowledgements) flow:
+
+```python
+client = WsTestClient(app, timeout=5.0)               # bounds every wait (default 2 seconds)
+async with client.connect("/chat/1") as ws:
+    history = await ws.request("history.get", {"limit": 10})   # sends a fresh ref, returns the reply's data
+    await ws.send_event("generate", {"text": "hi"}, ref="7")
+    token = await ws.expect_event("token", timeout=1.0)        # skips other frames, which stay buffered
+    await ws.cancel("7")                                       # the $cancel control frame
+```
+
+`request` raises `WsReplyError` (`.code`, `.error`, `.frame`) when the reply says
+`ok: false` and `TimeoutError` when nothing arrives; `expect_event` returns the
+event's `data`. Sessions validate outbound `@emits` payloads, so a wrong payload
+fails the test instead of a client. `TestClient.websocket_connect(...)` sessions
+have the same helpers, synchronously.
+
 ## Rejection patterns
 
 There are three idiomatic ways to reject a connection inside `@on_connect`:
@@ -795,6 +815,240 @@ WebSocket cross-cutting concerns.
 See [Custom Guards → WebSocket gateways](custom-guards.md#guards-on-websocket-gateways)
 for the full pattern including interceptors, metadata access, and testing.
 
+## Replies and acknowledgements
+
+A handler's **return value is its reply**. Give a frame an optional `ref` — a
+correlation id, a string of up to 64 characters or an integer — and the client
+gets exactly one frame back: the value, an acknowledgement, or the error. No more
+hand-written `{"id": ...}` plumbing.
+
+| Direction | Frame |
+|---|---|
+| client → server | `{"event": "history.get", "data": {"limit": 10}, "ref": "42"}` |
+| reply (ok) | `{"event": "history.get", "ref": "42", "ok": true, "data": [...]}` |
+| acknowledgement | `{"event": "typing", "ref": "43", "ok": true, "data": null}` — the handler returned `None` |
+| reply (error) | `{"event": "history.get", "ref": "42", "ok": false, "error": {"code", "message", "detail"}}` |
+| server push | `{"event": "token_usage", "data": {...}}` |
+| error without a `ref` | `{"error": {"code", "message", "detail"}}` |
+
+The `error` object is the one HTTP uses (`LaurenError.to_payload()["error"]`): a
+`WebSocketError` or an `HTTPError` raised by the handler keeps its own `code`, a
+validation failure is `websocket_validation_error`, a denied per-message guard is
+`forbidden`, and any other exception is `internal_error` — its message never
+leaves the server. The connection stays open after every error reply.
+
+<!-- docs-contract: run -->
+```python
+from dataclasses import dataclass
+
+from lauren import Json, LaurenFactory, WsReply, module, on_message, ws_controller
+from lauren.testing import WsReplyError, WsTestClient
+
+
+@dataclass
+class Page:
+    limit: int
+
+
+@ws_controller("/messages/{room_id}")
+class MessagesGateway:
+    @on_message("history.get")                       # reply="auto" (the default)
+    async def history(self, body: Json[Page], room_id: str) -> list[dict]:
+        return [{"room": room_id, "n": n} for n in range(body.limit)]
+
+    @on_message("typing", reply="never")             # fire-and-forget, even if the client sends a ref
+    async def typing(self) -> None: ...
+
+    @on_message("ping", reply="always")              # replies even without a ref
+    async def ping(self) -> dict:
+        return {"pong": True}
+
+    @on_message("rename")
+    async def rename(self) -> WsReply:
+        return WsReply({"name": "new"}, event="renamed")   # choose the reply's event name
+
+
+@module(controllers=[MessagesGateway])
+class MessagesModule: ...
+
+
+messages_app = LaurenFactory.create(MessagesModule)
+async with WsTestClient(messages_app).connect("/messages/r1") as ws:
+    rows = await ws.request("history.get", {"limit": 2})   # sends a ref, returns the reply's data
+    assert rows == [{"room": "r1", "n": 0}, {"room": "r1", "n": 1}]
+    try:
+        await ws.request("history.get", {"limit": "many"})
+    except WsReplyError as error:                           # an ok=false reply
+        assert error.code == "websocket_validation_error"
+```
+
+| Inbound `ref` | `reply=` | Handler outcome | Frame sent |
+|---|---|---|---|
+| present | `auto` / `always` | returns `x` | `{"event", "ref", "ok": true, "data": x}` |
+| present | `auto` / `always` | returns `None` | the same with `"data": null` (the ack) |
+| present | `auto` / `always` | raises a `WebSocketError` / `HTTPError` | `{"event", "ref", "ok": false, "error": …}` |
+| present | `auto` / `always` | raises anything else | the same with `internal_error` (`@on_error` still runs) |
+| absent | `auto` | any | **nothing** — exactly 1.x behaviour; errors are uncorrelated error frames |
+| absent | `always` | returns `x` | `{"event", "ok": true, "data": x}` (no `ref` key) |
+| any | `never` | any | nothing; errors are still reported, uncorrelated |
+
+Event names beginning with `$` are reserved for control frames (`$cancel`,
+`$heartbeat`, `$heartbeat_ack`); declaring `@on_message("$x")` fails
+`LaurenFactory.create` with `StartupError` (`detail.reason="ws_reserved_event"`).
+The `ref` field can be renamed on the wire with `JsonEnvelopeProtocol(ref_field="id")`.
+
+## Outbound events
+
+Declare the events a gateway pushes with `@emits` and send them with `ws.emit`:
+
+```python
+from dataclasses import dataclass
+
+from lauren import WebSocket, emits, on_message, ws_controller
+
+
+@dataclass
+class TokenUsage:
+    model: str
+    input_tokens: int
+    output_tokens: int
+
+
+@emits(TokenUsage, event="token_usage")         # stacking accumulates
+@ws_controller("/ws/assistant")
+class AssistantGateway:
+    @on_message("run")
+    async def run(self, ws: WebSocket) -> None:
+        await ws.emit(TokenUsage(model="m", input_tokens=10, output_tokens=3))   # the event comes from the registry
+        await ws.emit("balance_changed", {"amount": 5})                          # the untyped form
+```
+
+`ws.emit` encodes through the gateway's protocol and the app's JSON encoder, so
+the frame is `{"event": "token_usage", "data": {...}}` for the default protocol.
+The registry is attached to the connection: code outside the gateway that holds
+the `WebSocket` (an event forwarder, say) behaves the same.
+
+* `@ws_controller(..., strict_events=True)` makes emitting an event name the
+  gateway never declared raise `WebSocketError`; emitting an object whose type
+  has no `@emits` always does.
+* `@ws_controller(..., validate_outbound=True)` validates declared payloads
+  before they are sent (`WebSocketValidationError`). The default is **on** under
+  `debug=` and in `WsTestClient` sessions and **off** in production.
+* Two `@emits` with the same event, or one type under two events, fail startup
+  with `detail.reason="ws_duplicate_emit"`. `@emits` is read from the gateway's
+  own `__dict__` — a subclass declares its own.
+
+## Wire protocols and subprotocols
+
+The frames above are the default `JsonEnvelopeProtocol` (`"lauren.json.v1"`).
+The wire format of a gateway is a `WsProtocol` — an object with `decode`,
+`encode_event`, `encode_reply`, `encode_error`, `heartbeat` and an `on_open`
+handshake hook — chosen per gateway:
+
+```python
+from lauren import InboundFrame, RawTextProtocol, WebSocket, on_message, ws_controller
+
+
+@ws_controller("/raw", protocol=RawTextProtocol())
+class RawGateway:
+    @on_message("*")                                   # every text frame, undecoded
+    async def any_frame(self, ws: WebSocket, frame: InboundFrame) -> None:
+        await ws.send_text(frame.data.upper())
+```
+
+Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
+`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`
+(what `@socketio_controller` uses — see [Socket.IO](socketio.md)). Write your own
+for MessagePack or another framing: a protocol is shared by every connection, so
+keep per-connection state on `ws.state`. An object that is not a valid protocol
+fails startup (`detail.reason="ws_protocol_invalid"`). Parameters annotated
+`InboundFrame` receive the decoded frame (`event`, `data`, `ref`, `raw`).
+
+**Subprotocols.** When the client sends `Sec-WebSocket-Protocol`, `accept()`
+selects the first of the protocol's `subprotocols` that the client offered (the
+JSON envelope accepts `"lauren.json.v1"` and clients that offer none; an explicit
+`ws.accept(subprotocol=...)` always wins). A protocol whose `subprotocols` does
+not include `""` rejects a client that offers none of them with close code `1002`.
+
+## Limits and heartbeats
+
+```python
+from lauren import WsLimits, ws_controller
+
+
+@ws_controller(
+    "/chat",
+    limits=WsLimits(max_message_bytes=64_000, messages_per_second=20, burst=40, idle_timeout=120.0),
+    heartbeat=30.0,
+)
+class LimitedGateway: ...
+```
+
+| Limit | Behaviour | Close code |
+|---|---|---|
+| `max_message_bytes` | a frame larger than the limit closes the connection (`message_too_big`) | `1009` |
+| `messages_per_second` / `burst` | a token bucket per connection; a frame over budget is dropped and answered with a `rate_limited` error (correlated when it has a `ref`); a client that keeps going until it is `burst` frames over budget is closed | `1008` |
+| `idle_timeout` | no inbound frame for N seconds closes the connection | `1001` |
+| `heartbeat=` | every N seconds the protocol's heartbeat frame is sent — `{"event": "$heartbeat"}` for the JSON envelope; a client's `$heartbeat` is answered with `$heartbeat_ack`. Off by default for the JSON envelope; a protocol that waits for an acknowledgement (Socket.IO's `PONG`) closes the connection when it is missing | `1001` |
+
+`LaurenFactory.create(..., ws_limits=WsLimits(...))` is the app-wide default; a
+gateway's own `limits=` wins. `on_message_denied="close"` closes the connection
+(`1008`) when a per-message guard denies a frame instead of answering with an
+error. A sequential handler that is still running cannot read frames, so a
+missed heartbeat acknowledgement is not held against the client meanwhile.
+
+These are *application* limits. Transport-level pings stay the ASGI server's
+job: `uvicorn --ws-ping-interval --ws-ping-timeout`, hypercorn's
+`websocket_ping_interval`, granian's `--ws-ping-interval`.
+
+## Concurrency and cancellation
+
+By default a connection handles **one frame at a time**: a handler that streams
+a 30-second completion delays the next frame — including the client's "stop"
+request. Opt in to concurrency per gateway:
+
+```python
+from lauren import Json, WebSocket, WsConcurrency, on_message, ws_controller
+
+
+@ws_controller("/assistant", concurrency=WsConcurrency(max_in_flight=8, ordered=("chat.send",)))
+class ConcurrentAssistant:
+    @on_message("generate")
+    async def generate(self, ws: WebSocket, body: Json[dict]) -> None:
+        async for token in self.llm.stream(body["text"]):
+            await ws.emit("token", {"text": token})
+```
+
+```text
+client → {"event": "generate", "ref": "17", "data": {"text": "…"}}
+client → {"event": "$cancel", "ref": "17"}           # read immediately; the handler is cancelled
+server → {"event": "generate", "ref": "17", "ok": false, "error": {"code": "cancelled", ...}}
+```
+
+* Up to `max_in_flight` frames run at once. When the limit is reached the
+  reader stops reading (it looks ahead by at most `max_in_flight` frames), so a
+  slow server pushes back on the transport instead of buffering without bound.
+* `$cancel` cancels the frame with that `ref`, running or still queued: the
+  handler sees `asyncio.CancelledError`, the client gets a `cancelled` error reply
+  (nothing for a `reply="never"` handler). An unknown `ref` is ignored.
+* `ordered=("a", "b")` makes those events run strictly one after another in
+  arrival order (one FIFO lane); everything else interleaves.
+  `ordering_key=lambda event, data: data["room"]` is the general form: frames with
+  equal keys run FIFO, `None` means unordered.
+* On disconnect every in-flight frame is cancelled and given `drain_timeout`
+  seconds (default 5) before `@on_disconnect` runs, then the request scope is torn down.
+* **Request-scoped providers stay per connection**, so concurrent handlers share
+  them — keep them safe to share (or use singletons with their own locks). Sends
+  on one connection are serialised while concurrency is on.
+* `max_in_flight=1` (the default) is today's sequential loop, with no extra cost.
+
+## AsyncAPI
+
+`app.asyncapi()` is the machine-readable contract of every gateway — its
+channel, the events clients may send with their payload schemas and replies, and
+the events the server pushes — built once at startup. See the
+[AsyncAPI guide](asyncapi.md).
+
 ## Best practices
 
 * **Accept explicitly when authorising.** Calling `await ws.accept()` is the contract that signals "the handshake succeeded". Calling `close()` *before* `accept()` rejects the connection with the `4xxx` code you choose. Skip both, and the framework will accept by default — convenient for trivial gateways but error-prone for anything authenticated.
@@ -809,4 +1063,6 @@ for the full pattern including interceptors, metadata access, and testing.
 * [Signals & Lifecycle Events](signals.md) — `SignalBus` and the `ContextVar` routing pattern shown in the real-world example above.
 * [Class Inheritance Rules](../core-concepts/inheritance.md) — why subclassing a `@ws_controller` doesn't auto-mount.
 * [Custom Guards](custom-guards.md) — `@use_guards` works natively on `@ws_controller` classes (checked before `@on_connect` with a `WsConnectionContext` that duck-types with `ExecutionContext`) and on `@on_message` handlers (checked per frame with a `WsMessageContext`). The manual `@on_connect` close pattern is still available for inline one-off checks.
+* [AsyncAPI](asyncapi.md) — the generated, validated contract of your gateways: channels, events, replies and security.
+* [Socket.IO](socketio.md) — the Engine.IO / Socket.IO adapter, built on the same `WsProtocol` seam.
 * [Reference → Error Catalog](../reference/errors.md) — every framework error class.

@@ -19,6 +19,9 @@ This module provides:
   authors.
 * **Error catalog** — :func:`error_catalog` lists every error class (framework
   and application) as :class:`ReflectedError` entries.
+* **Route plans** — :func:`get_route_plan` returns a :class:`RoutePlan` (wire names,
+  body kind, declared results) for one handler, before or after startup; the
+  typed client (:mod:`lauren.client`) is built on it.
 
 Typical usage::
 
@@ -69,6 +72,7 @@ from ._manifest import (
 )
 from ._composer import apply_guards, apply_interceptors
 from ._context import WsConnectionContext, WsMessageContext, WsUpgradeRequest
+from ._plan import BodyPlan, ParamPlan, ResultPlan, RoutePlan, WireField, get_route_plan
 from ._reader import (
     # cross-cutting (v1.6.0)
     ReflectedMeta,
@@ -86,6 +90,7 @@ from ._reader import (
     reflect_exception_handlers,
     get_controller_metadata,
     get_module_metadata,
+    reflect_configured_module,
     # Phase 3 — user metadata + encoder
     reflect_user_metadata,
     reflect_encoder,
@@ -93,6 +98,7 @@ from ._reader import (
 )
 from ._types import (
     ReflectedComposition,
+    ReflectedConfiguredModule,
     ReflectedController,
     ReflectedError,
     ReflectedModule,
@@ -123,6 +129,7 @@ __all__ = [
     "reflect_exception_handlers",
     "get_controller_metadata",
     "get_module_metadata",
+    "reflect_configured_module",
     # User metadata + encoder
     "reflect_user_metadata",
     "reflect_encoder",
@@ -144,12 +151,20 @@ __all__ = [
     "get_all_routes",
     "get_all_ws_gateways",
     "get_route_metadata",
+    # Route plans (typed clients, generators)
+    "get_route_plan",
+    "RoutePlan",
+    "ParamPlan",
+    "BodyPlan",
+    "ResultPlan",
+    "WireField",
     # Result types
     "ReflectedRoute",
     "ReflectedResponse",
     "ReflectedWsMessage",
     "ReflectedController",
     "ReflectedModule",
+    "ReflectedConfiguredModule",
     "ReflectedWsGateway",
     "ReflectedError",
     "ReflectedComposition",

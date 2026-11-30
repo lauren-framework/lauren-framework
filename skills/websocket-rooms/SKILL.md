@@ -111,3 +111,4 @@ asyncio.run(test_join_and_broadcast())
 - `unsubscribe_all(ws)` removes the connection from every room it joined; always call this in `@on_disconnect`.
 - The default `BroadcastGroup` is in-process only. For multi-worker production deployments, subclass it with a Redis Pub/Sub backend using the same `subscribe / unsubscribe / broadcast / unsubscribe_all` surface.
 - Message routing is event-name based: `{"event": "join", ...}` dispatches to the `@on_message("join")` handler.
+- A handler's return value is the reply to a frame that carries a `ref` (`{"event", "ref", "ok", "data"}`); push typed events with `@emits(Model, event=...)` + `await ws.emit(...)`, and use `await ws.request(...)` in tests.

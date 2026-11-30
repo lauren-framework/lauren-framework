@@ -414,9 +414,12 @@ async def _frame_event_stream(
     Cancellation safety
     -------------------
 
-    When the client disconnects the ASGI server cancels the response
-    task; that propagates here as a :class:`asyncio.CancelledError`.
-    The pending ``__anext__`` task (and the keep-alive sleep, if any)
+    When the client disconnects, Lauren's disconnect watcher cancels the
+    response body loop (ASGI servers that advertise spec 2.3, uvicorn
+    among them, never cancel the app themselves; see
+    :func:`lauren._asgi._lifetime.send_stream`); that propagates here as an
+    :class:`asyncio.CancelledError`, or as ``aclose()`` while the
+    generator is suspended at a ``yield``. The pending ``__anext__`` task (and the keep-alive sleep, if any)
     are cancelled in the ``finally`` block so no fleeting tasks leak.
     The user iterator's own ``aclose`` is invoked too, so any context
     manager owned by the producer (DB connections, pubsub

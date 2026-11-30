@@ -145,7 +145,7 @@ async def test_empty_intermediate_chunk_is_skipped() -> None:
     assert chunks == [b"head", b"tail"]
 
 
-async def test_http_disconnect_mid_stream_terminates_cleanly() -> None:
+async def test_http_disconnect_mid_stream_raises_instead_of_ending_cleanly() -> None:
     req = _build_request(
         [
             {"type": "http.request", "body": b"partial-", "more_body": True},
@@ -153,10 +153,15 @@ async def test_http_disconnect_mid_stream_terminates_cleanly() -> None:
         ]
     )
     stream = ByteStream(req)
-    chunks = [c async for c in stream]
-    # We get the pre-disconnect chunk then a clean StopAsyncIteration.
+    chunks: list[bytes] = []
+    # A truncated upload must not look like a complete one: the chunk read before
+    # the disconnect is delivered, then the stream raises.
+    with pytest.raises(ConnectionResetError, match="before the request body was complete"):
+        async for chunk in stream:
+            chunks.append(chunk)
     assert chunks == [b"partial-"]
     assert stream.consumed is True
+    assert req.disconnected is True
 
 
 # ---------------------------------------------------------------------------

@@ -11,13 +11,13 @@ Lauren supports three versioning strategies. Choose based on your API contract r
 
 ## Strategy 1 — URL prefix versioning (recommended)
 
-The simplest and most cacheable approach. Each version is a separate controller registered under a different prefix.
+The simplest and most cacheable approach. Each version is a module that owns its URL prefix, so the `/api/vN` segment is written **once per version** instead of in every controller.
 
 ```python
 from __future__ import annotations
 from lauren import controller, get, module
 
-@controller("/api/v1/users")
+@controller("/users")
 class UsersV1Controller:
     @get("/")
     async def list(self) -> dict:
@@ -27,7 +27,7 @@ class UsersV1Controller:
     async def get_user(self, user_id: int) -> dict:
         return {"version": "v1", "id": user_id, "name": "Alice"}
 
-@controller("/api/v2/users")
+@controller("/users")
 class UsersV2Controller:
     @get("/")
     async def list(self) -> dict:
@@ -40,10 +40,20 @@ class UsersV2Controller:
     async def get_user(self, user_id: int) -> dict:
         return {"version": "v2", "id": user_id, "name": "Alice", "email": "alice@example.com"}
 
-@module(controllers=[UsersV1Controller, UsersV2Controller])
+@module(controllers=[UsersV1Controller], prefix="/api/v1")   # /api/v1/users
+class V1Module:
+    pass
+
+@module(controllers=[UsersV2Controller], prefix="/api/v2")   # /api/v2/users
+class V2Module:
+    pass
+
+@module(imports=[V1Module, V2Module])
 class VersionedApiModule:
     pass
 ```
+
+Moving the whole API under `/api` is then one option, not a search-and-replace: put `prefix="/v1"` on the version modules and `LaurenFactory.create(..., global_prefix="/api")`. Hang a version's shared policy on its module too (`@module(prefix="/api/v1", guards=[...], tags=["v1"])`); see `docs/guides/module-routing.md`. (A dedicated versioning feature with deprecation headers is a separate roadmap item; module prefixes are the foundation it builds on.)
 
 ## Strategy 2 — Accept-Version header versioning
 
@@ -96,11 +106,11 @@ class ContentNegotiatedModule:
 For large APIs, put each version in its own module and import them into a root module:
 
 ```python
-@module(controllers=[UsersV1Controller, OrdersV1Controller])
+@module(controllers=[UsersV1Controller, OrdersV1Controller], prefix="/api/v1")
 class V1Module:
     pass
 
-@module(controllers=[UsersV2Controller, OrdersV2Controller])
+@module(controllers=[UsersV2Controller, OrdersV2Controller], prefix="/api/v2")
 class V2Module:
     pass
 
@@ -109,9 +119,11 @@ class ApiModule:
     pass
 ```
 
+`imports=` only makes the modules part of the app: each module's prefix applies to its own controllers. To nest a version's feature modules under shared prefixes and policies, use `RouterModule.register([Route("/api/v1", V1Module, children=[Route("/billing", BillingV1Module)])])`.
+
 ## Key points
 
-- URL-prefix versioning is the most explicit and works best with CDN caching and OpenAPI docs (`/api/v1/openapi.json` vs `/api/v2/openapi.json`).
+- URL-prefix versioning is the most explicit and works best with CDN caching and OpenAPI docs (`/api/v1/openapi.json` vs `/api/v2/openapi.json`). Write the prefix on the version's module (`@module(prefix="/api/v1")`), not on every controller.
 - Header versioning works well for internal APIs where you control clients.
 - Content negotiation satisfies strict REST constraints but is harder to test and document.
 - When deprecating a version, return a `Deprecation` or `Sunset` response header from a middleware.

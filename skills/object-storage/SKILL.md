@@ -137,6 +137,25 @@ class StorageModule:
     pass
 ```
 
+## Serving downloads with ranges and validators
+
+Return a stored object as a file response so video seeking, resumable
+downloads and revalidation work without extra code: `Response.file` sends
+`Content-Length`, an `ETag`, `Last-Modified` and honours `Range` (`206` /
+`416`). Materialise the object to a local path first (a cache directory), or
+stream it yourself and set the validators from the object's own metadata.
+
+```python fragment
+from lauren import Response, get
+
+@get("/download/{key}")
+async def download(self, key: str) -> Response:
+    path = await self._svc.local_path(key)           # e.g. a download cache
+    return await Response.file(path, filename=key)   # any Unicode name is safe; Range / 304 handled
+```
+
+See [File Responses & XML](../../docs/guides/file-responses.md).
+
 ## Wiring for production (S3)
 
 Pass a pre-built `S3ObjectStore` via `use_value`:

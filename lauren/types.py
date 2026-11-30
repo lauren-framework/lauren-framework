@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import json as jsonlib
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import (
     Annotated,
@@ -28,8 +29,18 @@ from typing import (
 )
 from urllib.parse import parse_qsl, quote
 
+from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._validators import (
+    CONDITIONAL_HEADERS,
+    evaluate_conditions,
+    format_etag,
+    format_http_date,
+    parse_http_date,
+    precondition_failed,
+    to_utc_seconds,
+)
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
 from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
 from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
@@ -416,6 +427,90 @@ class DebugConfig:
     include_locals: bool = False
 
 
+class Preconditions:
+    """The request's conditional headers, read lazily (``request.preconditions``).
+
+    ::
+
+        if not_modified := request.preconditions.check(etag=tag):
+            return not_modified            # a ready 304, before the expensive work
+
+    :meth:`check` is the explicit form of what the dispatcher does by itself
+    for a ``GET`` / ``HEAD`` response that carries ``ETag`` / ``Last-Modified``.
+    It also serves unsafe methods: a failed ``If-Match`` /
+    ``If-Unmodified-Since`` (and ``If-None-Match`` on a ``PUT`` that must not
+    overwrite) raises :class:`~lauren.exceptions.PreconditionFailedError`.
+    """
+
+    __slots__ = ("_headers", "_method")
+
+    def __init__(self, method: str, headers: Any) -> None:
+        self._method = method
+        self._headers = headers
+
+    @property
+    def conditional(self) -> bool:
+        """Whether the request carries any of the four conditional headers."""
+        return any(name in self._headers for name in CONDITIONAL_HEADERS)
+
+    @property
+    def if_match(self) -> str | None:
+        """The raw ``If-Match`` value, or ``None``."""
+        return self._headers.get("if-match")
+
+    @property
+    def if_none_match(self) -> str | None:
+        """The raw ``If-None-Match`` value, or ``None``."""
+        return self._headers.get("if-none-match")
+
+    @property
+    def if_modified_since(self) -> datetime | None:
+        """``If-Modified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
+        raw = self._headers.get("if-modified-since")
+        return None if raw is None else parse_http_date(raw)
+
+    @property
+    def if_unmodified_since(self) -> datetime | None:
+        """``If-Unmodified-Since`` as an aware UTC datetime; ``None`` when absent or malformed."""
+        raw = self._headers.get("if-unmodified-since")
+        return None if raw is None else parse_http_date(raw)
+
+    def check(
+        self,
+        *,
+        etag: str | None = None,
+        last_modified: datetime | int | float | None = None,
+        weak: bool = False,
+        exists: bool = True,
+    ) -> "Response | None":
+        """Evaluate the preconditions against the current representation.
+
+        ``etag`` (a bare ``v42``, or a quoted / ``W/`` tag) and
+        ``last_modified`` describe what the resource looks like now;
+        ``exists=False`` says there is none yet. Returns a ready ``304``
+        (validators attached) when a ``GET`` / ``HEAD`` is not modified,
+        ``None`` when the request should go on, and raises
+        :class:`~lauren.exceptions.PreconditionFailedError` (``412``) when
+        ``If-Match`` / ``If-Unmodified-Since`` fail or an unsafe method hits
+        ``If-None-Match``.
+        """
+        tag = None if etag is None else format_etag(etag, weak=weak)
+        stamp = None if last_modified is None else to_utc_seconds(last_modified)
+        decided = evaluate_conditions(
+            self._method, self._headers, etag=tag, last_modified=stamp, exists=exists
+        )
+        if decided is None:
+            return None
+        if decided[0] == 412:
+            raise precondition_failed(decided[1])
+        response = Response(b"", status=304)
+        if tag is not None:
+            response = response.with_header("etag", tag)
+        if stamp is not None:
+            response = response.with_header("last-modified", format_http_date(stamp))
+        return response
+
+
 class Request(UrlAccess):
     """Incoming HTTP request.
 
@@ -435,6 +530,15 @@ class Request(UrlAccess):
     the lifetime of the current request and must never be relied upon to
     persist. Copy anything you need to keep.
     """
+
+    # Client-disconnect state (F32). Class-level defaults: ``reset()`` clears the
+    # instance ``__dict__``, so an unset attribute reads as "no" and neither
+    # ``__init__`` nor ``reset`` pays a store for a request that never needs them.
+    _disconnected: bool = False
+    _body_complete: bool = False
+    _body_truncated: bool = False
+    _body_waiter: Any = None
+    _life: Any = None
 
     def __init__(
         self,
@@ -681,6 +785,16 @@ class Request(UrlAccess):
         return self._headers
 
     @property
+    def preconditions(self) -> "Preconditions":
+        """The request's conditional headers (``If-Match``, ``If-None-Match``, ...), read lazily.
+
+        ``request.preconditions.check(etag=tag)`` returns a ready ``304``
+        when the client's copy is current, so a handler can skip expensive
+        work; see :class:`lauren.http_caching.Preconditions`.
+        """
+        return Preconditions(self._method, self._headers)
+
+    @property
     def cookies(self) -> dict[str, str]:
         if self._cookies is None:
             cookie_header = self._headers.get("cookie", "")
@@ -762,9 +876,105 @@ class Request(UrlAccess):
                 detail={"max_body_size": self._max_body_size},
             )
 
+    # -- Client disconnect ---------------------------------------------------
+
+    @property
+    def disconnected(self) -> bool:
+        """``True`` once the client is known to be gone — a plain flag, safe to read from sync handlers.
+
+        It is set by the disconnect watcher (``on_disconnect="cancel"``, a
+        streaming response, :meth:`wait_disconnected`), by :meth:`is_disconnected`
+        and by a request body that ends in ``http.disconnect``. It never
+        becomes ``True`` on its own: something has to be listening.
+        """
+        return self._disconnected
+
+    async def is_disconnected(self) -> bool:
+        """Has the client gone away? Never blocks and never consumes body bytes.
+
+        While the request body is incomplete this returns the current flag
+        without touching ``receive()`` — peeking then could swallow a body
+        chunk. Once the body is complete it asks the server (and starts no task).
+        """
+        if self._disconnected:
+            return True
+        life = self._life
+        if life is not None and life.watcher is not None:
+            return False  # the watcher is the one reader of receive(); its flag is the answer
+        if not self._body_is_complete():
+            return False
+        return await peek_disconnect(self)
+
+    async def wait_disconnected(self) -> None:
+        """Wait until the client goes away.
+
+        Starts the request's disconnect watcher on first use; the watcher
+        begins reading only after the request body is complete. A handler that
+        declares a body it never reads is therefore not watched.
+        """
+        if self._disconnected:
+            return
+        await ensure_watcher(self).wait()
+
+    def shield(self) -> Shield:
+        """A block that a client disconnect or an expired deadline cannot cancel.
+
+        Works as ``with`` and ``async with``; the cancellation takes effect at
+        the first ``await`` after the block.
+        """
+        return Shield()
+
+    def _body_is_complete(self, trust_headers: bool = True) -> bool:
+        """``True`` when no body byte can still arrive on ``receive()``.
+
+        A body counts as complete once ``body()`` / ``stream()`` / ``ByteStream``
+        read its final chunk, or when the headers prove there is none: no
+        ``Transfer-Encoding`` and ``Content-Length: 0`` — or no length at all on a
+        method that carries no body (``GET``, ``HEAD``, ``OPTIONS``, ``DELETE``,
+        ``TRACE``). A ``POST`` without a length is not provable (HTTP/2 omits it).
+        """
+        if self._body_complete or self._body is not None:
+            return True
+        if not trust_headers:
+            return False
+        headers = self._headers
+        if headers.get("transfer-encoding") is not None:
+            return False
+        length = headers.get("content-length")
+        if length is None:
+            return self._method in _METHODS_WITHOUT_BODY
+        length = length.strip()
+        return bool(length) and not length.strip("0")
+
+    def _mark_body_complete(self) -> None:
+        """Record that the final body chunk was read; wake a watcher waiting for it."""
+        self._body_complete = True
+        waiter = self._body_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _note_disconnect(self) -> None:
+        """Record ``http.disconnect``: set the flag and let a running watcher act on it."""
+        life = self._life
+        if life is not None and life.watcher is not None:
+            life.watcher.fire()
+        else:
+            self._disconnected = True
+            from ._context import note_disconnect  # noqa: PLC0415 - cold path; keeps module import acyclic
+
+            note_disconnect()
+
+    def _truncated_body(self) -> ConnectionResetError:
+        """The error for a body that ended in ``http.disconnect`` (the client is gone)."""
+        self._body_truncated = True
+        self._note_disconnect()
+        return ConnectionResetError(TRUNCATED_BODY_MESSAGE)
+
     async def body(self) -> bytes:
         if self._body is not None:
             return self._body
+        if self._body_truncated:
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._body_consumed:
             raise RuntimeError("request body has already been consumed as a stream")
         self._reject_declared_oversize()
@@ -785,9 +995,10 @@ class Request(UrlAccess):
                 if not msg.get("more_body", False):
                     break
             elif msg["type"] == "http.disconnect":
-                break
+                raise self._truncated_body()
         self._body = b"".join(chunks)
         self._body_consumed = True
+        self._mark_body_complete()
         return self._body
 
     async def text(self, encoding: str = "utf-8") -> str:
@@ -821,6 +1032,8 @@ class Request(UrlAccess):
         if self._body is not None:
             yield self._body
             return
+        if self._body_truncated:
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._body_consumed:
             raise RuntimeError("request body has already been consumed as a stream")
         self._reject_declared_oversize()
@@ -837,12 +1050,17 @@ class Request(UrlAccess):
                         detail={"max_body_size": self._max_body_size},
                     )
                 self.__dict__["__lauren_body_bytes_read__"] = total
+                if not msg.get("more_body", False):
+                    # Final chunk: complete *before* yielding it, so a consumer that
+                    # stops at the last chunk still leaves a complete body behind.
+                    self._mark_body_complete()
+                    if chunk:
+                        yield chunk
+                    break
                 if chunk:
                     yield chunk
-                if not msg.get("more_body", False):
-                    break
             elif msg["type"] == "http.disconnect":
-                break
+                raise self._truncated_body()
 
     # -- Route introspection ----------------------------------------------
 
@@ -860,6 +1078,8 @@ class Request(UrlAccess):
 
 
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
+#: Methods whose request carries no body unless a length header says otherwise.
+_METHODS_WITHOUT_BODY = frozenset({"GET", "HEAD", "OPTIONS", "DELETE", "TRACE"})
 _EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
 
 
@@ -956,6 +1176,10 @@ class ByteStream:
     client cannot defeat the body-size cap by switching from
     ``Bytes`` to ``ByteStream``.
 
+    If the client disconnects before the final chunk, iteration raises
+    :class:`ConnectionResetError` (and sets ``request.disconnected``) after
+    the chunks that did arrive: a truncated upload must never look complete.
+
     If :meth:`Request.body` has already buffered the body (e.g. a
     middleware peeked at it), iteration yields that single buffered
     chunk and completes — the handler still sees the full payload,
@@ -999,6 +1223,9 @@ class ByteStream:
             if req._body:
                 return req._body
             raise StopAsyncIteration
+        if req._body_truncated:
+            self._consumed = True
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         if self._total == 0:
             try:
                 req._reject_declared_oversize()
@@ -1024,6 +1251,7 @@ class ByteStream:
                     # returning so the next ``__anext__`` call
                     # cleanly reports StopAsyncIteration.
                     self._consumed = True
+                    req._mark_body_complete()
                 # Empty trailing chunks are skipped — consistent with
                 # ``Request.stream`` — so consumers don't see a
                 # ``b''`` as a significant event.
@@ -1034,8 +1262,10 @@ class ByteStream:
                 # Empty intermediate chunk: loop to the next message.
                 continue
             if mtype == "http.disconnect":
+                # The client left before the final chunk: a short body must not
+                # look like a complete one.
                 self._consumed = True
-                raise StopAsyncIteration
+                raise req._truncated_body()
 
     # -- Convenience helpers ----------------------------------------------
 
@@ -1227,19 +1457,29 @@ class Response:
         inline: bool = False,
         chunk_size: int = 65536,
         headers: "Headers | None" = None,
+        etag: Any = True,
+        last_modified: bool = True,
+        accept_ranges: bool = True,
+        max_age: int | None = None,
     ) -> "Response":
         """Stream a file from the filesystem asynchronously.
 
-        Uses ``anyio.open_file`` for non-blocking reads so the event loop
-        is never blocked, even for large files.  MIME type is auto-detected
-        from the file extension when ``media_type`` is omitted.
+        Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+        ``stat`` so the event loop is never blocked, even for large files.
+        MIME type is auto-detected from the file extension when
+        ``media_type`` is omitted. The response carries ``Content-Length``, a
+        stat-based ``ETag``, ``Last-Modified`` and ``Accept-Ranges: bytes``;
+        a conditional ``GET`` is answered ``304`` and a ``Range`` request
+        ``206`` / ``416`` without the handler doing anything (RFC 9110).
 
         :param path: Filesystem path to the file (``str`` or ``Path``).
         :param media_type: Content-Type override.  Detected automatically
             from the extension when ``None`` (falls back to
             ``application/octet-stream`` for unknown extensions).
         :param filename: Name sent in the ``Content-Disposition`` header.
-            Defaults to the basename of ``path``.
+            Defaults to the basename of ``path``. Any Unicode name works: a
+            non-ASCII name gets an ASCII fallback plus an RFC 8187
+            ``filename*`` parameter.
         :param inline: When ``True`` the browser displays the file inline
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
@@ -1247,10 +1487,18 @@ class Response:
         :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
         :param headers: Extra response headers merged before the
             Content-Type and Content-Disposition headers are applied.
+        :param etag: ``True`` (default) for a strong stat-based ``ETag``
+            (``"<mtime_ns>-<size>"``), ``"weak"`` for a weak one, ``False``
+            for none, or a callable ``(path, stat_result) -> str`` (a content
+            hash, say).
+        :param last_modified: Send ``Last-Modified`` from the file's mtime.
+        :param accept_ranges: Honour ``Range`` requests (``Accept-Ranges: bytes``).
+        :param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
         :raises FileNotFoundError: When ``path`` does not point to an
             existing file.
-        :return: A streaming :class:`Response` ready to be returned from
-            a handler.
+        :raises ValueError: When ``filename`` contains a control character.
+        :return: A :class:`~lauren.http_caching.FileResponse` ready to be
+            returned from a handler.
 
         Example — serve a generated PDF::
 
@@ -1270,43 +1518,36 @@ class Response:
                     inline=True,
                 )
         """
-        import mimetypes
-        import pathlib
+        import os
+        import stat as stat_module
 
         import anyio
 
-        file_path = pathlib.Path(path)  # type: ignore[arg-type]
-        if not file_path.is_file():
+        from ._http._disposition import content_disposition
+        from ._http._file import FileResponse
+
+        file_path = os.fspath(path)
+        try:
+            info = await anyio.Path(file_path).stat()
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            raise FileNotFoundError(f"Response.file: no such file: {file_path!s}") from None
+        if not stat_module.S_ISREG(info.st_mode):
             raise FileNotFoundError(f"Response.file: no such file: {file_path!s}")
 
-        resolved_media_type = media_type
-        if resolved_media_type is None:
-            guessed, _ = mimetypes.guess_type(str(file_path))
-            resolved_media_type = guessed or "application/octet-stream"
-
-        resolved_filename = filename or file_path.name
-        disposition_type = "inline" if inline else "attachment"
-        content_disposition = f'{disposition_type}; filename="{resolved_filename}"'
-
-        _chunk = chunk_size
-
-        async def _stream() -> AsyncIterator[bytes]:
-            async with await anyio.open_file(str(file_path), "rb") as fh:
-                while True:
-                    chunk = await fh.read(_chunk)
-                    if not chunk:
-                        break
-                    yield chunk
-
         hdr = MutableHeaders(list((headers or Headers()).raw()))
-        hdr.set("content-disposition", content_disposition)
-
-        return cls(
-            b"",
-            status=200,
+        hdr.set(
+            "content-disposition", content_disposition(filename or os.path.basename(file_path), inline=inline)
+        )
+        return FileResponse.from_stat(
+            file_path,
+            info,
+            media_type=media_type,
             headers=hdr,
-            media_type=resolved_media_type,
-            stream=_stream(),
+            chunk_size=chunk_size,
+            etag=etag,
+            last_modified=last_modified,
+            accept_ranges=accept_ranges,
+            max_age=max_age,
         )
 
     @classmethod
@@ -1415,6 +1656,44 @@ class Response:
         if isinstance(body, str):
             body = body.encode("utf-8")  # type: ignore[union-attr]
         return self._clone(body=body, stream=None)
+
+    def with_etag(self, tag: str, *, weak: bool = False) -> "Response":
+        """Set the ``ETag`` validator: ``with_etag("v42")`` sends ``"v42"``, ``weak=True`` sends ``W/"v42"``.
+
+        An already-quoted tag (``'"v42"'``, ``'W/"v42"'``) is kept as given. A
+        GET / HEAD carrying it is answered ``304`` when the client's
+        ``If-None-Match`` still matches.
+        """
+        from ._http._validators import format_etag
+
+        return self.with_header("etag", format_etag(tag, weak=weak))
+
+    def with_last_modified(self, when: "datetime | int | float") -> "Response":
+        """Set ``Last-Modified`` from a ``datetime`` (naive means UTC) or POSIX timestamp."""
+        from ._http._validators import format_http_date
+
+        return self.with_header("last-modified", format_http_date(when))
+
+    def with_cache_control(self, **directives: Any) -> "Response":
+        """Set ``Cache-Control`` from directive keywords, replacing any earlier value.
+
+        ``max_age`` / ``s_maxage`` / ``stale_while_revalidate`` /
+        ``stale_if_error`` take seconds (or a ``timedelta``); ``public``,
+        ``private``, ``no_cache``, ``no_store``, ``must_revalidate``,
+        ``proxy_revalidate``, ``immutable`` and ``no_transform`` take
+        ``True``. Contradictions (``public`` with ``private``, ``no_store``
+        with ``max_age``) raise :class:`ValueError`.
+        """
+        from ._http._cache_control import build_cache_control
+
+        return self.with_header("cache-control", build_cache_control(directives))
+
+    def with_vary(self, *names: str) -> "Response":
+        """Add header names to ``Vary``: merged with the existing value, case-insensitively, without repeats."""
+        from ._http._cache_control import merge_vary
+
+        merged = merge_vary(self._headers.getall("vary"), names)
+        return self.with_header("vary", merged) if merged else self
 
     def with_cookie(
         self,
@@ -1539,6 +1818,9 @@ class ExecutionContext:
     handler_func: Callable[..., Any] | None = None
     route_template: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: The request's :class:`~lauren.RequestContext` (request id, route, trace, baggage),
+    #: so a guard or interceptor needs no ``current_context()`` lookup.
+    request_context: Any = None
 
     @overload
     def get_metadata(self, key: MetadataSetKey[T]) -> tuple[T, ...]: ...

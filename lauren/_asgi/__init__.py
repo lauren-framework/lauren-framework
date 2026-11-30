@@ -8,7 +8,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Iterable
@@ -30,6 +30,13 @@ from .._events import EventBus, compile_events, install_events
 from .._scheduling._module import SchedulingRuntime, compile_scheduling, prepare_scheduling
 from .._health._module import compile_health, install_health
 from .._cache import compile_cache_routes, install_cache
+from .._http._file import FileResponse
+from .._http._policy import (
+    compile_http_policies,
+    finalize_response as _finalize_http,
+    parse_default_cache_control,
+    require_if_match as _require_if_match,
+)
 from .._stores import install_stores
 from ..serialization import (
     _ACTIVE_FALLBACK,
@@ -43,18 +50,30 @@ from ..signals import (
     AppLifecycleState,
     LifecycleStateChanged,
     RequestComplete,
+    RequestFinished,
     RequestReceived,
+    RequestRouted,
     ShutdownBegin,
     SignalBus,
     StartupBegin,
     StartupComplete,
     get_default_bus,
 )
+from .._context import (
+    _CURRENT as _CURRENT_CONTEXT,
+    ContextScope,
+    ObservabilityConfig,
+    ObservabilityRuntime,
+    RequestContext,
+    check_observability_config,
+)
+from . import _observe
 from ..background import BackgroundTasks as _BackgroundTasks, _BG_TASKS_ATTR
 from ..context import ApplicationContext, OperationScope
 from .._lifecycle import LifecycleScheduler
 from .._modules import ModuleGraph
 from .._routing import RouteEntry, RouteRedirect, Router, raw_routing_path
+from .._routing._compose import RouteComposer, check_global_prefix, describe_conflict
 from .._routing._config import RoutingConfig
 from .._routing._converters import is_builtin_converter
 from ..decorators import (
@@ -127,6 +146,13 @@ from .._openapi._runtime import (
     resolve_openapi as _resolve_openapi,
 )
 from ..openapi import OpenAPIConfig
+from .._asyncapi._runtime import (
+    asyncapi_document as _asyncapi_document,
+    bind_asyncapi as _bind_asyncapi,
+    resolve_asyncapi as _resolve_asyncapi,
+)
+from ..asyncapi import AsyncAPIConfig
+from .._wsproto import WsLimits
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -180,6 +206,18 @@ from .._urls._registry import UrlBuilder
 from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from ._mounts import MountLifecycle as _MountLifecycle
+from .._plugins import AppOptions, LaurenPlugin, PluginRun, fold_options, run_plugins
+from ._lifetime import (
+    AppLifetime,
+    abandon as _abandon,
+    check_app_lifetime,
+    compile_policy,
+    deadline_of as _deadline_of,
+    is_client_gone as _is_client_gone,
+    send_stream as _send_stream,
+)
+from .._deadline import Deadline as _DeadlineType
 from .._codecs._plan import (
     ContentRuntime,
     add_vary_accept as _add_vary_accept,
@@ -331,6 +369,20 @@ class CompiledHandler:
     form_plan: Any = None
     #: Another body extractor explicitly needs replay of the same bytes.
     form_buffer_body: bool = False
+    #: Effective ``on_disconnect`` policy (route > controller > app), ``"continue"`` by default.
+    disconnect_policy: str = "continue"
+    #: Effective time budget in seconds (route > controller > ``default_timeout``), or ``None``.
+    timeout: float | None = None
+    #: What runs around the request stage (:class:`~lauren._asgi._lifetime.RoutePolicy`), or ``None``
+    #: when the route neither cancels on disconnect nor has a budget.
+    lifetime: Any = None
+    #: Startup-compiled ``@cache_control`` / ``@etag`` / ``@require_if_match`` policy
+    #: (:class:`lauren._http._policy.HttpPolicy`), or ``None`` when the route declares none.
+    http_policy: Any = None
+    #: The owning module's effective policy (:class:`lauren._modules._routing.ModulePolicies`,
+    #: tree ancestors included). Its guards / interceptors / middlewares / exception handlers are
+    #: already inside this handler's chains; OpenAPI tags, caching and reflection read the rest.
+    module_policies: Any = None
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -515,6 +567,36 @@ def _compile_handler_signature(
                 )
                 param_names.append(name)
                 continue
+            # RequestContext injection — the request's context, supplied at dispatch time.
+            if ann is RequestContext or (isinstance(ann, type) and issubclass(ann, RequestContext)):
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="request_context",
+                        inner_type=ann,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
+            # Deadline injection — the request's time budget, supplied at dispatch time.
+            if ann is _DeadlineType or (isinstance(ann, type) and issubclass(ann, _DeadlineType)):
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="deadline",
+                        inner_type=ann,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
             # BackgroundTasks parameter — detected and short-circuited at dispatch time.
             if ann is _BackgroundTasks or (isinstance(ann, type) and issubclass(ann, _BackgroundTasks)):
                 extractions.append(
@@ -601,20 +683,36 @@ def _compile_handler_signature(
             # provider of ``T`` at resolution time. ``has_provider``
             # handles the ``list[T]`` shape internally so the compiler
             # only has to decide whether the token *looks* resolvable.
-            from .._di import _extract_inject_token, _multi_binding_element_type
+            from .._di import (
+                _explicit_token,
+                _keyed_map_element,
+                _looks_injectable,
+                _multi_binding_element_type,
+                _split_optional,
+                _unwrap_annotated,
+            )
+            from .._di._advanced import OptionalSpec
+
+            # ``T | None`` asks for the provider of ``T`` when one is visible
+            # from the controller's module (DI wins only then — a
+            # ``Model | None`` body parameter keeps its optional-body route).
+            di_ann, di_optional = _split_optional(ann)
 
             # ``Annotated[T, Inject("X")]`` overrides the type-as-token
-            # convention. When the marker is present we resolve against
-            # the user-supplied token rather than the bare annotation —
-            # this is how non-class tokens (strings, Token instances)
-            # reach into route handler signatures.
-            inject_token = _extract_inject_token(ann)
-            if inject_token is not None and container.has_provider(inject_token, owning_module=owning_module):
+            # convention, and ``Annotated[T, Keyed("k")]`` names a keyed
+            # binding. When a marker is present we resolve against the
+            # token it names rather than the bare annotation — this is how
+            # non-class tokens (strings, Token instances) reach into route
+            # handler signatures.
+            explicit_token = _explicit_token(di_ann)
+            if explicit_token is not None and container.has_provider(
+                explicit_token, owning_module=owning_module
+            ):
                 extractions.append(
                     Extraction(
                         name=name,
                         source="depends",
-                        inner_type=inject_token,
+                        inner_type=explicit_token,
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -624,16 +722,20 @@ def _compile_handler_signature(
                 param_names.append(name)
                 continue
 
-            is_multi_list = _multi_binding_element_type(ann) is not None
+            is_multi_list = _multi_binding_element_type(di_ann) is not None
+            is_keyed_map = _keyed_map_element(di_ann) is not None
             looks_like_di_token = (
-                isinstance(ann, type) or (callable(ann) and not isinstance(ann, type)) or is_multi_list
+                isinstance(di_ann, type)
+                or (callable(di_ann) and not isinstance(di_ann, type))
+                or is_multi_list
+                or is_keyed_map
             )
-            if looks_like_di_token and container.has_provider(ann, owning_module=owning_module):
+            if looks_like_di_token and container.has_provider(di_ann, owning_module=owning_module):
                 extractions.append(
                     Extraction(
                         name=name,
                         source="depends",
-                        inner_type=ann,
+                        inner_type=di_ann,
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -688,6 +790,28 @@ def _compile_handler_signature(
                         name=name,
                         source="query",
                         inner_type=inner_type,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
+            if di_optional and (explicit_token is not None or _looks_injectable(di_ann)):
+                # ``sms: SmsGateway | None`` with no visible provider is ``None``.
+                optional_token = explicit_token if explicit_token is not None else _unwrap_annotated(di_ann)
+                container.note_handler_optional_miss(
+                    f"{controller_cls.__name__}.{fn.__name__}",
+                    name,
+                    optional_token,
+                    owning_module=owning_module,
+                )
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="depends",
+                        inner_type=OptionalSpec(optional_token),
                         field_descriptor=fd,
                         default=default,
                         has_default=has_default,
@@ -784,20 +908,6 @@ def _check_converter_annotation(
             "reason": "converter_mismatch",
         },
     )
-
-
-def _route_path(prefix: str, path: str) -> str:
-    """Join a controller prefix and a route path, keeping a declared trailing slash.
-
-    A route path of ``"/"`` (or ``""``) names the prefix itself, so the
-    trailing slash then comes from the prefix. The router drops it again
-    under ``trailing_slash="ignore"`` (the default).
-    """
-    full = _normalize_path(prefix, path)
-    declared = path if path.strip("/") else prefix
-    if full != "/" and declared.endswith("/") and declared.strip("/"):
-        full += "/"
-    return full
 
 
 def _infer_converters(path: str, fn: Callable[..., Any]) -> str:
@@ -1132,6 +1242,7 @@ class LaurenApp:
         self._strict_content_type: bool | str = strict_content_type
         self._content: ContentRuntime | None = None  # factory binds this app's codec registry
         _bind_openapi(self, OpenAPIConfig(url=None, ui=()))
+        _bind_asyncapi(self, AsyncAPIConfig(url=None, docs_url=None))
         self._content_type_warned: dict[tuple[str, str], set[str]] = {}
         self._app_state = app_state
         self._strict_lifecycle = strict_lifecycle
@@ -1221,6 +1332,12 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # The same mounts in registration order (with their lifespan flag) and
+        # the sub-applications this app started — see ``_mounts.py``.
+        self._mount_log: list[tuple[str, Any, bool]] = []
+        self._mount_lifecycle = _MountLifecycle()
+        #: What the ``plugins=`` of ``LaurenFactory.create`` contributed (``None`` without plugins).
+        self._plugin_run: PluginRun | None = None
         # Provider-discovery index (Phase 6a of LaurenFactory.create).
         self._discovery: DiscoveryIndex = DiscoveryIndex.empty()
         # App-wide pagination config (``pagination=``); renders pages built
@@ -1249,8 +1366,43 @@ class LaurenApp:
         self._urls: UrlBuilder = UrlBuilder()
         #: Trusted reverse proxies (``proxy=``); ``None``: forwarding headers ignored.
         self._proxy: CompiledProxy | None = None
+        #: Request ids, ``Server-Timing`` and phase timings (``observability=``) plus this
+        #: app's bus; the factory replaces it with the validated configuration.
+        self._observability = ObservabilityRuntime(ObservabilityConfig(), self._signals)
 
     # -- Introspection -----------------------------------------------------
+
+    def context_scope(
+        self,
+        kind: str = "job",
+        *,
+        name: str = "",
+        request_id: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+        route: str | None = None,
+        handler: str | None = None,
+        baggage: Mapping[str, Any] | None = None,
+    ) -> ContextScope:
+        """A block that runs with a :class:`~lauren.RequestContext` set, for work that is not a request.
+
+        ``async with app.context_scope("job", request_id=job.id, traceparent=job.traceparent):``
+        gives a job, command or consumer the same correlation a request has:
+        ``current_context()`` inside returns it. A ``traceparent`` persisted when the
+        work was queued continues that trace; without ``request_id`` a fresh one is
+        minted on first read. The slot is reset on exit, whatever the block does.
+        """
+        return ContextScope(
+            kind,
+            runtime=self._observability,
+            name=name,
+            request_id=request_id,
+            traceparent=traceparent,
+            tracestate=tracestate,
+            route=route,
+            handler=handler,
+            baggage=baggage,
+        )
 
     def describe(self, *, include_metadata_values: bool = False) -> Any:
         """Return the versioned manifest of this compiled app, without starting it.
@@ -1408,6 +1560,15 @@ class LaurenApp:
         """Collected documentation issues (empty before a disabled-docs lazy build)."""
         return getattr(self, "_openapi_issues", ())
 
+    def asyncapi(self) -> dict[str, Any]:
+        """Return an independent copy of the cached AsyncAPI 3.0 document of the WebSocket gateways."""
+        return _asyncapi_document(self)
+
+    @property
+    def asyncapi_issues(self) -> tuple[Any, ...]:
+        """Issues the AsyncAPI generator collected (empty before a lazy build)."""
+        return getattr(self, "_asyncapi_issues", ())
+
     @property
     def logger(self) -> Logger:
         """The :class:`Logger` installed for this application."""
@@ -1433,7 +1594,7 @@ class LaurenApp:
 
     # -- Sub-application mounting ------------------------------------------
 
-    def mount(self, path: str, app: Any) -> None:
+    def mount(self, path: str, app: Any, *, lifespan: bool = True) -> None:
         """Mount an ASGI sub-application at *path*.
 
         All requests whose path starts with *path* (or equals it exactly) are
@@ -1452,6 +1613,15 @@ class LaurenApp:
 
         The same result can be achieved at build time via
         ``LaurenFactory.create(..., mounts={"/legacy": legacy_asgi_app})``.
+
+        The sub-application shares this app's lifetime: :meth:`startup` starts a
+        mounted :class:`LaurenApp` / :class:`~lauren.Lauren` (unless it is already
+        running) before this app reports ready, and :meth:`shutdown` stops it
+        again before this app's own ``@pre_destruct`` hooks. A foreign ASGI
+        application receives the ASGI lifespan protocol the same way — one that
+        does not speak lifespan is tolerated; pass ``lifespan=False`` to keep it
+        out of the lifespan altogether. Mount before :meth:`startup`: an
+        application mounted later is routed to but never started.
         """
         if not path:
             raise ValueError("mount path must not be empty")
@@ -1459,6 +1629,7 @@ class LaurenApp:
             path = "/" + path
         # Normalise: drop trailing slashes so prefix matching is uniform.
         path = path.rstrip("/")
+        self._mount_log.append((path, app, lifespan))
         self._mounts.append((path, app))
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
@@ -1616,12 +1787,17 @@ class LaurenApp:
             await self._lifecycle.run_post_construct()
             if self._startup_hooks:
                 await self._run_startup_hooks()
+            if self._mount_log:
+                # Mounted Lauren apps (and the lifespan of foreign ASGI apps) start
+                # before this app reports ready; a failure names the mount prefix.
+                await self._mount_lifecycle.start(self, self._mount_log, logger=self._logger)
             if self._scheduling is not None:
                 # Hosted services start in dependency order, then the scheduler
                 # is armed; nothing fires before StartupComplete.
                 await self._scheduling.start()
             self._app_state.seal()
         except Exception as exc:
+            await self._mount_lifecycle.stop(drain_timeout=1.0, logger=self._logger)
             await self._transition(AppLifecycleState.FAILED, f"{type(exc).__name__}: {exc}")
             raise
         except BaseException as exc:  # cancelled: do not await listeners
@@ -1726,6 +1902,10 @@ class LaurenApp:
         # services, so events emitted while they stop are delivered.
         if self._events is not None:
             await self._events._on_drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
+        # Mounted sub-applications stop with their parent, before its callbacks
+        # and ``@pre_destruct`` hooks (they started before the parent was ready).
+        if self._mount_lifecycle.active:
+            await self._mount_lifecycle.stop(drain_timeout=drain_timeout, logger=self._logger)
         # 2. User callbacks (reverse registration order).
         if self._on_shutdown_callbacks:
             self._logger.log(
@@ -2270,8 +2450,12 @@ class LaurenApp:
         Only *global* exception handlers apply: the error was raised outside
         any controller or route, so route- and controller-level handlers are
         not in force. An unclaimed ``HTTPError`` renders its own status; any
-        other exception is logged with its traceback and becomes a 500.
+        other exception is logged with its traceback and becomes a 500. A
+        connection error raised while the client is gone is not an error at all
+        (:func:`~lauren._asgi._lifetime.abandon`).
         """
+        if _is_client_gone(request, exc):
+            return _abandon(request)
         try:
             handled = await self._dispatch_exception_handlers(
                 exc,
@@ -2326,6 +2510,8 @@ class LaurenApp:
             # Pick an appropriate level based on status class.
             if status >= 500:
                 level = LogLevel.ERROR
+            elif status == 499 and request._disconnected:
+                level = LogLevel.INFO  # the client left; not a failure of ours
             elif status >= 400:
                 level = LogLevel.WARN
             else:
@@ -2343,6 +2529,10 @@ class LaurenApp:
             }
             if handler:
                 extra["handler"] = handler
+            ctx = _CURRENT_CONTEXT.get()
+            if ctx is not None:
+                extra["route"] = ctx.route or self._observability.unmatched
+                extra["request_id"] = ctx.request_id
             self._logger.log_record(LogRecord(level=level, message=message, context="Request", extra=extra))
         except Exception:
             logger.exception("Request logging failed (%s %s)", request.method, request.path)
@@ -2379,11 +2569,16 @@ class LaurenApp:
         # Tracks the handler qualname for request logging; set inside
         # _route_and_run once a route is matched.
         handler_qualname: str | None = None
+        # The request context ``__call__`` made current (``None`` when ``handle`` is
+        # driven directly); its ``timings`` dict exists only with phase timings on.
+        _ctx = _CURRENT_CONTEXT.get()
+        _tm = _ctx.timings if _ctx is not None else None
+        _sig = self._signals
         # Fire RequestReceived as the very first thing so listeners
         # see the request before any routing decisions have been made.
-        # The fast-path check on ``_listeners`` inside SignalBus.emit
-        # makes the no-listener case effectively free.
-        await self._signals.emit(RequestReceived(request=request))
+        # ``wants`` keeps the no-listener case from even building the event.
+        if _sig.wants(RequestReceived):
+            await _sig.emit(RequestReceived(request=request, context=_ctx))
         try:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
@@ -2403,12 +2598,16 @@ class LaurenApp:
                 # EventPublisher joins this request's DI scope through the lease.
                 request._lauren_lease = alloc  # type: ignore[attr-defined]
                 kwargs_dict = alloc.kwargs
+                if _ctx is not None:
+                    # ``ModuleRef.resolve`` of a request-scoped token reaches this request's scope here.
+                    _ctx._lease = alloc
 
                 async def _route_and_run(req: Request) -> Response:
                     """Routing → per-route middleware → guards → interceptors → handler."""
                     nonlocal captured_error, handler_qualname
 
                     # --- Routing ---
+                    _t_route = time.perf_counter() if _tm is not None else 0.0
                     try:
                         if self._host_routing:
                             entry, params, host_params = self._router.find_host(
@@ -2423,8 +2622,12 @@ class LaurenApp:
                                 req.method, self._routing_path(req) if self._match_raw_path else req.path
                             )
                     except RouteRedirect as redirect:
+                        if _ctx is not None:
+                            _ctx.route = self._observability.unmatched
                         return self._slash_redirect(req, redirect.path)
                     except (RouteNotFoundError, MethodNotAllowedError, BadRequestError) as e:
+                        if _ctx is not None:
+                            _ctx.route = self._observability.unmatched
                         if (
                             self._auto_options
                             and isinstance(e, MethodNotAllowedError)
@@ -2466,6 +2669,21 @@ class LaurenApp:
                     req._handler_class = compiled.controller_cls
                     req._handler_func = compiled.handler_fn
                     req._route_template = entry.path_template
+                    if _ctx is not None:
+                        # Low-cardinality labels for everything downstream (logs, metrics, spans).
+                        _ctx.route = _ctx._prefix + entry.path_template
+                        _ctx._routed = compiled
+                        if _tm is not None:
+                            _tm["routing"] = time.perf_counter() - _t_route
+                        if _sig.wants(RequestRouted):
+                            await _sig.emit(
+                                RequestRouted(
+                                    context=_ctx,
+                                    route=_ctx.route,
+                                    handler=_ctx.handler,
+                                    controller=_ctx.controller,
+                                )
+                            )
                     if compiled.form_plan is not None:
                         req.__dict__["__lauren_form_plan__"] = compiled.form_plan
                         if compiled.form_buffer_body:
@@ -2507,7 +2725,9 @@ class LaurenApp:
                             handler_func=compiled.handler_fn,
                             route_template=compiled.path_template,
                             metadata=compiled.metadata,
+                            request_context=_ctx,
                         )
+                        _t_guards = time.perf_counter() if _tm is not None else 0.0
                         for guard_cls in effective_guards:
                             # Global guards have no controller-module
                             # restriction; per-route guards resolve within
@@ -2529,12 +2749,16 @@ class LaurenApp:
                                     message=f"guard {guard_cls.__name__} denied the request",
                                     detail={"guard": guard_cls.__name__},
                                 )
+                        if _tm is not None:
+                            _tm["guards"] = time.perf_counter() - _t_guards
 
                         # Content-type gate: right after guards (401/403 still
                         # win), before interceptors and before any body byte
                         # is read.
                         if compiled.content_gate is not None:
                             self._enforce_content_type(req2, compiled.content_gate, compiled.path_template)
+                        if compiled.http_policy is not None and compiled.http_policy.require_if_match:
+                            _require_if_match(req2)
                         # Response negotiation (``produces=``): chosen once, before
                         # interceptors, so a response cache can key on it.
                         _negotiation = compiled.negotiation
@@ -2549,6 +2773,7 @@ class LaurenApp:
 
                         # ------------ inner invocation (wrapped by interceptors) ---
                         async def _invoke_handler() -> Any:
+                            _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
                             # Instantiate controller + extract args
@@ -2581,6 +2806,12 @@ class LaurenApp:
                                         _bg = _BackgroundTasks()
                                         req2.state._lauren_bg_tasks = _bg
                                     kwargs_dict[ext.name] = _bg
+                                elif ext.source == "deadline":
+                                    kwargs_dict[ext.name] = _deadline_of(req2)
+                                elif ext.source == "request_context":
+                                    kwargs_dict[ext.name] = (
+                                        _ctx if _ctx is not None else _observe.detached_context(req2)
+                                    )
                                 elif ext.source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
@@ -2636,9 +2867,15 @@ class LaurenApp:
                                 if _descriptor is not None
                                 else compiled.handler_fn.__get__(controller, compiled.controller_cls)
                             )
+                            if _tm is not None:
+                                return await _observe.timed_call(
+                                    compiled, _bound, kwargs, req2, _tm, _t_extract
+                                )
                             if compiled.is_coroutine:
                                 return await _bound(**kwargs)
                             _bnd, _kw = _bound, kwargs
+                            if compiled.lifetime is not None:
+                                return await compiled.lifetime.run_sync(req2, _bnd, _kw)
                             return await anyio.to_thread.run_sync(lambda: _bnd(**_kw))
 
                         # Build interceptor chain (innermost first, then wrap
@@ -2685,7 +2922,9 @@ class LaurenApp:
                                 raw, encoder=_captured_effective_encoder, pagination=self._pagination
                             )
 
-                        call_handler: CallHandler = CallHandler(_coerced_invoke)
+                        call_handler: CallHandler = CallHandler(
+                            _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
+                        )
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
                             inter_inst = await self._container.resolve(
@@ -2698,13 +2937,12 @@ class LaurenApp:
 
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
-                        return (
-                            result
-                            if isinstance(result, Response)
-                            else _coerce_to_response(
+                        if not isinstance(result, Response):
+                            result = _coerce_to_response(
                                 result, encoder=effective_encoder, pagination=self._pagination
                             )
-                        )
+                        # Cache-Control / auto ETag, 304 / 412, byte ranges (GET / HEAD).
+                        return _finalize_http(req2, result, compiled.http_policy)
 
                     async def _render_route_error(e: Exception) -> Response:
                         """The route boundary: route → controller → global handlers.
@@ -2719,6 +2957,11 @@ class LaurenApp:
                         the error it was handling and also becomes a 500.
                         """
                         nonlocal captured_error
+                        if _is_client_gone(req, e):
+                            # A connection error while the client is gone (a truncated
+                            # body, a reset): nothing to answer, nobody to answer to.
+                            captured_error = e
+                            return _abandon(req)
                         if isinstance(e, ResponseContractViolation):
                             # The framework's own 500: exception handlers do not
                             # see it (the handler did not raise, its output is
@@ -2772,6 +3015,11 @@ class LaurenApp:
                         if compiled.body_limit is not None:
                             req._set_body_limit(compiled.body_limit)
                         chain: CallNext = run_handler
+                        _lifetime = compiled.lifetime
+                        if _lifetime is not None:
+                            # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
+                            # runs under a cancel scope (routes without either skip this).
+                            chain = functools.partial(_lifetime.run, run_handler)
                         for mw_cls in reversed(mw_classes):
                             # Middleware declared on the controller resolves
                             # within that controller's module.
@@ -2845,7 +3093,11 @@ class LaurenApp:
                     # middleware (after ``call_next``) and global exception
                     # handlers never see a finalized dependency or create one
                     # that is never closed.
+                    if _ctx is not None:
+                        _ctx._lease = None
                     await self._finalize_request_scope(request_cache)
+                if _ctx is not None and self._observability.stamps:
+                    response = _observe.stamp_response(_ctx, response)
                 self._log_request(request, response, t0, handler=handler_qualname)
                 final_response = response
                 return response
@@ -2856,16 +3108,24 @@ class LaurenApp:
             # this coroutine was cancelled before producing anything —
             # in that case an observer would see a phantom event.
             if final_response is not None:
+                if _ctx is not None:
+                    _ctx._error = captured_error
+                    if _ctx.route is None:  # answered before routing (a middleware short-circuit)
+                        _ctx.route = self._observability.unmatched
                 try:
-                    await self._signals.emit(
-                        RequestComplete(
-                            request=request,
-                            response=final_response,
-                            status=final_response.status,
-                            duration_s=time.perf_counter() - t0,
-                            error=captured_error,
+                    if _sig.wants(RequestComplete):
+                        await _sig.emit(
+                            RequestComplete(
+                                request=request,
+                                response=final_response,
+                                status=final_response.status,
+                                duration_s=time.perf_counter() - t0,
+                                error=captured_error,
+                                client_disconnected=request._disconnected,
+                                context=_ctx,
+                                route=_ctx.route if _ctx is not None else None,
+                            )
                         )
-                    )
                 except Exception as _sig_exc:
                     # A signal listener error must never suppress the response
                     # that is already computed.  Log and continue so __call__
@@ -2909,7 +3169,13 @@ class LaurenApp:
                     child_scope = dict(self._forwarded_scope(scope, self._proxy) if self._proxy else scope)
                     child_scope["path"] = stripped
                     child_scope["root_path"] = (child_scope.get("root_path") or "") + own_prefix + prefix
-                    await sub(child_scope, receive, send)
+                    # The mounted app serves this request under a context that carries the
+                    # mount prefix (a lauren sub-app derives its own from it).
+                    _mount_token = _observe.enter_mount(self._observability, scope, prefix)
+                    try:
+                        await sub(child_scope, receive, send)
+                    finally:
+                        _observe.exit_mount(_mount_token)
                     return
         if scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
@@ -2969,22 +3235,75 @@ class LaurenApp:
         # Every encoder without a pinned ``fallback=`` follows this app's
         # json_fallback policy while the request (and its body) is produced.
         _fallback_token = _ACTIVE_FALLBACK.set(self._json_fallback)
+        # The request context: current for the whole lifecycle (handler, streamed body,
+        # background tasks) and reset in the ``finally`` below.
+        _obs = self._observability
+        _ctx = _observe.open_http(_obs, scope["method"], effective_path, headers)
+        _tm = _ctx.timings
+        _cancelled = False
+        response: Response | None = None
+        if _obs.signals is not None and _obs.signals.wants(RequestFinished):
+            # Somebody listens: learn what reached the server (bytes, whether it started).
+            send = _ctx._counter = _observe.CountingSend(send)
         try:
             response = await self.handle(request)
+            _life = request._life
+            if _life is not None and _life.abandoned:
+                # The client left before a response started (``on_disconnect="cancel"``,
+                # a truncated body): there is nobody to answer. Background tasks
+                # follow a *sent* response, so they are discarded, not run.
+                _cancel_background_tasks(request)
+                return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
-            await _send_response(response, send, head=head)
+            try:
+                _t_send = time.perf_counter() if _tm is not None else 0.0
+                await _send_response(
+                    response,
+                    send,
+                    head=head,
+                    request=request,
+                    pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
+                )
+                if _tm is not None:
+                    _tm["send"] = time.perf_counter() - _t_send
+            except OSError:
+                # ASGI >= 2.4 servers raise OSError from send() once the client is
+                # gone: nobody to answer, and not an error of ours. The response was
+                # not delivered, so its background tasks are discarded, not run.
+                request._note_disconnect()
+                _cancel_background_tasks(request)
+                self._logger.verbose(
+                    "the client disconnected before the response could be sent",
+                    context="Request",
+                    method=request.method,
+                    path=request.path,
+                )
+                return
             _response_sent = True
+            _life = request._life
+            if _life is not None:
+                # Stop the disconnect watcher now: the response is complete, and
+                # a server answers receive() with http.disconnect from here on.
+                await _life.aclose()
+            # The request is over (the last byte, or the client left mid-stream); its
+            # background tasks, which run next, are not part of it.
+            await _observe.finish_http(_ctx, request, response)
             if _bg is not None and _bg._has_tasks():
                 await _bg._run(signals=self._signals, logger=self._logger)
         except asyncio.CancelledError:
-            # Task was cancelled (client disconnect or server shutdown).
-            # No response can be sent — re-raise so the ASGI server can
-            # close the connection cleanly. Background tasks that never
-            # started will not run: settle their handles.
+            _cancelled = True
+            # Task was cancelled — by server shutdown, or by a server that
+            # cancels the app when the connection drops. Servers advertising
+            # ASGI spec 2.3 (uvicorn) never do that: the disconnect watcher and
+            # ``on_disconnect=`` exist for them. No response can be sent —
+            # re-raise so the ASGI server can close the connection cleanly.
+            # Background tasks that never started will not run: settle their
+            # handles.
             _cancel_background_tasks(request)
             raise
         except BaseException as exc:
             _cancel_background_tasks(request)
+            _ctx._error = exc
             # An unexpected exception escaped handle() (e.g. a BaseException
             # from a misbehaving signal listener that was not caught by the
             # try/except inside handle(), or a failure while rendering an
@@ -3030,6 +3349,9 @@ class LaurenApp:
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
                 self._in_flight.discard(task)
+            # Whatever ended the request (abandoned, send failed, cancelled, an error): it
+            # finishes exactly once, then the context slot is reset.
+            await _observe.end_http(_ctx, request, response, _cancelled)
             # Return the Request instance to the pool for reuse. Done
             # *after* ``_send_response`` (and background tasks) so any
             # awaitable body finishes first — if the body is a streaming
@@ -3038,7 +3360,13 @@ class LaurenApp:
             owner = request.__dict__.get("__lauren_upload_owner__")
             if owner is not None:
                 await owner.close()
-            self._arena.release_request(request)
+            _life = request._life
+            if _life is None:
+                self._arena.release_request(request)
+            else:
+                await _life.aclose()
+                if not _life.no_pool:  # an abandoned sync thread may still read it
+                    self._arena.release_request(request)
 
     async def _start_lazily(self) -> None:
         """Run :meth:`startup` once for a driver that never sent lifespan events.
@@ -3116,6 +3444,8 @@ class LaurenApp:
         if task is not None:
             self._in_flight.add(task)
         _fallback_token = _ACTIVE_FALLBACK.set(self._json_fallback)
+        # The connection's context (``kind="websocket"``) stays current until the socket is closed.
+        _ws_ctx = _observe.open_websocket(self._observability, effective_path, scope.get("headers"))
         try:
             await handle_websocket(
                 self,
@@ -3142,6 +3472,7 @@ class LaurenApp:
                 "Unhandled error in WebSocket handler (path=%s)", scope.get("path", "?")
             )
         finally:
+            _observe.close_context(_ws_ctx)
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
                 self._in_flight.discard(task)
@@ -3620,12 +3951,22 @@ async def _send_response(
     send: Callable[[dict[str, Any]], Awaitable[None]],
     *,
     head: bool = False,
+    request: Request | None = None,
+    pathsend: bool = False,
 ) -> None:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
+
+    With ``request`` a streaming body is cancelled as soon as the client
+    disconnects (:func:`~lauren._asgi._lifetime.send_stream`), whatever the
+    route's ``on_disconnect`` policy: nobody consumes the rest of the stream.
+    With ``pathsend=True`` (the server advertises the ASGI
+    ``http.response.pathsend`` extension) an untouched full-file
+    :class:`~lauren.http_caching.FileResponse` is handed to the server by path
+    instead of being streamed through Python.
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -3634,7 +3975,8 @@ async def _send_response(
     if stream is None:
         body = response.body
         raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
+        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+            raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
         await send(
             {
                 "type": "http.response.start",
@@ -3655,12 +3997,23 @@ async def _send_response(
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
+        if pathsend and isinstance(response, FileResponse):
+            file_path = response.pathsend_path()
+            if file_path is not None:
+                await _close_unread_stream(stream)
+                await send({"type": "http.response.pathsend", "path": file_path})
+                return
         # Once the response headers are sent we cannot send a fallback error
-        # response if streaming fails.  Wrap the body loop so that:
-        # - asyncio.CancelledError  → re-raised (server shutdown / client gone)
+        # response if streaming fails.  The body loop therefore ends silently:
+        # - asyncio.CancelledError  → re-raised (server shutdown)
+        # - the client disconnecting → the watcher cancels the loop (ASGI spec 2.3
+        #   servers never cancel the app and silently drop what ``send`` gets)
         # - Any other send() failure → absorbed; the ASGI server closes the
         #   connection when this coroutine returns without a more_body=False
         #   chunk, which is the correct signal for an interrupted stream.
+        if request is not None:
+            await _send_stream(request, stream, send)
+            return
         try:
             async for chunk in stream:
                 if isinstance(chunk, str):
@@ -3716,6 +4069,9 @@ class LaurenFactory:
         docs_url: Any = _OPENAPI_UNSET,
         redoc_url: Any = _OPENAPI_UNSET,
         openapi: OpenAPIConfig | None = None,
+        asyncapi: AsyncAPIConfig | None = None,
+        asyncapi_url: str | None = None,
+        asyncapi_docs_url: str | None = None,
         arena: RequestArena | None = None,
         arena_capacity: int | None = None,
         json_encoder: JSONEncoder | None = None,
@@ -3739,6 +4095,17 @@ class LaurenFactory:
         proxy: ProxyConfig | None = None,
         public_base_url: str | None = None,
         url_signing: UrlSigningConfig | None = None,
+        on_disconnect: str = "continue",
+        default_timeout: float | None = None,
+        trust_deadline_header: bool = False,
+        default_cache_control: Mapping[str, Any] | str | None = None,
+        auto_etag: bool = False,
+        ws_limits: WsLimits | None = None,
+        observability: ObservabilityConfig | None = None,
+        global_prefix: str | None = None,
+        global_prefix_exclude: Iterable[Any] | None = None,
+        options: AppOptions | None = None,
+        plugins: Sequence[LaurenPlugin] = (),
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -3770,6 +4137,13 @@ class LaurenFactory:
         (``malformed_body_status``). A media type named by a route's
         ``consumes=`` / ``produces=`` that no codec serves fails here
         (``reason="codec_not_registered"``).
+
+        ``default_cache_control`` (a mapping of directives such as
+        ``{"max_age": 0, "private": True}``, or a header string) is the
+        ``Cache-Control`` of every ``GET`` / ``HEAD`` 2xx response whose route
+        and controller declare no ``@cache_control`` and whose handler set
+        none; ``auto_etag=True`` gives every such response without an
+        ``ETag`` a weak body-hash tag (see :mod:`lauren.http_caching`).
 
         ``max_body_size`` is the app-wide body limit, also the ceiling for
         global middleware that reads the body before routing;
@@ -3846,8 +4220,70 @@ class LaurenFactory:
         gateway is named here; two routes with one explicit ``name=`` raise
         :class:`~lauren.exceptions.RouterConflictError`
         (``reason="duplicate_route_name"``).
+
+        ``on_disconnect`` (``"continue"``, the default, or ``"cancel"``) is the
+        app-wide policy for a request whose client disconnects before the
+        response starts: ``"cancel"`` cancels the route's guards, interceptors
+        and handler and sends nothing (status 499 in telemetry); a controller's
+        or route's own ``on_disconnect=`` wins. Streaming responses are always
+        cancelled when the client leaves. ``default_timeout`` (seconds) is the
+        time budget of every route without its own ``timeout=`` (``None``: no
+        budget); an exhausted budget answers 504 ``request_timeout``.
+        ``trust_deadline_header=True`` lets a caller shorten a route's budget
+        with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
+
+        ``observability`` (an :class:`~lauren.ObservabilityConfig`) configures request
+        ids (the inbound header and whether to trust it, ``echo_request_id``, a
+        custom factory), the label of an unmatched route, per-phase timings and the
+        ``Server-Timing`` header. Every request runs under a
+        :class:`~lauren.RequestContext` regardless (``current_context()``); the
+        defaults add no header and record no timing.
+
+        ``global_prefix`` (``"/api"``) prefixes every HTTP route and WebSocket
+        gateway compiled from the module graph, outside the routing-tree path,
+        module prefix, controller prefix and route path. The documentation
+        routes (``docs_url`` and friends), ``mounts=`` and ``HealthModule``
+        probes keep their own absolute URLs. ``global_prefix_exclude`` lists
+        what to keep unprefixed besides: module classes (every route of the
+        module's own controllers), controller classes, or exact pre-prefix path
+        templates; an entry that names nothing fails startup
+        (``reason="unknown_prefix_exclusion"``).
+        ``options`` (an :class:`~lauren.AppOptions`) carries every option above
+        as one value, shared with ``Lauren(options=...)``; passing an option both
+        ways raises :class:`~lauren.exceptions.DecoratorUsageError`. ``plugins``
+        installs :class:`~lauren.LaurenPlugin` instances: each contributes global
+        middlewares, guards, providers, modules, mounts and lifecycle callbacks
+        through an :class:`~lauren.AppBuilder` before the module graph is built
+        (global middleware order: plugin ``"outermost"``, the session engine,
+        plugin ``"outer"``, ``global_middlewares``, plugin ``"inner"``).
         """
+        # The keyword arguments exactly as passed. This must stay the first
+        # statement: ``locals()`` then holds nothing but the parameters, so a new
+        # option never needs listing a second time.
+        _flat = dict(locals())
+        for _own in ("root_module", "options", "plugins"):
+            del _flat[_own]
+        if options is not None:
+            # ``options=`` is the same options as flat keyword arguments: re-enter with them.
+            return LaurenFactory.create(
+                root_module, **fold_options(options, _flat).as_kwargs(), plugins=plugins
+            )
+        plugin_run: PluginRun | None = None
+        if plugins:
+            plugin_run = run_plugins(plugins, root_module, AppOptions(**_flat))
+            root_module = plugin_run.root_module
+            global_middlewares = plugin_run.middlewares(global_middlewares)
+            global_guards = plugin_run.extend("guards", global_guards)
+            global_interceptors = plugin_run.extend("interceptors", global_interceptors)
+            global_exception_handlers = plugin_run.extend("exception_handlers", global_exception_handlers)
+            global_providers = plugin_run.extend("providers", global_providers)
+            global_ws_guards = plugin_run.extend("ws_guards", global_ws_guards)
+            global_ws_interceptors = plugin_run.extend("ws_interceptors", global_ws_interceptors)
+            json_encoder = plugin_run.json_encoder or json_encoder
+            error_format = plugin_run.error_format or error_format
         _log: Logger = logger or NullLogger()
+        app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
+        observability_config = check_observability_config(observability)
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
                 f"routing must be a RoutingConfig, got {type(routing).__name__}",
@@ -3873,6 +4309,7 @@ class LaurenFactory:
                 f"problem_type_base must be a non-empty string, got {problem_type_base!r}",
                 detail={"reason": "invalid_problem_type_base", "got": repr(problem_type_base)},
             )
+        effective_global_prefix = check_global_prefix(global_prefix)
         debug_config: DebugConfig | None = None
         if debug is not False and debug is not None:
             from ._debug import resolve_config as _resolve_debug_config
@@ -3916,6 +4353,9 @@ class LaurenFactory:
                 "redoc_url": redoc_url,
             },
         )
+        if plugin_run is not None:
+            openapi_config = plugin_run.extend_openapi(openapi_config)
+        asyncapi_config = _resolve_asyncapi(asyncapi, url=asyncapi_url, docs_url=asyncapi_docs_url)
         openapi_info = dict(openapi_config.info) if openapi_config.info is not None else None
         openapi_servers = [dict(value) for value in openapi_config.servers] or None
         openapi_security_schemes = (
@@ -3947,12 +4387,16 @@ class LaurenFactory:
         graph = ModuleGraph()
         try:
             graph.compile(
-                root_module, substitutions=override_plan.modules if override_plan is not None else None
+                root_module,
+                substitutions=override_plan.modules if override_plan is not None else None,
+                global_modules=plugin_run.global_modules if plugin_run is not None else (),
             )
         except StartupError as exc:
             from .._diagnostics import enrich_startup_error
 
             raise enrich_startup_error(exc, graph=graph, controller=root_module)
+        if plugin_run is not None:
+            graph.root = plugin_run.user_root  # the synthetic root only wraps plugin modules
         _log.verbose(
             f"Phase 1/7 module graph built: {len(graph.modules)} module(s), "
             f"{len(graph.all_controllers)} controller(s), "
@@ -3963,6 +4407,11 @@ class LaurenFactory:
             controllers=len(graph.all_controllers),
             providers=len(graph.all_providers),
         )
+        for routing_line in graph.describe_routing():
+            _log.verbose(routing_line, context="ModuleGraph")
+
+        # Effective paths: global prefix, routing-tree path, module prefix (computed once).
+        composer = RouteComposer(graph, effective_global_prefix, global_prefix_exclude)
 
         # ---- Phase 2: Provider collection ----
         # Each provider is registered together with the module that declared
@@ -4012,7 +4461,10 @@ class LaurenFactory:
         # any unsafe config — at startup, never at runtime.
         if sessions is not None:
             session_engine_cls = configure_sessions(sessions, container)
-            effective_global_middlewares.insert(0, session_engine_cls)
+            # After the plugins' "outermost" middlewares, before everything else.
+            effective_global_middlewares.insert(
+                plugin_run.outermost_count if plugin_run is not None else 0, session_engine_cls
+            )
         # Global middleware lives outside any module — it is registered
         # without an owning module so it is universally visible.
         for mw in effective_global_middlewares:
@@ -4082,6 +4534,12 @@ class LaurenFactory:
             if ef not in {pp.cls for pp in container.all_providers()}:
                 _ensure_injectable(ef)
                 container.register(ef)
+
+        # Module-level policies (``@module(guards=[...], ...)``): registered exactly like
+        # controller-level ones, so a class used at several levels binds once.
+        from .._ws_runtime import _register_policy_providers
+
+        _register_policy_providers(container, graph.policy_classes())
 
         # Global providers — same treatment as global middleware/guards but
         # for the DI container. owning_module=None makes every provider
@@ -4175,6 +4633,8 @@ class LaurenFactory:
             ctrl_interceptors = list(ctrl_cls.__dict__.get(USE_INTERCEPTORS, []))
             ctrl_exc_handlers = list(ctrl_cls.__dict__.get(USE_EXCEPTION_HANDLERS, []))
             ctrl_meta_values, ctrl_meta_keys = own_metadata(ctrl_cls)
+            # The owning module's policies (its tree ancestors included): outside the controller's.
+            module_policies = graph.policies_for(graph.module_for_controller(ctrl_cls))
 
             # Register controller's guards/middleware/interceptors as providers
             for cls in ctrl_mw + ctrl_guards + ctrl_interceptors:
@@ -4238,6 +4698,7 @@ class LaurenFactory:
                 # keys apply their merge policy, string keys most-specific-wins.
                 route_metadata = merge_metadata_levels(
                     [
+                        *module_policies.metadata_levels,
                         (f"controller {ctrl_cls.__qualname__}", ctrl_meta_values, ctrl_meta_keys),
                         (f"route {ctrl_cls.__qualname__}.{fn.__name__}", fn_meta_values, fn_meta_keys),
                     ]
@@ -4265,7 +4726,7 @@ class LaurenFactory:
                     None,
                 )
                 for rmeta in route_metas:
-                    full_path = _route_path(ctrl_meta.prefix, rmeta.path)
+                    full_path = composer.http_path(ctrl_cls, ctrl_meta.prefix, rmeta.path)
                     if routing_config.infer_converters:
                         full_path = _infer_converters(full_path, fn)
                     try:
@@ -4285,13 +4746,24 @@ class LaurenFactory:
                     except RouterConflictError as exc:
                         from .._diagnostics import enrich_startup_error
 
-                        previous = next(
+                        previous_entry = next(
                             (
-                                r.handler
+                                r
                                 for r in router.routes()
                                 if r.method == rmeta.method and r.path_template == full_path
                             ),
                             None,
+                        )
+                        previous = previous_entry.handler if previous_entry is not None else None
+                        describe_conflict(
+                            exc,
+                            graph,
+                            handler_class=ctrl_cls,
+                            handler=fn,
+                            existing_class=previous_entry.handler_class
+                            if previous_entry is not None
+                            else None,
+                            existing_handler=previous,
                         )
                         raise enrich_startup_error(
                             exc, graph=graph, container=container, handler=fn, conflicting_handler=previous
@@ -4372,6 +4844,19 @@ class LaurenFactory:
                         streaming=streaming_item is not None,
                         form_plan=form_plan,
                     )
+                    # ``on_disconnect=`` / ``timeout=``: route > controller > app, resolved
+                    # once so the request path reads plain fields.
+                    route_disconnect, route_timeout, route_lifetime = compile_policy(
+                        rmeta, ctrl_meta, app_lifetime, module_policies
+                    )
+                    if route_lifetime is not None and not inspect.iscoroutinefunction(fn):
+                        _log.warn(
+                            f"{route_label} ({ctrl_cls.__name__}.{fn.__name__}) is a sync handler with "
+                            "on_disconnect='cancel' or a timeout: its thread cannot be interrupted, so the "
+                            "response is abandoned, not the work (poll request.disconnected cooperatively)",
+                            context="RequestLifetime",
+                            route=route_label,
+                        )
                     compiled = CompiledHandler(
                         controller_cls=ctrl_cls,
                         handler_fn=fn,
@@ -4379,18 +4864,26 @@ class LaurenFactory:
                         path_template=entry.path_template,
                         host=entry.host,
                         extractions=extractions,
-                        middleware_chain=tuple(ctrl_mw + fn_mw),
-                        guards=tuple(ctrl_guards + fn_guards),
-                        # Controller-level interceptors first, then method-level;
+                        # Module-level policies are the outermost layer (ancestors first).
+                        middleware_chain=(*module_policies.middlewares, *ctrl_mw, *fn_mw),
+                        guards=(*module_policies.guards, *ctrl_guards, *fn_guards),
+                        # Module-level, controller-level, then method-level;
                         # global interceptors are prepended at dispatch time.
-                        interceptors=tuple(ctrl_interceptors + fn_interceptors),
+                        interceptors=(*module_policies.interceptors, *ctrl_interceptors, *fn_interceptors),
                         # Route handlers are most specific so they sit
-                        # at the front of the chain; controller-level
-                        # handlers fall through next; globals are
-                        # appended at dispatch time.
-                        exception_handlers=tuple(fn_exc_handlers + ctrl_exc_handlers),
+                        # at the front of the chain; controller-level, then
+                        # module-level handlers (inner module first) fall
+                        # through next; globals are appended at dispatch time.
+                        exception_handlers=(
+                            *fn_exc_handlers,
+                            *ctrl_exc_handlers,
+                            *module_policies.exception_handlers,
+                        ),
                         metadata=route_metadata,
-                        metadata_key_defs=tuple({**ctrl_meta_keys, **fn_meta_keys}.values()),
+                        metadata_key_defs=tuple(
+                            {**module_policies.metadata_keys, **ctrl_meta_keys, **fn_meta_keys}.values()
+                        ),
+                        module_policies=module_policies,
                         owning_module=ctrl_owning_module,
                         streaming_item_type=streaming_item,
                         streaming_adapter=streaming_adapter,
@@ -4416,6 +4909,9 @@ class LaurenFactory:
                         consumes=route_content.consumes,
                         produces=route_content.produces,
                         consumes_declared=route_content.consumes_declared,
+                        disconnect_policy=route_disconnect,
+                        timeout=route_timeout,
+                        lifetime=route_lifetime,
                     )
                     compiled_handlers[entry.handler_key] = compiled
                     _log.log(
@@ -4437,10 +4933,26 @@ class LaurenFactory:
         docs_controller, bind_docs = register_docs_routes(router, compiled_handlers, openapi_config)
         if docs_controller is not None:
             container.register(docs_controller)
+        from .._asyncapi._routes import register_asyncapi_routes
+
+        asyncapi_controller, bind_asyncapi_docs = register_asyncapi_routes(
+            router, compiled_handlers, asyncapi_config
+        )
+        if asyncapi_controller is not None:
+            container.register(asyncapi_controller)
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
         compile_cache_routes(compiled_handlers, container, logger=_log)
+
+        # ``@cache_control`` / ``@etag`` / ``@require_if_match``: one compiled policy per route.
+        compile_http_policies(
+            compiled_handlers,
+            default_cache_control=parse_default_cache_control(default_cache_control),
+            auto_etag=auto_etag,
+            global_guards=effective_global_guards,
+            logger=_log,
+        )
 
         # Inverse session misconfiguration: a handler injects ``Session``
         # but ``sessions=`` was never supplied. Fail loudly at startup —
@@ -4511,8 +5023,16 @@ class LaurenFactory:
         # instance property, so nothing process-wide changes.
         ws_router = Router(routing_config, methods=frozenset({"WEBSOCKET"}))
         ws_gateways = compile_gateways(
-            graph, container, ws_router=ws_router, logger=_log, validation=validation_runtime
+            graph,
+            container,
+            ws_router=ws_router,
+            logger=_log,
+            validation=validation_runtime,
+            ws_limits=ws_limits,
+            debug=debug_config is not None,
+            composer=composer,
         )
+        composer.verify()
         ws_router.freeze()
         # Startup notes from the type compiler (FieldDescriptor constraints that
         # do not apply, parameters left on the legacy path) — logged once.
@@ -4597,6 +5117,19 @@ class LaurenFactory:
             routes=len(compiled_handlers),
             ws_gateways=len(ws_gateways),
         )
+        # Optional (``T | None``) dependencies that found no provider: "why is it None?"
+        # is answerable from the startup log.
+        for miss in container.optional_misses():
+            _log.verbose(
+                f"optional dependency {miss.consumer}.{miss.parameter} resolves to None: "
+                f"{miss.token} has no visible provider ({miss.reason})",
+                context="DIContainer",
+                consumer=miss.consumer,
+                parameter=miss.parameter,
+                token=miss.token,
+                reason=miss.reason,
+                module=miss.module,
+            )
 
         # ---- Phase 6a: Provider discovery ----
         # One scan over every registered provider for the markers features
@@ -4712,6 +5245,9 @@ class LaurenFactory:
         app._content = content_runtime
         app._urls = url_setup.builder
         app._proxy = url_setup.proxy
+        app._observability = ObservabilityRuntime(
+            observability_config, app._signals, debug=debug_config is not None
+        )
         # Install the JSON encoder — user-supplied wins, otherwise the
         # process-wide default (stdlib out of the box, swappable via
         # ``lauren.serialization.set_active_encoder``). Pinning the
@@ -4733,7 +5269,9 @@ class LaurenFactory:
         # Each docs controller closes over one app only; build after every
         # compiled route, encoder and public URL has been installed.
         bind_docs(app)
+        bind_asyncapi_docs(app)
         _bind_openapi(app, openapi_config)
+        _bind_asyncapi(app, asyncapi_config)
         _log.verbose(
             f"Phase 7/7 app built: {len(compiled_handlers)} route(s) — "
             "awaiting startup() to run lifecycle hooks",
@@ -4745,6 +5283,8 @@ class LaurenFactory:
         # both are fully equivalent.
         for mount_path, mount_app in (mounts or {}).items():
             app.mount(mount_path, mount_app)
+        if plugin_run is not None:
+            plugin_run.finish(app)
         _log.log(
             f"LaurenFactory.create completed ({format_duration_ms(time.perf_counter() - overall_t0)} total)",
             context="LaurenFactory",
@@ -4773,9 +5313,16 @@ class LaurenFactory:
         ``hosted_services=True`` for a worker); ``create_kwargs`` go to
         :meth:`create` unchanged.
         """
-        app = LaurenFactory.create(
-            root_module, hosted_services=hosted_services, scheduler=scheduler, **create_kwargs
-        )
+        if create_kwargs.get("options") is not None:
+            # This method's own ``hosted_services`` / ``scheduler`` win over the options'.
+            create_kwargs["options"] = create_kwargs["options"].replace(
+                hosted_services=hosted_services, scheduler=scheduler
+            )
+            app = LaurenFactory.create(root_module, **create_kwargs)
+        else:
+            app = LaurenFactory.create(
+                root_module, hosted_services=hosted_services, scheduler=scheduler, **create_kwargs
+            )
         return app.context(hosted_services=hosted_services, scheduler=scheduler, drain_timeout=drain_timeout)
 
 

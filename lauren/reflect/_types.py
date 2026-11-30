@@ -15,6 +15,7 @@ __all__ = [
     "ReflectedWsMessage",
     "ReflectedController",
     "ReflectedModule",
+    "ReflectedConfiguredModule",
     "ReflectedWsGateway",
     "ReflectedError",
     "ReflectedComposition",
@@ -58,7 +59,9 @@ class ReflectedRoute:
     """Route-relative path as written in the decorator, e.g. ``"/{id}"``."""
 
     full_path: str
-    """Absolute path with the controller prefix folded in, e.g. ``"/users/{id}"``."""
+    """Absolute path with the controller prefix folded in, e.g. ``"/users/{id}"``. From
+    :func:`~lauren.reflect.get_all_routes` it is the effective template: the global prefix,
+    routing-tree path and module prefix included."""
 
     summary: str | None
     description: str | None
@@ -84,13 +87,14 @@ class ReflectedRoute:
     """The ``@raises`` error classes (the method's, then the controller's own)."""
 
     guards: tuple[type, ...] = ()
-    """The compiled route and controller guards (not global guards)."""
+    """The compiled guards: the owning module's (tree ancestors first), the controller's and the
+    route's (not global guards)."""
 
     interceptors: tuple[type, ...] = ()
-    """The compiled route and controller interceptors (not globals)."""
+    """The compiled module, controller and route interceptors (not globals)."""
 
     middlewares: tuple[type, ...] = ()
-    """The compiled route and controller middleware chain (not globals)."""
+    """The compiled module, controller and route middleware chain (not globals)."""
     consumes: tuple[str, ...] = ()
     """Accepted request media types: ``consumes=`` (route, else controller). From
     :func:`~lauren.reflect.get_all_routes`, the effective list — including the types
@@ -107,10 +111,26 @@ class ReflectedRoute:
     max_body_size: int | None = None
     """The route's body limit in bytes (route, else controller); ``None`` means the app's
     ``max_body_size``."""
+    on_disconnect: str | None = None
+    """The route's ``on_disconnect`` policy (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective policy (``"continue"`` unless
+    something sets ``"cancel"``); ``None`` from :func:`~lauren.reflect.reflect_routes`
+    when neither level declares one (the app default applies)."""
+    timeout: float | None = None
+    """The route's time budget in seconds (route, else controller). From
+    :func:`~lauren.reflect.get_all_routes` the effective budget including the app's
+    ``default_timeout``; ``None`` means no budget (or none declared, from
+    :func:`~lauren.reflect.reflect_routes`)."""
     name: str | None = None
     """The route's full name for URL building (``"users.show"``, or the derived
     ``"UserController.show"``); ``None`` from :func:`~lauren.reflect.reflect_routes`
     (names are assigned at startup) and for unnamed routes."""
+    owning_module: type | None = None
+    """The module whose ``controllers=[...]`` lists the route's controller; from
+    :func:`~lauren.reflect.get_all_routes` only (``None`` from
+    :func:`~lauren.reflect.reflect_routes`, which cannot know its module). Its
+    prefix and policies are already in :attr:`full_path`, :attr:`guards`,
+    :attr:`interceptors` and :attr:`middlewares`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,12 +143,21 @@ class ReflectedWsMessage:
 
     event: str
     payload_model: Any | None
-    """Reserved: always ``None`` today (``@on_message`` does not record it);
-    read the handler's ``Json[...]`` annotation for the payload type."""
+    """The type of the handler's ``Json[...]`` parameter (what a frame's ``data``
+    is validated against), or ``None`` when the handler declares none."""
     summary: str | None
     description: str | None
     handler: Any
     """The unbound method function that handles this event."""
+    reply_model: Any | None = None
+    """The handler's return annotation — the ``data`` of its reply — or ``None``
+    for ``-> None`` / an unannotated handler."""
+    reply: str = "auto"
+    """The reply mode: ``"auto"``, ``"always"`` or ``"never"``."""
+    guards: tuple[type, ...] = ()
+    """Guard classes from ``@use_guards`` on the handler: they run for every frame."""
+    interceptors: tuple[type, ...] = ()
+    """Interceptor classes from ``@use_interceptors`` on the handler."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +193,25 @@ class ReflectedModule:
 
 
 @dataclass(frozen=True, slots=True)
+class ReflectedConfiguredModule:
+    """What a ``ConfigurableModule.for_root(...)`` / ``for_root_async(...)`` call recorded on its module class.
+
+    Returned by :func:`~lauren.reflect.reflect_configured_module`; ``None`` for a
+    class that is not a configured module.
+    """
+
+    cls: type
+    template: type
+    """The ``ConfigurableModule`` subclass the module was built from."""
+    options: Any
+    """The validated options value (``None`` when the options come from ``for_root_async``)."""
+    is_async: bool
+    is_global: bool
+    configured_at: str
+    """``"file:line"`` of the ``for_root`` call (shown by the duplicate-configuration error)."""
+
+
+@dataclass(frozen=True, slots=True)
 class ReflectedWsGateway:
     """All metadata for a ``@ws_controller``-decorated class, post-startup.
 
@@ -183,6 +231,12 @@ class ReflectedWsGateway:
     host: str | None = None
     name: str | None = None
     """The gateway's full name for ``ws_url_for`` (``None`` when ambiguous)."""
+    emits: tuple[Any, ...] = ()
+    """The gateway's ``@emits`` declarations (:class:`~lauren.websockets.WsEmitMeta`)."""
+    protocol: Any = None
+    """The gateway's :class:`~lauren.websockets.WsProtocol` instance."""
+    limits: Any = None
+    """The effective :class:`~lauren.websockets.WsLimits`, or ``None``."""
 
 
 @dataclass(frozen=True, slots=True)

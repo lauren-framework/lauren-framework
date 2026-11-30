@@ -39,6 +39,8 @@ from ._commands._context import CommandInfo, CommandResult
 from ._di import _GeneratorContextWrapper, _describe, _multi_binding_element_type
 from ._di._scope import finalize_scope
 from .signals import AppLifecycleState
+from ._context import ObservabilityConfig, RequestContext, current_context, require_context
+from ._trace import TraceContext
 from .exceptions import DestructError, DIScopeViolationError, LaurenError, LifecycleViolationError
 from .types import Scope
 
@@ -74,7 +76,7 @@ class OperationScope:
 
     Several coroutines of one operation may share a scope. As within one HTTP
     request, two of them resolving the same request-scoped token for the
-    first time concurrently may each construct an instance.
+    first time concurrently share one construction (single-flight).
     """
 
     __slots__ = ("_name", "_container", "_cache", "_values", "_state", "_teardown_errors")
@@ -522,4 +524,12 @@ def _restore_handler(sig: int, previous: Any) -> None:
         signal.signal(sig, previous)
 
 
-__all__ = ["ApplicationContext", "OperationScope"]
+__all__ = [
+    "ApplicationContext",
+    "ObservabilityConfig",
+    "OperationScope",
+    "RequestContext",
+    "TraceContext",
+    "current_context",
+    "require_context",
+]

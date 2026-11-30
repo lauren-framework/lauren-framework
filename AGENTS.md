@@ -100,7 +100,14 @@ nox -s ver_dec -- --patch
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
+| `lauren/_asgi/_lifetime.py`       | Request lifetime: `RoutePolicy` (`on_disconnect=` / `timeout=` compiled in Phase 5, run around the request stage), `send_stream` (streams stop on disconnect), the 499 outcome. To bound a route's runtime or stop work for vanished clients, start here |
+| `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
+| `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
+| `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
+| `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
+| `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
+| `lauren/_di/_advanced.py`         | `ModuleRef`, `Lazy`, `Factory`, `Keyed`, the `T \| None` / `Lazy` / `Factory` / `dict[str, T]` dependency specs, keyed tokens and `single_flight` |
 | `lauren/_di/custom.py`            | `use_value` / `use_class` / `use_factory` /  |
 |                                   | `use_existing` / `Token` / `Inject`          |
 | `lauren/_di/_scope.py`            | Shared request-scope finaliser (`finalize_scope`) used by HTTP, WebSocket and `OperationScope`; `register_framework_value` |
@@ -118,13 +125,26 @@ nox -s ver_dec -- --patch
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
 | `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
-| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation     |
+| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, controller ownership (`controller_declared_twice`), `route_prefix` / `policies_for` lookups |
+| `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |
+| `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
+| `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
+| `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
+| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, global modules (`is_global`) |
+| `lauren/_modules/configurable.py` | `ConfigurableModule` (dynamic modules: `for_root`, `for_root_async`, `feature_module`, `module_parts`), configured-module identity, duplicate-configuration diagnostics |
+| `lauren/plugins.py`               | Public plugin surface (`LaurenPlugin`, `AppBuilder`, `AppOptions`, `ConfigurableModule`, `ModuleParts`) |
+| `lauren/_plugins/`                | Plugin phase of `LaurenFactory.create` (`_builder`: ordering, dedup, `requires`, conflicts, `PluginRun`) and the shared `AppOptions` model (`_options`) |
+| `lauren/_asgi/_mounts.py`         | Lifecycle of mounted sub-applications: start / stop of mounted Lauren apps, lifespan relay for foreign ASGI apps |
 | `lauren/_lifecycle/__init__.py`   | post_construct / pre_destruct scheduler; sync hooks run in thread pool via asyncio.to_thread (timeout-protected, event-loop-safe); second pass runs generator provider teardown (code after yield) for SINGLETON scope |
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
 | `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
+| `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
+| `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
+| `lauren/observability.py`         | Public observability surface (`RequestContext`, `ObservabilityConfig`, `TraceContext`, `current_context`, the request / WebSocket events) |
+| `lauren/_asgi/_observe.py`        | Dispatcher helpers: open / close the context, `RequestFinished` (`finish_http`), byte counting, response stamping, phase-timing seams |
 | `lauren/reflect/`                 | Full metadata introspection API — static readers, app readers, result types, WS composers |
 | `lauren/reflect/_reader.py`       | Static readers: `reflect_controller`, `reflect_routes`, `reflect_exception_handlers`, … |
 | `lauren/reflect/_app_reader.py`   | App readers: `get_all_routes`, `get_all_ws_gateways`, `get_route_metadata` |
@@ -162,6 +182,9 @@ nox -s ver_dec -- --patch
 |                                   | the optional `lauren-logging` companion)     |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
+| `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
+| `lauren/_client/`                 | Client internals: request binding + wire encoding (`_encode`), response / error / stream decoding (`_decode`), transports (`_transports`), contract (`_contract`), Python code generator (`_codegen`, `_codegen_runtime`), vendor extensions (`_extensions`) |
+| `lauren/reflect/_plan.py`         | `get_route_plan` / `RoutePlan` / `ParamPlan` / `BodyPlan` / `ResultPlan`: the read-only compiled route view (works before startup) |
 | `lauren/_di/_overrides.py`        | Build-time override plan read by `LaurenFactory.create` (only set by `lauren.testing`) |
 | `lauren/docs.py`                  | Programmatic access to llms*.txt             |
 | `lauren/llms-full.txt`            | Public-API reference for AI ingestion        |
@@ -194,7 +217,9 @@ nox -s ver_dec -- --patch
 
 When fixing a logging, middleware or auth concern, **first check whether
 the right home is a companion package**, not core. The framework stays
-small on purpose; cross-cutting concerns live next door.
+small on purpose; cross-cutting concerns live next door. Companions ship a
+`LaurenPlugin` (installed with one entry in `plugins=[...]`) and/or a
+`ConfigurableModule` (`for_root` / `for_root_async`).
 
 - `lauren-middlewares` — CORS, rate limit, GZip, security headers,
   request id, trusted hosts, request log, HTTPS redirect, body size
@@ -326,17 +351,21 @@ Welcome aboard.
 | Add a new route / controller | `lauren/_asgi/__init__.py` | `skills/building-lauren-controllers/` |
 | Shape a response (status, typed results, output filtering, declared errors) | `lauren/responses.py`, `lauren/_asgi/_contracts.py` | `docs/guides/response-contracts.md` |
 | Wire DI / providers / lifecycle | `lauren/_di/__init__.py` | `skills/building-lauren-services/` |
+| Optional / lazy / keyed injection, `ModuleRef`, runtime resolution | `lauren/_di/_advanced.py` | `docs/guides/advanced-di.md` |
 | Add a guard, middleware, or interceptor | `lauren/decorators.py` | `skills/building-lauren-guards/` |
+| Prefix / guard a whole feature area, nest modules, serve the API under `/api` | `lauren/routing.py`, `lauren/_modules/_routing.py`, `lauren/_routing/_compose.py` | `docs/guides/module-routing.md`, `skills/building-lauren-apps/` §Module routing |
 | Define a custom route decorator | `compose`, `reject_bare_usage`, `MetadataKey` in `lauren/decorators.py` | `docs/guides/typed-metadata-and-state.md` |
 | Pass typed guard state to a handler | `StateKey`, `@provides_state`, `Annotated[T, Key]` | `docs/guides/typed-metadata-and-state.md` |
 | Add exception handlers | `lauren/decorators.py` | `skills/building-lauren-guards/` §Exception handlers |
 | Add WebSocket / SSE / streaming | `lauren/websockets.py`, `lauren/sse.py` | `skills/building-lauren-streaming/` |
 | Serve static files | `lauren/_staticfiles.py` | `skills/building-lauren-apps/` §Static files |
 | Write unit or integration tests | `tests/integration/test_di.py` | `skills/testing-lauren-apps/` |
+| Call a Lauren API from Python (typed), generate a client | `lauren/client.py`, `lauren/reflect/_plan.py` | `skills/generating-lauren-clients/` |
 | Mock / replace a provider in tests | `lauren/testing/_module.py` | `Test.create_testing_module(...)` in `skills/testing-lauren-apps/` |
 | Add a background task | `lauren/background.py` | `skills/building-lauren-background-tasks/` |
 | Decouple modules with domain events | `lauren/events.py` | `skills/building-lauren-events/` |
 | Run a hosted service or a scheduled job | `lauren/scheduling.py` | `skills/building-lauren-scheduling/` |
+| Read the request id / route / trace anywhere, carry tenant ids, label metrics | `lauren/_context.py`, `lauren/observability.py` | `docs/guides/observability.md` |
 | Add liveness / readiness probes, drain before shutdown | `lauren/health.py`, `LaurenApp.lifecycle_state` | `skills/health-check-probes/` |
 | Run code outside HTTP / add an admin command | `lauren/context.py`, `lauren/commands.py` | `skills/building-lauren-commands/` |
 | Add session state | `lauren/sessions.py` | `skills/building-lauren-sessions/` |
@@ -349,6 +378,7 @@ Welcome aboard.
 | Debug a startup error | `lauren/exceptions.py` | **Common Errors** section below |
 | Port from FastAPI | `llms-full.txt` §Guards | `skills/migrating-from-fastapi/` |
 | Add CORS / auth guards / logging | `AGENTS.md` §Companion Packages | `skills/using-companion-packages/` |
+| Build a plugin or a `for_root` module for a companion | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-companion-packages/` |
 | Copy a production-ready pattern | `tests/integration/` | `skills/common-patterns/` |
 
 ## Skills Quick Index
@@ -369,10 +399,12 @@ Welcome aboard.
 | Redis behind the cache / sessions (a `Store` over `redis.asyncio`) | `skills/redis-caching/` |
 | Typed configuration: `ConfigModule`, sources, profiles, `Secret[T]` | `skills/building-lauren-config/` |
 | `TestClient`, async tests, mock providers | `skills/testing-lauren-apps/` |
+| Typed clients: `ApiClient`, `build_contract`, `generate_python_client`, drift checks | `skills/generating-lauren-clients/` |
 | FastAPI → lauren side-by-side equivalents | `skills/migrating-from-fastapi/` |
 | CORS, auth guards, structured logging | `skills/using-companion-packages/` |
 | Copy-paste: CRUD, health check, background job, SSE | `skills/common-patterns/` |
 | Liveness / readiness / startup probes, `@health_check`, draining | `skills/health-check-probes/` |
+| Request context, request ids, `RequestFinished`, route labels, `Server-Timing` | `skills/using-request-context/` |
 | Build a first-party or third-party companion package | `skills/building-companion-packages/` |
 
 Full index: [`skills/README.md`](skills/README.md)
@@ -383,6 +415,7 @@ Full index: [`skills/README.md`](skills/README.md)
 |---|---|
 | First app, guided & step-by-step | `docs/tutorial/` (companion app: `docs/tutorial/hero_hq/`) |
 | Dependency injection deep-dive | `docs/guides/dependency-injection.md` |
+| `T \| None`, `ModuleRef`, `Lazy`, `Factory`, keyed providers, single-flight | `docs/guides/advanced-di.md` |
 | Custom extractor plugin API | `docs/guides/custom-extractors.md` |
 | Guard vs middleware vs interceptor | `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` |
 | Strict inheritance rules (why subclasses must re-decorate) | `docs/core-concepts/inheritance.md` |
@@ -390,6 +423,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Guards on WebSocket gateways | `docs/guides/custom-guards.md` §WebSocket gateways |
 | Reflect module — full introspection API | `docs/reference/reflect.md` |
 | Copying decorator metadata between objects | `@propagate_metadata` in `lauren.decorators`; `docs/guides/propagate-metadata.md` |
+| Module prefixes, layered module policies, `RouterModule`, `global_prefix` | `docs/guides/module-routing.md` |
 | Enumerating all HTTP routes / WS gateways at runtime | `get_all_routes`, `get_all_ws_gateways` in `lauren.reflect` |
 | SSE / streaming | `docs/guides/sse.md` |
 | Session management | `docs/guides/sessions.md` |
@@ -397,14 +431,18 @@ Full index: [`skills/README.md`](skills/README.md)
 | Pagination, envelopes, `Link` headers, signed cursors | `docs/guides/pagination.md` |
 | Named routes, `url_for`, trusted proxies, signed URLs | `docs/guides/urls-and-proxies.md` |
 | Domain events between modules | `docs/guides/events.md` |
+| Request context, request ids, `RequestFinished`, trace propagation, `Server-Timing` | `docs/guides/observability.md` |
 | Health probes, lifecycle state, draining | `docs/guides/health-checks.md` |
 | Typed configuration | `docs/guides/configuration.md` |
+| Plugins, `AppOptions`, mounted sub-app lifecycle | `docs/guides/plugins.md` |
+| `ConfigurableModule`, global modules | `docs/guides/configurable-modules.md` |
 | Hosted services & scheduled jobs | `docs/guides/scheduling.md` |
 | Validation (stdlib models, constraints, `issues`, `ValidationPolicy`) | `docs/guides/validation.md` |
 | Standalone contexts, commands, `python -m lauren` | `docs/guides/commands-and-scripts.md` |
 | Custom response subclasses and response factories | `docs/guides/custom-responses.md` / `docs/guides/file-responses.md` |
 | Status codes, typed results, response filtering, `@raises`, `json_fallback` | `docs/guides/response-contracts.md` |
 | Testing playbook | `skills/testing-lauren-apps/SKILL.md` |
+| Typed clients (in-process, HTTP, contract, generated package) | `docs/guides/typed-clients.md` |
 | Release / versioning process | `docs/development/release.md` / `docs/development/versioning.md` |
 
 ## Common Startup Errors
@@ -413,7 +451,9 @@ Full index: [`skills/README.md`](skills/README.md)
 |---|---|---|
 | `MetadataInheritanceError` | Subclass of `@controller` / `@injectable` / `@module` not re-decorated | Re-apply the decorator on the subclass |
 | `ModuleExportViolation` | Provider injected across module boundary but not listed in `exports=[]` | Add the type to `exports=` in the owning module |
-| `CircularDependencyError` | A → B → A in the DI graph | Break with `use_factory` or restructure modules |
+| `CircularDependencyError` | A → B → A in the DI graph | Defer one edge with `Lazy[T]`, break with `use_factory`, or restructure modules |
+| `DIScopeViolationError` (`reason="factory_requires_transient"`) | `Factory[T]` of a singleton / request-scoped `T` | Inject `T` directly, or declare `T` `Scope.TRANSIENT` |
+| `DuplicateBindingError` (`reason="duplicate_key"`) / `MissingProviderError` (`reason="no_keyed_providers"`) | Two providers share one `key=` for a token / `dict[str, T]` with no keyed provider | One provider per `(token, key)`; register at least one keyed provider |
 | `DecoratorUsageError` | `@middleware` / `@injectable` used bare without `()` | Change to `@middleware()` / `@injectable()` |
 | `DuplicateRouteError` | Two handlers registered on the same method + path | Rename one route |
 | `UnresolvableProviderError` | Type not registered anywhere, or owning module not imported | Import the owning module in the consumer module |
@@ -427,6 +467,9 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="debug_in_production"`) | `debug=` enabled while the configuration profile is production | Enable debug pages only in development |
 | `StartupError` (`reason="invalid_debug_config"` / `"invalid_problem_type_base"`) | `debug=` is not a bool / valid `DebugConfig`, or `problem_type_base` is not a non-empty string | Fix the value passed to `LaurenFactory.create` |
 | `UnresolvableParameterError` (`reason="bad_constraint"` / `"bad_pattern"` / `"unsupported_type"`) | A validation marker that cannot apply (`Ge` on a `str`, `MinLen > MaxLen`), an invalid `Pattern` regex, or (under `stdlib_models="enforce"`) a model field type the engine does not know | Fix the annotation named by `detail["class"]` / `["handler"]` / `["param"]` / `["field"]` |
+| `StartupError` (`reason="controller_declared_twice"`) | One controller listed in two modules' `controllers=[...]` (its prefix, policies and DI visibility come from one module) — `detail["modules"]` names both | List the controller in exactly one module |
+| `StartupError` (`reason="module_routed_twice"`) | A module holds two positions in `RouterModule` trees (or `include_module` was given two prefixes) — `detail["paths"]` lists both | Route each module once; `imports=` does not route |
+| `StartupError` (`reason="unknown_prefix_exclusion"` / `"invalid_global_prefix"`) | A `global_prefix_exclude` entry names no module, controller or route path of the app, or `global_prefix` is not `""` / a path starting with `/` | List module / controller classes or exact pre-prefix path templates; write `"/api"` |
 | `RouterConflictError` (`reason="duplicate_route_name"`) | Two routes share an explicit `name=` | Rename one (names are namespaced by `@controller(name=)` / `@module(name=)`) |
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |
@@ -436,6 +479,16 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="codec_not_registered"`) | A route's `consumes=` (on a `Json[T]` body) or `produces=`, or `ContentConfig.default_produces`, names a media type no codec serves — `detail["media_type"]` / `["route"]` | Add the codec to `ContentConfig(codecs=[...])`, or read the body as `Bytes` |
 | `StartupError` (`reason="codec_conflict"` / `"invalid_content_config"`) | Two codecs claim one media type, or a `ContentConfig` field is invalid | Register each media type once; fix the field named in `detail` |
 | `DecoratorUsageError` (`reason="invalid_max_body_size"` / `"invalid_consumes"` / `"invalid_produces"`) | `max_body_size=` not a positive int (`"10MB"`, `0`), a media type with parameters, or a wildcard in `produces=` | `max_body_size=10 * 1024 * 1024`; bare `type/subtype` entries |
+| `StartupError` (`reason="ws_reserved_event"`) | `@on_message("$x")` / `@emits(..., event="$x")` — the `$` prefix is reserved for control frames (`$cancel`, `$heartbeat`) | Rename the event |
+| `StartupError` (`reason="ws_duplicate_emit"`) | Two `@emits` share an event name, or one type is declared under two events on a gateway | Declare each event and each type once |
+| `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
+| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
+| `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
+| `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |
+| `StartupError` (`reason="unconfigured_module"` / `"invalid_module_options"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`; `for_root_async` produced options the native engine rejects | Import `Template.for_root(...)`; fix the options (`detail["module"]`) |
+| `ModuleExportViolation` with `detail["call_sites"]` | One `ConfigurableModule` template configured twice with different options in one graph | Configure once with `is_global=True`, share one configured module, or use `feature_module(...)` |
+| `StartupError` (`reason="mount_startup_failed"`) | A mounted sub-application failed to start (`detail["mount"]` is its prefix; the cause is chained) | Fix the sub-application's startup |
+| `DecoratorUsageError` (`reason="duplicate_option"`) | An application option passed both flat and inside `options=AppOptions(...)` | Pass each option once |
 | `StartupError` (generic) | Missing required parameter in constructor injection | Add the type as a `@module` provider or import its module |
 
 ## Interceptor `CallHandler.handle()` contract (v1.4.2+)

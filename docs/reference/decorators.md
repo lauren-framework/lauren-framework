@@ -6,6 +6,17 @@ All user-facing class and method decorators exported by the framework.
 
 ::: lauren.module
 
+`@module(...)` also owns a URL namespace and a policy stack: `prefix=`, `guards=`,
+`interceptors=`, `middlewares=`, `exception_handlers=`, `tags=`, `metadata=`,
+`on_disconnect=` and `timeout=` apply to every route of the module's own controllers
+and are validated at decoration time like the `use_*` decorators. The path pipeline,
+the merge rules and the `RouterModule` / `Route` routing tree are in
+[Module Routing & Layered Policies](../guides/module-routing.md).
+
+::: lauren.RouterModule
+
+::: lauren.Route
+
 ::: lauren.controller
 
 ::: lauren.injectable
@@ -20,6 +31,12 @@ Every verb decorator takes the same options, validated at decoration time
 [Content Negotiation & Body Limits](../guides/content-negotiation.md)).
 `@controller(..., consumes=..., produces=..., max_body_size=...)` sets the
 defaults of its routes.
+
+`on_disconnect="continue" | "cancel"` and `timeout=` (seconds; `None` opts out of
+the level above) decide what a client disconnect does to a route and how long it
+may run (504 `request_timeout`); a controller sets the defaults of its routes and
+`LaurenFactory.create(on_disconnect=..., default_timeout=...)` those of the app. See
+[Request Deadlines & Client Disconnects](../guides/request-deadlines.md).
 
 Every verb accepts `name=` for [named-route URL generation](../guides/urls-and-proxies.md#naming-routes).
 `@controller(name=...)` and `@module(name=...)` namespace explicit route names;
@@ -81,6 +98,18 @@ See the [Typed Metadata, State Keys & Composition guide](../guides/typed-metadat
 ::: lauren.reject_bare_usage
 
 ::: lauren.propagate_metadata
+
+## HTTP caching & preconditions
+
+Guide: [Conditional Requests & Cache-Control](../guides/conditional-requests.md).
+
+::: lauren.cache_control
+
+::: lauren.etag
+
+::: lauren.require_if_match
+
+::: lauren.IfMatch
 
 ## Lifecycle
 

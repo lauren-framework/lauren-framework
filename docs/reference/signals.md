@@ -14,9 +14,21 @@ POSIX signal integration and application shutdown hooks.
 
 ::: lauren.RequestReceived
 
+::: lauren.RequestRouted
+
 ::: lauren.RequestComplete
 
+::: lauren.RequestFinished
+
 ::: lauren.ShutdownBegin
+
+## WebSocket events
+
+::: lauren.WebSocketConnected
+
+::: lauren.WebSocketMessageHandled
+
+::: lauren.WebSocketClosed
 
 ## Background task events
 

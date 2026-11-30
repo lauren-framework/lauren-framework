@@ -81,6 +81,11 @@ When fixing a logging, middleware or auth concern, **first check whether
 the right home is the companion package**, not core. The framework stays
 small on purpose; cross-cutting concerns live next door.
 
+Companions install themselves through the core extension surface: each ships a
+`LaurenPlugin` (one entry in `plugins=[...]`) and/or a `ConfigurableModule`
+(`for_root` / `for_root_async`); see `docs/guides/plugins.md`,
+`docs/guides/configurable-modules.md` and `skills/building-companion-packages/`.
+
 ## 2. Repository Layout
 
 ```
@@ -88,18 +93,25 @@ lauren/                      — framework package
 ├── _app.py                  — high-level orchestration (Lauren class)
 ├── _arena/                  — per-request allocation arena (private)
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
+├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
+├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
-├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser
+├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
+├── _context.py              — request context: `RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope` (private; public surface `lauren.observability`)
+├── _trace.py                — W3C Trace Context (`TraceContext`: parse / child / to_headers) (private)
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
+├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
-├── _modules/                — module graph & visibility
+├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
+├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics
+├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
 ├── _metadata.py             — typed metadata / state keys, merge policy, decorator composition, provenance checks (private)
 ├── _pagination/             — pagination: PaginationConfig resolution, paging plans ("pagination" source), cursor codec, Link URLs, Page rendering, OpenAPI contribution
-├── _routing/                — radix-tree HTTP router
+├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details
 ├── _scheduling/             — hosted-service supervisor, scheduler, cron parser, clocks, ScheduleModule (private)
 ├── _signing.py              — the shared HMAC signer (key rotation, constant-time verify, namespaces): sessions, cursors, signed URLs
 ├── _schema/                 — native validation engine: type compiler, validator nodes, issues,
@@ -136,6 +148,7 @@ lauren/                      — framework package
 ├── context.py               — OperationScope (request scope outside HTTP, via app.scope())
 ├── events.py                — EventBus, EventPublisher, @on_event, EventContext, EmitResult (domain events)
 ├── scheduling.py            — @hosted_service, @interval/@cron/@run_once, ScheduleModule, SchedulerRegistry, ManualClock
+├── http_caching.py          — public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions`
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
@@ -148,6 +161,8 @@ lauren/                      — framework package
 ├── urls.py                  — URL, UrlBuilder, ProxyConfig, UrlSigningConfig, ValidSignature (named routes, proxies, signed URLs)
 ├── socketio.py              — public Socket.IO controller surface
 ├── testing/                 — TestClient / AsyncTestClient, Test.create_testing_module, pytest_plugin
+├── client.py                — public typed clients: ApiClient / SyncApiClient, ApiError, transports, build_contract, generate_python_client
+├── _client/                 — client internals: binding / wire encoding, decoding + error mapping, transports, contract, Python codegen (private)
 ├── types.py                 — Request, Response, State, Headers, Scope, Discriminated, …
 ├── validation.py            — public validation surface: markers, ValidationPolicy, ValidationIssue, TypeCompiler, validate
 ├── websockets.py            — @ws_controller, @on_message, WebSocket, BroadcastGroup
@@ -208,7 +223,10 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
    app-owned `TypeCompiler` — `app.type_compiler`; there is no global cache.) The import-time declaration registries (`lauren._discovery`
    markers, `lauren._di._scope.register_framework_value`) are not
    exceptions: they record which framework decorators and context types
-   exist, append-only, and never hold per-app data.
+   exist, append-only, and never hold per-app data. The request context
+   (`lauren/_context.py`) is a task-local `ContextVar` slot, not state: the app
+   sets it with a token around each request and resets it in a `finally`, so no
+   value outlives the work it describes and apps never share one.
 
 6. **Async-first, but not async-only.** Handlers may be sync (`def`) or
    async (`async def`); the dispatch engine adapts.  Sync handlers are
@@ -264,8 +282,17 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Wrap handler execution (timing, caching, transforms) | `@injectable` interceptor + `@use_interceptors` |
 | Inject a typed value into a handler parameter | Custom `Extractor` (`extractors.py`) |
 | Share state across a single request | `Scope.REQUEST` injectable |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (strict module visibility; never a global container) |
+| Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
+| A singleton that needs a fresh transient per job | `Factory[T]` (transient `T`); `await factory()` |
+| A dependency that may not exist | `sms: SmsGateway \| None` (constructor, function provider, field, handler) |
+| Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
+| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
+| Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |
+| Make a module's exports visible everywhere | `@module(..., exports=[X], is_global=True)` (infrastructure only) or `for_root(opts, is_global=True)` |
+| Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
 | Decouple modules with domain events | `EventBus` / `EventPublisher` + `@on_event` (`lauren.events`) |
 | Expose liveness / readiness / startup probes | `HealthModule.for_root()` + `@health_check("name")` on a singleton method (`lauren.health`) |
@@ -280,9 +307,17 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Cache an expensive computation | `CacheModule.for_root()` + `await cache.get_or_set(key, factory, ttl=..., tags=(...), type=T)` |
 | Cache a GET response server-side | `@cache_response(ttl=..., vary=(...), key=...)` on the handler |
 | Make an unsafe request safe to retry | `@idempotent(ttl=..., scope=...)` (`Idempotency-Key` header) |
+| Return 304 for unchanged data | `.with_etag(tag)` / `.with_last_modified(dt)` on the response (a `GET` / `HEAD` carrying a validator is answered `304` automatically), `request.preconditions.check(etag=tag)` to skip expensive work, `@etag(auto=True)` for a body hash |
+| Prevent lost updates (optimistic concurrency) | `if_match: IfMatch` + `if_match.ensure(current_tag)` (412) and `@require_if_match()` (428 without the header) |
+| Declare a route's `Cache-Control` | `@cache_control(max_age=300, public=True)` on the route or controller (closest wins; `default_cache_control=` app-wide); `private=True` / `no_store=True` for authenticated data |
+| Serve a file with ranges, validators and a Unicode name | `await Response.file(path, filename="報告書.pdf")` (`FileResponse`: `Content-Length`, `ETag`, `206` / `416`, RFC 6266 / 8187) |
+| Serve a built SPA / fingerprinted assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Share state across workers (sessions, cache, locks) | One `Store` via `StoresModule.for_root(default=...)` |
 | Paginate a list endpoint | `paging: OffsetPagination` / `PageNumberPagination` / `CursorPagination[C]` + return `Page[T]` / `CursorPage[T]` (`Page.of`, `Page.from_rows`, `CursorPage.from_rows`); `PaginationConfig` app-wide or in `Annotated[...]` |
 | Sign a value the client must not forge | `lauren._signing.Signer(secrets, namespace="<feature>")` (first key signs, all verify) — never hand-rolled `hmac` |
+| Correlate logs / read the current route, request id or trace anywhere | `current_context()` (`lauren.observability`); `ctx: RequestContext` in a handler |
+| Per-request tenant / user ids for library code | `ctx.baggage["tenant_id"] = ...` in a guard or middleware (never a hand-rolled `ContextVar`) |
+| Know when a request is really over (stream sent, client gone, 504) | `RequestFinished` (`context.route`, `bytes_sent`, `client_disconnected`, `timed_out`) |
 | Link to another route (`Location`, redirects, HATEOAS) | `request.url_path_for(UserController.show, id=7)` (handler reference) / `request.url_for("users.show", id=7)`; name routes with `@get(..., name=)` |
 | Build a link without a request (email, webhook, job) | Inject `UrlBuilder` + `LaurenFactory.create(..., public_base_url=...)`; `urls.url_for(...)` |
 | Get the real client IP / scheme / host behind a proxy | `LaurenFactory.create(..., proxy=ProxyConfig(trusted=[...]))`, then `request.client` / `request.scheme` / `request.host`; test with `TestClient(app, client=(ip, port))` |
@@ -291,6 +326,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Override JSON encoder per route or controller | `@use_encoder(OrjsonEncoder())` on method or class |
 | Accept a non-JSON body / serve MessagePack | `consumes=` / `produces=` on the route or controller + `ContentConfig(codecs=[MsgpackCodec()])` |
 | Allow a large body on one route only | `@post(..., max_body_size=...)` (or `@controller(..., max_body_size=...)`) — keep the app `max_body_size` small |
+| Stop work for a client that disconnected / protect a critical section | `@post(..., on_disconnect="cancel")` (route, controller or `LaurenFactory.create`); `async with request.shield():` around the part that must finish |
+| Bound a route's runtime / pass the remaining budget downstream | `@get(..., timeout=2.0)` (route, controller or `default_timeout=`) → 504 `request_timeout`; a `deadline: Deadline` parameter (`remaining()`, `child(0.5)`, `as_header()`) |
 | Declare a route's success status | `@post("/", status_code=201)` or a typed result `-> Created[T]` (`Ok` / `Accepted` / `NoContent` / `Annotated[T, Status(206)]`) |
 | Keep internal fields off the wire (declare the output shape) | Annotate the public type and set `response_validation="filter"` (app or route; `"strict"` also validates) |
 | Document the errors a route raises | `@raises(NotFoundError, ...)` on the method or controller |
@@ -299,12 +336,15 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Validate a payload outside a request (service, job, command) | `app.type_compiler.compile(T).validate(data)` |
 | Copy Lauren metadata (guards, interceptors, …) to another class/fn | `@propagate_metadata(source)` |
 | Read all routes declared on a controller | `reflect_routes(cls)` → `tuple[ReflectedRoute, ...]` |
+| Call my API from Python tests / services with types | `lauren.client.ApiClient` — `await api.call(UserController.get_user, id=42)` via `ApiClient.in_process(app)` (tests) or `.http(base_url, app=...)` (services); `generate_python_client(app, package=...)` for a standalone package + drift check |
 | Replace a provider / guard / middleware in a test | `Test.create_testing_module(AppModule).override_provider(X).use_value(fake).compile()` |
 | Query the compiled route table of a running app | `get_all_routes(app)`, `get_route_metadata(app, method, path)` |
 | Read any `@use_*` metadata from a class without `__dict__` access | `reflect_guards`, `reflect_interceptors`, `reflect_exception_handlers`, … |
 | Customize a routing 404/405 | A **global** `@exception_handler(RouteNotFoundError)` / `@exception_handler(MethodNotAllowedError)` (no matched route exists) |
 | Require a numeric URL segment to route as 404 (not extractor 422) | `@get("/{id:int}")` (or opt in to `RoutingConfig(infer_converters=True)`) |
 | Route by subdomain | `@controller(host="{tenant:slug}.example.com")`, `HostParam[str]`; validate the Host header separately |
+| Apply a guard / prefix / interceptor / tags to a whole feature area | `@module(prefix="/admin", guards=[...], interceptors=[...], tags=[...], metadata={...})`; nest areas with `RouterModule.register([Route("/admin", AdminModule, children=[...])])` (`lauren.routing`) |
+| Serve the whole API under `/api` (one container, one OpenAPI document) | `LaurenFactory.create(..., global_prefix="/api", global_prefix_exclude=[HealthModule, "/ping"])` — never a sub-app mount |
 | Answer with a standard HTTP error (400/404/409/429/503/…) | Raise the built-in (`NotFoundError`, `ConflictError`, `TooManyRequestsError(retry_after=…)`, …); subclass it for a domain `code` |
 | Send `WWW-Authenticate` / `Retry-After` / `Allow` / any header with an error | `UnauthorizedError(challenge=…)`, `retry_after=`, `MethodNotAllowedError(allow=…)`, `headers=` on any error |
 | Make a guard's `False` answer 401 instead of 403 | `deny_error = UnauthorizedError` class attribute on the guard |
@@ -430,6 +470,19 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   HTTP `Json[T]` extractors (pydantic, msgspec, dataclass, TypedDict) —
   the validator is built once at startup. `Discriminated[A | B, "key"]`
   payloads work the same way without requiring pydantic.
+- **Envelope and replies.** The default wire format (`JsonEnvelopeProtocol`) is
+  `{"event", "data", "ref"}`. A handler's **return value is its reply**: a frame
+  with a `ref` gets exactly one `{"event", "ref", "ok", "data" | "error"}` frame
+  (`None` is the ack); a frame without one behaves as before. `@on_message(reply=
+  "auto" | "always" | "never")`, `WsReply`, `@emits(Model, event=...)` + `ws.emit`
+  (typed pushes), `WsLimits` / `heartbeat=`, `WsConcurrency` (`$cancel`, FIFO
+  lanes) and `protocol=` (a `WsProtocol`: JSON envelope, raw text, Socket.IO) are
+  all `@ws_controller` options validated at startup. Event names starting with
+  `$` are reserved. `app.asyncapi()` is the startup-built AsyncAPI 3.0 contract
+  (`AsyncAPIConfig`, `asyncapi_url=` / `asyncapi_docs_url=`), built on the OpenAPI
+  schema registry — never a second schema emitter. Frames reach handlers through
+  `lauren/_wsproto.py` (protocols, limits) and `lauren/_ws_runtime.py` (dispatch);
+  the runtime holds no Socket.IO special case.
 - **Broadcast/rooms.** `BroadcastGroup` is a DI-injectable provider
   with `subscribe / unsubscribe / broadcast / unsubscribe_all`. The
   default in-process implementation is fine for single-worker dev;
@@ -454,9 +507,12 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   The runtime tracks connection state internally and never emits a
   duplicate `websocket.close` ASGI frame regardless of which pattern
   you use.
-- **SSE mid-stream client disconnect.** The runtime wraps the streaming
-  body loop in a try/except so a client disconnecting mid-stream is
-  handled silently. Generators should use `try/finally` for cleanup:
+- **SSE mid-stream client disconnect.** uvicorn (ASGI spec 2.3) never cancels
+  the app when the client leaves and silently drops what `send()` gets, so the
+  runtime reads `http.disconnect` itself (`lauren/_disconnect.py`) and cancels
+  the streaming body loop: the producer gets `CancelledError` (or `aclose()` at a
+  `yield`) within a tick, whatever the route's `on_disconnect` policy.
+  Generators should use `try/finally` for cleanup:
   ```python
   async def producer():
       resource = await acquire()
@@ -477,6 +533,40 @@ exit).
 
 ## 8. Common Pitfalls
 
+- ❌ Storing `app.container` (or a `DIContainer`) in a module-level global to resolve providers
+  dynamically. Two apps in one process share it and `container.resolve()` without an
+  `owning_module` skips module visibility. Inject `ModuleRef` and `await refs.resolve(Token)`.
+- ❌ `Factory[T]` of a singleton or request-scoped `T` (startup `DIScopeViolationError`, `reason="factory_requires_transient"`)
+  — every call would return the same object; inject `T` directly. Break a cycle with ONE `Lazy[T]`
+  edge, not by hiding the container; a cycle with no `Lazy` edge still fails startup.
+- ❌ Expecting a keyed provider to satisfy the bare token: `@injectable(provides=[T], key="k")` binds
+  `(T, "k")` *instead of* `T`. Inject `Annotated[T, Keyed("k")]` or `dict[str, T]`.
+- ❌ `@cache_control(public=True)` on a guarded route (or under global
+  guards): a shared cache may replay one user's response to another. Use
+  `private=True` / `no_store=True`; `create()` logs a startup warning, and
+  `allow_authenticated=True` is the explicit opt-in for genuinely public data.
+  `@cache_control` and `@etag` apply to `GET` / `HEAD` only and never to errors.
+- ❌ Hand-writing `f'attachment; filename="{name}"'`, or sending a non-Latin-1
+  header value: the ASGI send encodes headers as latin-1, so a CJK name used to
+  turn a download into a 500. `Response.file(filename=...)` builds the RFC 6266 /
+  8187 header (`content_disposition(...)` in `lauren.http_caching`).
+- ❌ Serving a directory that contains dotfiles with `dotfiles="allow"`: `.env`,
+  `.git/` and `.htpasswd` become public (`for_root` logs a warning naming the
+  ones at the top level). Keep the default policy; build into a clean `dist/`.
+- ❌ Reading a static file (or hashing it) in a handler to compute an `ETag`:
+  `Response.file` / `StaticFilesModule` tag from one `stat` and answer `304`,
+  `206` and `HEAD` without opening the file.
+- ❌ Assuming the ASGI server cancels your handler when the client disconnects —
+  it doesn't (uvicorn advertises spec 2.3: `send()` silently drops, the app task
+  is never cancelled). Use `on_disconnect="cancel"` or
+  `await request.wait_disconnected()`; streaming responses are cancelled for you.
+- ❌ Wrapping a payment / commit in a cancellable route (`on_disconnect="cancel"`
+  or `timeout=`) without `request.shield()` — the handler stops at the next
+  `await`, possibly half-done. Sync handlers are *abandoned*, not interrupted
+  (their thread runs on); poll `request.disconnected` from the thread.
+- ❌ Expecting `request.body()` to return a short body when the client drops
+  mid-upload — it raises `ConnectionResetError` (so does `ByteStream`); the
+  dispatcher maps that to the client-gone outcome (no response, telemetry 499).
 - ❌ Reading `request.state.<name>` or repeating string literals in guards and
   handlers for shared typed values — use one `StateKey[T]`, write
   `request.state[Key] = value`, and inject `Annotated[T, Key]`. Missing
@@ -484,6 +574,14 @@ exit).
   name-based `StateExtractor` still answers 422 with a deprecation warning
   unless `ValidationPolicy(missing_state="error")` is enabled.
 
+- ❌ Expecting `imports=` to propagate a prefix or a guard. `imports=` is a DI edge only (a module imported by two parents
+  would get two prefixes); nest areas with `RouterModule.register([Route(path, Module, children=[...])])` and read the merge
+  rules in `docs/guides/module-routing.md`. A module's `prefix=` applies to its **own** `controllers=[...]`; an ancestor in
+  the tree contributes its `Route.path` and policies, not its `prefix=`. A controller in two modules fails startup
+  (`reason="controller_declared_twice"`).
+- ❌ Removing an inherited module guard with a custom "skip" decorator, or writing `@use_guards` on a module class (ignored for
+  routing). Opt a route out with metadata the guard reads (`@set_metadata("public", True)` / a typed `MetadataKey`) so the
+  effective policy stays auditable; declare module policy with `@module(guards=[...])`.
 - ❌ Registering `@head` just to satisfy monitors — every GET route
   already serves HEAD by default with the GET headers and no body. Use an
   explicit HEAD handler only for specialised response generation; set
@@ -716,6 +814,15 @@ exit).
   guards/interceptors on `@on_disconnect` / `@on_error` or on Socket.IO
   `@on_socketio_event` handlers, are rejected at startup; class-level
   `@use_middlewares` on a gateway never runs and logs a startup warning.
+- ❌ Hand-writing a correlation id in `data` and a `ws.send_json({"id": ...})`
+  reply. Have the client send a `ref` and **return** the value from the
+  `@on_message` handler: one correlated reply (or error reply) is sent for you.
+  Under `WsConcurrency` the handlers of one connection share its request-scoped
+  providers, and a handler must be cancel-safe (`$cancel` raises
+  `asyncio.CancelledError` in it).
+- ❌ Patching `lauren._ws_runtime` (or any module) to speak another wire format.
+  Implement a `WsProtocol` (`decode` / `encode_*` / `heartbeat` / `on_open`) and pass
+  `@ws_controller(path, protocol=...)`; keep per-connection state on `ws.state`.
 - ❌ Expecting `@post_construct` / `@pre_destruct` to fire per-request
   on a controller — `@controller` defaults to `Scope.SINGLETON` (NestJS
   behaviour), so lifecycle hooks fire once at startup/shutdown. If a
@@ -734,6 +841,14 @@ exit).
   inside a request, `app.scope()` / `ctx.scope()` or a command, and build test
   apps with `strict_request_scope=True` (it raises `DIScopeViolationError`,
   `reason="no_active_scope"`; the 2.0 default).
+- ❌ Labelling metrics or naming spans with `request.path` — it is unbounded (one series per id). Use `context.route` (the route template,
+  `"<unmatched>"` for a 404) from `RequestRouted` / `RequestFinished` / `current_context()`.
+- ❌ Treating `RequestComplete` as "the response was sent" — it fires when the response object exists, before the send (a streamed body is not in its
+  `duration_s`). Use `RequestFinished` (exactly once, after the last byte; `499` abandoned, `504` timed out). Compute error rates without `499`.
+- ❌ Storing the `Request` (or anything pooled) in the request context or in `baggage` — copy the values (`dict(request.path_params)`); the context
+  itself never holds the request.
+- ❌ A module-level `ContextVar` for the current tenant / request id in application code — use `ctx.baggage` / `ctx.request_id`; a second `ContextVar` that
+  is not reset per request leaks across keep-alive tasks, and a second request id never matches the one in the response header.
 - ❌ Expecting `Lauren.on_startup` hooks to run at compile time. They run
   inside `LaurenApp.startup()` after every `@post_construct` hook (before
   hosted services start); `await lauren_app.startup()` only compiles.
@@ -784,6 +899,11 @@ exit).
   factory warns whenever they are on, and a production `Profile` from the typed
   configuration module makes `debug=` a `StartupError`
   (`reason="debug_in_production"`).
+- ❌ Hand-writing client code for a Lauren API: `client.get(f"/users/{id}").json()` in tests, comma-joined list
+  parameters, hand-synced types and one `except Exception` for every error. Use `lauren.client.ApiClient`
+  (`api.call(UserController.get_user, id=42)` returns the declared type, repeats list keys like the server
+  reads them and re-raises the server's own error class); generate shipped clients with
+  `generate_python_client` and gate drift with `GeneratedClient.check`. `ApiError` is not a `LaurenError`.
 - ❌ Treating `/docs` as a best-effort runtime view of an app. OpenAPI consumes
   compiled route/extraction/response plans, builds once per app when docs are
   enabled, and serves cached bytes. Use `OpenAPIConfig(strict=True)` in CI to
@@ -825,6 +945,22 @@ exit).
   `__dict__` fallback ships their public attributes. `json_fallback="warn"` (the
   default) logs it once per type; set `json_fallback="error"` to turn it into a
   500, or declare a response type.
+
+- ❌ Importing a `ConfigurableModule` template itself (`imports=[MailerModule]`) — startup fails with
+  `reason="unconfigured_module"`; import `MailerModule.for_root(...)`.
+- ❌ Configuring one template twice with different options in one graph (two feature modules each calling
+  `MailerModule.for_root(...)` differently): `ModuleExportViolation` with both call sites. Configure once with
+  `is_global=True` (and `feature_module(...)` for per-feature providers), or share one variable. Equal options are
+  fine: they are one module.
+- ❌ Hand-rolling `for_root` with a fresh `@module` per call, `use_value` of pre-built services (their
+  `@post_construct` never runs) or `__signature__` / `__globals__` mutation — subclass `ConfigurableModule`.
+- ❌ Reaching into a plugin's internals or registering on the default signal bus from a plugin: use `AppBuilder`
+  and, in `on_app_built(app)`, `app.signals`. Plugin hooks are synchronous; async work goes in
+  `app.on_startup(...)`.
+- ❌ Expecting `app.mount("/x", sub)` to leave `sub` unstarted: the parent now starts and stops mounted Lauren
+  apps and relays the ASGI lifespan to foreign ones (`lifespan=False` opts out). Mount before `startup()`.
+- ❌ Adding a `LaurenFactory.create` option without the matching `AppOptions` field — `tests/unit/test_app_options_parity.py`
+  fails; `Lauren(...)` needs no change.
 
 ## 9. Testing Playbook
 
@@ -878,6 +1014,11 @@ exit).
   Use `python -m lauren check TARGET` in CI, or `routes TARGET` to list routes;
   `lauren/_diagnostics.py` enriches common startup errors with hints.
 - `lauren/_asgi/__init__.py` — the request lifecycle, top to bottom.
+- `lauren/routing.py` / `lauren/_routing/_tree.py` / `lauren/_modules/_routing.py` / `lauren/_routing/_compose.py` — module
+  routing composition (F08): `RouterModule.register` + `Route` build the routing tree, `ModuleGraph.compile` (Phase 1)
+  places every module and builds its effective `ModulePolicies` (`graph.route_prefix(M)`, `graph.policies_for(M)`),
+  `RouteComposer` composes `global prefix + tree path + module prefix + controller prefix + route path` for Phase 5 / 5b,
+  and Phase 5 / `compile_gateways` prepend the module policies to the controller's tuples — the dispatcher is unchanged.
 - `lauren/_di/__init__.py` — provider graph & cycle detection.
 - `lauren/_di/custom.py` — `use_value` / `use_class` / `use_factory`
   / `use_existing` recipes, `Token`, `Inject`.
@@ -903,9 +1044,22 @@ exit).
 - `lauren/_ws_runtime.py` — `WsConnectionContext`, `WsUpgradeRequest`, `CompiledGateway`, `handle_websocket`.
 - `lauren/websockets.py` — gateway runtime + `BroadcastGroup`.
 - `lauren/reflect/` — full metadata introspection API: `reflect_routes`, `reflect_controller`, `get_all_routes`, `get_controller_metadata`, `propagate_metadata` targets this module's readers.
+- `lauren/plugins.py` / `lauren/_plugins/` — `LaurenPlugin`, `AppBuilder` and the plugin phase (`run_plugins`, called at
+  the top of `LaurenFactory.create`; the factory applies the resulting `PluginRun` at fixed seams: middleware order,
+  global lists, synthetic root, OpenAPI transformers, post-build wiring), and `AppOptions` (the one options model;
+  `create()` folds its flat keywords into it, `Lauren(**options)` builds it).
+- `lauren/_modules/configurable.py` — `ConfigurableModule` (`for_root`, `for_root_async`, `feature_module`,
+  `module_parts`), the per-template memo, `unconfigured_template_error` and `duplicate_ownership_detail` used by
+  `ModuleGraph`. `lauren/_asgi/_mounts.py` — mounted sub-application lifecycle (`MountLifecycle`, `ForeignLifespan`).
 - `lauren/decorators.py` — `propagate_metadata`, `compose`, typed key exports;
   `lauren/_metadata.py` owns the merge engine, `StateKey` and the Phase-5
   `@provides_state` provenance checker.
+- `lauren/_disconnect.py` / `lauren/_deadline.py` / `lauren/_asgi/_lifetime.py` —
+  client-disconnect detection (`Watcher`, `Shield`, `RequestLife`), `Deadline`,
+  the compiled per-route `RoutePolicy` (`on_disconnect=` / `timeout=`, resolved in
+  Phase 5 into `CompiledHandler.disconnect_policy` / `.timeout` / `.lifetime`) and
+  `send_stream` (stream cancellation). The dispatcher only asks
+  `compiled.lifetime is not None`; routes that neither opt in nor stream pay nothing.
 - `lauren/sse.py` — `EventStream`, `ServerSentEvent`, framing.
 - `lauren/streaming.py` — `StreamingResponse[T]`, `Stream`,
   `StreamReader`, content-negotiation logic.

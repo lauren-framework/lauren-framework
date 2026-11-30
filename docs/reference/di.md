@@ -20,6 +20,18 @@ Custom provider recipes and DI container utilities.
 
 ::: lauren.OptionalDep
 
+## Advanced injection
+
+See the [Advanced Dependency Injection](../guides/advanced-di.md) guide.
+
+::: lauren.ModuleRef
+
+::: lauren.Lazy
+
+::: lauren.Factory
+
+::: lauren.Keyed
+
 ## Container
 
 ::: lauren.DIContainer

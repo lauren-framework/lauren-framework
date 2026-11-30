@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, Self
 
 #: Header names the framework owns on every error envelope.
@@ -130,6 +130,91 @@ class LaurenError(Exception):
                 "detail": self.detail,
             }
         }
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        status: int | None = None,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
+    ) -> Self:
+        """Rebuild an error from the wire envelope it was rendered as — the inverse of :meth:`to_payload`.
+
+        ``payload`` is the default ``{"error": {"code", "message", "detail"}}``
+        envelope or an RFC 9457 / 7807 problem object (``detail`` is the message and
+        the structured detail rides in ``context``). The instance gets its
+        ``message``, ``detail`` and class-specific fields (``MethodNotAllowedError.allow``,
+        ``TooManyRequestsError.retry_after``, ``ExtractorError.issues``) **without**
+        calling ``__init__``, so subclasses with their own constructor signatures
+        rebuild too. A ``code`` that differs from the class's, and a ``status``
+        that does, are kept on the instance. ``headers`` are the response headers;
+        reserved or invalid ones are skipped.
+        """
+        code, message, detail = _error_fields(payload)
+        err = cls.__new__(cls)
+        Exception.__init__(err, message)
+        err.message = message
+        err.detail = detail
+        kept: list[tuple[str, str]] = []
+        items: Iterable[Any] = (
+            () if headers is None else (headers.items() if isinstance(headers, Mapping) else headers)
+        )
+        for name, value in items:
+            try:
+                kept.append(_checked_header(name, value))
+            except (TypeError, ValueError):
+                continue
+        err.headers = tuple(kept)
+        if code is not None and code != cls.code:
+            err.code = code
+        if status is not None and status != cls.status_code:
+            err.status_code = status
+        err._restore(dict(kept))
+        return err
+
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        """Set the class-specific fields of an error rebuilt by :meth:`from_payload`."""
+
+
+def _error_fields(payload: Any) -> tuple[str | None, str, dict[str, Any]]:
+    """``(code, message, detail)`` of a default envelope or a problem-details object."""
+    if not isinstance(payload, Mapping):
+        return None, "", {}
+    inner = payload.get("error")
+    if isinstance(inner, Mapping):
+        detail = inner.get("detail")
+        code = inner.get("code")
+        message = inner.get("message")
+        return (
+            code if isinstance(code, str) and code else None,
+            message if isinstance(message, str) else "",
+            dict(detail) if isinstance(detail, Mapping) else {},
+        )
+    context = payload.get("context")
+    if not isinstance(context, Mapping):
+        context = payload.get("errors")  # the legacy rfc7807 format carries the detail dict here
+    code = payload.get("code")
+    message = payload.get("detail", payload.get("title"))
+    return (
+        code if isinstance(code, str) and code else None,
+        message if isinstance(message, str) else "",
+        dict(context) if isinstance(context, Mapping) else {},
+    )
+
+
+def _parse_retry_after(value: str | None) -> int | datetime | None:
+    """A ``Retry-After`` header as seconds or an aware datetime (``None`` when absent / malformed)."""
+    if not value:
+        return None
+    text = value.strip()
+    if text.isdigit():
+        return int(text)
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +471,22 @@ class ExtractorError(HTTPError):
     #: objects), mirrored as JSON dicts in ``detail["issues"]``.
     issues: tuple[Any, ...] = ()
 
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        from ._schema._issues import ValidationIssue  # noqa: PLC0415 — keeps this module stdlib-only
+
+        rows = self.detail.get("issues")
+        if isinstance(rows, list):
+            self.issues = tuple(
+                ValidationIssue(
+                    tuple(row.get("loc") or ()),
+                    str(row.get("type", "")),
+                    str(row.get("msg", "")),
+                    ctx=row.get("ctx"),
+                )
+                for row in rows
+                if isinstance(row, Mapping)
+            )
+
     @classmethod
     def from_issues(
         cls,
@@ -486,6 +587,14 @@ class MethodNotAllowedError(HTTPError):
         if allowed:
             self._add_headers([("allow", ", ".join(allowed))])
 
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        listed = self.detail.get("allow")
+        header = headers.get("allow")
+        if isinstance(listed, list):
+            self.allow = [str(item) for item in listed]
+        else:
+            self.allow = [part.strip() for part in (header or "").split(",") if part.strip()]
+
 
 class NotAcceptableError(HTTPError):
     """No available representation matches the request's ``Accept`` headers.
@@ -548,6 +657,18 @@ class UnsupportedMediaTypeError(HTTPError):
     code = "unsupported_media_type"
 
 
+class PreconditionRequiredError(HTTPError):
+    """The request must be conditional: a route that requires ``If-Match`` got none.
+
+    RFC 6585 §3 — the answer to an unconditional ``PUT`` / ``PATCH`` / ``DELETE``
+    on a route declared with ``@require_if_match()``, which would otherwise be
+    able to overwrite a concurrent update without noticing.
+    """
+
+    status_code = 428
+    code = "precondition_required"
+
+
 class TooManyRequestsError(HTTPError):
     """The client sent too many requests; ``retry_after=`` sets ``Retry-After``.
 
@@ -574,6 +695,9 @@ class TooManyRequestsError(HTTPError):
         self.retry_after = retry_after
         if retry_after is not None:
             self._add_headers([("retry-after", _format_retry_after(retry_after))])
+
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        self.retry_after = _parse_retry_after(headers.get("retry-after"))
 
 
 class ServiceUnavailableError(HTTPError):
@@ -602,6 +726,9 @@ class ServiceUnavailableError(HTTPError):
         self.retry_after = retry_after
         if retry_after is not None:
             self._add_headers([("retry-after", _format_retry_after(retry_after))])
+
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        self.retry_after = _parse_retry_after(headers.get("retry-after"))
 
 
 class RequestTimeoutError(HTTPError):
@@ -633,6 +760,9 @@ class RequestTimeoutError(HTTPError):
         self.retry_after = retry_after
         if retry_after is not None:
             self._add_headers([("retry-after", _format_retry_after(retry_after))])
+
+    def _restore(self, headers: Mapping[str, str]) -> None:
+        self.retry_after = _parse_retry_after(headers.get("retry-after"))
 
 
 class UnauthorizedError(HTTPError):
@@ -761,6 +891,7 @@ __all__ = [
     "PreconditionFailedError",
     "RequestBodyTooLarge",
     "UnsupportedMediaTypeError",
+    "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
     "RequestTimeoutError",

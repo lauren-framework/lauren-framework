@@ -25,11 +25,27 @@ from dataclasses import dataclass, field
 from typing import Any, ForwardRef, Iterable, Mapping
 
 from ..decorators import MODULE_META, ModuleMeta
+from .._di._advanced import KeyedToken
 from .._di.custom import CustomProvider, normalise_provider_token
+from .._routing._tree import Route, tree_of
 from ..exceptions import (
     CircularModuleError,
     MetadataInheritanceError,
     ModuleExportViolation,
+    StartupError,
+)
+from ._routing import (
+    NO_POLICIES,
+    ModulePlacement,
+    ModulePolicies,
+    build_policies,
+    join_prefix,
+    place_modules,
+)
+from .configurable import (
+    configured_from,
+    duplicate_ownership_detail,
+    unconfigured_template_error,
 )
 
 
@@ -190,28 +206,48 @@ class ModuleGraph:
         self._custom_providers: dict[Any, list[CustomProvider]] = {}
         #: Modules replaced through ``compile(substitutions=...)`` (testing overrides).
         self._applied_substitutions: set[type] = set()
+        #: Tree position of every routed module (``RouterModule.register``), by module class.
+        self._placements: dict[type, ModulePlacement] = {}
+        #: Effective module-level policy of every module (its tree ancestors included).
+        self._policies: dict[type, ModulePolicies] = {}
+        #: Modules whose exports are visible everywhere (``@module(is_global=True)``
+        #: and the modules a plugin added as global), and those exports.
+        self.global_modules: frozenset[type] = frozenset()
+        self._global_exports: frozenset[Any] = frozenset()
 
     @property
     def applied_substitutions(self) -> frozenset[type]:
         """Module classes that ``compile(substitutions=...)`` actually replaced."""
         return frozenset(self._applied_substitutions)
 
-    def compile(self, root: type, *, substitutions: Mapping[type, type] | None = None) -> None:
+    def compile(
+        self,
+        root: type,
+        *,
+        substitutions: Mapping[type, type] | None = None,
+        global_modules: Iterable[type] = (),
+    ) -> None:
         """Build and validate the module DAG rooted at ``root``.
 
         ``substitutions`` maps a module class to the one that replaces it
         wherever it is imported (or used as the root) — the hook behind
         ``lauren.testing.Test...override_module(Old).with_module(New)``. The
         replacement is visited instead of the original, so its own imports,
-        providers and exports are validated like any other module.
+        providers and exports are validated like any other module. Overriding a
+        configurable-module template replaces every configured instance of it.
+
+        ``global_modules`` names modules that are global in this graph in
+        addition to the ones declared ``@module(is_global=True)`` (plugins add
+        modules that way).
         """
         subs = substitutions or {}
 
         def _substitute(mod_cls: type) -> type:
-            replacement = subs.get(mod_cls)
-            if replacement is None:
+            key = mod_cls if mod_cls in subs else configured_from(mod_cls)
+            replacement = subs.get(key) if key is not None else None
+            if key is None or replacement is None:
                 return mod_cls
-            self._applied_substitutions.add(mod_cls)
+            self._applied_substitutions.add(key)
             return replacement
 
         root = _substitute(root)
@@ -220,10 +256,15 @@ class ModuleGraph:
         WHITE, GRAY, BLACK = 0, 1, 2
         color: dict[type, int] = {}
         path: list[type] = []
+        #: ``(generated module, routes)`` of every ``RouterModule.register`` the walk visits.
+        trees: list[tuple[type, tuple[Route, ...]]] = []
 
         def visit(mod_cls: type) -> CompiledModule:
             if mod_cls in self.modules:
                 return self.modules[mod_cls]
+            unconfigured = unconfigured_template_error(mod_cls)
+            if unconfigured is not None:
+                raise unconfigured
             meta = _own_module_meta(mod_cls)
             c = color.get(mod_cls, WHITE)
             if c == GRAY:
@@ -237,6 +278,9 @@ class ModuleGraph:
 
             compiled = CompiledModule(cls=mod_cls, meta=meta)
             compiled.controllers = meta.controllers
+            routed = tree_of(mod_cls)
+            if routed is not None:
+                trees.append((mod_cls, routed))
             # Walk imports first so exports are known.
             # Each entry may be a real class or a ForwardRef / string that
             # is resolved lazily here (all modules are loaded by compile time).
@@ -266,8 +310,16 @@ class ModuleGraph:
             compiled.providers = providers
 
             # Validate exports: must either be declared locally or imported.
+            exported: set[Any] = set()
             for exp in meta.exports:
-                if exp not in own_tokens and exp not in imported_exports:
+                # Exporting a bare token also exports every keyed provider of
+                # it (``use_value(provide=T, key="k")`` is bound as ``(T, "k")``).
+                keyed = {
+                    tok
+                    for tok in own_tokens | imported_exports
+                    if isinstance(tok, KeyedToken) and tok.base == exp
+                }
+                if exp not in own_tokens and exp not in imported_exports and not keyed:
                     raise ModuleExportViolation(
                         f"{mod_cls.__name__} exports {_describe_token(exp)} "
                         "which it neither declares nor imports",
@@ -276,7 +328,9 @@ class ModuleGraph:
                             "export": _describe_token(exp),
                         },
                     )
-            compiled.exported = set(meta.exports)
+                exported.add(exp)
+                exported |= keyed
+            compiled.exported = exported
 
             path.pop()
             color[mod_cls] = BLACK
@@ -284,6 +338,12 @@ class ModuleGraph:
             return compiled
 
         visit(root)
+
+        extra_global = {subs.get(cls, cls) for cls in global_modules}
+        self.global_modules = frozenset(
+            cls for cls, compiled in self.modules.items() if compiled.meta.is_global or cls in extra_global
+        )
+        self._global_exports = frozenset().union(*(self.modules[cls].exported for cls in self.global_modules))
 
         # Collect flat lists for easy consumption + record ownership.
         for m in self.modules.values():
@@ -298,22 +358,41 @@ class ModuleGraph:
                 # ambiguous and rejected here so errors surface at
                 # startup rather than at resolution.
                 if token in self._provider_owner and self._provider_owner[token] is not m.cls:
+                    first = self._provider_owner[token]
                     raise ModuleExportViolation(
                         f"Provider {_describe_token(token)} is declared in both "
-                        f"{self._provider_owner[token].__name__} and {m.cls.__name__}; "
+                        f"{first.__name__} and {m.cls.__name__}; "
                         "a provider may only belong to one module.",
                         detail={
                             "provider": _describe_token(token),
-                            "modules": [
-                                self._provider_owner[token].__name__,
-                                m.cls.__name__,
-                            ],
+                            "modules": [first.__name__, m.cls.__name__],
+                            # Two configurations of one template: both call sites + the way out.
+                            **duplicate_ownership_detail(first, m.cls),
                         },
                     )
                 self._provider_owner[token] = m.cls
             for c in m.controllers:
+                owner = self._controller_owner.get(c)
+                if owner is not None and owner is not m.cls:
+                    raise StartupError(
+                        f"controller {c.__name__} is declared in both {owner.__name__} and {m.cls.__name__}; "
+                        "a controller belongs to exactly one module (its prefix, policies, and DI "
+                        "visibility come from it)",
+                        detail={
+                            "reason": "controller_declared_twice",
+                            "controller": c.__name__,
+                            "modules": [owner.__name__, m.cls.__name__],
+                        },
+                    )
                 self.all_controllers.append(c)
                 self._controller_owner[c] = m.cls
+
+        # Routing: where each routed module sits, then every module's effective policy.
+        self._placements = place_modules(trees, _substitute)
+        for mod_cls in self.modules:
+            placement = self._placements.get(mod_cls)
+            chain = (*placement.ancestors, mod_cls) if placement is not None else (mod_cls,)
+            self._policies[mod_cls] = build_policies(chain)
 
     # ------------------------------------------------------------------
     # Public helpers
@@ -342,13 +421,77 @@ class ModuleGraph:
         """Return the module class that declares ``controller_cls``, or ``None``."""
         return self._controller_owner.get(controller_cls)
 
+    def describe_routing(self) -> list[str]:
+        """One line per module with a routing prefix or module-level policy: its effective prefix and chains.
+
+        The factory logs them at verbose level so "which guards cover this area?" is answerable from
+        the startup log.
+        """
+        lines: list[str] = []
+        for cls in self.modules:
+            policies = self._policies[cls]
+            prefix = self.route_prefix(cls)
+            chains = {
+                "guards": policies.guards,
+                "interceptors": policies.interceptors,
+                "middlewares": policies.middlewares,
+                "exception_handlers": policies.exception_handlers,
+            }
+            shown = [
+                f"{name}=[{', '.join(_describe_token(c) for c in chain)}]"
+                for name, chain in chains.items()
+                if chain
+            ]
+            if not prefix and not shown:
+                continue
+            ancestors = self._placements[cls].ancestors if cls in self._placements else ()
+            if ancestors:
+                shown.append(f"inherits from {' > '.join(a.__name__ for a in ancestors)}")
+            lines.append(
+                f"Module {cls.__name__}: prefix={prefix or '/'}" + "".join(f", {part}" for part in shown)
+            )
+        return lines
+
+    def policy_classes(self) -> list[type]:
+        """Every guard, interceptor, middleware and class-form exception handler named by a module, once each."""
+        seen: dict[type, None] = {}
+        for compiled in self.modules.values():
+            meta = compiled.meta
+            for cls in (*meta.guards, *meta.interceptors, *meta.middlewares, *meta.exception_handlers):
+                if isinstance(cls, type):
+                    seen.setdefault(cls, None)
+        return list(seen)
+
+    def route_prefix(self, module_cls: type | None) -> str:
+        """The URL prefix of ``module_cls``'s own controllers: its routing-tree path plus its ``prefix=``.
+
+        ``""`` for a module that is not routed and sets no prefix. The global
+        prefix and the controller's own prefix are not included.
+        """
+        compiled = self.modules.get(module_cls) if module_cls is not None else None
+        if compiled is None:
+            return ""
+        placement = self._placements.get(module_cls) if module_cls is not None else None
+        return join_prefix(placement.tree_path if placement is not None else "", compiled.meta.prefix)
+
+    def placement(self, module_cls: type | None) -> ModulePlacement | None:
+        """The routing-tree position of ``module_cls``, or ``None`` when no tree routes it."""
+        return self._placements.get(module_cls) if module_cls is not None else None
+
+    def policies_for(self, module_cls: type | None) -> ModulePolicies:
+        """The effective module-level policies of ``module_cls`` (tree ancestors included)."""
+        if module_cls is None:
+            return NO_POLICIES
+        return self._policies.get(module_cls, NO_POLICIES)
+
     def visible_in(self, module_cls: type) -> frozenset[Any]:
         """Return the frozen set of provider tokens visible to ``module_cls``.
 
         The visible set contains the module's own providers, its own
         controllers, and everything re-exported by a transitively imported
         module. Controllers are always private to their declaring module —
-        they are never exported.
+        they are never exported. The exports of global modules
+        (``@module(is_global=True)``) are visible everywhere.
         """
         compiled = self.modules.get(module_cls)
         if compiled is None:
@@ -356,7 +499,7 @@ class ModuleGraph:
         # Own controllers are visible inside their module (e.g. when a
         # controller depends on another controller via Depends or DI), but
         # never visible to other modules.
-        return frozenset(compiled.providers | set(compiled.controllers))
+        return frozenset(compiled.providers | set(compiled.controllers) | self._global_exports)
 
 
 def _own_module_meta(cls: type) -> ModuleMeta:

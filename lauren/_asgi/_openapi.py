@@ -23,6 +23,16 @@ from ._contracts import NO_BODY, OPAQUE, UNTYPED, describe_status
 
 DEFAULT_INFO: dict[str, Any] = {"title": "lauren application", "version": "1.0.0"}
 _PARAM_LOCATIONS = {"path": "path", "query": "query", "header": "header", "cookie": "cookie"}
+
+
+def _uses_if_match(compiled: Any) -> bool:
+    """Whether a route reads ``If-Match`` (an ``IfMatch`` parameter or ``@require_if_match()``)."""
+    policy = compiled.http_policy
+    return (policy is not None and policy.require_if_match) or any(
+        ext.source == "if_match" for ext in compiled.extractions
+    )
+
+
 _STATUS = re.compile(r"^[1-5](?:[0-9]{2}|XX)$")
 _LOCATION_HEADER = {
     "description": "URL of the resource",
@@ -184,6 +194,8 @@ class _OpenAPIBuilder:
     def _route_info(self, entry: Any, compiled: Any) -> RouteInfo:
         route = entry.metadata["route_meta"]
         controller = entry.metadata["controller_meta"]
+        # Tags: the route's, else the controller's, else the owning module's (or its closest ancestor's).
+        module_tags = getattr(getattr(compiled, "module_policies", None), "tags", ())
         return RouteInfo(
             compiled.controller_cls if compiled else entry.handler_class,
             compiled.handler_fn if compiled else entry.handler,
@@ -191,7 +203,7 @@ class _OpenAPIBuilder:
             entry.path_template,
             getattr(compiled, "route_name", None) or route.name,
             tuple(getattr(compiled, "versions", ())),
-            tuple(route.tags or controller.tags),
+            tuple(route.tags or controller.tags or module_tags),
             getattr(compiled, "owning_module", None),
         )
 
@@ -314,6 +326,30 @@ class _OpenAPIBuilder:
                     if ext.has_default and ext.default is not ... and ext.default is not None:
                         schema.setdefault("default", copy.deepcopy(ext.default))
                 parameters.append(parameter)
+        # A path template parameter the handler does not read (a module / controller prefix
+        # parameter used by a guard, say) is still part of the URL: document it.
+        for name in entry.param_names:
+            if ("path", name) in seen:
+                continue
+            converter = entry.converters.get(name)
+            schema = (
+                dict(converter.openapi_schema())
+                if converter is not None
+                and not (is_builtin_converter(converter) and converter.name in ("str", "path"))
+                else {"type": "string"}
+            )
+            parameters.append({"name": name, "in": "path", "required": True, "schema": schema})
+        if compiled is not None and _uses_if_match(compiled) and ("header", "if-match") not in seen:
+            policy = compiled.http_policy
+            parameters.append(
+                {
+                    "name": "If-Match",
+                    "in": "header",
+                    "required": bool(policy is not None and policy.require_if_match),
+                    "description": "Entity-tag of the version being modified (optimistic concurrency).",
+                    "schema": {"type": "string"},
+                }
+            )
         return parameters
 
     @staticmethod
@@ -481,10 +517,16 @@ class _OpenAPIBuilder:
             statuses.add(401)
         if any(ext.reads_body for ext in compiled.extractions):
             statuses.add(413)
+        if _uses_if_match(compiled):
+            statuses.add(412)
+            if compiled.http_policy is not None and compiled.http_policy.require_if_match:
+                statuses.add(428)
         if compiled.content_gate is not None and compiled.content_gate.strict:
             statuses.add(415)
         if compiled.negotiation is not None and compiled.negotiation.strict:
             statuses.add(406)
+        if compiled.lifetime is not None and compiled.lifetime.can_time_out:
+            statuses.add(504)  # a time budget (``timeout=``, a trusted inbound deadline) can run out
         if self.config.include_500:
             statuses.add(500)
         for status in sorted(statuses):

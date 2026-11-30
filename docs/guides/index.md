@@ -14,6 +14,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `use_value`, `use_class`, `use_factory`, `use_existing`, `Token`, and `Inject` — when `@injectable` isn't enough.
 
+-   :material-transit-connection-variant: [__Advanced Dependency Injection__](advanced-di.md)
+
+    ---
+    `T | None` optional injection, `ModuleRef` for dynamic resolution without a global container, `Lazy[T]` to break cycles, `Factory[T]` for a fresh instance per call, keyed providers and `dict[str, T]` registries, and single-flight singletons.
+
 -   :material-auto-fix: [__Implicit Parameter Extraction__](implicit-params.md)
 
     ---
@@ -40,6 +45,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Automatic HEAD, optional OPTIONS, typed path converters, trailing slashes, raw-path matching, host routing and global 404/405 handlers.
 
+-   :material-sitemap-outline: [__Module Routing & Layered Policies__](module-routing.md)
+
+    ---
+    `@module(prefix=..., guards=[...])` owns a URL namespace and a policy stack; `RouterModule` nests feature areas, `global_prefix=` puts the whole API under one prefix, and every concern has one documented merge rule.
+
 -   :material-magnify-plus: [__Custom Extractors__](custom-extractors.md)
 
     ---
@@ -58,7 +68,12 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-file-download-outline: [__File Responses & XML__](file-responses.md)
 
     ---
-    `await Response.file(...)` for streamed downloads, browser-inline previews, and XML responses with `Response.xml(...)`.
+    `await Response.file(...)` for streamed downloads with `Content-Length`, `ETag` / `304`, byte ranges and Unicode-safe filenames, browser-inline previews, and XML responses with `Response.xml(...)`.
+
+-   :material-cached: [__Conditional Requests & Cache-Control__](conditional-requests.md)
+
+    ---
+    `with_etag` / `with_last_modified` give automatic `304`s, `@cache_control` / `@etag` declare caching policy, `IfMatch` + `@require_if_match()` stop lost updates with `412` / `428`.
 
 -   :material-shape-plus: [__Custom Responses__](custom-responses.md)
 
@@ -103,7 +118,7 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-lan-connect: [__WebSockets__](websockets.md)
 
     ---
-    First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed Pydantic frames, `BroadcastGroup` rooms, in-process testing.
+    First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed frames, request/reply with `ref`, `@emits` events, limits and heartbeats, concurrency with `$cancel`, `BroadcastGroup` rooms, in-process testing.
 
 -   :material-broadcast: [__Server-Sent Events__](server-sent-events.md)
 
@@ -114,6 +129,16 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     `StreamingResponse[T]` for outbound content-negotiated streams and `Stream[T]` for inbound typed iterators. SSE / NDJSON / JSON Lines, discriminated unions, bidirectional pipelines.
+
+-   :material-timer-sand: [__Request Deadlines & Client Disconnects__](request-deadlines.md)
+
+    ---
+    Stop work for clients that left: streams are cancelled on disconnect, `on_disconnect="cancel"` cancels handlers (with `request.shield()` for critical sections), and `timeout=` bounds a route (504) with an injectable `Deadline` that passes the remaining budget downstream.
+
+-   :material-radar: [__Request Context & Observability__](observability.md)
+
+    ---
+    `current_context()` and the injectable `RequestContext` (request id, route template, trace, baggage), `ObservabilityConfig`, `RequestRouted` / `RequestFinished` and WebSocket events, W3C trace propagation, phase timings and `Server-Timing`.
 
 -   :material-signal: [__Signals & Lifecycle Events__](signals.md)
 
@@ -130,10 +155,25 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Typed domain events between modules: `@on_event` handlers discovered and validated at startup, `EventBus` / request-scoped `EventPublisher`, inline / concurrent / background delivery, priorities, error policies, after-commit emission, testing aids.
 
+-   :material-power-plug: [__Plugins & Application Options__](plugins.md)
+
+    ---
+    Install a companion package with one line: `LaurenFactory.create(AppModule, plugins=[...])`. A `LaurenPlugin` adds global middlewares (ordered around the session engine), guards, providers, modules, mounts, lifecycle callbacks and OpenAPI / manifest sections through a validated `AppBuilder`; `AppOptions` is the one options model of `LaurenFactory.create` and `Lauren(...)`; mounted sub-apps start and stop with their parent.
+
+-   :material-view-module: [__Configurable & Global Modules__](configurable-modules.md)
+
+    ---
+    `ConfigurableModule[Options]` for `for_root` / `for_root_async` / `feature_module`: validated options, one module per configuration, services with ordinary lifecycle, a precise error when a template is configured twice; `@module(is_global=True)` for infrastructure exports.
+
 -   :material-puzzle: [__Socket.IO__](socketio.md)
 
     ---
     Engine.IO v4 / Socket.IO v5 adapter — `@socketio_controller`, `@on_socketio_event`, `SocketIOConnection`, automatic ACKs, DI injection.
+
+-   :material-lan-pending: [__AsyncAPI for WebSockets__](asyncapi.md)
+
+    ---
+    `app.asyncapi()` builds a validated AsyncAPI 3.0 document of your gateways at startup — channels, typed events, replies, security — served with a CSP-safe docs page; `strict=True` fails CI.
 
 -   :material-sync-circle: [__Circular Module Imports__](circular-module-imports.md)
 
@@ -153,12 +193,17 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-server-network: [__Proxy & Static Files__](proxy-and-static-files.md)
 
     ---
-    Run behind a reverse proxy with `root_path`, and serve static assets with `StaticFilesModule.for_root("/static", directory="./public")` — ETag caching, path traversal protection, multiple mounts.
+    Run behind a reverse proxy with `root_path`, and serve static assets with `StaticFilesModule.for_root("/static", directory="./public")` — validators, ranges, `immutable` assets, SPA fallback, precompressed files, dotfile and path traversal protection, multiple mounts.
 
 -   :material-link-variant: [__URLs, Proxies & Signed Links__](urls-and-proxies.md)
 
     ---
     Named routes, `request.url_for` / `url_path_for` from a name or a handler reference, the injectable `UrlBuilder`, the request URL model behind trusted proxies (`ProxyConfig`), and expiring signed links (`ValidSignature`).
+
+-   :material-api: [__Typed API Clients__](typed-clients.md)
+
+    ---
+    `ApiClient.in_process(app)` / `.http(...)` call route handlers by reference and return the declared types, typed results and the server's own error classes; contracts for consumers that cannot import the server, a sync facade, and `generate_python_client` with a drift check.
 
 -   :material-lightning-bolt: [__Background Tasks__](background-tasks.md)
 

@@ -44,6 +44,10 @@ with TestClient(app) as client:
     assert client.get("/whoami", headers={"Host": "Acme.Example.com"}).json() == {"tenant": "acme"}
 ```
 
+## Module prefixes and the global prefix
+
+A route's template is `global prefix + routing-tree path + module prefix + controller prefix + route path`. `@module(prefix="/admin")` namespaces a feature area, `RouterModule.register([...])` nests areas, and `LaurenFactory.create(..., global_prefix="/api")` puts the whole API under one prefix with a single DI container and OpenAPI document; the module prefix may hold `{param}` segments but no wildcard. See [Module Routing & Layered Policies](module-routing.md).
+
 ## Methods: HEAD, OPTIONS, any method
 
 Every `GET` route answers `HEAD` **by default**. It runs the same guard, middleware, interceptor, response-contract, cache and handler pipeline; `request.method` remains `"HEAD"`, so the handler can avoid expensive work. The sender preserves headers and omits the body, including on errors and explicit `@head` routes. For buffered responses `Content-Length` is the size the `GET` body would have had. A stream is **not iterated** on `HEAD` (its `aclose()` is called if provided), and no length is invented for it. Background tasks enqueued by the handler still run. Use `RoutingConfig(auto_head=False)` to disable the GET fallback; an explicit `@head` always wins. `Allow` on 405 includes `HEAD` whenever GET is allowed.

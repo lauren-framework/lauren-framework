@@ -83,6 +83,39 @@ Rules:
 - A provider is visible inside a module only if declared in `providers=` or exported by an imported module.
 - Exports propagate one hop; B must re-export what A needs from C.
 - `CircularModuleError` raised at startup for import cycles.
+- A controller belongs to exactly one module (`StartupError`, `reason="controller_declared_twice"`).
+
+## Module routing — prefixes, guards and the global prefix
+
+A module also owns a URL prefix and a policy stack for its **own** controllers and WebSocket gateways, so "everything in the admin area is guarded" is a property of the module:
+
+```python
+@module(
+    controllers=[AdminUsersController, AdminBillingController],
+    prefix="/admin",                # /admin/users, /admin/billing/...
+    guards=[AdminGuard],            # every route above, now and later
+    interceptors=[AuditInterceptor],
+    exception_handlers=[AdminErrors],
+    tags=["admin"],
+    metadata={"audit": True},       # defaults a controller / route overrides
+)
+class AdminModule:
+    pass
+
+# Nesting is explicit: imports= is a DI edge and never routes.
+@module(imports=[RouterModule.register([
+    Route("/backoffice", AdminModule, children=[Route("/reports", ReportsModule)]),
+])])
+class AppModule:
+    pass
+
+app = LaurenFactory.create(AppModule, global_prefix="/api", global_prefix_exclude=[HealthModule])
+```
+
+- The route template is `global prefix + tree path + module prefix + controller prefix + route path`.
+- Guards, interceptors and middlewares run ancestors, then module, then controller, then route (globals outermost); exception handlers resolve route, controller, module, ancestors, then global. Stacking accumulates.
+- Opt a route out of a module guard with metadata the guard reads (`@set_metadata("public", True)`), never with a removal decorator.
+- `Lauren().include_module(AdminModule, prefix="/admin")` is the imperative form. Full guide: `docs/guides/module-routing.md`.
 
 ## Static files — StaticFilesModule
 
@@ -192,6 +225,7 @@ pyproject.toml
 
 - Forgetting `load_dotenv()` before importing the app (singletons read env vars on construction).
 - Using `await LaurenFactory.create()` — it is **synchronous**, not async.
+- Expecting `imports=` to propagate a prefix or a guard — use `RouterModule.register` for nesting, and `global_prefix=` instead of a sub-app mount for "serve the API under `/api`".
 - Not listing a provider in `providers=[]` — it will be missing from the DI container.
 - Exporting a class that is not in `providers=` or not imported — raises `ModuleExportViolation`.
 - Exposing seeding or other admin work as an HTTP route — use a `@command` and `python -m lauren exec`.

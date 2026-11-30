@@ -16,6 +16,8 @@ from ..exceptions import OpenAPISchemaError
 DocsKind = Literal["swagger", "redoc", "scalar", "elements"]
 
 _KINDS = ("swagger", "redoc", "scalar", "elements")
+#: Bundles ``DocsAssets`` can locate: the OpenAPI renderers plus the AsyncAPI web component.
+_ASSET_KINDS = (*_KINDS, "asyncapi")
 _CDN_ASSETS = MappingProxyType(
     {
         "swagger": (
@@ -34,6 +36,10 @@ _CDN_ASSETS = MappingProxyType(
             "https://cdn.jsdelivr.net/npm/@stoplight/elements@9.0.29/web-components.min.js",
             "https://cdn.jsdelivr.net/npm/@stoplight/elements@9.0.29/styles.min.css",
         ),
+        "asyncapi": (
+            "https://cdn.jsdelivr.net/npm/@asyncapi/web-component@2.6.5/lib/asyncapi-web-component.js",
+            "https://cdn.jsdelivr.net/npm/@asyncapi/react-component@2.6.5/styles/default.min.css",
+        ),
     }
 )
 _SELF_HOSTED_FILES = MappingProxyType(
@@ -42,6 +48,7 @@ _SELF_HOSTED_FILES = MappingProxyType(
         "redoc": ("redoc.standalone.js", None),
         "scalar": ("scalar.js", None),
         "elements": ("web-components.min.js", "styles.min.css"),
+        "asyncapi": ("asyncapi-web-component.js", "default.min.css"),
     }
 )
 
@@ -53,6 +60,13 @@ def _config_error(field: str, message: str, *, reason: str = "invalid_docs_confi
 def _validate_kind(kind: str) -> None:
     if not isinstance(kind, str) or kind not in _KINDS:
         raise _config_error("kind", "DocsUI kind must be swagger, redoc, scalar, or elements.")
+
+
+def _validate_asset_kind(kind: str) -> None:
+    if not isinstance(kind, str) or kind not in _ASSET_KINDS:
+        raise _config_error(
+            "kind", "Documentation asset kind must be swagger, redoc, scalar, elements or asyncapi."
+        )
 
 
 def _validate_path(value: str, field: str) -> str:
@@ -195,7 +209,7 @@ def _asset_urls(value: str | Mapping[str, str] | None, field: str) -> str | Mapp
         raise _config_error(field, f"{field} must be a URL or a non-empty mapping from UI kind to URL.")
     copied = {}
     for kind, url in value.items():
-        _validate_kind(kind)
+        _validate_asset_kind(kind)
         copied[kind] = _validate_url(url, f"{field}.{kind}")
     return MappingProxyType(copied)
 
@@ -271,7 +285,7 @@ class DocsAssets:
 
     def js_url(self, kind: str) -> str:
         """Resolve a UI's JavaScript URL, failing if its mapping is absent."""
-        _validate_kind(kind)
+        _validate_asset_kind(kind)
         if self.mode == "cdn":
             return _CDN_ASSETS[kind][0]
         if self.mode == "self_hosted":
@@ -286,7 +300,7 @@ class DocsAssets:
 
     def css_url(self, kind: str) -> str | None:
         """Resolve a UI's optional external stylesheet URL."""
-        _validate_kind(kind)
+        _validate_asset_kind(kind)
         if self.mode == "cdn":
             return _CDN_ASSETS[kind][1]
         if self.mode == "self_hosted":

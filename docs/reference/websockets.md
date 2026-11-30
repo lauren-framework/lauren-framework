@@ -14,6 +14,32 @@ First-class WebSocket support via `@ws_controller` gateways.
 
 ::: lauren.on_error
 
+## Replies, events and limits
+
+::: lauren.WsReply
+
+::: lauren.emits
+
+::: lauren.WsLimits
+
+::: lauren.WsConcurrency
+
+## Wire protocols
+
+::: lauren.WsProtocol
+
+::: lauren.JsonEnvelopeProtocol
+
+::: lauren.RawTextProtocol
+
+::: lauren.SocketIOProtocol
+
+::: lauren.InboundFrame
+
+## AsyncAPI
+
+::: lauren.AsyncAPIConfig
+
 ## WebSocket object
 
 ::: lauren.WebSocket

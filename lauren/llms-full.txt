@@ -38,27 +38,33 @@ common mistakes.
 27. [Error Catalog](#error-catalog)
 28. [Debug Error Pages](#debug-error-pages)
 29. [Testing](#testing)
-30. [Strict Decorator Inheritance](#strict-decorator-inheritance)
-31. [OpenAPI 3.1 Generation](#openapi-31-generation)
-32. [Logging](#logging)
-33. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
-34. [Health & Readiness](#health--readiness)
-35. [Application Events](#application-events)
-36. [WebSockets](#websockets)
-37. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
-38. [Typed Streaming](#typed-streaming)
-39. [Socket.IO Compatibility](#socketio-compatibility)
-40. [Sessions](#sessions)
-41. [Stores & Caching](#stores--caching)
-42. [Codecs & content negotiation](#codecs--content-negotiation)
-43. [Configuration](#configuration)
-44. [Static Files](#static-files)
-45. [Request Arena](#request-arena)
-46. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-47. [AI Documentation Access](#ai-documentation-access)
-48. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-49. [Companion Packages](#companion-packages)
-50. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+30. [Typed Clients](#typed-clients)
+31. [Strict Decorator Inheritance](#strict-decorator-inheritance)
+32. [OpenAPI 3.1 Generation](#openapi-31-generation)
+33. [Logging](#logging)
+34. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
+35. [Health & Readiness](#health--readiness)
+36. [Application Events](#application-events)
+37. [WebSockets](#websockets)
+38. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
+39. [Typed Streaming](#typed-streaming)
+40. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
+41. [Request Context & Observability](#request-context--observability)
+42. [Socket.IO Compatibility](#socketio-compatibility)
+43. [Sessions](#sessions)
+44. [Stores & Caching](#stores--caching)
+45. [Codecs & content negotiation](#codecs--content-negotiation)
+46. [Configuration](#configuration)
+47. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+48. [Static Files](#static-files)
+49. [Request Arena](#request-arena)
+50. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+51. [AI Documentation Access](#ai-documentation-access)
+52. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+53. [Plugins & Application Options](#plugins--application-options)
+54. [Configurable & Global Modules](#configurable--global-modules)
+55. [Companion Packages](#companion-packages)
+56. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -122,7 +128,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None)`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, observability=None, global_prefix=None, global_prefix_exclude=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -159,6 +165,10 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `docs_url` | `str` | `None` | Path for Swagger UI (e.g. `"/docs"`) |
 | `redoc_url` | `str` | `None` | Path for ReDoc (e.g. `"/redoc"`) |
 | `openapi` | `OpenAPIConfig` | `None` | Startup-built OpenAPI contract and docs UIs; replaces the `openapi_*` / `docs_url` / `redoc_url` options and cannot be combined with them (see [OpenAPI 3.1 Generation](#openapi-31-generation)) |
+| `asyncapi` | `AsyncAPIConfig` | `None` | Startup-built AsyncAPI 3.0 contract of the WebSocket gateways and its docs page (see [AsyncAPI 3.0](#asyncapi-30)); cannot be combined with `asyncapi_url` / `asyncapi_docs_url` |
+| `asyncapi_url` | `str` | `None` | Serve the AsyncAPI document at this path (e.g. `"/asyncapi.json"`) |
+| `asyncapi_docs_url` | `str` | `None` | Serve the AsyncAPI docs page at this path (e.g. `"/asyncapi"`; the document defaults to `/asyncapi.json`) |
+| `ws_limits` | `WsLimits` | `None` | Default per-connection limits for every gateway that sets no `limits=` of its own (see [Wire protocols, limits and heartbeats](#wire-protocols-limits-and-heartbeats)) |
 | `arena` | `RequestArena` | `None` | Custom arena for per-request object pooling |
 | `arena_capacity` | `int` | `None` | Override arena pool capacity |
 | `json_encoder` | `JSONEncoder` | `None` | Encoder for all JSON output (responses, errors, SSE, WS) |
@@ -181,7 +191,13 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `routing` | `RoutingConfig` | `None` | HTTP router policies (defaults: auto HEAD on, auto OPTIONS off, trailing slash ignored, raw path off). See [HTTP Routing](#http-routing); invalid config raises `StartupError` (`reason="invalid_routing_config"`). |
 | `proxy` | `ProxyConfig` | `None` | Trusted reverse proxies: their `Forwarded` / `X-Forwarded-*` headers set `request.client` / `scheme` / `host` / `root_path`; ignored from any other peer (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links); `StartupError` with `reason="invalid_proxy_config"`) |
 | `public_base_url` | `str` | `None` | The app's public URL (`"https://api.example.com/backend"`): absolute links from `UrlBuilder` outside a request, and the origin of pagination `Link` URLs (`StartupError` with `reason="invalid_public_base_url"`) |
+| `on_disconnect` | `str` | `"continue"` | App default for a request whose client disconnects before the response starts: `"continue"` (finish the handler) or `"cancel"` (cancel guards, interceptors and handler; nothing is sent; telemetry status 499). A controller's or route's own `on_disconnect=` wins; streaming responses always stop. See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects) |
+| `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: no budget; a route or controller `timeout=None` opts out); exhausting it answers 504 `request_timeout` |
+| `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only: the header is client-chosen) |
+| `observability` | `ObservabilityConfig` | `None` | Request-id policy (`request_id_header`, `trust_inbound_request_id`, `echo_request_id`, `request_id_factory`), the `unmatched_route_label`, `phase_timings` and `server_timing` (`"off"` / `"debug"` / `"always"`); every request has a `RequestContext` regardless (see [Request Context & Observability](#request-context--observability); `StartupError` with `reason="observability_config"`) |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for` + the `ValidSignature` guard); `ValidSignature` without it fails with `reason="url_signing_disabled"` |
+| `global_prefix` | `str` | `None` | Prefix of every HTTP route and WebSocket gateway compiled from the module graph (`"/api"`): outside the routing-tree path, module `prefix=`, controller prefix and route path. Documentation routes (`docs_url` …), `mounts=` and `HealthModule` probes stay absolute; `StartupError` with `reason="invalid_global_prefix"` for anything that is not `""` or a path starting with `/` (see [Module routing composition](#module-routing-composition)) |
+| `global_prefix_exclude` | `Iterable[Any]` | `None` | What `global_prefix` skips: module classes (every route of the module's own controllers), controller classes, or exact pre-prefix path templates (`"/ping"`); an entry that names nothing fails with `reason="unknown_prefix_exclusion"` |
 
 `LaurenFactory.create_context(root_module, *, hosted_services=False, scheduler=False, drain_timeout=10.0, **create_kwargs)` builds the same app and wraps it in an `ApplicationContext` — the DI graph and lifecycle without HTTP, for scripts, commands and workers (see [Standalone Context & Commands](#standalone-context--commands)).
 
@@ -214,11 +230,14 @@ client = TestClient(app)
 assert client.post("/users", json={"name": "ada"}).status_code == 201
 ```
 
-`Lauren(...)` accepts every `LaurenFactory.create` option — the OpenAPI ones
-under friendlier names (`title` / `version` / `description` → `openapi_info`,
-`servers` → `openapi_servers`, `security_schemes` →
-`openapi_security_schemes`) — and differs in defaults: `/docs`, `/redoc` and
-`/openapi.json` are enabled. `debug=True` (or a `DebugConfig`) is forwarded to
+`Lauren(...)` accepts every `LaurenFactory.create` option, by construction: every
+keyword except its own FastAPI-style `title` / `version` / `description` (→
+`openapi_info`), `servers` (→ `openapi_servers`) and `security_schemes` (→
+`openapi_security_schemes`) is a field of the shared `AppOptions` model (see
+[Plugins & Application Options](#plugins--application-options)), so an option added
+to the factory is accepted here too and an unknown name is a `TypeError`. It also
+takes `options=AppOptions(...)` and `plugins=[...]` (`app.add_plugin(plugin)`), and
+differs in defaults: `/docs`, `/redoc` and `/openapi.json` are enabled. `debug=True` (or a `DebugConfig`) is forwarded to
 the factory when the app compiles — see [Debug Error Pages](#debug-error-pages);
 `app.debug` reports whether it is on. It internally creates a root module from
 the registered routes and modules. Mutators — `include_module`, `add_middleware`,
@@ -234,6 +253,11 @@ served; a failing hook raises `StartupError` (`detail={"handler": name}`).
 before it compiles). `app.url_path_for(target, **params)` compiles the app and
 builds a path; `@app.get` routes are named after their function
 (`app.url_path_for("read_item", item_id=1)`) unless they pass `name=`.
+`Lauren(global_prefix="/api", global_prefix_exclude=[...])` prefixes every route (the
+`@app.get` ones too), and `app.include_module(AdminModule, prefix="/admin")` mounts a module
+at a path exactly like `Route("/admin", AdminModule)` in a routing tree (see
+[Module routing composition](#module-routing-composition)); `include_router` keeps its
+buffered-function-route semantics.
 
 ### `LaurenApp`
 
@@ -249,7 +273,7 @@ Attributes & methods:
 - `app.lifecycle_state: AppLifecycleState` — `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED` when `startup()` raised (until it is retried; see [Lifecycle state](#lifecycle-state)).
 - `app.begin_draining(*, reason="") -> bool` — `READY → DRAINING`: readiness fails while requests are still served. Synchronous, idempotent; `True` only when it changed the state.
 - `await app(scope, receive, send)` — standard ASGI callable (HTTP + lifespan).
-- `app.mount(path, app)` — mount a sub-ASGI application at a path prefix.
+- `app.mount(path, app, *, lifespan=True)` — mount a sub-ASGI application at a path prefix; a mounted `LaurenApp` / `Lauren` is started and stopped with this app and a foreign ASGI app receives the lifespan protocol (see [Mounting Sub-Applications](#mounting-sub-applications)).
 - `app.scope(name="operation", *, values=None)` — open an `OperationScope` for request-scoped providers outside a request (see [Operation scopes](#operation-scopes-appscope)).
 - `app.type_compiler: TypeCompiler` — the type compiler `create()` used; `app.type_compiler.compile(T)` gives services the HTTP layer's validation (see [Validation](#validation)).
 - `app.validation_policy: ValidationPolicy` — the app's validation policy.
@@ -277,11 +301,23 @@ app.mount("/admin", admin_app)
 
 Any ASGI callable (not just `LaurenApp`) can be mounted — this includes Starlette, FastAPI, or raw ASGI apps.
 
+A mounted application shares the parent's lifecycle. `startup()` starts every mounted
+`LaurenApp` / `Lauren` (one that is already running is left alone) before the parent
+reports ready, so its `@post_construct` hooks run; `shutdown()` stops them after the
+parent's drain and before the parent's own `@pre_destruct` hooks. A foreign ASGI
+application receives the ASGI lifespan protocol (`lifespan.startup` /
+`lifespan.shutdown`); one that does not speak lifespan is tolerated, as ASGI servers
+do, and `app.mount(path, asgi_app, lifespan=False)` keeps an app out of it. A
+sub-application whose startup fails fails the parent's startup with `StartupError`
+(`detail["mount"]` is the prefix, `reason="mount_startup_failed"`, chained from the
+cause) and the mounts already started are stopped again. Mount before `startup()`: an
+application mounted afterwards is routed to but never started.
+
 ---
 
 ## Decorators
 
-### `@injectable(*, scope=Scope.SINGLETON, provides=None, multi=False)`
+### `@injectable(*, scope=Scope.SINGLETON, provides=None, multi=False, key=None)`
 
 Marks a class as a DI provider.
 
@@ -303,6 +339,7 @@ class DbSession:
   - `Scope.TRANSIENT` — new instance every resolution
 - `provides=[Protocol, ...]` — register the class as an implementation of one or more Protocols.
 - `multi=True` — permit multiple providers for the same token; resolution returns a list.
+- `key="stripe"` (needs `provides=[...]`) — bind under `(token, "stripe")` instead of the bare token; inject with `Annotated[T, Keyed("stripe")]` or `dict[str, T]` (see Advanced injection).
 
 **Rule:** subclasses of `@injectable` classes are NOT automatically injectable. You must re-decorate explicitly:
 
@@ -318,7 +355,7 @@ class Child(Base):  # explicit opt-in
     pass
 ```
 
-### `@module(*, controllers=None, providers=None, imports=None, exports=None, host=None, name=None)`
+### `@module(*, controllers=None, providers=None, imports=None, exports=None, host=None, name=None, prefix="", guards=None, interceptors=None, middlewares=None, exception_handlers=None, tags=None, metadata=None, on_disconnect=None, timeout=<unset>)`
 
 Declares a module boundary (NestJS-style).
 
@@ -339,12 +376,18 @@ class AppModule:
 - `exports` — subset of providers/imports re-exported to modules that import this one.
 - `host` — optional host pattern for the module’s own controllers/gateways, overridden by a controller’s `host=`; see [HTTP Routing](#http-routing).
 - `name` — namespace prefixed to the explicit route names of the module's controllers (`"accounts"` → `accounts.users.show`).
+- `prefix` — URL prefix of the module's own controllers and gateways (`"/admin"`, `"/tenants/{tenant_id}"`; no wildcard — `DecoratorUsageError` at decoration).
+- `guards`, `interceptors`, `middlewares`, `exception_handlers` — module-level policy, validated like `@use_guards` / `@use_interceptors` / `@use_middlewares` / `@use_exception_handlers`; it wraps every route of the module's own controllers *outside* the controller's and the route's.
+- `tags` — default OpenAPI tags; `metadata` — default `@set_metadata` values; `on_disconnect` / `timeout` — the module's defaults (a controller's or route's own wins). `@cache_control(...)`, `@etag(...)` and `@require_if_match()` placed on the module class are the default caching policy of its routes.
+
+See [Module routing composition](#module-routing-composition) for the path pipeline, the merge rules and the routing tree.
 
 Violations raised at startup:
 - `CircularModuleError` — an import cycle exists.
 - `ModuleExportViolation` — an export is neither declared nor imported.
+- `StartupError` (`reason="controller_declared_twice"`) — a controller is listed in two modules' `controllers=[...]` (`detail["modules"]` names both).
 
-### `@controller(prefix="", *, tags=None, summary=None, description=None, deprecated=False, security=None, consumes=None, produces=None, max_body_size=None, host=None, name=None)`
+### `@controller(prefix="", *, tags=None, summary=None, description=None, deprecated=False, security=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, host=None, name=None)`
 
 Declares a controller class. `name` namespaces the explicit route names of its routes (`@controller("/users", name="users")` + `@get("/{id}", name="show")` → `users.show`). Automatically makes the class `@injectable(scope=Scope.SINGLETON)` (NestJS behaviour): one instance for the app, so a controller may depend only on singletons. For per-request construction (request-scoped dependencies, per-request `@post_construct`), add `@injectable(scope=Scope.REQUEST)` *below* `@controller`.
 
@@ -357,7 +400,7 @@ class UserController:
 
 ### Route decorators
 
-- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, name=None)`
+- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, name=None)`
 - `@post(...)`, `@put(...)`, `@patch(...)`, `@delete(...)`, `@head(...)`, `@options(...)`
 - `@route(path="", *, methods=["GET", "POST"], **options)` — one metadata entry per verb; invalid methods raise `DecoratorUsageError` at decoration time.
 - `@any_method(path="", **options)` — catch any method at a node; explicit verb handlers win. Not an OpenAPI operation.
@@ -372,6 +415,8 @@ Each decorator attaches a `RouteMeta` to the method. Multiple route decorators o
 - `consumes` — accepted request media types (a string or a list; `type/subtype`, wildcards `*/*`, `type/*`, `application/*+json` allowed); always enforced with 415. See [Codecs & content negotiation](#codecs--content-negotiation).
 - `produces` — response media types, negotiated from `Accept` (concrete types only, first = default).
 - `max_body_size` — this route's body limit in bytes (positive `int`; larger or smaller than the app's).
+- `on_disconnect` — `"continue"` or `"cancel"`: what a client disconnect does to this route's request stage (route, else controller, else the app's `on_disconnect=`). See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
+- `timeout` — the route's time budget in seconds (positive, finite); `None` opts out of the controller's / app's budget. Exhausting it answers 504 `request_timeout`. `@controller(...)` takes both options as defaults for its routes.
 - `name` — the route name for URL building (dot-separated identifiers); without it a route is named `ControllerClass.method` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
 
 Invalid option values fail at decoration time with `DecoratorUsageError`
@@ -492,7 +537,7 @@ with TestClient(routing_app) as routing_client:
 
 ### `Request`
 
-Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none).
+Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none), `preconditions` (the conditional headers, with `check(etag=..., last_modified=...)` — see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)).
 
 URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `host` (trusted forwarded host, else the `Host` header, else the server; IPv6 keeps brackets), `port` (the scheme's default when the host names none), `root_path` (mounts, `root_path=`, a trusted `X-Forwarded-Prefix`), `base_url` (`URL("https://api.example.com/backend/")`), `full_url` (`URL("https://api.example.com/backend/users/7?x=1")`). URL building: `request.url_path_for(target, **params)`, `request.url_for(target, **params)` (absolute), `request.ws_url_for(gateway, **params)` — see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
 
@@ -518,12 +563,13 @@ Immutable value object. All `with_*` methods return new instances.
 - `Response.redirect(location, *, status=307)`
 - `Response.stream(async_iterable, *, status=200, media_type=..., headers=None)`
 - `Response.sse(async_iterable_of_events)`
-- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None)` — async; streams a file via `anyio`; auto-detects MIME; sets `Content-Disposition`; raises `FileNotFoundError` if path absent
+- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
 
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
 - `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)`
 - `delete_cookie(key, *, path="/")`
+- `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
 
 **Subclassing:**
 `Response` has no `__slots__` and is designed to be subclassed.  Any `Response` subclass returned from a handler is passed through `_coerce_to_response` unchanged (the `isinstance` check fires immediately).  All `with_*` builders preserve the concrete subclass type via `type(self).__new__(type(self))` in `_clone`.  Add domain factory classmethods, extra instance attributes, or computed properties freely.
@@ -578,7 +624,13 @@ or mutating a `Response`.
 
 `ByteStream` is the zero-copy streaming body extractor:
 `body: ByteStream` receives an async iterable of raw `bytes` chunks so
-the handler can process the body without buffering it into memory.
+the handler can process the body without buffering it into memory. A body that
+ends in `http.disconnect` before its last chunk raises `ConnectionResetError`
+(from `ByteStream`, `Request.body()` and `Request.stream()`) instead of looking complete.
+
+`Request` also reports a vanished client: `request.disconnected` (plain flag),
+`await request.is_disconnected()`, `await request.wait_disconnected()` and
+`request.shield()` — see [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
 
 `UploadFile` is the seekable multipart file-upload value and extractor;
 `FormData` is the immutable ordered text/file multi-mapping. See
@@ -1238,6 +1290,7 @@ class LegacyUser(ExtractionMarker):
 - `container.get_provider(token)` — get the `Provider` metadata.
 - `container.has_provider(token)` — membership test.
 - `container.set_singleton(cls, instance)` — manually install a singleton (useful for tests).
+- `container.module_ref(module)` — the `ModuleRef` of a module (one per module; see Advanced injection).
 
 ### Scopes and their constraints
 
@@ -1351,6 +1404,107 @@ class Settings:
 ```
 
 
+### Advanced injection: optional, `ModuleRef`, `Lazy`, `Factory`, keyed
+
+Prefer constructor injection; reach for these when the graph needs them. Everything is validated in `LaurenFactory.create` (cycles, scope narrowing, visibility, ambiguity, duplicate keys), except `ModuleRef` lookups, which apply the same rules at run time. Full guide: `docs/guides/advanced-di.md`.
+
+**Optional injection — `T | None`.** A constructor parameter, function-provider parameter, class-body field or handler parameter annotated `T | None` (or `Optional[T]`) resolves to the visible provider of `T`, or to `None` when there is none. Only a provider token is optional (`str | None` and `A | B | None` are unchanged). Ambiguity and scope violations still fail startup; a parameter default wins over `None`; an optional field with no provider is `None` unless `__init__` already assigned it; a handler `Model | None` that is a JSON body type keeps its optional-body rule (DI wins only when `T` is a provider visible from the controller's module). Each optional that found no provider is logged at `VERBOSE` during startup.
+
+```python run
+from lauren import LaurenFactory, injectable, module
+
+class SmsGateway: ...        # not registered anywhere
+
+@injectable()
+class Cache: ...
+
+@injectable()
+class Notifier:
+    cache: Cache | None                      # injected (formerly skipped silently)
+
+    def __init__(self, sms: SmsGateway | None) -> None:
+        self.sms = sms                       # None: no provider is visible
+
+@module(providers=[Cache, Notifier])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+notifier = await app.container.resolve(Notifier)
+assert notifier.sms is None and isinstance(notifier.cache, Cache)
+```
+
+**Single-flight construction.** A singleton is built once however many callers resolve it concurrently (the first constructs, the rest await it); a failure reaches every waiter and a later call retries; a request-scoped provider is built once per request cache. A provider that resolves itself while being built raises `CircularDependencyError` (`detail["reason"] == "reentrant_resolution"`).
+
+**`ModuleRef`** — a module-scoped facade that replaces a global container. Inject it (`def __init__(self, refs: ModuleRef)`); a provider gets the reference of its declaring module, a handler parameter typed `ModuleRef` its controller's module.
+
+- `refs.get(token)` — sync; an already-constructed singleton visible from the module (`MissingProviderError` when absent / invisible, `LifecycleViolationError` when not a singleton or not constructed yet).
+- `await refs.resolve(token)` — any singleton or transient token visible from the module; a `REQUEST` token raises `LifecycleViolationError`.
+- `await refs.create(cls)` — builds an **unregistered** class with DI-resolved dependencies; not cached or registered; `@post_construct` runs.
+- `refs.strict(False)` — a view that resolves across every module (explicit, for framework code).
+
+```python run
+import asyncio
+from lauren import LaurenFactory, ModuleRef, injectable, module
+
+@injectable()
+class Clock:
+    now = 1
+
+@injectable()
+class Locator:
+    def __init__(self, refs: ModuleRef) -> None:
+        self.refs = refs
+
+@module(providers=[Clock, Locator])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+refs = (await app.container.resolve(Locator)).refs
+clocks = await asyncio.gather(*(refs.resolve(Clock) for _ in range(4)))
+assert all(c is clocks[0] for c in clocks) and refs.get(Clock) is clocks[0]
+```
+
+**`Lazy[T]` and `Factory[T]`:**
+
+| | `Lazy[T]` | `Factory[T]` |
+|---|---|---|
+| Resolves | once, on the first `await lazy.get()` (memoised, single-flight) | on every `await factory()` |
+| `T` must be | any visible provider, normal scope narrowing | `Scope.TRANSIENT` (else `DIScopeViolationError`, hint: inject `T` directly) |
+| Cycle detection | the edge is **excluded**: a cycle with a `Lazy` edge is allowed | included; a cycle without a `Lazy` edge raises `CircularDependencyError` |
+
+**Keyed providers.** `@injectable(provides=[T], key="stripe")` (and `use_value` / `use_class` / `use_factory(..., key="stripe")`) binds under `(T, "stripe")` **instead of** bare `T`. Inject one with `Annotated[T, Keyed("stripe")]`, or all with `dict[str, T]` (registration order; no keyed provider fails startup; a duplicate key raises `DuplicateBindingError`). Keyed providers never appear in `list[T]`; `key=` cannot be combined with `multi=True`; exporting bare `T` exports its keyed providers.
+
+```python run
+from typing import Annotated
+from lauren import Keyed, LaurenFactory, injectable, module
+
+class PaymentProcessor:
+    name = "base"
+
+@injectable(provides=[PaymentProcessor], key="stripe")
+class Stripe(PaymentProcessor):
+    name = "stripe"
+
+@injectable(provides=[PaymentProcessor], key="paypal")
+class Paypal(PaymentProcessor):
+    name = "paypal"
+
+@injectable()
+class Checkout:
+    def __init__(self, default: Annotated[PaymentProcessor, Keyed("stripe")],
+                 processors: dict[str, PaymentProcessor]) -> None:
+        self.default, self.processors = default, processors
+
+@module(providers=[Stripe, Paypal, Checkout])
+class PaymentsModule: ...
+
+app = LaurenFactory.create(PaymentsModule)
+checkout = await app.container.resolve(Checkout)
+assert checkout.default.name == "stripe" and list(checkout.processors) == ["stripe", "paypal"]
+```
+
+Not available yet: `when=Profile(...)` / `when=Setting(...)` conditional providers and request-scoped `ModuleRef.resolve` / `Factory[RequestScoped]`.
+
 ### Operation scopes (`app.scope()`)
 
 `app.scope(name="operation", *, values=None) -> OperationScope` opens the request scope without a request, for scripts, scheduled work and other non-HTTP code. Use it as an `async with` block while the app is running (after `await app.startup()`, or inside an `ApplicationContext`, whose `ctx.scope()` is the same); `Lauren()` apps have the same method once compiled (before that it raises `LifecycleViolationError`). Commands run in a scope of their own.
@@ -1410,7 +1564,7 @@ Rules:
 - `values={Type: obj}` seeds framework values: `scope.resolve(Type)` returns `obj`, and a provider constructor parameter of that type receives it. Startup validation only accepts such a parameter for registered providers and for context types the framework declares; give your own types a provider or a default.
 - On exit, every request-scoped instance is torn down newest first: `@pre_destruct`, then `aclose()` (generator providers' teardown). HTTP requests and WebSocket connections use the same finaliser. Teardown errors are logged on the `lauren` logger and collected, never raised; an exception from the block propagates unchanged after teardown.
 - Scopes are single-use (entering twice raises `LifecycleViolationError`), do not nest or inherit, and belong to the app's container, so two apps never share instances.
-- Several coroutines of one operation may share a scope; two of them resolving the same request-scoped token for the first time concurrently may each build an instance, exactly as within one HTTP request.
+- Several coroutines of one operation may share a scope; two of them resolving the same request-scoped token for the first time concurrently share one construction (single-flight), exactly as within one HTTP request.
 - **Outside any request or scope**, resolving a `Scope.REQUEST` provider through the container (`await app.container.resolve(DbSession)`) is a leak: by default it falls back to transient behaviour — a new instance per call that is never torn down — and logs a WARN on the `lauren` logger once per provider: *"DbSession is request-scoped but was resolved outside a request or `app.scope()`; it will never be torn down. Use `app.scope()` or enable `strict_request_scope=True`."* With `LaurenFactory.create(..., strict_request_scope=True)` (also `Lauren(strict_request_scope=True)`) the same resolution raises `DIScopeViolationError` with `detail={"token": "DbSession", "reason": "no_active_scope"}`. Requests, WebSocket connections and `app.scope()` blocks are unaffected. Lauren 2.0 makes strict the default. **Rule:** resolve request-scoped providers only inside a request or `app.scope()`.
 
 | Mode | `Scope.REQUEST` provider resolved outside any scope |
@@ -1546,6 +1700,94 @@ class AppModule: ...
 Resolution rules:
 - A provider is visible inside a module if it's declared there, or imported from an `exports`-listed module.
 - Imports propagate: `A imports B` + `B imports C` makes C's exports visible to A only if B re-exports them.
+- `@module(is_global=True)` makes a module's **exports** visible to every module without an import (see [Configurable & Global Modules](#configurable--global-modules)).
+- `ConfigurableModule[Options]` templates give `for_root(...)` / `for_root_async(...)` dynamic modules a first-class contract (same section).
+- A controller belongs to exactly one module; listing it in two fails startup with `StartupError` (`reason="controller_declared_twice"`).
+
+### Module routing composition
+
+A module is a DI boundary **and** the owner of a URL namespace and a policy stack. `@module(prefix=..., guards=..., ...)` makes "everything in the admin area is guarded" a property of the module, so a controller added to it later is covered with no decorator beyond `@controller`. `imports=` stays a DI edge and never routes: a module imported by two parents must not end up with two prefixes, so nesting is declared separately with a routing tree.
+
+The effective template of an HTTP route (and of a WebSocket gateway, with `@ws_controller(path)` in place of the last two) is composed once at startup:
+
+```
+global_prefix + routing-tree path + module prefix + controller prefix + route path
+```
+
+```python run
+from lauren import ExecutionContext, LaurenFactory, Route, RouterModule, controller, get, module
+from lauren.testing import TestClient
+
+class AdminGuard:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        return ctx.request.headers.get("x-role") == "admin"
+
+@controller("/users")
+class AdminUsers:
+    @get("/{user_id}")
+    async def show(self, user_id: int) -> dict:
+        return {"id": user_id, "area": "admin"}
+
+@controller("/invoices")
+class Invoices:
+    @get("/")
+    async def index(self) -> list[dict]:
+        return []
+
+@controller("/ping")
+class Ping:
+    @get("/")
+    async def ping(self) -> dict:
+        return {"ok": True}
+
+@module(controllers=[AdminUsers], prefix="/admin", guards=[AdminGuard], tags=["admin"])
+class AdminModule: ...
+
+@module(controllers=[Invoices])  # a child of AdminModule in the tree: inherits its guard
+class BillingModule: ...
+
+@module(controllers=[Ping])
+class PingModule: ...
+
+@module(
+    imports=[
+        PingModule,
+        RouterModule.register(
+            [Route("/backoffice", AdminModule, children=[Route("/billing", BillingModule)])]
+        ),
+    ]
+)
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule, global_prefix="/api", global_prefix_exclude=[PingModule])
+with TestClient(app) as client:
+    assert client.get("/ping").json() == {"ok": True}                        # excluded: unprefixed
+    assert client.get("/api/backoffice/admin/users/7").status_code == 403    # tree path + module prefix
+    admin = {"x-role": "admin"}
+    assert client.get("/api/backoffice/admin/users/7", headers=admin).json() == {"id": 7, "area": "admin"}
+    assert client.get("/api/backoffice/billing/invoices").status_code == 403  # the ancestor's guard
+    assert client.get("/api/backoffice/billing/invoices", headers=admin).json() == []
+```
+
+**Prefixes.** `prefix` is `""` or starts with `/`, may hold `{param}` segments (guards read `ctx.request.path_params`, handlers declare the parameter, OpenAPI documents it even when no handler reads it) and may not hold a wildcard. A module's `prefix=` applies to its **own** `controllers=[...]` only. `global_prefix_exclude=` takes module classes, controller classes or exact pre-prefix templates; `HealthModule` probes are never prefixed, and documentation routes and `mounts=` are absolute.
+
+**Routing tree.** `RouterModule.register([Route(path, Module, children=[...])])` returns a generated `@module` that imports every routed module (list each feature module once). A module's tree path is the concatenation of `Route.path` from the root of its tree, followed by its own `prefix=`; an ancestor contributes its `Route.path` and its policies to its descendants, not its own `prefix=`. A module holds at most one tree position across the whole app (`StartupError`, `reason="module_routed_twice"`); a module outside every tree is routed at `global_prefix + module prefix`. `Lauren.include_module(M, prefix="/admin")` is `Route("/admin", M)` in the root tree.
+
+**Layered policies.** Every concern has one rule; stacking accumulates and never overwrites (a module guard never replaces a controller guard):
+
+| Concern | Order / rule |
+|---|---|
+| Guards | global → ancestors → module → controller → route; the first `False` / raise short-circuits |
+| Interceptors | global (outermost) → ancestors → module → controller → route (innermost) |
+| Route middlewares | ancestors → module → controller → route (global middlewares still run before routing; module middlewares are HTTP-only route layers) |
+| Exception handlers | route → controller → module → ancestors (inner to outer) → global; the first match wins (HTTP only) |
+| `metadata` | module defaults ← controller ← route per key, the closest wins (typed keys apply their own merge policy; ancestors are outer levels) |
+| OpenAPI `tags` | route, else controller, else module, else the closest ancestor module |
+| OpenAPI `security` | derived from the full guard chain, module guards included, unless a controller sets `security=` |
+| `on_disconnect` / `timeout` | route > controller > module (the closest ancestor that sets one) > app default; a module `timeout=None` opts out of the app default |
+| `@cache_control` / `@etag` / `@require_if_match` | route > controller > module (the closest ancestor) > the app default (`default_cache_control=`, `auto_etag=`) |
+
+Opt a route out of a module policy with metadata the guard reads (`@set_metadata("public", True)` or a typed `MetadataKey`), never with a removal decorator, so the effective chain stays auditable. `get_all_routes(app)` reports each route's effective `full_path`, `guards`, `interceptors`, `middlewares` and `owning_module`; `reflect_routes(cls)` stays controller-relative. A conflict after composition raises `RouterConflictError` with `detail["handlers"]` and `detail["modules"]`.
 
 ---
 
@@ -3431,6 +3673,7 @@ by `LaurenFactory.create` or at decoration time and are never HTTP-mapped;
 | `PreconditionFailedError` | `HTTPError` | 412 | `precondition_failed` | <span id="precondition-failed"></span>A conditional request header (`If-Match`, `If-Unmodified-Since`) evaluated to false. |
 | `RequestBodyTooLarge` | `HTTPError` | 413 | `request_body_too_large` | <span id="request-body-too-large"></span>The request body exceeds `max_body_size`. |
 | `UnsupportedMediaTypeError` | `HTTPError` | 415 | `unsupported_media_type` | <span id="unsupported-media-type"></span>The request body's `Content-Type` is not one the route accepts. |
+| `PreconditionRequiredError` | `HTTPError` | 428 | `precondition_required` | <span id="precondition-required"></span>The request must be conditional: a route that requires `If-Match` got none. |
 | `TooManyRequestsError` | `HTTPError` | 429 | `too_many_requests` | <span id="too-many-requests"></span>The client sent too many requests; `retry_after=` sets `Retry-After`. |
 | `ServiceUnavailableError` | `HTTPError` | 503 | `service_unavailable` | <span id="service-unavailable"></span>The server cannot handle the request right now; `retry_after=` sets `Retry-After`. |
 | `RequestTimeoutError` | `HTTPError` | 504 | `request_timeout` | <span id="request-timeout"></span>A server-side deadline was exceeded while handling the request (504). |
@@ -3459,7 +3702,7 @@ Raise the everyday statuses directly — never re-declare them:
 `MethodNotAllowedError` (405), `NotAcceptableError` (406), `ConflictError`
 (409), `GoneError` (410), `PreconditionFailedError` (412), `RequestBodyTooLarge`
 (413), `UnsupportedMediaTypeError` (415), `ExtractorError` (422),
-`TooManyRequestsError` (429), `ServiceUnavailableError` (503),
+`PreconditionRequiredError` (428), `TooManyRequestsError` (429), `ServiceUnavailableError` (503),
 `RequestTimeoutError` (504 — a *server-side* deadline, code `request_timeout`;
 not HTTP 408). For a domain code, subclass the matching built-in (it keeps the
 status, and `@exception_handler(NotFoundError)` claims it too):
@@ -3860,6 +4103,151 @@ def disable_pydantic():
 
 The `_preload_lauren` session fixture is critical: if any Lauren module is first imported while pydantic is blocked, the module-level `_PYDANTIC_AVAILABLE` flag is set to `False` permanently for that session — even after pydantic is restored. Pre-importing with all deps available prevents this contamination.
 
+### Typed assertions with `ApiClient.in_process`
+
+Instead of `client.get(f"/users/{id}").json()` (a URL string and a `dict`), call the handler by reference
+and assert on the declared type — see **Typed Clients**:
+
+```python
+async with ApiClient.in_process(app) as api:          # lauren.client; current event loop, lifespan included
+    user = await api.call(UserController.get_user, id=42)      # -> UserOut
+    created = await api.call(UserController.create, body=CreateUser(name="Ada"))
+    assert isinstance(created, Created) and created.location == f"/users/{created.value.id}"
+    with pytest.raises(UserNotFound):                          # the class the server raised
+        await api.call(UserController.get_user, id=999)
+# synchronous tests: with ApiClient.sync_in_process(app) as api: api.call(...)
+```
+
+---
+
+## Typed Clients
+
+`lauren.client` (not re-exported from the root) calls a Lauren app's route
+handlers **by reference** and returns the declared types. It reads the compiled
+extraction plans, response contracts (F01), type compiler (F02), error classes
+(F05) and URL templates (F10) of the app — never starting it — so what it sends is
+what the server's extractors read back. Public names: `ApiClient`,
+`SyncApiClient`, `ApiError`, `ApiStream`, `Transport`, `RawRequest`,
+`RawResponse`, `InProcessTransport`, `HttpxTransport`, `ClientContract`,
+`build_contract`, `generate_python_client`, `GeneratedClient`, `ClientDrift`,
+`lauren_extensions`; the read-only route view is `lauren.reflect.get_route_plan`
+(`RoutePlan`, `ParamPlan`, `BodyPlan`, `ResultPlan`, `WireField`).
+
+```python run
+from dataclasses import dataclass
+
+from lauren import Created, LaurenFactory, NotFoundError, Query, controller, get, module, post, raises
+from lauren.client import ApiClient, ApiError, build_contract, generate_python_client
+
+
+@dataclass
+class AccountOut:
+    id: int
+    owner: str
+
+
+@dataclass
+class OpenAccount:
+    owner: str
+
+
+class AccountNotFound(NotFoundError):
+    code = "account_not_found"
+
+
+@controller("/accounts")
+class AccountController:
+    @get("/{id}")
+    @raises(AccountNotFound)
+    async def show(self, id: int) -> AccountOut:
+        if id == 404:
+            raise AccountNotFound("no such account", detail={"id": id})
+        return AccountOut(id, "ada")
+
+    @post("/")
+    async def open(self, body: OpenAccount) -> Created[AccountOut]:
+        return Created(AccountOut(9, body.owner), location="/accounts/9")
+
+    @get("/")
+    async def by_owner(self, owners: Query[list[str]]) -> list[AccountOut]:
+        return [AccountOut(i, o) for i, o in enumerate(owners)]
+
+
+@module(controllers=[AccountController])
+class AccountModule:
+    pass
+
+
+account_app = LaurenFactory.create(AccountModule)
+
+async with ApiClient.in_process(account_app) as api:        # no sockets; lifespan runs on async with
+    assert await api.call(AccountController.show, id=7) == AccountOut(7, "ada")
+    opened = await api.call(AccountController.open, body=OpenAccount("grace"))
+    assert isinstance(opened, Created) and opened.location == "/accounts/9"
+    listed = await api.call(AccountController.by_owner, owners=["a,b", "c"])   # ?owners=a%2Cb&owners=c
+    assert [a.owner for a in listed] == ["a,b", "c"]
+    try:
+        await api.call(AccountController.show, id=404)
+    except AccountNotFound as exc:                           # the class the server raised
+        assert exc.code == "account_not_found" and exc.detail == {"id": 404}
+    try:
+        await api.call(AccountController.show)               # TypeError before anything is sent
+    except TypeError as exc:
+        assert "missing required parameter 'id'" in str(exc)
+
+contract = build_contract(account_app)                       # JSON for consumers that cannot import the app
+assert contract.sha256 == build_contract(account_app).sha256
+generated = generate_python_client(account_app, package="accounts_client")
+assert "def show(self, *, id: int) -> AccountOut:" in generated.files["client.py"]
+```
+
+### ApiClient
+
+- `ApiClient.in_process(app, *, client=None, validate_params=False, timeout=None, errors=(), **options)`
+  — ASGI on the current event loop through `AsyncTestClient`; `async with` starts and stops the app.
+  `client=` shares an existing `AsyncTestClient` (one driver per app: a second one raises).
+- `ApiClient.http(base_url, *, app=None, contract=None, client=None, ...)` — `httpx` (optional:
+  `pip install "lauren[client]"`; a missing install raises `ImportError` naming the extra). `app` is the
+  remote service's app, imported but **not started**; `contract` replaces it.
+- `ApiClient.from_contract(contract, *, base_url=None, transport=None, ...)` — no server types: operations
+  are called by route name or `operationId`, bodies decode to plain JSON data.
+- `ApiClient(transport, *, app=None, contract=None, ...)` — any `Transport` (`async send(RawRequest) ->
+  RawResponse`); `SyncApiClient` / `ApiClient.sync_in_process(app)` are the blocking twins
+  (`TestClient` portal loop, `httpx.Client`).
+- `await api.call(handler, /, *, route=None, headers=None, timeout=None, **params)`; `api.plan(handler)`
+  returns the `RoutePlan`.
+
+### Binding and decoding
+
+- Parameters bind by **handler parameter name**: path (percent-encoded through the route's URL template),
+  query (`list` repeats the key; a model query parameter spreads over its wire fields), header / cookie
+  (wire names; `_` → `-`), the body parameter, form fields and uploads (`(filename, bytes[, type])`).
+  Model bodies are projected onto the declared type, encoded with the app's encoder / codecs.
+- `Request`, `ExecutionContext`, `BackgroundTasks`, `Session`, DI and state parameters are server-filled:
+  passing them, unknown names or omitting required ones raises `TypeError` listing the accepted names. A
+  handler on several routes needs `route=` (route name or `(method, path_template)`), else `LookupError`.
+- Results: the status picks the declared F01 result — `Created(value, location=)`, `Accepted`, `Ok`,
+  `NoContent()` are rebuilt; the body is validated into the declared type. Undeclared success status →
+  `ApiError(code="undeclared_status")`; a body that does not fit → `ApiError(code="response_decode_error")`
+  (`detail["issues"]`). `StreamingResponse[T]` → `ApiStream` of items; `EventStream` → `ServerSentEvent`s;
+  `Page[T]` → the JSON envelope.
+- Errors: default / `rfc7807` / `rfc9457` envelopes are re-raised as the server's class
+  (`@raises` classes, then `error_catalog()`, then `errors=[...]`) through `LaurenError.from_payload`;
+  an unknown `code` raises `ApiError(status, code, message, detail)` — **not** a `LaurenError`.
+- `validate_params=True` validates arguments (constraints included) with the app's validators before
+  sending and raises `ValidationFailed`.
+
+### Contracts, generators and drift
+
+- `build_contract(app)` → `ClientContract` (`data`, `sha256`, `to_json()`, `from_json()`): every route's
+  wire plan, results, `@raises` codes and the OpenAPI hash.
+- `generate_python_client(app_or_document, *, package, models="dataclass" | "pydantic", client_name=None)` →
+  `GeneratedClient` (`files`, `contract_sha256`, `write(dir)`, `check(dir) -> ClientDrift`): a standalone
+  package (`httpx` only) with models, one error class per `x-lauren-error-codes` code, keyword-only typed
+  sync / async methods, `py.typed` and `.lauren-client.json`. `ClientDrift.ok` / `.summary()` gate CI.
+- `OpenAPIConfig(transformers=[lauren_extensions])` adds `x-lauren-route-name` and `x-lauren-controller`
+  to every operation. A TypeScript generator belongs to `lauren-cli`; any OpenAPI 3.1 generator also works.
+
 ---
 
 ## Strict Decorator Inheritance
@@ -4161,7 +4549,7 @@ from lauren import SignalBus
 from lauren.signals import (
     StartupBegin, StartupComplete,
     ShutdownBegin,
-    RequestReceived, RequestComplete,
+    RequestReceived, RequestRouted, RequestComplete, RequestFinished,
     LifecycleEvent,
 )
 
@@ -4179,11 +4567,14 @@ Full event hierarchy:
 | `StartupBegin` | `lifespan.startup` arrives; `@post_construct` not yet run |
 | `StartupComplete` | All `@post_construct` hooks finished |
 | `ShutdownBegin` | `lifespan.shutdown` or OS signal received |
-| `RequestReceived` | ASGI scope parsed into a `Request` |
-| `RequestComplete` | Final response produced (also on errors); emitted just before it is sent |
-| `BackgroundTaskStarted` | Background task begins |
+| `RequestReceived` | ASGI scope parsed into a `Request` (`request`, `context`) |
+| `RequestRouted` | A route matched (`context`, `route`, `handler`, `controller`) |
+| `RequestComplete` | Final response produced (also on errors); emitted just **before** it is sent, so it is not "sent" and `duration_s` excludes a streamed body (`context`, `route` added) |
+| `RequestFinished` | The request is over: last byte sent, client gone or timed out; exactly once (`context`, `status`, `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `duration_s`, `error`) — see [Request Context & Observability](#request-context--observability) |
+| `BackgroundTaskStarted` | Background task begins (`task_id`, `func`, `context`) |
 | `BackgroundTaskComplete` | Background task finishes successfully |
 | `BackgroundTaskFailed` | Background task raises |
+| `WebSocketConnected` / `WebSocketMessageHandled` / `WebSocketClosed` | A WebSocket connection was accepted, a frame was dispatched, the connection closed (each carries `context`) |
 | `EventHandlerFailed` | An `@on_event` handler raised or was cancelled at shutdown (`event_type`, `handler`, `error`, `mode`, `event`) |
 | `HostedServiceStarted` / `HostedServiceStopped` / `HostedServiceFailed` | A hosted service starts (each restart too), ends for good, raises (see [Hosted Services & Scheduling](#hosted-services--scheduling)) |
 | `JobStarted` / `JobCompleted` / `JobFailed` / `JobSkipped` | A scheduled job run starts, completes, fails (timeouts, cancellation) or is skipped |
@@ -4651,6 +5042,7 @@ instance.
 | `await ws.send_text(s)`      | Send a text frame.                       |
 | `await ws.send_bytes(b)`     | Send a binary frame.                     |
 | `await ws.send_json(obj)`    | JSON-encode and send. Handles Pydantic models, dataclasses, and standard JSON types. |
+| `await ws.emit(obj)` / `await ws.emit("event", data)` | Push a server → client event through the gateway's protocol (`@emits` registry); see [Request/reply, outbound events and the wire envelope](#replies-outbound-events-and-the-wire-envelope). |
 | `await ws.close(code=1000, reason="")` | Initiate server-side close. Idempotent. |
 
 Properties: `path`, `path_template`, `path_params`, `headers`,
@@ -4659,8 +5051,9 @@ Properties: `path`, `path_template`, `path_params`, `headers`,
 `close_reason`, and the URL model — `client` (`ClientInfo`), `scheme`
 (`"ws"` / `"wss"`), `host`, `port`, `root_path`, `base_url` — plus
 `url_for` / `url_path_for` / `ws_url_for` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
-`@ws_controller(path, *, tags=None, summary=None, description=None, name=None)`
-names the gateway for `ws_url_for` (default: the class name).
+`@ws_controller(path, *, tags=None, summary=None, description=None, host=None, name=None, protocol=None, limits=None, heartbeat=None, on_message_denied="reply", strict_events=False, validate_outbound=None, concurrency=None)`
+names the gateway for `ws_url_for` (default: the class name); the keyword options
+are explained below.
 
 ### Typed dispatch and discriminated unions
 
@@ -4783,6 +5176,297 @@ async with client.connect("/chat/42") as alice, client.connect("/chat/42") as bo
 The session context-manager guarantees the server task is awaited so
 any unhandled server-side exception propagates into the test harness.
 
+### Replies, outbound events and the wire envelope
+
+The default wire format (`JsonEnvelopeProtocol`, `"lauren.json.v1"`) is JSON
+objects. A frame may carry an optional `ref` (a string up to 64 characters or an
+integer) and a handler's **return value is its reply**:
+
+| Direction | Frame |
+|---|---|
+| client → server | `{"event": "chat.send", "data": {...}, "ref": "42"}` — without `data`, the whole frame is the payload |
+| reply (ok) | `{"event": "chat.send", "ref": "42", "ok": true, "data": <return value>}` — `data: null` for `None` is the acknowledgement |
+| reply (error) | `{"event": "chat.send", "ref": "42", "ok": false, "error": {"code", "message", "detail"}}` — the connection stays open |
+| server push | `{"event": "token_usage", "data": {...}}` — `await ws.emit(...)` |
+| uncorrelated error | `{"error": {"code", "message", "detail"}}` — a frame without `ref`, or `reply="never"` |
+| control (`$` prefix is reserved) | `$cancel` (with a `ref`), `$heartbeat`, `$heartbeat_ack` |
+
+`@on_message(event, *, reply="auto" | "always" | "never")` picks when a reply is
+sent: `"auto"` (default) answers frames that carry a `ref` with exactly one
+frame — the value, an ack for `None`, or the error (`WebSocketError` /
+`HTTPError` keep their own `code`; anything else is `internal_error`; a guard
+denial is `forbidden`) — and sends nothing for a frame without one (errors are
+then uncorrelated error frames, as in 1.x); `"always"` also replies without a
+`ref`; `"never"` never replies. A handler may return `WsReply(data, event="other.name")`
+to choose the reply's event name. `@on_message("$x")` fails startup
+(`StartupError`, `detail.reason="ws_reserved_event"`).
+
+```python run
+from dataclasses import dataclass
+from lauren import Json, LaurenFactory, WsReply, module, on_message, ws_controller
+from lauren.testing import WsReplyError, WsTestClient
+
+@dataclass
+class HistoryQuery:
+    limit: int
+
+@ws_controller("/history/{room_id}")
+class HistoryGateway:
+    @on_message("history.get")                          # reply="auto": frames with a ref get one reply
+    async def history(self, body: Json[HistoryQuery], room_id: str) -> list[dict]:
+        return [{"room": room_id, "n": n} for n in range(body.limit)]
+
+    @on_message("typing", reply="never")                # fire-and-forget, even with a ref
+    async def typing(self) -> None: ...
+
+    @on_message("ping", reply="always")                 # replies to frames without a ref too
+    async def ping(self) -> dict:
+        return {"pong": True}
+
+    @on_message("rename")
+    async def rename(self) -> WsReply:
+        return WsReply({"name": "new"}, event="renamed")
+
+@module(controllers=[HistoryGateway])
+class HistoryModule: ...
+
+history_app = LaurenFactory.create(HistoryModule)
+async with WsTestClient(history_app).connect("/history/r1") as ws:
+    assert await ws.request("history.get", {"limit": 2}) == [
+        {"room": "r1", "n": 0}, {"room": "r1", "n": 1},
+    ]
+    await ws.send_event("ping")                         # no ref: a bare reply frame
+    assert await ws.receive_json() == {"event": "ping", "ok": True, "data": {"pong": True}}
+    try:
+        await ws.request("nope")                        # unknown event: an ok=false reply
+    except WsReplyError as error:
+        assert error.code == "websocket_validation_error"
+```
+
+**Outbound events.** `@emits(Model, event="name")` (stackable, read from the
+gateway's own `__dict__`) declares a server → client event. `await ws.emit(obj)`
+sends the event registered for `type(obj)`; `await ws.emit("name", data)` names
+it explicitly. Both go through the gateway's protocol and the app's JSON
+encoder, work from any code holding the `WebSocket`, and the declarations feed
+the AsyncAPI document. `@ws_controller(..., strict_events=True)` makes emitting
+an undeclared event name raise `WebSocketError`;
+`@ws_controller(..., validate_outbound=True)` validates declared payloads before
+sending (default: on under `debug=` and in `WsTestClient` sessions, off in
+production). A duplicate event or a type mapped to two events fails startup
+(`detail.reason="ws_duplicate_emit"`).
+
+```python run
+from dataclasses import dataclass
+from lauren import LaurenFactory, WebSocket, emits, module, on_message, ws_controller
+from lauren.testing import WsTestClient
+
+@dataclass
+class TokenUsage:
+    model: str
+    input_tokens: int
+    output_tokens: int
+
+@emits(TokenUsage, event="token_usage")
+@ws_controller("/billing", strict_events=True)
+class BillingGateway:
+    @on_message("run")
+    async def run(self, ws: WebSocket) -> None:
+        await ws.emit(TokenUsage(model="m", input_tokens=10, output_tokens=3))
+
+@module(controllers=[BillingGateway])
+class BillingModule: ...
+
+async with WsTestClient(LaurenFactory.create(BillingModule)).connect("/billing") as ws:
+    await ws.send_event("run")
+    assert await ws.expect_event("token_usage") == {"model": "m", "input_tokens": 10, "output_tokens": 3}
+```
+
+**Test helpers.** `WsTestClient(app, timeout=2.0)` bounds every wait.
+`await ws.request(event, data=None, *, ref=None, timeout=None)` sends with a fresh
+`ref` and returns the reply's `data` (`WsReplyError` — `.code`, `.error`, `.frame` —
+on `ok: false`, `TimeoutError` when none arrives); `await ws.expect_event(event, *,
+timeout=None)` waits for a push and returns its `data`; `await ws.cancel(ref)`
+sends `$cancel`; `await ws.send_event(event, data, ref=...)`. Frames skipped while
+waiting stay buffered for the next `receive*`. `TestClient.websocket_connect`
+sessions have the same synchronous helpers.
+
+### Wire protocols, limits and heartbeats
+
+`@ws_controller(path, *, protocol=None, limits=None, heartbeat=None,
+on_message_denied="reply", strict_events=False, validate_outbound=None,
+concurrency=None)`:
+
+* `protocol` — a `WsProtocol` instance (`name`, `subprotocols`, `on_open(ws)`,
+  `decode(text) -> InboundFrame | ControlFrame | None`, `encode_event`,
+  `encode_reply`, `encode_error`, `heartbeat()`; the `encode_*` methods receive
+  the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
+  (default), `RawTextProtocol()` (every text frame goes undecoded to
+  `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`.
+  A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
+  Protocols are shared by every connection: keep per-connection state on `ws.state`.
+* **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
+  `accept()` selects the first of the protocol's `subprotocols` it offered
+  (`ws.accept(subprotocol=...)` wins). A protocol whose `subprotocols` has no
+  `""` entry rejects a client that offers none of them with close code 1002.
+* `limits=WsLimits(max_message_bytes=, messages_per_second=, burst=, idle_timeout=)`
+  — an oversized frame closes with 1009 (`message_too_big`); a token bucket per
+  connection answers frames over budget with a `rate_limited` error (correlated
+  when the frame has a `ref`) and closes with 1008 once the connection keeps going
+  `burst` frames over budget; no inbound frame for `idle_timeout` seconds closes
+  with 1001. App-wide default: `LaurenFactory.create(..., ws_limits=WsLimits(...))`;
+  a gateway's own `limits=` wins.
+* `heartbeat=30.0` — send the protocol's heartbeat frame every N seconds
+  (`{"event": "$heartbeat"}` for the JSON envelope; a client `$heartbeat` is answered
+  with `$heartbeat_ack`). Off by default for the JSON envelope. Transport-level
+  pings remain the ASGI server's job (`uvicorn --ws-ping-interval` /
+  `--ws-ping-timeout`, hypercorn, granian).
+* `on_message_denied="close"` — a per-message guard denial closes the connection
+  with 1008 (reason: the guard's `deny_error` code) instead of an error reply.
+
+`socketio_controller` is `@ws_controller(path, protocol=SocketIOProtocol(...))`
+plus the `@on_socketio_event` mapping; the protocol sends the Engine.IO `PING`
+every `ping_interval` and closes the connection with 1001 when no `PONG` follows
+within `ping_timeout`, so official v4 clients stay connected. The runtime no
+longer patches any module for Socket.IO.
+
+```python run
+from lauren import JsonEnvelopeProtocol, LaurenFactory, WsLimits, module, on_message, ws_controller
+
+@ws_controller(
+    "/limited",
+    protocol=JsonEnvelopeProtocol(),
+    limits=WsLimits(max_message_bytes=64_000, messages_per_second=20, burst=40, idle_timeout=120.0),
+    heartbeat=30.0,
+)
+class LimitedGateway:
+    @on_message("echo")
+    async def echo(self) -> str:
+        return "ok"
+
+@module(controllers=[LimitedGateway])
+class LimitedModule: ...
+
+limited_app = LaurenFactory.create(LimitedModule, ws_limits=WsLimits(idle_timeout=300.0))
+assert limited_app.asyncapi()["channels"]["LimitedGateway"]["x-lauren-limits"]["heartbeat"] == 30.0
+```
+
+### Concurrency and cancellation
+
+By default a connection handles one frame at a time: a long handler delays the
+next frame, including a "stop" request. `@ws_controller(...,
+concurrency=WsConcurrency(max_in_flight=8, ordered=("chat.send",), drain_timeout=5.0))`
+processes up to `max_in_flight` frames of the connection at once.
+
+* `{"event": "$cancel", "ref": "17"}` is read immediately and cancels the frame
+  with that `ref` — running or still queued; the handler sees `asyncio.CancelledError`
+  and the client gets `{"ok": false, "error": {"code": "cancelled", ...}}` (nothing
+  for a `reply="never"` handler). Unknown refs are ignored.
+* The reader stops reading when the limit is reached (it looks ahead by at most
+  `max_in_flight` frames), so a slow server pushes back on the transport instead
+  of buffering.
+* `ordered=("a", "b")` runs those events strictly one after another in arrival
+  order; `ordering_key=lambda event, data: data["room"]` (`data` is the decoded
+  payload) is the general form — frames with equal keys run FIFO, `None` means
+  unordered.
+* On disconnect every in-flight frame is cancelled and given `drain_timeout`
+  seconds before `@on_disconnect`, then scope teardown, run.
+* Request-scoped providers stay per **connection**, so concurrent handlers share
+  them. Sends are serialised per connection while concurrency is on.
+* `max_in_flight=1` (the default) is the sequential loop at no extra cost.
+
+```python run
+import asyncio
+from lauren import LaurenFactory, WsConcurrency, module, on_message, ws_controller
+from lauren.testing import WsReplyError, WsTestClient
+
+@ws_controller("/assistant", concurrency=WsConcurrency(max_in_flight=4))
+class AssistantGateway:
+    @on_message("generate")
+    async def generate(self) -> str:
+        await asyncio.Event().wait()                     # a stream that never ends on its own
+        return "unreachable"
+
+    @on_message("status")
+    async def status(self) -> str:
+        return "idle"
+
+@module(controllers=[AssistantGateway])
+class AssistantModule: ...
+
+async with WsTestClient(LaurenFactory.create(AssistantModule)).connect("/assistant") as ws:
+    running = asyncio.ensure_future(ws.request("generate", ref="17"))
+    assert await ws.request("status") == "idle"          # not blocked behind the generation
+    await ws.cancel("17")
+    try:
+        await running
+    except WsReplyError as error:
+        assert error.code == "cancelled"
+```
+
+### AsyncAPI 3.0
+
+`app.asyncapi()` returns the AsyncAPI 3.0 document of the WebSocket gateways,
+built **once at startup** from the compiled gateways and cached. Enable the
+served document and docs page with `LaurenFactory.create(..., asyncapi_url="/asyncapi.json",
+asyncapi_docs_url="/asyncapi")` or `asyncapi=AsyncAPIConfig(...)` (the two forms
+cannot be mixed: `OpenAPISchemaError`, `detail.reason="conflicting_config"`;
+`Lauren(...)` accepts the same options and has `app.asyncapi()` after startup).
+
+| Lauren | AsyncAPI |
+|---|---|
+| `@ws_controller("/chat/{room_id}", summary=, description=, tags=)` | a channel: `address`, `parameters`, `x-lauren-protocol`, `x-lauren-limits`, ws `bindings` (`Query[...]` / `Header[...]` of `@on_connect`) |
+| `@on_message("chat.send")` + `body: Json[ChatMessage]` | a `receive` operation; the message payload is the wire envelope with `data` → the model |
+| return annotation / `reply=` | the operation's `reply` (an `ok` / error `oneOf`; `WsError` component); none for `reply="never"` |
+| `@emits(TokenUsage, event="token_usage")` | a `send` operation |
+| guards decorated with `@openapi_security(...)` | operation `security` + `components.securitySchemes` (from `openapi_security_schemes=` / `OpenAPIConfig.security_schemes`, converted to AsyncAPI scheme types) |
+
+Schemas come from the same registry and type compiler as the OpenAPI document,
+so a model used by HTTP routes and gateways is one component with one name in
+both. `AsyncAPIConfig(info=, url="/asyncapi.json", docs_url="/asyncapi",
+strict=False, servers=, security_schemes=, component_names="short",
+assets=DocsAssets.cdn(), transformers=(), build=None)` — `strict=True` raises
+`OpenAPISchemaError` (with `detail["issues"]`) from `LaurenFactory.create` for
+anything the generator cannot describe; the default logs and keeps the issues on
+`app.asyncapi_issues`. The docs page loads the AsyncAPI web component from a
+pinned CDN URL (or `DocsAssets.urls(js=..., css=...)`) and, like the OpenAPI
+pages, carries no inline script.
+
+```python run
+from dataclasses import dataclass
+from lauren import AsyncAPIConfig, Json, LaurenFactory, emits, module, on_message, ws_controller
+
+@dataclass
+class ChatMessage:
+    text: str
+
+@dataclass
+class Typing:
+    user: str
+
+@emits(Typing, event="typing")
+@ws_controller("/rooms/{room_id}", tags=["chat"])
+class RoomGateway:
+    @on_message("chat.send")
+    async def send(self, body: Json[ChatMessage]) -> ChatMessage:
+        return body
+
+@module(controllers=[RoomGateway])
+class RoomModule: ...
+
+room_app = LaurenFactory.create(RoomModule, asyncapi=AsyncAPIConfig(strict=True))
+document = room_app.asyncapi()
+assert document["asyncapi"] == "3.0.0"
+assert document["channels"]["RoomGateway"]["address"] == "/rooms/{room_id}"
+assert document["operations"]["RoomGateway.chat.send"]["action"] == "receive"
+assert document["operations"]["RoomGateway.typing"]["action"] == "send"
+assert "ChatMessage" in document["components"]["schemas"]
+```
+
+`reflect_ws_messages(cls)` / `get_all_ws_gateways(app)` report the real types:
+`ReflectedWsMessage.payload_model` (the `Json[...]` type), `.reply_model`, `.reply`,
+`.guards`, `.interceptors`; `ReflectedWsGateway.emits`, `.protocol`, `.limits`.
+
 ### Inheritance
 
 Subclasses of `@ws_controller` classes are NOT auto-mounted. The
@@ -4822,6 +5506,14 @@ killing long-lived connections.
 
 `last_event_id(request.headers)` reads the browser's `Last-Event-ID`
 header for resumable streams.
+
+**Cancellation safety.** uvicorn never cancels the app when the client
+disconnects and its `send()` silently drops data, so Lauren reads
+`http.disconnect` itself and cancels the stream: the producer gets
+`CancelledError` at its next `await` (or `aclose()` at a `yield`), within a
+tick of the disconnect, whatever the route's `on_disconnect` policy. Put
+cleanup in `try`/`finally` — it always runs (see
+[Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)).
 
 ### Server-Sent Events Helpers
 
@@ -4874,6 +5566,214 @@ The `Stream` extractor and `StreamReader[T]` consumer give the same
 typed-iteration story for *receiving* a stream from the client. Each inbound
 item is validated by the app's compiled validator for `T`; a bad item raises
 `ExtractorError` whose issues are rooted at `["item", <index>]`.
+
+---
+
+## Request Deadlines & Client Disconnects
+
+ASGI servers that advertise HTTP spec 2.3 (uvicorn, hypercorn, granian, daphne)
+never cancel the application when the client disconnects, and `send()` silently
+drops data: the only signal is `receive()` answering `{"type": "http.disconnect"}`.
+Lauren reads it for you (one watcher task per request that needs it, started only
+after the request body is complete so a body chunk is never stolen).
+
+| Need | API |
+|---|---|
+| Streams stop when the client leaves | automatic: `EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file` are cancelled (their `finally` runs) whatever the route's policy |
+| Cancel a handler for a vanished client | `on_disconnect="cancel"` on a route / controller / `LaurenFactory.create(on_disconnect=...)` |
+| Protect a critical section | `async with request.shield():` (also `with`; works for deadlines too) |
+| Poll | `request.disconnected` (flag, thread-safe), `await request.is_disconnected()`, `await request.wait_disconnected()` |
+| Bound a route's runtime | `timeout=` on a route / controller, `LaurenFactory.create(default_timeout=...)` → 504 `request_timeout` |
+| Read / pass on the remaining budget | a `deadline: Deadline` handler parameter |
+
+Defaults are unchanged: `on_disconnect="continue"`, no time budget. A route that
+neither opts in nor streams takes exactly the path it took before.
+
+```python run
+import asyncio
+from lauren import Deadline, EventStream, Json, LaurenFactory, Request, controller, get, module, post
+from lauren.testing import TestClient
+
+cancelled: list[str] = []
+
+@controller("/ai", on_disconnect="cancel")           # default of every route of the controller
+class AiController:
+    @post("/complete")                               # inherits "cancel"
+    async def complete(self, body: Json[dict]) -> dict:
+        try:
+            await asyncio.sleep(30)                  # the model call
+        except asyncio.CancelledError:
+            cancelled.append("complete")             # the client left: stop paying for tokens
+            raise
+        return {}
+
+    @post("/charge", on_disconnect="continue")       # the route wins: finish the payment
+    async def charge(self, body: Json[dict], request: Request) -> dict:
+        async with request.shield():                 # never cancelled, even under "cancel"
+            ...
+        return {"ok": True}
+
+    @get("/search", timeout=0.05)                    # 50 ms budget -> 504 request_timeout
+    async def search(self, deadline: Deadline) -> dict:
+        assert 0 < deadline.remaining() <= 0.05      # math.inf on a route without a budget
+        await asyncio.sleep(30)
+        return {}
+
+@module(controllers=[AiController])
+class AiModule:
+    pass
+
+with TestClient(LaurenFactory.create(AiModule)) as client:
+    aborted = client.post("/ai/complete", json={"prompt": "hi"}, disconnect_after=0.05)
+    assert aborted.aborted and aborted.status_code is None and cancelled == ["complete"]
+    assert client.post("/ai/charge", json={}).json() == {"ok": True}
+    slow = client.get("/ai/search")
+    assert slow.status_code == 504 and slow.json()["error"]["code"] == "request_timeout"
+```
+
+### `on_disconnect`
+
+- Values `"continue"` (default) and `"cancel"`; precedence route > controller > app (`@module(...)` has no such option yet). A bad value raises `DecoratorUsageError` (`reason="invalid_on_disconnect"`) or, on the factory, `StartupError`.
+- `"cancel"` runs guards + interceptors + extraction + handler in one `anyio.CancelScope`. On disconnect: the stage is cancelled, **nothing is sent**, `RequestComplete(status=499, client_disconnected=True)` fires, the request log line is `INFO`, and queued `BackgroundTasks` are discarded (handles `"cancelled"`). Request-scoped providers are still finalised.
+- The watcher only reads `receive()` once the body is complete (`body()` / `stream()` / `ByteStream` read the last chunk, or `Content-Length: 0`, or no length on `GET` / `HEAD` / `OPTIONS` / `DELETE`). A body the handler never reads is not watched.
+- Sync handlers cannot be interrupted: the request is released (`anyio.to_thread.run_sync(..., abandon_on_cancel=True)`), the thread's result is dropped, and a startup warning says so. Poll `request.disconnected` from the thread.
+- `on_disconnect="continue"` still sets `request.disconnected` for whoever listens (`is_disconnected()`, `wait_disconnected()`), and the response `send` is attempted.
+
+### Truncated bodies
+
+`Request.body()`, `Request.stream()` and `ByteStream` raise `ConnectionResetError("client disconnected before the request body was complete")` and set `request.disconnected` when `http.disconnect` arrives before the last chunk. The dispatcher maps any `ConnectionError` raised while the client is known to be gone to the client-gone outcome above (no response, status 499 in telemetry); no error class is added. `StreamReader[T]` still ends its iteration on a disconnect (an endless client stream ends that way) but sets the flag.
+
+### `timeout=` and `Deadline`
+
+- `timeout=` (seconds, positive and finite) bounds the request stage — guards, interceptors, extraction, handler — not global middleware and not a streaming body. Expiry cancels the stage and raises `RequestTimeoutError` (504, `request_timeout`, `detail={"timeout": seconds}`) into the normal error pipeline, so `@exception_handler(RequestTimeoutError)` can remap it. Levels: route > controller > `default_timeout=`; `timeout=None` opts out. Invalid values: `DecoratorUsageError` (`reason="invalid_timeout"`) / `StartupError`.
+- `deadline: Deadline` (a framework-supplied parameter; never an OpenAPI parameter): `remaining() -> float` (never negative, `math.inf` without a budget), `expires_at` (`time.monotonic()` clock), `expired`, `child(seconds)` (`async with deadline.child(0.5) as budget:` — a tighter nested budget; only the child expiring raises a catchable `RequestTimeoutError` from the block), `shield()`, `as_header()` (`{"x-request-deadline-ms": "..."}`), `cancel_scope` (the `anyio.CancelScope`, `None` without a budget).
+- `trust_deadline_header=True` adopts the tighter of the route's budget and an inbound `X-Request-Deadline-Ms`; malformed, negative or infinite values are ignored and `timeout=None` routes ignore it. Off by default (the header is client-chosen).
+- `on_disconnect="cancel"` composes with `timeout=`: a client that left wins (499), otherwise the deadline answers 504.
+
+### Observability and tooling
+
+`RequestComplete.client_disconnected` is `True` whenever the client was known to be gone while the request was handled (status 499 when no response started). `ReflectedRoute` (`reflect_routes`, `get_all_routes`), `app.describe()` / `lauren routes --json` (`ManifestRoute.on_disconnect`, `.timeout`) and `lauren routes --with-chain` expose the resolved policy. In tests, `client.get(path, disconnect_after=0.05)` and leaving `with client.stream(...)` deliver `http.disconnect` like a real server.
+
+---
+
+## Request Context & Observability
+
+Every HTTP request, WebSocket connection and background task runs under a `RequestContext`
+(request id, route *template*, handler, W3C trace, `baggage`), readable anywhere with
+`current_context()` and injectable into handlers (`lauren.observability`; also importable from
+`lauren.context`). One `ContextVar` slot, set by `LaurenApp` with a token and reset in a `finally`:
+nothing outlives a request, two apps never share a value, sync handlers (worker threads), streamed
+bodies and background tasks see it. It never holds the pooled `Request`.
+
+| Need | API |
+|---|---|
+| Read the current request / route / trace from library code | `current_context() -> RequestContext \| None`, `require_context()` (raises `RuntimeError`) |
+| Get it in a handler / WebSocket hook | a `ctx: RequestContext` parameter (native injection, zero reflection); guards and interceptors: `ExecutionContext.request_context` / `WsConnectionContext.request_context` |
+| Carry the tenant or user to downstream code | `ctx.baggage["tenant_id"] = ...` (a guard writes, anything downstream reads) |
+| One id per request, echoed to the client | `ObservabilityConfig(echo_request_id=True)`; `ctx.request_id` |
+| Low-cardinality labels | `ctx.route` (`/users/{id}`; `"<unmatched>"` for 404 / 405 / redirects), `ctx.handler`, `ctx.controller`, `ctx.module` — never `ctx.path` / `request.path` |
+| Know when a request is really over | the `RequestFinished` event |
+| Continue the caller's trace | `ctx.trace` (`TraceContext`), `ctx.trace.child().to_headers()` |
+| Per-phase timings / `Server-Timing` | `ObservabilityConfig(phase_timings=True, server_timing="debug" \| "always")` |
+| Run a job / command / consumer with the same correlation | `async with app.context_scope("job", request_id=..., traceparent=...)` |
+
+`RequestContext` fields: `kind` (`"http"`, `"websocket"`, `"background"`, `"job"`, `"command"`), `method`, `path`
+(raw, high cardinality), `route`, `handler`, `controller`, `module`, `started_at` (`perf_counter`), `parent`, `baggage`,
+`timings` (phase -> seconds or `None`), `deadline` (the route's `Deadline`, `None` without `timeout=`),
+`client_disconnected`, and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
+same request id, a continued trace with a new span id, a copy of the baggage.
+
+```python run
+from lauren import (
+    ExecutionContext, LaurenFactory, ObservabilityConfig, RequestContext, RequestFinished, controller,
+    current_context, get, module, use_guards,
+)
+from lauren.testing import TestClient
+
+
+class TenantGuard:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        ctx.request_context.baggage["tenant_id"] = ctx.request.headers.get("x-tenant")
+        return True
+
+
+def audit_line() -> str:                       # library code: no request in hand
+    ctx = current_context()
+    return f"tenant={ctx.baggage['tenant_id']} route={ctx.route}"
+
+
+@use_guards(TenantGuard)
+@controller("/orders")
+class OrderController:
+    @get("/{order_id}")
+    async def show(self, order_id: str, ctx: RequestContext) -> dict:
+        return {"audit": audit_line(), "handler": ctx.handler, "id": ctx.request_id}
+
+
+@module(controllers=[OrderController])
+class AppModule: ...
+
+
+app = LaurenFactory.create(AppModule, observability=ObservabilityConfig(echo_request_id=True))
+routes: list[str] = []
+app.signals.on(RequestFinished)(lambda event: routes.append(event.context.route))
+
+with TestClient(app) as client:
+    response = client.get("/orders/42", headers={"x-tenant": "acme", "x-request-id": "req-7"})
+
+assert response.json() == {"audit": "tenant=acme route=/orders/{order_id}", "handler": "OrderController.show", "id": "req-7"}
+assert response.headers["x-request-id"] == "req-7"
+assert routes == ["/orders/{order_id}"] and current_context() is None
+```
+
+### Request ids and `ObservabilityConfig`
+
+`LaurenFactory.create(..., observability=ObservabilityConfig(...))` (also `Lauren(observability=...)`):
+`request_id_header="x-request-id"`, `trust_inbound_request_id=True` (a valid inbound id — at most 128 characters of
+`[A-Za-z0-9._:-]` — is adopted; anything else is replaced and kept in `ctx.baggage["inbound_request_id"]`),
+`echo_request_id=False` (adds the header to every response; never overrides one the application set and never mutates
+a shared `Response`), `request_id_factory=None` (default `uuid4().hex`), `unmatched_route_label="<unmatched>"`,
+`phase_timings=False`, `server_timing="off" | "debug" | "always"`. The id is minted lazily — only when something reads
+`ctx.request_id` (or `echo_request_id` is on). Invalid values raise `StartupError` (`reason="observability_config"`,
+`detail["field"]`). Defaults add no header, mint nothing and record no timing.
+
+### Trace context
+
+`TraceContext.parse(traceparent, tracestate=None)` follows W3C Trace Context Level 1 (lowercase hex, exact lengths,
+all-zero and version `ff` invalid, forward-compatible versions above `00`) and returns `None` for anything invalid,
+never an error. `trace.child()` keeps the trace id and mints a fresh span id; `trace.to_headers()` gives the headers for
+an outgoing call or a persisted job. Core never creates spans (`lauren-otel` does, with the OpenTelemetry propagators).
+
+### Events
+
+| Event | When | Payload |
+|---|---|---|
+| `RequestReceived` | the ASGI scope became a request | `request`, `context` |
+| `RequestRouted` | a route matched (not for 404 / 405) | `context`, `route`, `handler`, `controller` |
+| `RequestComplete` | the response object was produced, **before** it is sent (a streamed body is not in `duration_s`) | `request`, `response`, `status`, `duration_s`, `error`, `client_disconnected`, `context`, `route` |
+| `RequestFinished` | the request is over: last byte sent, client gone or timed out; exactly once, before background tasks run | `context`, `status`, `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `duration_s`, `error` |
+| `BackgroundTaskStarted` / `Complete` / `Failed` | around a task | `task_id`, `func`, `context` (a `"background"` child of the request's) |
+| `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
+| `WebSocketMessageHandled` | after each inbound frame | `context` (a child with `baggage["event"]`), `event`, `duration_s`, `error` |
+| `WebSocketClosed` | after `@on_disconnect` and teardown | `context`, `close_code`, `duration_s` |
+
+`RequestFinished.status` follows request deadlines: `499` (never sent) with `client_disconnected=True` when the client left
+before the response started; the status already sent with `client_disconnected=True` when it left mid-stream; `504` with
+`timed_out=True` and the `RequestTimeoutError` when `timeout=` expired; a cancelled request task reports `499` with
+`client_disconnected=False`. Exclude `499` from error rates. `ctx.client_disconnected` flips as soon as the framework sees the
+disconnect, and `ctx.deadline` is the route's `Deadline`. `app.signals.wants(EventType)` says whether anyone listens; events
+nobody listens to are never built.
+
+### Phase timings, mounts, jobs
+
+`phase_timings=True` fills `ctx.timings` with `routing`, `guards`, `extraction` (controller DI + argument binding), `handler`,
+`serialization`, `send` and `total` (seconds; the first five sum to at most `total`). `server_timing="debug"` (only with
+`debug=`) or `"always"` adds `Server-Timing: routing;dur=0.04, guards;dur=0.31, ...` (the phases that finished before the
+headers were sent). A Lauren sub-app mounted with `mounts=` keeps the parent's request id and trace and prefixes `route` with
+the mount prefix; a foreign ASGI mount sees `route == "<mount:/prefix>"`. `ModuleRef.resolve` of a `Scope.REQUEST` token works
+inside a request or WebSocket connection (the request's own instance); elsewhere it still raises
+`LifecycleViolationError` (`reason="request_scope_unavailable"`). `client.capture(...)` (`TestClient`, `AsyncTestClient`,
+`WsTestClient`) records the events in tests. Exporters (OpenTelemetry spans, Prometheus) are companion packages.
 
 ---
 
@@ -5841,6 +6741,144 @@ mutating the process environment.
 
 ---
 
+## HTTP Caching, Conditional Requests & File Delivery
+
+Validators (`ETag`, `Last-Modified`), `Cache-Control`, preconditions and byte
+ranges (RFC 9110 / 9111). `cache_control`, `etag`, `require_if_match`,
+`IfMatch` and `FileResponse` are exported from `lauren` (the module is
+`lauren.http_caching`). A route that sets none of them behaves exactly as
+before.
+
+```python run
+from datetime import datetime, timezone
+
+from lauren import (
+    IfMatch,
+    LaurenFactory,
+    Request,
+    Response,
+    cache_control,
+    controller,
+    etag,
+    get,
+    module,
+    put,
+    require_if_match,
+)
+from lauren.testing import TestClient
+
+VERSION = {"n": 1}
+
+@controller("/articles")
+@cache_control(max_age=60, private=True)          # closest declaration wins: route, controller, app default
+class ArticleController:
+    @get("/{id:int}")
+    async def show(self, id: int, request: Request) -> Response:
+        tag = f"v{VERSION['n']}"
+        if not_modified := request.preconditions.check(etag=tag):
+            return not_modified                    # a ready 304: the expensive work is skipped
+        return (
+            Response.json({"id": id})
+            .with_etag(tag)                        # "v1"; weak=True sends W/"v1"
+            .with_last_modified(datetime(2026, 11, 1, tzinfo=timezone.utc))
+            .with_vary("Accept-Language")
+        )
+
+    @put("/{id:int}")
+    @require_if_match()                            # no If-Match header -> 428
+    async def update(self, id: int, if_match: IfMatch) -> Response:
+        if_match.ensure(f"v{VERSION['n']}")        # stale tag -> 412
+        VERSION["n"] += 1
+        return Response.json({"id": id}).with_etag(f"v{VERSION['n']}")
+
+    @get("/")
+    @etag(auto=True)                               # weak W/"<blake2b>" tag of the buffered body
+    async def listing(self) -> list[dict]:
+        return [{"id": 1}]
+
+@module(controllers=[ArticleController])
+class ArticlesModule: ...
+
+client = TestClient(LaurenFactory.create(ArticlesModule))
+first = client.get("/articles/1")
+assert first.header("etag") == '"v1"' and first.header("cache-control") == "private, max-age=60"
+again = client.get("/articles/1", headers={"if-none-match": 'W/"v1"'})
+assert again.status_code == 304 and again.body == b"" and again.header("etag") == '"v1"'
+assert client.put("/articles/1").status_code == 428
+assert client.put("/articles/1", headers={"if-match": '"v0"'}).status_code == 412
+assert client.put("/articles/1", headers={"if-match": '"v1"'}).header("etag") == '"v2"'
+listing = client.get("/articles/")
+assert client.get("/articles/", headers={"if-none-match": listing.header("etag")}).status_code == 304
+```
+
+### Validators and caching headers on a `Response`
+
+- `with_etag(tag, *, weak=False)` — `"v42"`; `weak=True` or a `W/"v42"` argument sends a weak tag; a tag with a quote, whitespace or non-Latin-1 text raises `ValueError`.
+- `with_last_modified(when)` — a `datetime` (naive means UTC) or a POSIX timestamp, sent as an IMF-fixdate.
+- `with_cache_control(**directives)` — `max_age`, `s_maxage`, `stale_while_revalidate`, `stale_if_error` (seconds or `timedelta`); `public`, `private`, `no_cache`, `no_store`, `must_revalidate`, `proxy_revalidate`, `immutable`, `no_transform` (`True`). Contradictions (`public` + `private`, `no_store` + `max_age`, negative ages) raise `ValueError`.
+- `with_vary(*names)` — merged with the existing `Vary`, case-insensitive, de-duplicated; `*` absorbs the rest.
+
+### Automatic `304` / `412` for `GET` and `HEAD`
+
+After the handler and its interceptors, **before** per-route middlewares unwind, a `2xx` `GET` / `HEAD` response that carries `ETag` and/or `Last-Modified` is checked against the request, in RFC 9110 §13.2.2 order:
+
+| Step | Request header | Outcome |
+|---|---|---|
+| 1 | `If-Match` (strong comparison; `*` matches) | no match → `412` |
+| 2 | else `If-Unmodified-Since` | modified since → `412` |
+| 3 | `If-None-Match` (weak comparison; `*` matches) | match → `304` |
+| 4 | else `If-Modified-Since` | not modified → `304` |
+| 5 | `Range` / `If-Range` (files only, `GET`) | `206` / `416` / full `200` |
+
+A `304` keeps `ETag`, `Last-Modified`, `Cache-Control`, `Expires`, `Vary`, `Content-Location`, `Date` and every other header except the ones that describe the body (`Content-Type`, `Content-Length`, `Content-Encoding`, `Content-Disposition`, ...). A `412` is `PreconditionFailedError` (so exception handlers can claim it). Malformed dates are ignored; nothing is evaluated for a response without a validator, and unsafe methods are never touched automatically. The step costs a couple of header lookups.
+
+`request.preconditions` is the explicit form: `check(*, etag=None, last_modified=None, weak=False, exists=True)` returns a ready `304` (validators attached), `None`, or raises `PreconditionFailedError`; `exists=False` makes `If-None-Match: *` pass for a create-only `PUT`. It also exposes `conditional`, `if_match`, `if_none_match`, `if_modified_since` and `if_unmodified_since`.
+
+### `@cache_control(*, allow_authenticated=False, **directives)` and `@etag(...)`
+
+`@cache_control(max_age=300, public=True, stale_while_revalidate=60)` on a route or controller adds `Cache-Control` to `2xx` and `304` responses to `GET` / `HEAD` that set none; errors never get it. Closest declaration wins (route, controller, `LaurenFactory.create(default_cache_control={...} | "header string")`); repeating it on one target merges the keywords (the outer decorator wins; `immutable=False` drops one). It must be written with parentheses, contradictions raise `DecoratorUsageError` at decoration time, and a controller's policy is not inherited by subclasses. A `public` policy on a route behind guards logs a **startup warning** unless it says `allow_authenticated=True`; a policy on a route that is not `GET` / `HEAD` logs a "no effect" warning.
+
+`@etag(auto=True, max_size=1048576)` gives a buffered `200` response without an `ETag` a weak `W/"<blake2b-128>"` of its body (streams and larger bodies are skipped); `@etag(func=fn, weak=False)` uses `fn(response) -> str | None`. `LaurenFactory.create(auto_etag=True)` applies `auto=True` to every route that declares nothing closer. A handler-set `ETag` is never replaced.
+
+### Optimistic concurrency — `IfMatch` and `@require_if_match()`
+
+`if_match: IfMatch` is a handler parameter: `present`, `star`, `tags`, `matches(tag, *, weak=False)` and `ensure(tag, *, weak=False)` (raises `PreconditionFailedError`, 412). Strong comparison only: a weak tag never matches; `*` matches any existing resource; an absent header passes. `@require_if_match()` (route or controller) answers a request without `If-Match` with `PreconditionRequiredError` (**428**, `code="precondition_required"`, `detail={"reason": "if_match_required"}`) before the handler runs.
+
+### `Response.file` — length, validators, ranges, dispositions
+
+`await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` returns a `FileResponse` (`path`, `size`) built from **one non-blocking `stat`**: `Content-Length`, a strong stat-based `ETag` (`etag="weak"`, `False`, or a callable `(path, stat) -> str` for a content hash), `Last-Modified`, `Accept-Ranges: bytes`, `Cache-Control: max-age=<max_age>`. A conditional request is a `304` before the file is opened; `HEAD` never opens it. A `GET` with one `Range` (`bytes=0-499`, `500-`, `-500`; overlapping ranges merge) is a `206` with `Content-Range`; an unsatisfiable one is a `416` with `Content-Range: bytes */size`; `If-Range` (strong tag or the exact date) that no longer matches, a multi-range request, another unit or bad syntax get the full `200`. When the server advertises the ASGI `http.response.pathsend` extension an untouched full-file `200` is handed to it by path.
+
+`Content-Disposition` follows RFC 6266 / 8187: a plain ASCII name is `filename="a.txt"`; anything else (quotes, `%`, accents, CJK, emoji) adds an ASCII fallback plus `filename*=UTF-8''...`, so any Unicode name downloads with a `200` (it used to be a `500`). A control character in `filename` raises `ValueError`. A missing path or a directory still raises `FileNotFoundError`.
+
+```python run
+import tempfile
+from pathlib import Path
+
+from lauren import FileResponse, LaurenFactory, Response, controller, get, module
+from lauren.testing import TestClient
+
+folder = Path(tempfile.mkdtemp())
+(folder / "report.txt").write_bytes(b"0123456789")
+
+@controller("/files")
+class FileController:
+    @get("/report")
+    async def report(self) -> FileResponse:
+        return await Response.file(folder / "report.txt", filename="報告書 Q3.txt")
+
+@module(controllers=[FileController])
+class FilesModule: ...
+
+client = TestClient(LaurenFactory.create(FilesModule))
+whole = client.get("/files/report")
+assert whole.body == b"0123456789" and whole.header("content-length") == "10"
+assert whole.header("content-disposition").endswith("filename*=UTF-8''%E5%A0%B1%E5%91%8A%E6%9B%B8%20Q3.txt")
+part = client.get("/files/report", headers={"range": "bytes=2-4"})
+assert (part.status_code, part.body, part.header("content-range")) == (206, b"234", "bytes 2-4/10")
+assert client.get("/files/report", headers={"range": "bytes=50-"}).status_code == 416
+assert client.get("/files/report", headers={"if-none-match": whole.header("etag")}).status_code == 304
+```
+
 ## Static Files
 
 `StaticFilesModule` serves a directory of static assets as a Lauren
@@ -5849,20 +6887,37 @@ feature module:
 ```python run
 from lauren.static_files import StaticFilesModule
 
-@module(imports=[StaticFilesModule.for_root("/assets", directory="./public")])
+@module(imports=[StaticFilesModule.for_root("/assets", directory="./public", check_dir=False)])
 class AssetsModule: ...
 ```
 
-`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known")`.
-Path traversal → 403; missing file → empty 404; ETag + `If-None-Match` → 304.
+`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn")`.
+Files are **streamed** (never read whole into memory) as a `FileResponse`
+(see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)):
+`Content-Length`, a stat-based `ETag` and `Last-Modified`, `Accept-Ranges`,
+`304` for `If-None-Match` (weak tags and `*` match) and `If-Modified-Since`,
+`206` / `416` for `Range` / `If-Range`, `HEAD` without the body, and
+`charset=utf-8` on `text/*`, JavaScript, JSON, XML and SVG. The filesystem is
+touched once per request, in a worker thread. Path traversal → 403 (a NUL byte
+or a `\` detour is judged like its `/` form); missing file → empty 404.
+
+- `max_age` — `Cache-Control: public, max-age=<max_age>` (`0` omits it).
+- `immutable=r"\.[0-9a-f]{8,}\."` — a regex searched in the request path; matches get `public, max-age=31536000, immutable`.
+- `index` — the file a directory serves (`/`, `/docs/`); `/docs` redirects (308) to `/docs/` first; `None` serves no index.
+- `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
+- `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
+- `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
+- `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
+
 **Dotfiles are not served by default:** any path segment starting with `.`
 (`/.env`, `/.git/config`, `/a/.hidden/b.txt`) gets the same empty 404 as a
 missing file — judged on the request path *and* on the resolved path, so
 `/static/../public/.env` or a symlink into a dot-directory is hidden too.
 `dotfiles="allow_well_known"` (default) still serves
 `/.well-known/**` (but not dotfiles inside it); `"deny"` hides `/.well-known/`
-too; `"allow"` serves every dotfile (the previous default). Unknown values
-raise `ValueError` from `for_root`.
+too; `"allow"` serves every dotfile (the previous default) and logs a warning
+naming the dotfiles at the top of the directory. Unknown values raise
+`ValueError` from `for_root`.
 
 ---
 
@@ -6026,6 +7081,7 @@ route = get_route_metadata(app, "GET", "/users/{id}")  # ReflectedRoute | None
 | `get_all_routes(app)` | `tuple[ReflectedRoute, ...]` |
 | `get_all_ws_gateways(app)` | `tuple[ReflectedWsGateway, ...]` |
 | `get_route_metadata(app, method, path)` | `ReflectedRoute \| None` |
+| `get_route_plan(app, handler, *, route=None)` | `RoutePlan` — works **before** startup (see Typed Clients) |
 
 ### Compiled application manifest (no lifecycle startup)
 
@@ -6105,7 +7161,7 @@ free — put connections in `@post_construct`.
 
 | Type | Key fields |
 |---|---|
-| `ReflectedRoute` | `method`, `path`, `full_path`, `summary`, `response_model`, `tags`, `deprecated`, `handler`, `status_code` (effective success status), `responses_typed`, `raises`, `guards`, `interceptors`, `middlewares`, `consumes`, `produces`, `max_body_size`, `name` (full route name) |
+| `ReflectedRoute` | `method`, `path`, `full_path`, `summary`, `response_model`, `tags`, `deprecated`, `handler`, `status_code` (effective success status), `responses_typed`, `raises`, `guards`, `interceptors`, `middlewares`, `consumes`, `produces`, `max_body_size`, `on_disconnect`, `timeout`, `name` (full route name) |
 | `ReflectedResponse` | `status`, `body_type` (`None`: no body), `description`, `source` (`"declared"` / `"raises"` / `"manual"`) — the entries of `ReflectedRoute.responses_typed` |
 | `ReflectedWsMessage` | `event`, `payload_model` (reserved — always `None` today), `summary`, `handler` |
 | `ReflectedController` | `cls`, `meta`, `guards`, `interceptors`, `middlewares`, `exception_handlers`, `routes` |
@@ -6236,6 +7292,18 @@ class B(A):  # NO - not a controller, startup raises MetadataInheritanceError
 
 Decorate B explicitly with `@controller(...)` to opt in.
 
+### Anti-pattern: storing `app.container` in a global
+
+```python
+# Don't: a module-level container is shared by every app in the process and
+# bypasses module visibility.
+_container = None
+def register_container(container): ...
+def resolve_runner(agent_cls): return _container.resolve(AgentRunner[agent_cls])
+```
+
+Inject `ModuleRef` and `await refs.resolve(AgentRunner[agent_cls])` — one reference per module, strict visibility by default, no global state. Likewise do not inject `Factory[T]` for a singleton `T` (every call returns the same object — inject `T`).
+
 ### Anti-pattern: singleton depending on request-scoped
 
 ```python
@@ -6338,6 +7406,29 @@ class AppModule: ...
 Point `livenessProbe` at `/health/live` (no dependency checks) and
 `readinessProbe` at `/health/ready`.
 
+### Anti-pattern: assuming the server cancels your handler when the client leaves
+
+```python
+# Don't: under uvicorn (ASGI spec 2.3) this keeps calling the model — and paying — for a client that is gone.
+@post("/complete")
+async def complete(self, body: Json[Prompt], llm: LlmClient) -> Completion:
+    return await llm.complete(body.prompt)
+
+# Do: opt in, and shield what must not be half-done.
+@post("/complete", on_disconnect="cancel", timeout=30)
+async def complete(self, body: Json[Prompt], llm: LlmClient) -> Completion:
+    return await llm.complete(body.prompt)
+
+@post("/charge", on_disconnect="cancel")
+async def charge(self, body: Json[Charge], request: Request) -> Receipt:
+    async with request.shield():          # a payment capture is never cancelled mid-way
+        return await self.payments.capture(body)
+```
+
+Streams (`EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file`)
+stop on their own — keep cleanup in `try`/`finally`. A sync handler's thread
+cannot be interrupted; poll `request.disconnected`.
+
 ### Anti-pattern: building `Response.json(...)` manually for every handler
 
 ```python
@@ -6356,10 +7447,225 @@ Lauren serializes the return value automatically.
 
 ---
 
+## Plugins & Application Options
+
+A **plugin** installs a package into an application with one line:
+`LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`.
+`LaurenPlugin` is a `Protocol` (subclassing is optional): an object with a
+`name`, an optional `requires` tuple of plugin names, `on_app_init(app: AppBuilder)`
+and an optional `on_app_built(app: LaurenApp)`. `on_app_init` runs synchronously,
+in list order, **before** the module graph is built; `AppBuilder` is the only thing
+a plugin can touch. There is no entry-point discovery and no runtime registration —
+plugins are passed explicitly.
+
+```python run
+from lauren import AppBuilder, LaurenFactory, LaurenPlugin, controller, get, middleware, module
+from lauren.testing import TestClient
+
+@middleware()
+class PoweredBy:
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        return response.with_header("x-powered-by", "lauren")
+
+class PoweredByPlugin(LaurenPlugin):
+    name = "powered-by"
+
+    def on_app_init(self, app: AppBuilder) -> None:
+        app.add_global_middleware(PoweredBy, position="outermost")
+
+@controller("/")
+class PoweredController:
+    @get("/")
+    async def index(self) -> dict:
+        return {"ok": True}
+
+@module(controllers=[PoweredController])
+class PoweredModule: ...
+
+powered_app = LaurenFactory.create(PoweredModule, plugins=[PoweredByPlugin()])
+with TestClient(powered_app) as powered_client:
+    assert powered_client.get("/").headers["x-powered-by"] == "lauren"
+```
+
+### `AppBuilder`
+
+| Method | Effect |
+|---|---|
+| `add_global_middleware(cls, *, position="outer")` | `"outermost"` (before the session engine), `"outer"` (after it, before the user's list) or `"inner"` (after the user's list) |
+| `add_global_guard(cls)` / `add_global_interceptor(cls)` / `add_global_exception_handler(h)` | appended after the application's own list, in plugin order |
+| `add_global_ws_guard(cls)` / `add_global_ws_interceptor(cls)` | the same for WebSocket gateways |
+| `add_provider(provider)` | a global provider (like `global_providers=`) |
+| `add_module(module_cls, *, is_global=False)` | import a module through a synthetic root wrapping the user's root; `is_global=True` exposes its exports app-wide |
+| `mount(path, app, *, lifespan=True)` | a mounted sub-application, started and stopped with the app |
+| `set_json_encoder(enc)` / `set_error_format(fmt)` | **exclusive**: a second plugin, or an explicit `json_encoder=` / `error_format=`, fails startup naming both parties |
+| `on_startup(fn)` / `on_shutdown(fn)` | app-scoped callbacks (sync or async): startup after every `@post_construct`, shutdown before `@pre_destruct` |
+| `extend_openapi(fn)` | `fn(doc)` returns the document (or edits it and returns `None`), applied when the cached OpenAPI document is built |
+| `add_manifest_section(name, fn)` / `add_advisory(message, *, code="advisory")` | a section of `app.describe()` (`sections[name]`), and a startup warning listed under `sections["plugins"]` |
+| `options` | the resolved, read-only `AppOptions` |
+
+The final global middleware order is
+`[plugin "outermost"] + [session engine] + [plugin "outer"] + [global_middlewares] + [plugin "inner"]`
+(within a position: plugin order, then call order); `app.describe().globals.middlewares`
+reports it and `sections["plugins"]` says who contributed what. The other global lists
+are the user's list followed by the plugins'.
+
+Startup validation (`StartupError`, `detail["reason"]`): `duplicate_plugin` (two
+different instances with one `name`; the same instance twice is installed once),
+`plugin_dependency` (`requires=` names a plugin that is absent — `detail["problem"] ==
+"missing"` — or listed later — `"misordered"`), `option_conflict` (exclusive setters,
+two mounts of one prefix, one manifest section name), `invalid_plugin` (a class or an
+object without `on_app_init` in `plugins=[...]`), `plugin_error` (an exception inside
+`on_app_init` / `on_app_built`: `detail={"plugin", "phase"}`, chained `from` the
+original so the traceback points at the plugin). `on_app_built(app)` receives the
+finished `LaurenApp`; register app-scoped signal listeners there
+(`app.signals.on(RequestComplete)(fn)`), never on the default bus.
+
+### `AppOptions` — one options model, two front doors
+
+`AppOptions` is a frozen dataclass whose fields are exactly the options of
+`LaurenFactory.create` (same names and defaults). `LaurenFactory.create(root, *,
+options=opts, plugins=[...])` and `Lauren(options=opts, plugins=[...])` accept it;
+`create` keeps its flat typed keywords (folded into one `AppOptions`) and giving the
+same option both ways raises `DecoratorUsageError` (`detail["reason"] ==
+"duplicate_option"`). `Lauren(...)` takes every `AppOptions` field as a keyword —
+plus the FastAPI-style `title` / `version` / `description` / `servers` /
+`security_schemes` — so a new factory option is accepted by construction and an unknown
+name is a `TypeError`. A parity test fails when `create` gains an option `AppOptions`
+lacks. `Lauren` also has `plugins=[...]`, `app.add_plugin(plugin)` and
+`app.mount(path, app, *, lifespan=True)`.
+
+```python run
+from lauren import AppOptions, Lauren, LaurenFactory, controller, get, module
+
+@controller("/")
+class OptionsController:
+    @get("/")
+    async def index(self) -> dict:
+        return {}
+
+@module(controllers=[OptionsController])
+class OptionsModule: ...
+
+shared = AppOptions(error_format="rfc9457", root_path="/api", default_timeout=5.0)
+declarative = LaurenFactory.create(OptionsModule, options=shared)
+imperative = Lauren(options=shared)
+assert declarative.error_format == imperative._compile_now().error_format == "rfc9457"
+```
+
+### Mounted sub-application lifecycle
+
+`app.mount(path, sub)` makes the parent own the sub-application's lifetime:
+`startup()` starts every mounted `LaurenApp` / `Lauren` (unless it is already running)
+before the parent reports ready, `shutdown()` stops them after the parent's drain and
+before its own `@pre_destruct` hooks. A foreign ASGI sub-application receives the ASGI
+lifespan protocol; one that does not speak lifespan is tolerated, and
+`mount(path, app, lifespan=False)` keeps an app out of it. A sub-application that fails
+to start fails the parent's startup with `StartupError` (`detail["mount"]` is the
+prefix, `reason="mount_startup_failed"`, chained from the cause). Mount before
+`startup()`.
+
+---
+
+## Configurable & Global Modules
+
+`ConfigurableModule[Options]` is the base class of a **module template**: the
+subclass's own `@module(...)` lists what is common to every configuration and
+`for_root(...)` / `for_root_async(...)` return a *configured module* to import. It
+replaces hand-made `for_root` factories (a fresh `@module` per call, `__signature__`
+and `__globals__` tricks, eager `use_value` services).
+
+```python run
+from dataclasses import dataclass
+
+from lauren import ConfigurableModule, LaurenFactory, controller, get, injectable, module, post_construct
+from lauren.testing import TestClient
+
+@dataclass(frozen=True, slots=True)
+class SmtpOptions:
+    host: str = "localhost"
+    port: int = 25
+
+@injectable()
+class SmtpMailer:
+    def __init__(self, options: SmtpOptions) -> None:   # the options class is the token
+        self.options = options
+        self.connected = False
+
+    @post_construct
+    async def connect(self) -> None:                      # ordinary lifecycle hooks run
+        self.connected = True
+
+@module(providers=[SmtpMailer], exports=[SmtpMailer])
+class SmtpModule(ConfigurableModule[SmtpOptions]):
+    """Configure with SmtpModule.for_root(...) or SmtpModule.for_root_async(...)."""
+
+@controller("/mail")
+class MailController:
+    def __init__(self, mailer: SmtpMailer) -> None:
+        self.mailer = mailer
+
+    @get("/")
+    async def info(self) -> dict:
+        return {"host": self.mailer.options.host, "connected": self.mailer.connected}
+
+@module(
+    controllers=[MailController],
+    imports=[SmtpModule.for_root(SmtpOptions(host="smtp.internal"))],
+)
+class MailAppModule: ...
+
+with TestClient(LaurenFactory.create(MailAppModule)) as mail_client:
+    assert mail_client.get("/mail/").json() == {"host": "smtp.internal", "connected": True}
+```
+
+| Aspect | Rule |
+|---|---|
+| Template vs configured | The decorated subclass is a template; importing it unconfigured fails Phase 1 (`StartupError`, `reason="unconfigured_module"`, with the `for_root(...)` hint). `ConfigurableModule` itself is not `@module`-decorated, so subclassing it never trips strict inheritance |
+| `for_root(options=None, *, is_global=False)` | Returns a configured class named `Template[root]` carrying the template's controllers / providers / imports / exports (and every other `@module` field) plus an options provider (`use_value`). `options` is an instance, a mapping of its fields, or `None` for all-default options |
+| Options token | The options class; override with `options_token = Token("...")`; `export_options = True` re-exports it; `provide_options = False` registers no options provider (templates whose configured modules must coexist) |
+| Validation | Struct options (dataclass, `TypedDict`, msgspec, pydantic) are validated at the `for_root` call by the native engine (`validate_options = True`, enforcing; a `ValidationPolicy` or `False` overrides) — `ValueError` / `TypeError` at the call site |
+| `for_root_async(*, use_factory, injects=(), imports=(), is_global=False)` | Registers `use_factory(provide=Options, factory=..., injects=injects)` (sync or async factory; `imports` supplies the modules exporting the injected tokens). The result is validated when the factory runs (lifespan startup) and fails with `StartupError` (`reason="invalid_module_options"`) naming the module |
+| Identity | Equal options (hashable) give the **same** configured class, so one configuration imported from several modules is one module. Different configurations of one template in one graph raise `ModuleExportViolation` with `detail["call_sites"]` (both `file:line`), `detail["template"]` and a hint: configure once with `is_global=True`, or use a feature module |
+| `module_parts(options) -> ModuleParts` | Override for configuration-dependent controllers / providers / exports / imports (`ModuleParts(controllers=, providers=, exports=, imports=)`); start from `super().module_parts(options)`. Not available with `for_root_async` |
+| `feature_module(name=, providers=, exports=, controllers=, imports=)` | A module that relies on the root configuration (`is_global=True`, or an explicit import) and adds feature-scoped providers (the TypeORM `forFeature` pattern) |
+| `configure(options, *, is_global=False)` | What `for_root` calls; a template with its own `for_root(...)` signature (`StaticFilesModule`) builds its options and calls this |
+| Testing | `Test.create_testing_module(...).override_module(SmtpModule).with_module(Fake)` replaces **every** configured instance of the template |
+| Reflection | `lauren.reflect.reflect_configured_module(cls)` → `ReflectedConfiguredModule(template, options, is_async, is_global, configured_at)` |
+
+`StaticFilesModule` is itself a `ConfigurableModule` (public signature unchanged).
+
+### Global modules: `@module(is_global=True)`
+
+```python run
+from lauren import injectable, module
+
+@injectable()
+class CoreClock:
+    pass
+
+@module(providers=[CoreClock], exports=[CoreClock], is_global=True)
+class CoreModule: ...
+```
+
+A global module's **exports** (never its private providers) are visible to every
+module without an import — for infrastructure such as configuration, logging or a
+database. The module must still be reachable from the root graph (imported once, or
+added by a plugin: `app.add_module(CoreModule)` with `is_global=True` there too); two
+global modules exporting one token raise the usual ambiguity error
+(`ProtocolAmbiguityError`). `app.describe().sections["global_modules"]` lists them. A
+configured module is global with `for_root(options, is_global=True)`.
+
+---
+
 ## Companion Packages
 
 The framework stays small on purpose; cross-cutting concerns live in
-companion packages that depend on stock `lauren>=1.0`.
+companion packages that depend on stock `lauren>=1.0`. A companion installs itself
+with one line by shipping a `LaurenPlugin` (`LaurenFactory.create(AppModule,
+plugins=[...])`, see [Plugins & Application Options](#plugins--application-options))
+and/or a `ConfigurableModule` (`Module.for_root(...)`, see
+[Configurable & Global Modules](#configurable--global-modules)).
 
 ### `lauren-middlewares`
 
@@ -6457,6 +7763,15 @@ request.
 | Task | Pattern |
 |---|---|
 | Register a dependency | `@injectable()` on the class; add to `@module(providers=[...])` |
+| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
+| Write a `for_root` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` / `for_root_async(use_factory=..., injects=[...])` |
+| Make a module's exports app-wide | `@module(..., exports=[X], is_global=True)` (infrastructure only) |
+| Share options between `create()` and `Lauren(...)` | `AppOptions(...)` passed as `options=` |
+| Resolve a provider chosen at runtime | Inject `ModuleRef`; `await refs.resolve(Token)` (never a global container) |
+| Break a provider cycle | `Lazy[T]` on one edge; `await lazy.get()` |
+| A fresh transient inside a singleton | `Factory[T]`; `await factory()` |
+| A dependency that may be absent | `sms: SmsGateway \| None` |
+| Pick a strategy by name | `@injectable(provides=[T], key="k")` + `dict[str, T]` / `Annotated[T, Keyed("k")]` |
 | Declare a route | `@controller("/p")` on class, `@get("/x")` on method |
 | Extract URL param | `id: Path[int]` |
 | Extract query param | `q: Query[str] = QueryField(default="", ge=..., le=...)` |
@@ -6488,6 +7803,10 @@ request.
 | Test a command | `result = await ctx.run_command("db:seed", "--count", "3")` → `result.exit_code`, `result.stdout` |
 | Serve a file (auto MIME, streamed) | `return await Response.file("/path/to/file.pdf")` |
 | Serve a file with custom name | `return await Response.file(path, filename="report.pdf")` |
+| Return 304 when unchanged | `.with_etag(tag)` on the response (automatic `304`), or `if nm := request.preconditions.check(etag=tag): return nm` before the expensive work; `@etag(auto=True)` for a body hash |
+| Prevent lost updates | `if_match: IfMatch` + `if_match.ensure(current_tag)` (412) and `@require_if_match()` (428 without the header) |
+| Declare a route's `Cache-Control` | `@cache_control(max_age=300, public=True)` (route or controller); `private=True` / `no_store=True` for authenticated data |
+| Serve a static SPA with hashed assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Serve a file inline (browser preview) | `return await Response.file(path, inline=True)` |
 | Serve XML | `return Response.xml("<root>...</root>")` |
 | Serve Server-Sent Events | `Response.sse(async_iterable_of_dicts)` |
@@ -6499,6 +7818,8 @@ request.
 | Accept a non-JSON body | `@post("/import", consumes="text/csv")` with `body: Bytes`, or a codec + `consumes=` with `Json[T]` |
 | Serve MessagePack next to JSON | `ContentConfig(codecs=[MsgpackCodec()])` + `@get(..., produces=["application/json", "application/msgpack"])` |
 | Allow one large upload | `@post("/video", max_body_size=500 * 1024 * 1024)` — keep the app `max_body_size` small |
+| Stop work for a client that disconnected | `@post("/complete", on_disconnect="cancel")` (or on the controller / `LaurenFactory.create(on_disconnect=...)`); `async with request.shield():` for critical sections |
+| Bound a route's runtime, pass the budget downstream | `@get("/q", timeout=2.0)` + `deadline: Deadline` (`deadline.remaining()`, `deadline.child(0.5)`) → 504 `request_timeout` |
 
 ---
 

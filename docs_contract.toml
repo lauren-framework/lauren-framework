@@ -27,6 +27,10 @@
     "aiter_bytes", "aiter_text", "aiter_lines", "aiter_sse", "aread", "aclose",
 ]
 "lauren.testing.CookieJar" = ["get", "set", "delete", "clear", "as_dict"]
+"lauren.ModuleRef" = ["get", "resolve", "create", "strict", "module", "is_strict"]
+"lauren.Lazy" = ["get"]
+"lauren.Factory" = ["__call__"]
+"lauren.Keyed" = ["key"]
 "lauren.testing.StoredCookie" = ["name", "value", "domain", "path", "expires", "secure", "http_only", "same_site", "host_only"]
 "lauren.testing.Test" = ["create_testing_module"]
 "lauren.testing.TestingModuleBuilder" = [
@@ -36,16 +40,51 @@
 "lauren.testing.WebSocketTestSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
+    "request", "expect_event", "cancel",
 ]
 "lauren.testing.WebSocketSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
     "close_code", "close_reason", "accepted_subprotocol",
+    "request", "expect_event", "cancel",
+]
+"lauren.WebSocket" = ["emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
+"lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
+"lauren.WsConcurrency" = ["max_in_flight", "ordered", "ordering_key", "drain_timeout", "lane"]
+"lauren.InboundFrame" = ["event", "data", "ref", "has_data", "raw"]
+"lauren.AsyncAPIConfig" = [
+    "info", "url", "docs_url", "strict", "servers", "security_schemes", "component_names", "assets",
+    "transformers", "build",
 ]
 "lauren.types.Request" = [
     "extensions", "host_params", "scheme", "host", "port", "root_path", "base_url", "full_url",
-    "path_with_query", "url_for", "url_path_for", "ws_url_for", "form", "multipart",
+    "path_with_query", "url_for", "url_path_for", "ws_url_for", "form", "multipart", "preconditions",
+    "disconnected", "is_disconnected", "wait_disconnected", "shield",
 ]
+"lauren.Deadline" = [
+    "remaining", "expires_at", "expired", "child", "shield", "as_header", "cancel_scope", "after", "unbounded",
+]
+"lauren.signals.RequestComplete" = [
+    "request", "response", "status", "duration_s", "error", "client_disconnected", "context", "route",
+]
+"lauren.RequestFinished" = [
+    "context", "status", "bytes_sent", "streamed", "client_disconnected", "timed_out", "duration_s", "error",
+]
+"lauren.RequestRouted" = ["context", "route", "handler", "controller"]
+"lauren.WebSocketConnected" = ["context", "subprotocol"]
+"lauren.WebSocketMessageHandled" = ["context", "event", "duration_s", "error"]
+"lauren.WebSocketClosed" = ["context", "close_code", "duration_s"]
+"lauren.RequestContext" = [
+    "kind", "method", "path", "route", "handler", "controller", "module", "started_at", "parent", "baggage",
+    "timings", "deadline", "client_disconnected", "request_id", "trace", "child",
+]
+"lauren.TraceContext" = ["trace_id", "parent_id", "flags", "tracestate", "sampled", "parse", "child", "to_headers"]
+"lauren.ObservabilityConfig" = [
+    "request_id_header", "trust_inbound_request_id", "echo_request_id", "request_id_factory",
+    "unmatched_route_label", "phase_timings", "server_timing",
+]
+"lauren.testing.WsTestClient" = ["connect", "capture"]
+"lauren.SignalBus" = ["on", "off", "emit", "emit_sync", "listener_count", "wants", "clear"]
 "lauren.types.UploadFile" = [
     "filename", "content_type", "headers", "name", "size", "file", "safe_filename",
     "read", "read_sync", "seek", "write", "stream", "save", "close", "__aenter__", "__aexit__",
@@ -84,18 +123,25 @@
 "lauren.Response" = [
     "status", "status_code", "headers", "body",
     "with_header", "with_headers", "with_body", "with_cookie", "delete_cookie",
+    "with_etag", "with_last_modified", "with_cache_control", "with_vary",
     "json", "text", "html", "bytes", "xml", "file", "empty", "redirect", "stream", "sse",
+]
+"lauren.FileResponse" = ["path", "size", "from_stat", "negotiate_range", "pathsend_path", "stream_body"]
+"lauren.IfMatch" = ["present", "star", "tags", "matches", "ensure"]
+"lauren.http_caching.Preconditions" = [
+    "check", "conditional", "if_match", "if_none_match", "if_modified_since", "if_unmodified_since",
 ]
 "lauren.Lauren" = [
     "get", "post", "put", "patch", "delete", "head", "options", "route", "any_method", "include_module",
     "add_middleware", "add_guard", "add_interceptor", "add_exception_handler", "add_provider", "mount",
     "on_startup", "on_shutdown", "startup", "shutdown", "openapi", "routes", "container", "scope", "state",
-    "debug", "lifecycle_state", "begin_draining", "url_path_for",
+    "debug", "lifecycle_state", "begin_draining", "url_path_for", "add_plugin",
 ]
 "lauren.LaurenApp" = [
     "router", "container", "app_state", "routes", "openapi", "startup", "shutdown", "on_shutdown", "mount",
     "mounts", "scope", "context", "error_format", "describe", "type_compiler", "validation_policy",
     "response_validation", "json_fallback", "lifecycle_state", "begin_draining", "url_path_for", "urls",
+    "asyncapi", "asyncapi_issues",
 ]
 "lauren.Ok" = ["value", "headers", "status"]
 "lauren.Created" = ["value", "location", "headers", "status"]
@@ -105,8 +151,11 @@
 "lauren.decorators.RaisesSpec" = ["exc_type", "description", "status_code", "code"]
 "lauren.ReflectedRoute" = [
     "status_code", "responses_typed", "raises", "response_model", "handler", "name", "consumes",
-    "produces", "max_body_size", "host", "guards", "interceptors", "middlewares",
+    "produces", "max_body_size", "host", "guards", "interceptors", "middlewares", "on_disconnect", "timeout",
+    "owning_module",
 ]
+"lauren.RouterModule" = ["register"]
+"lauren.Route" = ["path", "module", "children"]
 "lauren.AppManifest" = [
     "manifest_version", "lauren_version", "app", "globals", "modules", "providers", "routes",
     "websocket_gateways", "mounts", "openapi", "sections", "to_dict", "to_json",
@@ -115,6 +164,7 @@
 "lauren.reflect.ManifestRoute" = [
     "method", "path", "name", "handler", "module", "params", "guards", "interceptors",
     "middlewares", "exception_handlers", "metadata_keys", "status_code", "metadata_values", "host",
+    "on_disconnect", "timeout",
 ]
 "lauren.ReflectedWsGateway" = ["cls", "path_template", "meta", "owning_module", "name"]
 "lauren._routing.RouteEntry" = ["method", "path_template", "handler", "name"]
@@ -166,7 +216,7 @@
     "request", "connection", "handler_class", "handler_func", "route_template", "metadata", "get_metadata",
     "event", "payload",
 ]
-"lauren.types.ExecutionContext" = ["request", "handler_class", "handler_func", "route_template", "metadata", "get_metadata"]
+"lauren.types.ExecutionContext" = ["request", "handler_class", "handler_func", "route_template", "metadata", "request_context", "get_metadata"]
 "lauren.reflect.WsUpgradeRequest" = [
     "host_params",
     "headers", "path", "path_params", "query_string", "client", "method", "state", "app_state", "scheme",
@@ -280,3 +330,44 @@
     "query", "allow_authenticated", "per_caller",
 ]
 "lauren.cache.IdempotencyPolicy" = ["ttl", "header", "required", "scope", "lock_ttl"]
+"lauren.exceptions.LaurenError" = ["to_payload", "from_payload"]
+"lauren.client.ApiClient" = [
+    "call", "plan", "in_process", "http", "from_contract", "sync_in_process", "aclose", "transport",
+]
+"lauren.client.SyncApiClient" = ["call", "plan", "in_process", "http", "close", "transport"]
+"lauren.client.ApiError" = ["to_payload"]
+"lauren.client.ApiStream" = ["aclose"]
+"lauren.client.SyncApiStream" = ["close"]
+"lauren.client.RawRequest" = ["method", "path", "query", "headers", "body", "timeout", "stream", "target", "header"]
+"lauren.client.RawResponse" = [
+    "status", "headers", "content", "media_type", "header", "headers_all", "text", "json",
+    "read", "aread", "iter_bytes", "aiter_bytes", "close", "aclose",
+]
+"lauren.client.ClientContract" = ["data", "sha256", "error_format", "operations", "to_json", "from_json", "from_dict"]
+"lauren.client.GeneratedClient" = ["package", "files", "contract_sha256", "write", "check"]
+"lauren.client.ClientDrift" = [
+    "stale", "ok", "missing", "changed", "extra", "operations_added", "operations_removed",
+    "operations_changed", "schemas_changed", "summary",
+]
+"lauren.reflect.RoutePlan" = [
+    "method", "path_template", "name", "handler", "params", "body", "results", "responses", "raises",
+    "status_code", "consumes", "produces", "host", "stream", "stream_item", "server_params", "key", "accepted",
+]
+"lauren.reflect.ParamPlan" = ["name", "source", "wire_name", "type", "required", "array", "fields", "check", "is_model"]
+"lauren.reflect.BodyPlan" = ["kind", "media_types", "type", "required", "name", "params", "check"]
+"lauren.reflect.ResultPlan" = ["status", "body_type", "wrapper"]
+"lauren.reflect.WireField" = ["wire_name", "array", "required", "file"]
+"lauren.AppBuilder" = [
+    "add_global_middleware", "add_global_guard", "add_global_interceptor", "add_global_exception_handler",
+    "add_global_ws_guard", "add_global_ws_interceptor", "add_provider", "add_module", "mount",
+    "set_json_encoder", "set_error_format", "on_startup", "on_shutdown", "extend_openapi",
+    "add_manifest_section", "add_advisory", "options",
+]
+"lauren.LaurenPlugin" = ["name", "requires", "on_app_init", "on_app_built"]
+"lauren.AppOptions" = ["as_kwargs", "replace", "max_body_size", "json_encoder", "error_format", "global_middlewares", "mounts"]
+"lauren.ConfigurableModule" = [
+    "for_root", "for_root_async", "configure", "feature_module", "module_parts",
+    "options_token", "export_options", "provide_options", "validate_options",
+]
+"lauren.ModuleParts" = ["controllers", "providers", "exports", "imports"]
+"lauren.reflect.ReflectedConfiguredModule" = ["cls", "template", "options", "is_async", "is_global", "configured_at"]

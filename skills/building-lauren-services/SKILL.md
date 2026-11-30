@@ -1,6 +1,6 @@
 ---
 name: building-lauren-services
-description: Writes Lauren injectable services, configures DI scopes, wires lifecycle hooks, and uses custom providers (Token, use_value, use_class, use_factory, use_existing). Use when adding a service, repository, or DI provider to a Lauren module.
+description: Writes Lauren injectable services, configures DI scopes, wires lifecycle hooks, and uses custom providers (Token, use_value, use_class, use_factory, use_existing). Also covers optional injection (T | None), ModuleRef for runtime resolution, Lazy[T] to break cycles, Factory[T], and keyed strategy registries (key=, Keyed, dict[str, T]). Use when adding a service, repository, or DI provider to a Lauren module.
 ---
 
 > Use `codemap find "SymbolName"` to locate any symbol before reading — it gives
@@ -123,9 +123,85 @@ class TestModule:
     pass
 ```
 
+## Advanced injection
+
+Prefer constructor injection; use these when the graph needs them (full guide: `docs/guides/advanced-di.md`).
+
+```python
+from typing import Annotated
+
+from lauren import Factory, Keyed, Lazy, ModuleRef, Scope, injectable
+
+
+# Optional: `T | None` is the visible provider of T, or None. Fields too.
+@injectable()
+class Notifier:
+    cache: Cache | None
+
+    def __init__(self, sms: SmsGateway | None) -> None:
+        self._sms = sms
+
+
+# Break a provider cycle with ONE Lazy edge; resolve on first use.
+@injectable()
+class OrderService:
+    def __init__(self, billing: Lazy[BillingService]) -> None:   # BillingService needs OrderService
+        self._billing = billing
+
+    async def checkout(self, order: Order) -> None:
+        billing = await self._billing.get()          # memoised
+        await billing.charge(order)
+
+
+# A singleton that needs a fresh short-lived collaborator per job.
+@injectable(scope=Scope.TRANSIENT)
+class UnitOfWork: ...
+
+
+@injectable()
+class JobRunner:
+    def __init__(self, uow: Factory[UnitOfWork]) -> None:
+        self._uow = uow
+
+    async def run(self) -> None:
+        uow = await self._uow()                      # a new UnitOfWork per call
+
+
+# A strategy registry: key= binds under (token, key) instead of the bare token.
+@injectable(provides=[PaymentProcessor], key="stripe")
+class StripeProcessor: ...
+
+
+@injectable()
+class Checkout:
+    def __init__(
+        self,
+        default: Annotated[PaymentProcessor, Keyed("stripe")],
+        processors: dict[str, PaymentProcessor],     # {"stripe": ..., "paypal": ...}
+    ) -> None:
+        self._processors = processors
+
+
+# The token is only known at runtime: ModuleRef, never a global container.
+@injectable()
+class ChatService:
+    def __init__(self, refs: ModuleRef) -> None:
+        self._refs = refs
+
+    async def runner_for(self, agent_cls: type):
+        return await self._refs.resolve(AgentRunner[agent_cls])   # module visibility enforced
+```
+
+- `ModuleRef`: `refs.get(token)` (built singleton, sync), `await refs.resolve(token)` (singleton or transient), `await refs.create(cls)` (unregistered class), `refs.strict(False)` (all modules).
+- A cycle with no `Lazy` edge still fails startup; `Factory[T]` needs a `Scope.TRANSIENT` `T`; a duplicate key raises `DuplicateBindingError`.
+- Singletons are built once even when many requests race to resolve them.
+- Conditional providers (`when=Profile(...)`) and request-scoped `ModuleRef.resolve` are not available yet.
+
 ## Common mistakes
 
 - Not listing a provider in `providers=[]` → `MissingProviderError` at startup.
 - `SINGLETON` depending on `REQUEST` → `DIScopeViolationError` at startup.
 - Calling `await LaurenFactory.create()` — it is **synchronous**, not async.
 - Reading env vars at import time (before `load_dotenv()`) — read in `__init__` or `@post_construct`.
+- Storing `app.container` in a module-level global to resolve providers dynamically — inject `ModuleRef` instead.
+- `Factory[T]` of a singleton `T` — every call returns the same object; inject `T` directly.

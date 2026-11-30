@@ -166,18 +166,21 @@ nav:
     - Declaring an Injectable: guides/declaring-injectables.md
     - Custom Providers: guides/custom-providers.md
     - Dependency Injection — Complete Reference: guides/dependency-injection.md
+    - Advanced Dependency Injection: guides/advanced-di.md
     - Implicit Parameter Extraction: guides/implicit-params.md
     - Validation: guides/validation.md
     - Pagination: guides/pagination.md
     - Inspecting Apps & CI Tooling: guides/tooling.md
 
     - HTTP Routing: guides/routing.md
+    - Module Routing & Layered Policies: guides/module-routing.md
     - Sync vs Async Handlers: guides/sync-handlers.md
     - Custom Extractors: guides/custom-extractors.md
     - Pipes: guides/pipes.md
     - File Uploads: guides/file-uploads.md
     - Content Negotiation & Body Limits: guides/content-negotiation.md
     - File Responses & XML: guides/file-responses.md
+    - Conditional Requests & Cache-Control: guides/conditional-requests.md
     - Custom Responses: guides/custom-responses.md
     - Response Contracts: guides/response-contracts.md
     - Custom Guards: guides/custom-guards.md
@@ -188,11 +191,16 @@ nav:
     - Custom Exception Handlers: guides/custom-exception-handlers.md
     - Debug Error Pages: guides/debugging.md
     - WebSockets: guides/websockets.md
+    - AsyncAPI for WebSockets: guides/asyncapi.md
     - Server-Sent Events: guides/server-sent-events.md
     - Typed Streaming: guides/typed-streaming.md
+    - Request Deadlines & Client Disconnects: guides/request-deadlines.md
+    - Request Context & Observability: guides/observability.md
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md
+    - Plugins & Application Options: guides/plugins.md
+    - Configurable & Global Modules: guides/configurable-modules.md
     - Socket.IO: guides/socketio.md
     - Circular Module Imports: guides/circular-module-imports.md
     - OpenAPI Contracts & Docs UIs: guides/openapi.md
@@ -206,6 +214,7 @@ nav:
     - Stores & Caching: guides/caching.md
     - Typed Configuration: guides/configuration.md
     - Testing: guides/testing.md
+    - Typed API Clients: guides/typed-clients.md
     - DI with Data Model Types: guides/di-model-types.md
     - Logging in Production: guides/logging.md
     - Agent Skills: guides/agent-skills.md
@@ -238,9 +247,11 @@ nav:
     - Cache: reference/cache.md
     - Configuration: reference/config.md
     - Signals: reference/signals.md
+    - Request Context: reference/observability.md
     - Health: reference/health.md
     - Events: reference/events.md
     - Testing: reference/testing.md
+    - Client: reference/client.md
     - Cheat Sheet: reference/cheat-sheet.md
     - Error Catalog: reference/errors.md
   - Development:

@@ -7,6 +7,282 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-11-30
+
+### Added
+
+- Request context and observability hooks (F18, `docs/guides/observability.md`). Every HTTP request, WebSocket
+  connection and background task runs under a `RequestContext` (request id, route template, handler, controller,
+  module, W3C trace, `baggage`, `timings`, `deadline`, `client_disconnected`) read anywhere with `current_context()`
+  / `require_context()`, injected as a `ctx: RequestContext` handler or WebSocket-hook parameter, and available on
+  `ExecutionContext.request_context` / `WsConnectionContext.request_context`. It is one task-local slot set and
+  reset per request (two apps never share a value; sync handlers, streamed bodies and background tasks see it) and
+  never holds the pooled `Request`. `ctx.child(kind, **overrides)` derives contexts; background tasks run under a
+  `"background"` child whose `parent` is the request's, and each WebSocket frame under a child with
+  `baggage["event"]`. `app.context_scope("job", request_id=..., traceparent=...)` (sync and async) gives jobs and
+  commands the same correlation.
+- `LaurenFactory.create(observability=ObservabilityConfig(...))` (and `Lauren(observability=...)`): the request-id
+  header, `trust_inbound_request_id` (a valid inbound id is adopted; anything else is replaced), `echo_request_id`,
+  `request_id_factory`, `unmatched_route_label`, `phase_timings` and `server_timing="off" | "debug" | "always"`. Ids are
+  minted lazily; an invalid config raises `StartupError` (`reason="observability_config"`). Defaults add no header and
+  record no timing.
+- `RequestRouted`, `RequestFinished` (exactly once per request, after the last byte, a disconnect or a timeout; reports
+  `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `499` for abandoned and `504` for timed-out requests),
+  `WebSocketConnected`, `WebSocketMessageHandled` and `WebSocketClosed` events. `RequestReceived`, `RequestComplete`
+  and the `BackgroundTask*` events gain a `context` field and `RequestComplete` a `route`; `SignalBus.wants(event_type)`
+  lets the dispatcher skip building events nobody listens to.
+- `TraceContext` (`parse`, `child`, `to_headers`): W3C Trace Context Level 1 parsing and propagation without dependencies;
+  invalid headers are `None`, never an error.
+- Phase timings (`routing`, `guards`, `extraction`, `handler`, `serialization`, `send`, `total`) and an opt-in
+  `Server-Timing` header.
+- `ModuleRef.resolve` of a `Scope.REQUEST` token now works inside a request or WebSocket connection (it returns the
+  request's own instance, torn down with it); elsewhere it still raises `LifecycleViolationError`.
+- `WsTestClient.capture(*events)`, like `TestClient.capture`.
+- The per-request log line carries `route` and `request_id`.
+- Plugins (F25). `LaurenFactory.create(AppModule, plugins=[...])` (and `Lauren(plugins=[...])` /
+  `app.add_plugin(...)`) installs a companion package with one line. A `LaurenPlugin` (a `Protocol`: `name`,
+  optional `requires`, `on_app_init(app: AppBuilder)`, optional `on_app_built(app)`) contributes global middlewares
+  (positions `"outermost"` / `"outer"` / `"inner"` around the session engine and the user's list), guards,
+  interceptors, exception handlers, WebSocket guards / interceptors, providers, modules (`is_global=` too), mounts,
+  `on_startup` / `on_shutdown` callbacks, `extend_openapi(fn)` and `app.describe()` sections / advisories through
+  a validated `AppBuilder`. Duplicate names, missing or misordered `requires`, conflicting exclusive setters
+  (`set_json_encoder`, `set_error_format`) and exceptions inside a hook fail `create()` with a `StartupError`
+  naming the plugin and phase (`detail["reason"]` is `duplicate_plugin`, `plugin_dependency`, `option_conflict`,
+  `invalid_plugin` or `plugin_error`).
+- `AppOptions`: one frozen options model shared by `LaurenFactory.create(options=...)` and `Lauren(options=...)`.
+  `create` keeps its flat keywords; passing one option both ways raises `DecoratorUsageError`. `Lauren(...)` accepts
+  every `AppOptions` field by construction (a parity test fails when `create` gains an option `AppOptions` lacks);
+  `Lauren` also accepts `openapi_info=`, `openapi_servers=` and `openapi_security_schemes=` directly.
+- `ConfigurableModule[Options]`: first-class dynamic modules. `for_root(options, is_global=)` validates struct options
+  with the native engine and returns one memoised configured module per `(template, options)`;
+  `for_root_async(use_factory=, injects=, imports=)` builds the options from DI (validated at startup);
+  `feature_module(...)` and `module_parts(options) -> ModuleParts` cover per-feature and per-configuration pieces.
+  Importing an unconfigured template fails startup (`reason="unconfigured_module"`); configuring one template twice
+  with different options raises `ModuleExportViolation` with both `file:line` call sites. Overriding a template with
+  `override_module` replaces every configured instance. `lauren.reflect.reflect_configured_module(cls)` reads the
+  recorded configuration.
+- `@module(is_global=True)`: a module's exports become visible to every module without an import;
+  `app.describe().sections["global_modules"]` lists them.
+- `app.mount(path, app, *, lifespan=True)` / `Lauren.mount(...)` accept `lifespan=False` to keep a foreign ASGI
+  application out of the lifespan relay (see Fixed).
+- Guides: Plugins & Application Options, Configurable & Global Modules; `building-companion-packages` skill chapter
+  08.
+
+- HTTP validators and automatic conditional requests (F17). `Response.with_etag`, `with_last_modified`,
+  `with_cache_control` and `with_vary` set validators and caching headers; a `2xx` `GET` / `HEAD` response that
+  carries `ETag` / `Last-Modified` is answered `304 Not Modified` (or `412 Precondition Failed` for a failed
+  `If-Match` / `If-Unmodified-Since`) in RFC 9110 §13.2.2 order, after the interceptors and before per-route
+  middlewares unwind. `request.preconditions.check(etag=..., last_modified=...)` is the explicit form for skipping
+  expensive work, and also serves unsafe methods.
+- `@cache_control(...)` and `@etag(auto=True | func=...)` declare a validated policy on a route or controller
+  (closest wins, then `LaurenFactory.create(default_cache_control=...)`); `auto_etag=True` tags every untagged
+  `GET`. A `public` policy on a route behind guards logs a startup warning unless it opts in with
+  `allow_authenticated=True`. Errors never get cacheable headers.
+- `IfMatch` extractor and `@require_if_match()` for optimistic concurrency: a stale tag is a `412`, a missing
+  header a `428`. New `PreconditionRequiredError` (`428`, `precondition_required`) completes the HTTP error family.
+- `FileResponse` (what `Response.file` returns): `Content-Length`, a stat-based `ETag`, `Last-Modified`,
+  `Accept-Ranges`, single byte ranges (`206` / `416`, `If-Range`), `304` before the file is opened, a body-less
+  `HEAD`, and `Response.file(..., etag=, last_modified=, accept_ranges=, max_age=)`. The ASGI
+  `http.response.pathsend` extension is used when the server offers it.
+- `StaticFilesModule.for_root(..., immutable=, index=, spa_fallback=, precompressed=, follow_symlinks=,
+  check_dir=)`: fingerprinted-asset caching, directory indexes (with a `308` to the trailing slash), a single-page-app
+  fallback for `text/html` navigations, `.br` / `.gz` / `.zst` siblings with `Vary: Accept-Encoding`, symlink refusal
+  and startup directory checks (`check_dir=True` raises `StartupError`; the default `"warn"` logs).
+- Guide: Conditional Requests & Cache-Control.
+
+- Advanced dependency injection (`docs/guides/advanced-di.md`):
+  - `ModuleRef`: a module-scoped facade for dynamic resolution — `refs.get(token)`
+    (a constructed singleton), `await refs.resolve(token)` (singleton or transient),
+    `await refs.create(cls)` (an unregistered class, dependencies resolved through the
+    module) and `refs.strict(False)` (every module). It enforces module visibility and
+    scope rules and replaces module-level global containers; inject it into a provider or
+    a handler parameter.
+  - `Lazy[T]` (resolved on first `await lazy.get()`, memoised, its edge excluded from
+    construction-time cycle detection) and `Factory[T]` (a fresh transient per
+    `await factory()`; a non-transient target fails startup with `DIScopeViolationError`).
+  - Keyed providers: `@injectable(provides=[T], key="stripe")`, `key=` on `use_value` /
+    `use_class` / `use_factory`, `Annotated[T, Keyed("stripe")]` and `dict[str, T]`
+    strategy registries (registration order; duplicate keys raise `DuplicateBindingError`).
+  - Optional injection `T | None` / `Optional[T]` for constructor and function-provider
+    parameters, class-body fields and handler parameters; each optional that finds no
+    provider is logged at `VERBOSE` level during startup.
+
+- Client-disconnect detection on any ASGI server, including those that advertise spec 2.3 (uvicorn),
+  which never cancel the app: `request.disconnected` (a plain flag), `await request.is_disconnected()`
+  (non-blocking; never consumes body bytes), `await request.wait_disconnected()` and
+  `request.shield()`. One watcher task per request that needs it reads `receive()` only after the
+  request body is complete.
+- `on_disconnect="continue" | "cancel"` on routes and controllers and
+  `LaurenFactory.create(on_disconnect=...)` / `Lauren(on_disconnect=...)` (route > controller > app;
+  `"continue"`, today's behaviour, stays the default). `"cancel"` cancels the guards, interceptors and
+  handler of a request whose client left, sends nothing, discards its `BackgroundTasks` (handles
+  `"cancelled"`) and reports `RequestComplete(status=499, client_disconnected=True)` plus an `INFO`
+  log line. Sync handlers are abandoned, not interrupted (startup warning).
+- `timeout=` (seconds) on routes and controllers and `default_timeout=` on the factory bound a route's
+  request stage; expiry answers 504 `request_timeout` through the normal error pipeline
+  (`RequestTimeoutError`). `timeout=None` opts a route out of the level above.
+- `Deadline`, a handler parameter exposing the request's budget: `remaining()` (`math.inf` without a
+  budget), `expires_at`, `expired`, `child(seconds)`, `shield()`, `as_header()` and `cancel_scope`.
+  `trust_deadline_header=True` adopts an inbound `X-Request-Deadline-Ms` budget.
+- `RequestComplete.client_disconnected`; `on_disconnect` / `timeout` on `ReflectedRoute`,
+  `ManifestRoute` and `lauren routes`.
+- Guide: `docs/guides/request-deadlines.md`.
+
+- WebSocket request/reply: a frame with an optional `ref` (string up to 64
+  characters, or integer) gets exactly one correlated reply — the handler's
+  return value, an acknowledgement (`data: null`) for `None`, or an error
+  (`{"event", "ref", "ok": false, "error": {...}}`; the connection stays open).
+  `@on_message(..., reply="auto" | "always" | "never")` chooses when to reply
+  and `WsReply(data, event=...)` names the reply's event. Frames without a
+  `ref` behave exactly as before. Event names starting with `$` are reserved
+  for control frames and fail startup (`StartupError`,
+  `detail.reason="ws_reserved_event"`).
+- Typed outbound events: `@emits(Model, event="...")` and `await ws.emit(obj)` /
+  `await ws.emit("event", data)`; `@ws_controller(strict_events=True)` rejects
+  undeclared events and `validate_outbound=` validates declared payloads (on by
+  default under `debug=` and in `WsTestClient`). Duplicate declarations fail
+  startup (`detail.reason="ws_duplicate_emit"`).
+- `WsProtocol`, the wire-protocol seam of a gateway (`@ws_controller(protocol=...)`),
+  with `JsonEnvelopeProtocol` (default), `RawTextProtocol` and
+  `SocketIOProtocol`; `Sec-WebSocket-Protocol` negotiation (close 1002 when a
+  required subprotocol is not offered). An invalid protocol fails startup
+  (`detail.reason="ws_protocol_invalid"`).
+- `WsLimits` (`@ws_controller(limits=...)`, app default `ws_limits=`): maximum
+  frame size (1009), per-connection token-bucket rate limit (`rate_limited`
+  error, then 1008), idle timeout (1001); `@ws_controller(heartbeat=...)` and
+  `on_message_denied="close"`.
+- `WsConcurrency` (`@ws_controller(concurrency=...)`): opt-in concurrent frame
+  handling with a bounded number of in-flight frames, FIFO lanes (`ordered=`,
+  `ordering_key=`), `$cancel` by `ref` and cancel-and-drain on disconnect.
+- AsyncAPI 3.0: `app.asyncapi()` builds the document of every gateway once at
+  startup from the compiled plans and the OpenAPI schema registry; `AsyncAPIConfig`
+  (`asyncapi=`, or `asyncapi_url=` / `asyncapi_docs_url=`) serves it with an
+  `ETag` and a CSP-safe docs page; `AsyncAPIConfig(strict=True)` raises
+  `OpenAPISchemaError` at startup like `OpenAPIConfig(strict=True)`.
+- `WsTestClient(app, timeout=...)`, `ws.request(event, data)`,
+  `ws.expect_event(event)`, `ws.cancel(ref)` and `WsReplyError`; the same
+  helpers on `TestClient.websocket_connect` sessions.
+- `reflect_ws_messages` / `get_all_ws_gateways` report the real `payload_model`
+  and the new `reply_model`, `reply`, `guards`, `interceptors` (messages) and
+  `emits`, `protocol`, `limits` (gateways).
+- A handler parameter annotated `InboundFrame` receives the decoded frame.
+- `lauren.client` — typed API clients (F07). `ApiClient.in_process(app)` drives an app through ASGI on
+  the current event loop and `await api.call(UserController.get_user, id=42)` calls a handler **by
+  reference**, binding parameters by handler parameter name through the compiled extraction plan (list
+  parameters repeat their key, header / cookie wire names, percent-encoded paths, projected model bodies,
+  forms and multipart uploads), and returns the declared type: models, `Created` / `Accepted` / `Ok` /
+  `NoContent` rebuilt from the response contract (the `Location` header becomes `.location`), streams as
+  `ApiStream`, `ServerSentEvent`s for `EventStream` routes. Error envelopes (default, `rfc7807`,
+  `rfc9457`) are re-raised as the server's own error class; an unknown code raises `ApiError`, which is
+  not a `LaurenError`. `validate_params=True` validates arguments with the app's validators first.
+- `ApiClient.http(base_url, app=...)` / `SyncApiClient` (`ApiClient.sync_in_process`) and
+  `ApiClient.from_contract(...)`: the same calls over `httpx` (optional: `pip install "lauren[client]"`),
+  from a blocking test, or for consumers that cannot import the server (`build_contract(app)` /
+  `ClientContract`, with a stable SHA-256). `Transport` is one method, so retries and fakes are small
+  wrappers.
+- `lauren.reflect.get_route_plan(app, handler, route=None)` returns the read-only `RoutePlan` /
+  `ParamPlan` / `BodyPlan` / `ResultPlan` of a route — wire names, body kind, declared results, `@raises`
+  classes, server-filled parameters — before startup.
+- `LaurenError.from_payload(payload, status=..., headers=...)` rebuilds an error from its default or RFC
+  9457 / 7807 envelope without calling its `__init__`, restoring `MethodNotAllowedError.allow`,
+  `retry_after` and `ExtractorError.issues`.
+- `generate_python_client(app_or_document, package=..., models="dataclass" | "pydantic")` writes a
+  standalone, `mypy --strict`-clean client package (sync and async over `httpx`, one error class per
+  `x-lauren-error-codes` code, `py.typed`) and a `.lauren-client.json` whose `contract_sha256` feeds
+  `GeneratedClient.check(directory)` drift detection. `lauren_extensions` is an `OpenAPIConfig`
+  transformer adding `x-lauren-route-name` and `x-lauren-controller` to each operation.
+- The `client` extra (`lauren[client]`) installs `httpx` for the HTTP transport.
+
+- Module routing composition (F08). A module now owns a URL namespace and a policy stack:
+  `@module(prefix="/admin", guards=[...], interceptors=[...], middlewares=[...], exception_handlers=[...],
+  tags=[...], metadata={...}, on_disconnect=, timeout=)` prefixes every HTTP route and WebSocket gateway of the
+  module's own controllers and wraps them in its policies, validated at decoration time like the `use_*`
+  decorators. `LaurenFactory.create(global_prefix="/api", global_prefix_exclude=[...])` and
+  `Lauren(global_prefix=...)` put the whole API under one prefix (documentation routes, `mounts=` and `HealthModule`
+  probes stay absolute). The effective template is `global prefix + routing-tree path + module prefix + controller
+  prefix + route path`.
+- `RouterModule.register([Route(path, Module, children=[...])])` and `Route` (`lauren.routing`) declare an explicit
+  routing tree: descendants inherit their ancestors' path and policies, `imports=` still never routes, and a module
+  holds one position (`StartupError`, `reason="module_routed_twice"`). `Lauren.include_module(M, prefix=...)` is
+  `Route(prefix, M)` in the root tree.
+- One documented merge rule per concern (guards, interceptors, middlewares, exception handlers, metadata, OpenAPI
+  tags, `on_disconnect=` / `timeout=`, `@cache_control` / `@etag` / `@require_if_match`): module policies sit
+  outside the controller's and the route's and never replace them. `ReflectedRoute.owning_module`; the OpenAPI
+  document documents path parameters a handler does not read (a module prefix parameter used only by a guard).
+- Guide: Module Routing & Layered Policies.
+
+### Changed
+
+- Static files are streamed from disk with a stat-based `ETag` and `Last-Modified` instead of being read into
+  memory and MD5-hashed on every request, and `text/*`, JavaScript, JSON, XML and SVG are sent with
+  `charset=utf-8`. A buffered `304` no longer sends `Content-Length: 0`.
+
+- A constructor or function-provider parameter annotated `T | None` (a provider token) no
+  longer fails startup with `MissingProviderError` when `T` has no provider: it receives
+  `None`. Ambiguity and scope violations still fail startup.
+- A parameter such as `cache: Cache | None = None` now receives the registered `Cache`
+  provider (the union used to be treated as an unresolvable token, so the default always won).
+- The cycle hint of `CircularDependencyError` also suggests `Lazy[T]`.
+
+- A request body that ends in `http.disconnect` before its last chunk now raises
+  `ConnectionResetError` from `Request.body()`, `Request.stream()` and `ByteStream` instead of looking
+  like a complete, shorter body (the dispatcher treats it as a vanished client: no response, status 499
+  in telemetry). `StreamReader[T]` still ends its iteration on a disconnect.
+
+- `socketio_controller` is now `@ws_controller(protocol=SocketIOProtocol(...))`
+  plus the event mapping: the adapter no longer patches the WebSocket runtime at
+  import time and reads each handler's signature once at decoration. The server
+  now sends the Engine.IO `PING` every `pingInterval` and closes the connection
+  (1001) when no `PONG` follows within `pingTimeout`, as Engine.IO v4 clients
+  expect. A failing Socket.IO handler is reported to the client as an
+  `error` event instead of a bare JSON frame the Socket.IO client cannot parse.
+- WebSocket handler annotations are resolved with the framework's type-hint
+  resolver (locally defined payload types work under `from __future__ import annotations`).
+
+- A controller listed in two modules now fails startup with one clear error naming both modules
+  (`StartupError`, `reason="controller_declared_twice"`) instead of an accidental route conflict; a route conflict
+  after composition names both handlers and both modules in `RouterConflictError.detail`
+  (`handlers`, `modules`).
+
+### Fixed
+
+- The `RequestComplete` documentation said "fired after the response has been fully sent"; it fires when the response
+  object is produced, before it is sent (use the new `RequestFinished` for "the request is over"). Behaviour is unchanged.
+- `Response.file(filename=...)` with a non-Latin-1 name (`報告書.txt`) no longer turns a successful download into a
+  `500`; `Content-Disposition` is now RFC 6266 / 8187 (`filename*=UTF-8''...`) and quotes are escaped.
+- Static files honour weak `If-None-Match` tags and `*`, `If-Modified-Since` and `Range`; `HEAD` works.
+
+- A class-body field annotated `T | None` (`cache: Cache | None`) was silently skipped even
+  when `T` had a provider, so the first access raised `AttributeError`; it is now injected
+  (or `None`).
+- A singleton was not single under concurrent first resolution: without a lifespan
+  (`httpx.ASGITransport`, `lazy_startup=False`) an async factory hit by N concurrent first
+  requests ran N times and each request received a different "singleton". Construction is now
+  single-flight for singletons and, per request, for request-scoped providers: a failure
+  reaches every waiter and clears the entry, and a cancelled caller never cancels the others.
+
+- Streaming responses (`EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file`) now
+  stop producing when the client disconnects, as `lauren/sse.py` always documented: the producer is
+  cancelled (its `finally` runs) instead of running to completion into a closed connection.
+
+- Mounted sub-applications now share the parent's lifecycle: `startup()` starts every mounted `LaurenApp` /
+  `Lauren` (their `@post_construct` hooks used to run only if a request happened to reach them, and their
+  `@pre_destruct` hooks never) and `shutdown()` stops them before the parent's own hooks; a foreign ASGI
+  sub-application receives the ASGI lifespan protocol (one that does not speak lifespan is tolerated). A sub-app that
+  fails to start fails the parent with `StartupError(detail={"mount": prefix})`. A foreign ASGI test double that
+  records every scope now also sees one `lifespan` scope.
+- The imperative `@app.get(...)` silently dropped any per-route decorator added after a hand-written marker list
+  (`@cache_control`, `@etag`, `@require_if_match`, `@cache_response`, `@idempotent`, `@openapi_security`, ...). It now
+  carries every `__lauren_*` marker of the function.
+- `Lauren(...)` no longer copies `LaurenFactory.create`'s parameter list by hand, so it cannot lack an option the
+  factory has (see `AppOptions`).
+
+### Security
+
+- `StaticFilesModule` judges a path with a NUL byte or backslash separators like its `/` form (a traversal stays a
+  `403`), and `follow_symlinks=False` refuses symlinks inside the served tree. Dotfiles stay hidden by default
+  (D03); `dotfiles="allow"` now logs a warning naming the dotfiles at the top of the directory.
+
 ## [1.13.0] - 2026-11-29
 
 ### Added
@@ -1226,7 +1502,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.0
 [1.13.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.13.0
 [1.12.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.12.0
 [1.11.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.11.0

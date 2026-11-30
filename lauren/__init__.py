@@ -19,7 +19,12 @@ Core capabilities
 * Validation without a hard dependency: Pydantic models, msgspec structs,
   dataclasses, ``TypedDict`` and ``Discriminated[A | B, "key"]`` unions
   (Pydantic is optional).
-* Modules with imports / exports and circular-import detection.
+* Modules with imports / exports and circular-import detection; global
+  modules (``@module(is_global=True)``) and configurable dynamic modules
+  (``ConfigurableModule[Options]`` with ``for_root`` / ``for_root_async``).
+* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs a
+  companion package with one line (``LaurenPlugin`` / ``AppBuilder``), and
+  ``AppOptions`` is the one options model of ``create`` and ``Lauren(...)``.
 * Lifecycle hooks (``@post_construct``, ``@pre_destruct``) in topological
   order with timeouts.
 * Seven-phase startup (``LaurenFactory.create``) that fails fast on any
@@ -85,12 +90,15 @@ from __future__ import annotations
 from . import docs, logging, serialization, signals
 from .background import BackgroundTasks, TaskHandle
 from ._app import Lauren
+from ._deadline import Deadline
 from ._arena import RequestAllocation, RequestArena
 from ._asgi import LaurenApp, LaurenFactory
 from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
+from .observability import ObservabilityConfig, RequestContext, TraceContext, current_context, require_context
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
 from ._di import DIContainer
+from ._di._advanced import Factory, Keyed, Lazy, ModuleRef
 from ._di.custom import (
     Inject,
     OptionalDep,
@@ -103,7 +111,8 @@ from ._di.custom import (
 from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
-from .routing import PathConverter, RoutingConfig
+from .routing import PathConverter, Route, RouterModule, RoutingConfig
+from .asyncapi import AsyncAPIConfig
 from .openapi import OpenAPIConfig
 from .serialization import (
     JSONEncoder,
@@ -183,6 +192,7 @@ from .exceptions import (
     NotFoundError,
     OpenAPISchemaError,
     PreconditionFailedError,
+    PreconditionRequiredError,
     ProtocolAmbiguityError,
     RequestBodyTooLarge,
     RequestTimeoutError,
@@ -242,11 +252,16 @@ from .signals import (
     LifecycleEvent,
     LifecycleStateChanged,
     RequestComplete,
+    RequestFinished,
     RequestReceived,
+    RequestRouted,
     ShutdownBegin,
     SignalBus,
     StartupBegin,
     StartupComplete,
+    WebSocketClosed,
+    WebSocketConnected,
+    WebSocketMessageHandled,
 )
 from .sse import (
     EventStream,
@@ -261,16 +276,25 @@ from .streaming import (
 )
 from .socketio import (
     SocketIOConnection,
+    SocketIOProtocol,
     on_socketio_event,
     socketio_controller,
 )
 from .websockets import (
     BroadcastGroup,
+    InboundFrame,
+    JsonEnvelopeProtocol,
+    RawTextProtocol,
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
     WebSocketRouteNotFoundError,
     WebSocketValidationError,
+    WsConcurrency,
+    WsLimits,
+    WsProtocol,
+    WsReply,
+    emits,
     on_connect,
     on_disconnect,
     on_error,
@@ -320,6 +344,8 @@ from .reflect import (
     error_catalog,
 )
 from ._staticfiles import StaticFilesModule
+from .plugins import AppBuilder, AppOptions, ConfigurableModule, LaurenPlugin, ModuleParts
+from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
 from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
 from .pagination import (
@@ -392,6 +418,8 @@ __all__ = [
     # background tasks
     "BackgroundTasks",
     "TaskHandle",
+    # request deadlines & client disconnects
+    "Deadline",
     "BackgroundTaskStarted",
     "BackgroundTaskComplete",
     "BackgroundTaskFailed",
@@ -406,7 +434,14 @@ __all__ = [
     "Lauren",
     "LaurenApp",
     "OpenAPIConfig",
+    "AsyncAPIConfig",
     "LaurenFactory",
+    # plugins, shared application options and configurable modules (lauren.plugins)
+    "AppBuilder",
+    "AppOptions",
+    "ConfigurableModule",
+    "LaurenPlugin",
+    "ModuleParts",
     "DIContainer",
     "OperationScope",
     # lifecycle state and health probes (the rest lives in lauren.health)
@@ -424,6 +459,11 @@ __all__ = [
     "Token",
     "Inject",
     "OptionalDep",
+    # Advanced DI: dynamic resolution, deferred / per-call / keyed injection
+    "ModuleRef",
+    "Lazy",
+    "Factory",
+    "Keyed",
     "use_value",
     "use_class",
     "use_factory",
@@ -448,6 +488,8 @@ __all__ = [
     "RouteEntry",
     "RoutingConfig",
     "PathConverter",
+    "RouterModule",
+    "Route",
     # decorators
     "route",
     "any_method",
@@ -491,6 +533,12 @@ __all__ = [
     "raises",
     # static files
     "StaticFilesModule",
+    # HTTP caching, conditional requests and file delivery (lauren.http_caching)
+    "cache_control",
+    "etag",
+    "require_if_match",
+    "IfMatch",
+    "FileResponse",
     # pagination (lauren.pagination)
     "OffsetPagination",
     "PageNumberPagination",
@@ -588,8 +636,19 @@ __all__ = [
     "StartupComplete",
     "RequestReceived",
     "RequestComplete",
+    "RequestRouted",
+    "RequestFinished",
+    "WebSocketConnected",
+    "WebSocketMessageHandled",
+    "WebSocketClosed",
     "ShutdownBegin",
     "SignalBus",
+    # request context & observability (lauren.observability)
+    "RequestContext",
+    "ObservabilityConfig",
+    "TraceContext",
+    "current_context",
+    "require_context",
     "Depends",
     "ExtractionMarker",
     "StateExtractor",
@@ -620,6 +679,14 @@ __all__ = [
     "on_message",
     "on_error",
     "WebSocket",
+    "emits",
+    "WsReply",
+    "WsConcurrency",
+    "WsLimits",
+    "WsProtocol",
+    "InboundFrame",
+    "JsonEnvelopeProtocol",
+    "RawTextProtocol",
     # reflect — context types
     "WsConnectionContext",
     "WsMessageContext",
@@ -666,6 +733,7 @@ __all__ = [
     "WebSocketRouteNotFoundError",
     # socket.io adapter
     "SocketIOConnection",
+    "SocketIOProtocol",
     "socketio_controller",
     "on_socketio_event",
     # errors
@@ -704,6 +772,7 @@ __all__ = [
     "PreconditionFailedError",
     "RequestBodyTooLarge",
     "UnsupportedMediaTypeError",
+    "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
     "RequestTimeoutError",

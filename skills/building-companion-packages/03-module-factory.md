@@ -9,6 +9,13 @@ The pattern is borrowed from NestJS's `forRoot()` / `forRootAsync()` and is
 used throughout the Lauren ecosystem: `LLMModule.for_root(cfg)`,
 `StaticFilesModule.for_root(path, directory=…)`, etc.
 
+> **Prefer `ConfigurableModule`.** Since Lauren added first-class dynamic modules, a
+> `for_root` should be a `ConfigurableModule[Options]` template (validated options, one
+> module per configuration, a precise duplicate-configuration error, services with their
+> normal lifecycle) and the package should ship a `LaurenPlugin` for one-line installation
+> — see [08](08-plugins-and-configurable-modules.md). The hand-written factory below still
+> works and is what older companions use.
+
 ## Minimal factory
 
 ```python

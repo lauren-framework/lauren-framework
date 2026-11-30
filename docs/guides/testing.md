@@ -220,6 +220,12 @@ observable immediately. Closing a stream (`response.close()`, leaving the
 `with`, or cancelling an async stream) aborts the same way; an app that does not
 stop by itself is then cancelled, like a dropped connection.
 
+A real server never cancels the app for you, so what stops a handler or a stream
+is Lauren itself — `on_disconnect="cancel"` and the stream watcher. These tests
+exercise exactly that: a route with `on_disconnect="cancel"` is cancelled by
+`client.post(..., disconnect_after=0.05)` and an `EventStream` producer's
+`finally` runs; see [Request Deadlines & Client Disconnects](request-deadlines.md).
+
 ---
 
 ## Overriding providers: `Test.create_testing_module`
@@ -354,6 +360,14 @@ async def test_signup() -> None:
 Starting an app that a client already drives on a *different* loop raises a
 `RuntimeError` naming both clients. With pytest-asyncio, give session-scoped
 async clients `loop_scope="session"`.
+
+### Typed assertions
+
+For assertions on the declared types instead of URL strings and dicts, call the
+handler by reference with `lauren.client.ApiClient.in_process(app)` (async) or
+`ApiClient.sync_in_process(app)`: `await api.call(UserController.get_user, id=42)`
+returns a `UserOut`, a `Created` keeps its `location`, and the server's own error
+classes are re-raised. See the [typed clients guide](typed-clients.md).
 
 ---
 

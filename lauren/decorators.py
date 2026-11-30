@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, ForwardRef, TypeVar
 
+from ._deadline import UNSET_TIMEOUT, is_valid_timeout
 from ._di import INJECTABLE_META, InjectableMeta
 from ._urls._names import check_name, name_problem
 from .exceptions import (
@@ -15,6 +16,7 @@ from .exceptions import (
     ExceptionHandlerConfigError,
     GuardConfigError,
     InterceptorConfigError,
+    LaurenError,
     LifecycleConfigError,
     MiddlewareConfigError,
 )
@@ -72,6 +74,9 @@ INTERCEPTOR_META = "__lauren_interceptor__"
 USE_INTERCEPTORS = "__lauren_use_interceptors__"
 USE_ENCODER = "__lauren_use_encoder__"
 RAISES_META = "__lauren_raises__"
+CACHE_CONTROL_META = "__lauren_cache_control__"
+ETAG_META = "__lauren_etag__"
+REQUIRE_IF_MATCH_META = "__lauren_require_if_match__"
 
 #: Well-known ``@set_metadata`` key marking a route or controller as public.
 #: Guards that honour it (``ctx.get_metadata(PUBLIC_METADATA_KEY, False)``)
@@ -90,6 +95,7 @@ def injectable(
     scope: Scope = Scope.SINGLETON,
     provides: list[type] | None = None,
     multi: bool = False,
+    key: str | None = None,
 ) -> Callable[[_T], _T]:
     """Mark a class or function as a DI provider.
 
@@ -112,6 +118,15 @@ def injectable(
     (``Depends[make_session]`` or an annotated ``sess: Depends[make_session]``
     field).
 
+    **Keyed providers** — ``key="stripe"`` binds the provider under
+    ``(token, "stripe")`` for every ``provides`` token *instead of* the bare
+    token, so several implementations of one token coexist. Consumers pick one
+    with ``Annotated[PaymentProcessor, Keyed("stripe")]`` or collect them all
+    with ``dict[str, PaymentProcessor]``::
+
+        @injectable(provides=[PaymentProcessor], key="stripe")
+        class StripeProcessor: ...
+
     Must be invoked with parentheses: ``@injectable()`` or
     ``@injectable(scope=Scope.REQUEST)``. The bare form ``@injectable``
     is rejected because it hides intent and would quietly bind the
@@ -119,12 +134,31 @@ def injectable(
     """
     if args:
         _reject_bare_usage("injectable", args[0])
+    if key is not None:
+        if not isinstance(key, str) or not key:
+            raise DecoratorUsageError(
+                f"@injectable(key=...) needs a non-empty string; got {key!r}.",
+                detail={"decorator": "injectable", "reason": "invalid_key", "key": repr(key)},
+            )
+        if not provides:
+            raise DecoratorUsageError(
+                f"@injectable(key={key!r}) needs provides=[Token]: the key names a binding of that token, "
+                'e.g. @injectable(provides=[PaymentProcessor], key="stripe").',
+                detail={"decorator": "injectable", "reason": "key_without_provides"},
+            )
+        if multi:
+            raise DecoratorUsageError(
+                "@injectable(key=...) and multi=True cannot be combined; collect keyed providers with "
+                "dict[str, T] and multi-bound ones with list[T].",
+                detail={"decorator": "injectable", "reason": "key_with_multi"},
+            )
 
     def decorator(target: _T) -> _T:
         meta = InjectableMeta(
             scope=scope,
             provides=tuple(provides or []),
             multi=multi,
+            key=key,
         )
         # Functions don't have a ``__dict__`` the same way classes do
         # (Python allows attribute assignment on plain functions), so
@@ -153,6 +187,16 @@ class ModuleMeta:
         exports: list[type] | None = None,
         host: str | None = None,
         name: str | None = None,
+        prefix: str = "",
+        guards: Iterable[type | None] | None = None,
+        interceptors: Iterable[type | None] | None = None,
+        middlewares: Iterable[type | None] | None = None,
+        exception_handlers: Iterable[Any] | None = None,
+        tags: Iterable[str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        on_disconnect: str | None = None,
+        timeout: Any = UNSET_TIMEOUT,
+        is_global: bool = False,
     ) -> None:
         self.controllers = tuple(controllers or [])
         self.providers = tuple(providers or [])
@@ -164,6 +208,80 @@ class ModuleMeta:
         self.host = host
         #: Namespace prefixed to the explicit route names of the module's controllers.
         self.name = name
+        #: URL prefix of the module's own controllers and gateways (``""`` or ``"/admin"``).
+        self.prefix = prefix
+        #: Module-level policy classes: they apply to every route of the module's own controllers.
+        self.guards: tuple[type, ...] = tuple(g for g in guards or () if g is not None)
+        self.interceptors: tuple[type, ...] = tuple(i for i in interceptors or () if i is not None)
+        self.middlewares: tuple[type, ...] = tuple(m for m in middlewares or () if m is not None)
+        self.exception_handlers: tuple[Any, ...] = tuple(h for h in exception_handlers or () if h is not None)
+        #: OpenAPI tags of routes whose route and controller declare none.
+        self.tags: tuple[str, ...] = tuple(tags or ())
+        #: ``metadata=`` as declared (name -> value). The values routes read live in the
+        #: module class's own ``@set_metadata`` storage (``@Key(...)`` on the class adds to it).
+        self.metadata: dict[str, Any] = dict(metadata or {})
+        #: Default ``on_disconnect`` / ``timeout`` of the module's routes (``None`` / unset: inherit).
+        self.on_disconnect = on_disconnect
+        self.timeout = timeout
+        #: Whether the module's exports are visible to every module without an import.
+        self.is_global = is_global
+
+
+def _check_module_path(decorator: str, target: Any, value: Any, *, option: str = "prefix") -> str:
+    """Validate a module ``prefix=`` (or a routing-tree ``Route`` path).
+
+    ``""`` or a path starting with ``/``; ``{param}`` segments are fine, a
+    wildcard is not (it must be the last segment of a *full* route path).
+    """
+    from ._routing._converters import TemplateError, parse_template
+
+    target_name = getattr(target, "__qualname__", None) or _describe(target)
+    where = f"@{decorator}(...) on {target_name}" if decorator == "module" else f"{decorator}(...)"
+
+    def fail(message: str, reason: str) -> DecoratorUsageError:
+        return DecoratorUsageError(
+            f"{where}: {message}",
+            detail={"decorator": decorator, "target": target_name, "option": option, "reason": reason},
+        )
+
+    if not isinstance(value, str):
+        raise fail(
+            f"{option} must be a string such as '/admin', got {type(value).__name__}", "invalid_prefix"
+        )
+    if value and not value.startswith("/"):
+        raise fail(
+            f"{option} {value!r} must be empty or start with '/' (did you mean '/{value.strip('/')}'?)",
+            "invalid_prefix",
+        )
+    try:
+        segments = parse_template(value, None, keep_trailing_slash=True, strict_names=False)
+    except TemplateError as exc:
+        raise fail(f"{option} {value!r} is not a valid path template: {exc}", exc.reason) from None
+    if any(segment.kind == "wildcard" for segment in segments):
+        raise fail(
+            f"{option} {value!r} may not contain a wildcard ({{*name}} or {{name:path}}): "
+            "a wildcard must be the last segment of a full route path",
+            "wildcard_in_prefix",
+        )
+    return value
+
+
+def _policy_entries(option: str, values: Any) -> tuple[Any, ...]:
+    """The entries of a module-level policy list, ``None`` dropped (a lone class is a mistake)."""
+    if values is None:
+        return ()
+    if isinstance(values, (str, bytes, type)) or not isinstance(values, Iterable):
+        error: type[LaurenError] = {
+            "guards": GuardConfigError,
+            "interceptors": InterceptorConfigError,
+            "middlewares": MiddlewareConfigError,
+        }.get(option, ExceptionHandlerConfigError)
+        raise error(
+            f"@module({option}=...) expects a list of classes, got {values!r}; "
+            f"write @module({option}=[{_describe(values)}]).",
+            detail={"decorator": "module", "option": option, "reason": f"invalid_{option}"},
+        )
+    return tuple(v for v in values if v is not None)
 
 
 def module(
@@ -174,6 +292,16 @@ def module(
     exports: list[type] | None = None,
     host: str | None = None,
     name: str | None = None,
+    prefix: str = "",
+    guards: Iterable[type | None] | None = None,
+    interceptors: Iterable[type | None] | None = None,
+    middlewares: Iterable[type | None] | None = None,
+    exception_handlers: Iterable[Any] | None = None,
+    tags: Iterable[str] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    on_disconnect: str | None = None,
+    timeout: float | None = UNSET_TIMEOUT,
+    is_global: bool = False,
 ) -> Callable[[C], C]:
     """Declare a module boundary.
 
@@ -189,13 +317,80 @@ def module(
     of the module's controllers: ``@module(name="accounts")`` +
     ``@controller(name="users")`` + ``@get(name="show")`` is
     ``"accounts.users.show"``.
+
+    The routing section makes a module own its URL namespace and policy stack
+    (``docs/guides/module-routing.md``):
+
+    * ``prefix`` (``""`` or ``"/admin"``; ``{param}`` segments are fine, a
+      wildcard is not) prefixes every HTTP route and WebSocket gateway of the
+      module's **own** ``controllers=[...]``. The effective path is
+      ``global_prefix + routing-tree path + module prefix + controller prefix
+      + route path``.
+    * ``guards``, ``interceptors``, ``middlewares`` and ``exception_handlers``
+      take what ``@use_guards`` / ``@use_interceptors`` / ``@use_middlewares`` /
+      ``@use_exception_handlers`` take (validated the same way, ``None`` entries
+      dropped) and apply to every route of those controllers, **outside** the
+      controller's and the route's own policies. They accumulate; a module
+      policy never replaces a controller's. Middlewares and exception handlers
+      apply to HTTP routes only.
+    * ``tags`` are the OpenAPI tags of routes whose route and controller declare
+      none; ``metadata`` is a mapping of ``@set_metadata`` defaults (a
+      controller's or route's value wins).
+    * ``on_disconnect`` / ``timeout`` are the module's defaults for what a client
+      disconnect does and how long its routes may run (a controller's or route's
+      own value wins, then the app's).
+
+    The routing section is read from the module's own class: a subclass of a
+    prefixed module is not a module until re-decorated and never inherits the
+    prefix. ``@cache_control(...)``, ``@etag(...)`` and ``@require_if_match()``
+    placed on the module class are the default caching policy of its routes.
+    ``is_global=True`` makes the module's **exports** (never its private
+    providers) visible to every module without an import — for infrastructure
+    such as configuration or logging. The module must still be reachable from
+    the root graph (imported once, or added by a plugin); two global modules
+    exporting one token raise the usual ambiguity error.
     """
     if args:
         _reject_bare_usage("module", args[0])
     if host is not None:
         _check_host("module", host)
+    # The same checks the ``use_*`` decorators run, at decoration time.
+    module_guards = _checked_guards(_policy_entries("guards", guards))
+    module_interceptors = _checked_interceptors(_policy_entries("interceptors", interceptors))
+    module_middlewares = _checked_middlewares(_policy_entries("middlewares", middlewares))
+    module_handlers = _checked_exception_handlers(_policy_entries("exception_handlers", exception_handlers))
+    if not isinstance(is_global, bool):
+        raise DecoratorUsageError(
+            f"@module(is_global=...) expects a bool, got {is_global!r}",
+            detail={"decorator": "module", "reason": "invalid_is_global", "got": repr(is_global)},
+        )
 
     def decorator(cls: C) -> C:
+        checked_prefix = _check_module_path("module", cls, prefix)
+        module_tags = _checked_tags(cls, tags)
+        if metadata is not None and (
+            not isinstance(metadata, Mapping)
+            or any(not isinstance(key, (str, MetadataKey, MetadataSetKey)) for key in metadata)
+        ):
+            raise DecoratorUsageError(
+                f"@module(metadata=...) on {cls.__qualname__}: expected a mapping of string "
+                f"(or typed MetadataKey) keys to values, got {metadata!r}",
+                detail={
+                    "decorator": "module",
+                    "target": cls.__qualname__,
+                    "option": "metadata",
+                    "reason": "invalid_metadata",
+                },
+            )
+        lifetime = _validate_route_options(
+            "module", cls, {"on_disconnect": on_disconnect, "timeout": timeout}
+        )
+        declared: dict[str, Any] = {}
+        for key, value in (metadata or {}).items():
+            # The module class's own ``@set_metadata`` storage is what routes read, so
+            # ``metadata={...}`` and ``@Key(...)`` / ``@set_metadata`` on the class stack alike.
+            set_metadata(key, value)(cls)
+            declared[key if isinstance(key, str) else key.name] = value
         setattr(
             cls,
             MODULE_META,
@@ -206,11 +401,34 @@ def module(
                 exports=exports,
                 host=host,
                 name=check_name(name, decorator="module", target=cls),
+                prefix=checked_prefix,
+                guards=module_guards,
+                interceptors=module_interceptors,
+                middlewares=module_middlewares,
+                exception_handlers=module_handlers,
+                tags=module_tags,
+                metadata=declared,
+                **lifetime,
+                is_global=is_global,
             ),
         )
         return cls
 
     return decorator
+
+
+def _checked_tags(target: Any, tags: Any) -> tuple[str, ...]:
+    """``@module(tags=[...])``: a list of non-empty strings."""
+    if tags is None:
+        return ()
+    target_name = getattr(target, "__qualname__", None) or _describe(target)
+    items = tuple(tags) if isinstance(tags, Iterable) and not isinstance(tags, (str, bytes)) else None
+    if items is None or any(not isinstance(tag, str) or not tag for tag in items):
+        raise DecoratorUsageError(
+            f"@module(tags=...) on {target_name}: expected a list of non-empty strings, got {tags!r}",
+            detail={"decorator": "module", "target": target_name, "option": "tags", "reason": "invalid_tags"},
+        )
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +450,8 @@ class ControllerMeta:
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: Any = UNSET_TIMEOUT,
         host: str | None = None,
         name: str | None = None,
     ) -> None:
@@ -246,6 +466,10 @@ class ControllerMeta:
         self.consumes = consumes
         self.produces = produces
         self.max_body_size = max_body_size
+        #: Default ``on_disconnect`` / ``timeout`` of the controller's routes
+        #: (``None`` / unset: inherit; ``timeout=None``: no time budget).
+        self.on_disconnect = on_disconnect
+        self.timeout = timeout
 
         #: Host pattern (``"{tenant}.example.com"``); ``None`` serves every host.
         self.host = host
@@ -265,6 +489,8 @@ def controller(
     consumes: Sequence[str] | str | None = None,
     produces: Sequence[str] | str | None = None,
     max_body_size: int | None = None,
+    on_disconnect: str | None = None,
+    timeout: float | None = UNSET_TIMEOUT,
     host: str | None = None,
     name: str | None = None,
 ) -> Callable[[C], C]:
@@ -294,6 +520,11 @@ def controller(
     controller's routes (a route's own value wins); ``consumes`` applies to the
     routes that read a body. They are validated like the route options.
 
+    ``on_disconnect`` (``"continue"`` / ``"cancel"``) and ``timeout`` (seconds, or
+    ``None`` to opt out of an app default) are the controller's defaults for what
+    happens when the client disconnects and how long a route may run; a route's
+    own value wins. See :func:`get` and ``docs/guides/request-deadlines.md``.
+
     ``host`` (``"admin.example.com"``, ``"{tenant}.example.com"``) restricts
     the controller's routes to requests whose ``Host`` matches; ``{name}``
     labels are read with :class:`~lauren.extractors.HostParam`.
@@ -316,6 +547,8 @@ def controller(
                 "consumes": consumes,
                 "produces": produces,
                 "max_body_size": max_body_size,
+                "on_disconnect": on_disconnect,
+                "timeout": timeout,
                 "include_in_schema": include_in_schema,
             },
         )
@@ -367,6 +600,8 @@ class RouteMeta:
         consumes: tuple[str, ...] | None = None,
         produces: tuple[str, ...] | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: Any = UNSET_TIMEOUT,
         name: str | None = None,
     ) -> None:
         self.method = method.upper()
@@ -393,6 +628,10 @@ class RouteMeta:
         self.produces = produces
         #: Body size limit in bytes (``None``: controller / app default).
         self.max_body_size = max_body_size
+        #: ``"continue"`` / ``"cancel"`` (``None``: controller / app default).
+        self.on_disconnect = on_disconnect
+        #: Time budget in seconds; ``None``: explicitly none; unset: controller / app default.
+        self.timeout = timeout
         #: Route name (``name=``); namespaced by the controller / module names.
         self.name = name
 
@@ -493,6 +732,28 @@ def _check_max_body_size(value: Any) -> int:
     return value
 
 
+#: What a client that disconnects does to a route's request stage.
+ON_DISCONNECT_POLICIES: tuple[str, ...] = ("continue", "cancel")
+
+
+def _check_on_disconnect(value: Any) -> str:
+    if not isinstance(value, str) or value not in ON_DISCONNECT_POLICIES:
+        raise _RouteOptionError(
+            "invalid_on_disconnect",
+            f"on_disconnect must be one of {', '.join(map(repr, ON_DISCONNECT_POLICIES))}, got {value!r}",
+        )
+    return value
+
+
+def _check_timeout(value: Any) -> float:
+    if not is_valid_timeout(value):
+        raise _RouteOptionError(
+            "invalid_timeout",
+            f"timeout must be a positive, finite number of seconds (or None for no time budget), got {value!r}",
+        )
+    return float(value)
+
+
 #: Methods ``@route(methods=[...])`` accepts (no custom HTTP verbs).
 ROUTE_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 
@@ -574,6 +835,8 @@ _ROUTE_OPTION_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "consumes": _check_consumes,
     "produces": _check_produces,
     "max_body_size": _check_max_body_size,
+    "on_disconnect": _check_on_disconnect,
+    "timeout": _check_timeout,
     "methods": _check_route_methods,
     "name": _check_route_name,
     "include_in_schema": _check_include_in_schema,
@@ -587,7 +850,7 @@ def _validate_route_options(decorator: str, target: Any, options: Mapping[str, A
     out: dict[str, Any] = {}
     for name, value in options.items():
         validate = _ROUTE_OPTION_VALIDATORS.get(name)
-        if validate is None or (value is None and name != "methods"):
+        if validate is None or (value is None and name != "methods") or value is UNSET_TIMEOUT:
             out[name] = value
             continue
         try:
@@ -660,6 +923,8 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
         consumes: Sequence[str] | str | None = None,
         produces: Sequence[str] | str | None = None,
         max_body_size: int | None = None,
+        on_disconnect: str | None = None,
+        timeout: float | None = UNSET_TIMEOUT,
         name: str | None = None,
     ) -> Callable[[F], F]:
         # Bare usage — ``@get`` on a function — passes the function as
@@ -683,6 +948,8 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
                     "consumes": consumes,
                     "produces": produces,
                     "max_body_size": max_body_size,
+                    "on_disconnect": on_disconnect,
+                    "timeout": timeout,
                     "name": name,
                 },
             )
@@ -779,6 +1046,44 @@ def pre_destruct(fn: F) -> F:
 # ---------------------------------------------------------------------------
 
 
+# The ``use_*`` decorators and ``@module(guards=..., ...)`` share these checks.
+
+
+def _checked_middlewares(classes: Iterable[Any]) -> tuple[type, ...]:
+    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
+    for c in filtered:
+        if not hasattr(c, "dispatch"):
+            raise MiddlewareConfigError(f"{_describe(c)} must define 'dispatch(request, call_next)'")
+    return filtered
+
+
+def _checked_guards(classes: Iterable[Any]) -> tuple[type, ...]:
+    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
+    for c in filtered:
+        if not hasattr(c, "can_activate"):
+            raise GuardConfigError(f"{_describe(c)} must define 'can_activate(context)'")
+    return filtered
+
+
+def _checked_interceptors(classes: Iterable[Any]) -> tuple[type, ...]:
+    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
+    for c in filtered:
+        if not hasattr(c, "intercept"):
+            raise InterceptorConfigError(f"{_describe(c)} must define 'intercept'")
+    return filtered
+
+
+def _checked_exception_handlers(handlers: Iterable[Any]) -> tuple[Any, ...]:
+    filtered: tuple[Any, ...] = tuple(h for h in handlers if h is not None)
+    for h in filtered:
+        if not hasattr(h, EXCEPTION_HANDLER_META):
+            raise ExceptionHandlerConfigError(
+                f"{_describe(h)} is not an @exception_handler. Decorate it with '@exception_handler(...)' first.",
+                detail={"target": _describe(h)},
+            )
+    return filtered
+
+
 def middleware(*args: Any) -> Callable[[C], C]:
     """Mark a class as a middleware provider.
 
@@ -844,10 +1149,7 @@ def use_middlewares(*classes: type | None) -> Callable[[_T], _T]:
         )
         class MyController: ...
     """
-    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
-    for c in filtered:
-        if not hasattr(c, "dispatch"):
-            raise MiddlewareConfigError(f"{_describe(c)} must define 'dispatch(request, call_next)'")
+    filtered = _checked_middlewares(classes)
 
     def decorator(target: _T) -> _T:
         # Read own dict when target is a class so subclasses don't silently
@@ -896,10 +1198,7 @@ def use_guards(*classes: type | None) -> Callable[[_T], _T]:
         )
         def handler(): ...
     """
-    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
-    for c in filtered:
-        if not hasattr(c, "can_activate"):
-            raise GuardConfigError(f"{_describe(c)} must define 'can_activate(context)'")
+    filtered = _checked_guards(classes)
 
     def decorator(target: _T) -> _T:
         if isinstance(target, type):
@@ -1006,10 +1305,7 @@ def use_interceptors(*classes: type | None) -> Callable[[_T], _T]:
         @controller("/users")
         class UsersController: ...
     """
-    filtered: tuple[type, ...] = tuple(c for c in classes if c is not None)
-    for c in filtered:
-        if not hasattr(c, "intercept"):
-            raise InterceptorConfigError(f"{_describe(c)} must define 'intercept'")
+    filtered = _checked_interceptors(classes)
 
     def decorator(target: _T) -> _T:
         # Read own dict when target is a class so subclasses don't silently
@@ -1214,14 +1510,7 @@ def use_exception_handlers(
         )
         class C: ...
     """
-    filtered: tuple[Any, ...] = tuple(h for h in handlers if h is not None)
-    for h in filtered:
-        if not hasattr(h, EXCEPTION_HANDLER_META):
-            raise ExceptionHandlerConfigError(
-                f"{_describe(h)} is not an @exception_handler. "
-                "Decorate it with '@exception_handler(...)' first.",
-                detail={"target": _describe(h)},
-            )
+    filtered = _checked_exception_handlers(handlers)
 
     def decorator(target: _T) -> _T:
         if isinstance(target, type):
@@ -1745,6 +2034,9 @@ __all__ = [
     "ExceptionHandlerMeta",
     "OpenAPISecurityMeta",
     "RAISES_META",
+    "CACHE_CONTROL_META",
+    "ETAG_META",
+    "REQUIRE_IF_MATCH_META",
     "RESPONSE_VALIDATION_MODES",
     "CONTROLLER_META",
     "MODULE_META",
