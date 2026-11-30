@@ -135,6 +135,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Stop work for clients that left: streams are cancelled on disconnect, `on_disconnect="cancel"` cancels handlers (with `request.shield()` for critical sections), and `timeout=` bounds a route (504) with an injectable `Deadline` that passes the remaining budget downstream.
 
+-   :material-radar: [__Request Context & Observability__](observability.md)
+
+    ---
+    `current_context()` and the injectable `RequestContext` (request id, route template, trace, baggage), `ObservabilityConfig`, `RequestRouted` / `RequestFinished` and WebSocket events, W3C trace propagation, phase timings and `Server-Timing`.
+
 -   :material-signal: [__Signals & Lifecycle Events__](signals.md)
 
     ---

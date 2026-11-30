@@ -9,6 +9,34 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- Request context and observability hooks (F18, `docs/guides/observability.md`). Every HTTP request, WebSocket
+  connection and background task runs under a `RequestContext` (request id, route template, handler, controller,
+  module, W3C trace, `baggage`, `timings`, `deadline`, `client_disconnected`) read anywhere with `current_context()`
+  / `require_context()`, injected as a `ctx: RequestContext` handler or WebSocket-hook parameter, and available on
+  `ExecutionContext.request_context` / `WsConnectionContext.request_context`. It is one task-local slot set and
+  reset per request (two apps never share a value; sync handlers, streamed bodies and background tasks see it) and
+  never holds the pooled `Request`. `ctx.child(kind, **overrides)` derives contexts; background tasks run under a
+  `"background"` child whose `parent` is the request's, and each WebSocket frame under a child with
+  `baggage["event"]`. `app.context_scope("job", request_id=..., traceparent=...)` (sync and async) gives jobs and
+  commands the same correlation.
+- `LaurenFactory.create(observability=ObservabilityConfig(...))` (and `Lauren(observability=...)`): the request-id
+  header, `trust_inbound_request_id` (a valid inbound id is adopted; anything else is replaced), `echo_request_id`,
+  `request_id_factory`, `unmatched_route_label`, `phase_timings` and `server_timing="off" | "debug" | "always"`. Ids are
+  minted lazily; an invalid config raises `StartupError` (`reason="observability_config"`). Defaults add no header and
+  record no timing.
+- `RequestRouted`, `RequestFinished` (exactly once per request, after the last byte, a disconnect or a timeout; reports
+  `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `499` for abandoned and `504` for timed-out requests),
+  `WebSocketConnected`, `WebSocketMessageHandled` and `WebSocketClosed` events. `RequestReceived`, `RequestComplete`
+  and the `BackgroundTask*` events gain a `context` field and `RequestComplete` a `route`; `SignalBus.wants(event_type)`
+  lets the dispatcher skip building events nobody listens to.
+- `TraceContext` (`parse`, `child`, `to_headers`): W3C Trace Context Level 1 parsing and propagation without dependencies;
+  invalid headers are `None`, never an error.
+- Phase timings (`routing`, `guards`, `extraction`, `handler`, `serialization`, `send`, `total`) and an opt-in
+  `Server-Timing` header.
+- `ModuleRef.resolve` of a `Scope.REQUEST` token now works inside a request or WebSocket connection (it returns the
+  request's own instance, torn down with it); elsewhere it still raises `LifecycleViolationError`.
+- `WsTestClient.capture(*events)`, like `TestClient.capture`.
+- The per-request log line carries `route` and `request_id`.
 - Plugins (F25). `LaurenFactory.create(AppModule, plugins=[...])` (and `Lauren(plugins=[...])` /
   `app.add_plugin(...)`) installs a companion package with one line. A `LaurenPlugin` (a `Protocol`: `name`,
   optional `requires`, `on_app_init(app: AppBuilder)`, optional `on_app_built(app)`) contributes global middlewares
@@ -190,6 +218,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The `RequestComplete` documentation said "fired after the response has been fully sent"; it fires when the response
+  object is produced, before it is sent (use the new `RequestFinished` for "the request is over"). Behaviour is unchanged.
 - `Response.file(filename=...)` with a non-Latin-1 name (`報告書.txt`) no longer turns a successful download into a
   `500`; `Content-Disposition` is now RFC 6266 / 8187 (`filename*=UTF-8''...`) and quotes are escaped.
 - Static files honour weak `If-None-Match` tags and `*`, `If-Modified-Since` and `Range`; `HEAD` works.

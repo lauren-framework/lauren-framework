@@ -97,6 +97,8 @@ lauren/                      — framework package
 ├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
 ├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
+├── _context.py              — request context: `RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope` (private; public surface `lauren.observability`)
+├── _trace.py                — W3C Trace Context (`TraceContext`: parse / child / to_headers) (private)
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
@@ -219,7 +221,10 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
    app-owned `TypeCompiler` — `app.type_compiler`; there is no global cache.) The import-time declaration registries (`lauren._discovery`
    markers, `lauren._di._scope.register_framework_value`) are not
    exceptions: they record which framework decorators and context types
-   exist, append-only, and never hold per-app data.
+   exist, append-only, and never hold per-app data. The request context
+   (`lauren/_context.py`) is a task-local `ContextVar` slot, not state: the app
+   sets it with a token around each request and resets it in a `finally`, so no
+   value outlives the work it describes and apps never share one.
 
 6. **Async-first, but not async-only.** Handlers may be sync (`def`) or
    async (`async def`); the dispatch engine adapts.  Sync handlers are
@@ -308,6 +313,9 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Share state across workers (sessions, cache, locks) | One `Store` via `StoresModule.for_root(default=...)` |
 | Paginate a list endpoint | `paging: OffsetPagination` / `PageNumberPagination` / `CursorPagination[C]` + return `Page[T]` / `CursorPage[T]` (`Page.of`, `Page.from_rows`, `CursorPage.from_rows`); `PaginationConfig` app-wide or in `Annotated[...]` |
 | Sign a value the client must not forge | `lauren._signing.Signer(secrets, namespace="<feature>")` (first key signs, all verify) — never hand-rolled `hmac` |
+| Correlate logs / read the current route, request id or trace anywhere | `current_context()` (`lauren.observability`); `ctx: RequestContext` in a handler |
+| Per-request tenant / user ids for library code | `ctx.baggage["tenant_id"] = ...` in a guard or middleware (never a hand-rolled `ContextVar`) |
+| Know when a request is really over (stream sent, client gone, 504) | `RequestFinished` (`context.route`, `bytes_sent`, `client_disconnected`, `timed_out`) |
 | Link to another route (`Location`, redirects, HATEOAS) | `request.url_path_for(UserController.show, id=7)` (handler reference) / `request.url_for("users.show", id=7)`; name routes with `@get(..., name=)` |
 | Build a link without a request (email, webhook, job) | Inject `UrlBuilder` + `LaurenFactory.create(..., public_base_url=...)`; `urls.url_for(...)` |
 | Get the real client IP / scheme / host behind a proxy | `LaurenFactory.create(..., proxy=ProxyConfig(trusted=[...]))`, then `request.client` / `request.scheme` / `request.host`; test with `TestClient(app, client=(ip, port))` |
@@ -830,6 +838,14 @@ exit).
   inside a request, `app.scope()` / `ctx.scope()` or a command, and build test
   apps with `strict_request_scope=True` (it raises `DIScopeViolationError`,
   `reason="no_active_scope"`; the 2.0 default).
+- ❌ Labelling metrics or naming spans with `request.path` — it is unbounded (one series per id). Use `context.route` (the route template,
+  `"<unmatched>"` for a 404) from `RequestRouted` / `RequestFinished` / `current_context()`.
+- ❌ Treating `RequestComplete` as "the response was sent" — it fires when the response object exists, before the send (a streamed body is not in its
+  `duration_s`). Use `RequestFinished` (exactly once, after the last byte; `499` abandoned, `504` timed out). Compute error rates without `499`.
+- ❌ Storing the `Request` (or anything pooled) in the request context or in `baggage` — copy the values (`dict(request.path_params)`); the context
+  itself never holds the request.
+- ❌ A module-level `ContextVar` for the current tenant / request id in application code — use `ctx.baggage` / `ctx.request_id`; a second `ContextVar` that
+  is not reset per request leaks across keep-alive tasks, and a second request id never matches the one in the response header.
 - ❌ Expecting `Lauren.on_startup` hooks to run at compile time. They run
   inside `LaurenApp.startup()` after every `@post_construct` hook (before
   hosted services start); `await lauren_app.startup()` only compiles.

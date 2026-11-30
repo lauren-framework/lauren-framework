@@ -54,24 +54,30 @@ class TracingService:
 ```python
 from __future__ import annotations
 
-from lauren import injectable, Scope, middleware
+from lauren import current_context, injectable, Scope, middleware
 from lauren.types import Request, Response
 
 @middleware()
 @injectable(scope=Scope.SINGLETON)
 class TracingMiddleware:
-    """Opens a span for every HTTP request and records method + path."""
+    """Opens a span for every HTTP request, named ``{method} {route template}``."""
 
     def __init__(self, tracing: TracingService) -> None:
         self._tracing = tracing
 
     async def dispatch(self, request: Request, call_next) -> Response:
         tracer = self._tracing.get_tracer()
-        span_name = f"{request.method} {request.path}"
-        with tracer.start_as_current_span(span_name) as span:
+        # Global middleware runs before routing, so the route is not known yet: open the span
+        # with the method only and name it ``{method} {route}`` once ``call_next`` returned
+        # (OpenTelemetry HTTP semantic conventions; ``request.path`` would be unbounded).
+        with tracer.start_as_current_span(request.method) as span:
             span.set_attribute("http.method", request.method)
-            span.set_attribute("http.target", request.path)
+            span.set_attribute("url.path", request.path)       # a span attribute, never the name
             response = await call_next(request)
+            ctx = current_context()
+            route = ctx.route if ctx is not None and ctx.route else "<unmatched>"
+            span.update_name(f"{request.method} {route}")
+            span.set_attribute("http.route", route)
             span.set_attribute("http.status_code", response.status)
             return response
 ```

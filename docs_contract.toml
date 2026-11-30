@@ -64,7 +64,27 @@
 "lauren.Deadline" = [
     "remaining", "expires_at", "expired", "child", "shield", "as_header", "cancel_scope", "after", "unbounded",
 ]
-"lauren.signals.RequestComplete" = ["request", "response", "status", "duration_s", "error", "client_disconnected"]
+"lauren.signals.RequestComplete" = [
+    "request", "response", "status", "duration_s", "error", "client_disconnected", "context", "route",
+]
+"lauren.RequestFinished" = [
+    "context", "status", "bytes_sent", "streamed", "client_disconnected", "timed_out", "duration_s", "error",
+]
+"lauren.RequestRouted" = ["context", "route", "handler", "controller"]
+"lauren.WebSocketConnected" = ["context", "subprotocol"]
+"lauren.WebSocketMessageHandled" = ["context", "event", "duration_s", "error"]
+"lauren.WebSocketClosed" = ["context", "close_code", "duration_s"]
+"lauren.RequestContext" = [
+    "kind", "method", "path", "route", "handler", "controller", "module", "started_at", "parent", "baggage",
+    "timings", "deadline", "client_disconnected", "request_id", "trace", "child",
+]
+"lauren.TraceContext" = ["trace_id", "parent_id", "flags", "tracestate", "sampled", "parse", "child", "to_headers"]
+"lauren.ObservabilityConfig" = [
+    "request_id_header", "trust_inbound_request_id", "echo_request_id", "request_id_factory",
+    "unmatched_route_label", "phase_timings", "server_timing",
+]
+"lauren.testing.WsTestClient" = ["connect", "capture"]
+"lauren.SignalBus" = ["on", "off", "emit", "emit_sync", "listener_count", "wants", "clear"]
 "lauren.types.UploadFile" = [
     "filename", "content_type", "headers", "name", "size", "file", "safe_filename",
     "read", "read_sync", "seek", "write", "stream", "save", "close", "__aenter__", "__aexit__",
@@ -196,7 +216,7 @@
     "request", "connection", "handler_class", "handler_func", "route_template", "metadata", "get_metadata",
     "event", "payload",
 ]
-"lauren.types.ExecutionContext" = ["request", "handler_class", "handler_func", "route_template", "metadata", "get_metadata"]
+"lauren.types.ExecutionContext" = ["request", "handler_class", "handler_func", "route_template", "metadata", "request_context", "get_metadata"]
 "lauren.reflect.WsUpgradeRequest" = [
     "host_params",
     "headers", "path", "path_params", "query_string", "client", "method", "state", "app_state", "scheme",

@@ -62,23 +62,40 @@ def log_slow(event: RequestComplete) -> None:
 
 ## Built-in events
 
-Five framework events are emitted automatically:
+The framework emits these events automatically:
 
 | Event | When fired | Key fields |
 |---|---|---|
 | `StartupBegin` | First `lifespan.startup` message; `@post_construct` not yet run | `app` |
 | `StartupComplete` | Every `@post_construct` hook finished; app ready | `app`, `duration_s` |
-| `RequestReceived` | ASGI scope decoded; router not yet run | `request` |
-| `RequestComplete` | Final response produced (success and error paths); emitted just **before** it is sent | `request`, `response`, `status`, `duration_s`, `error` |
+| `RequestReceived` | ASGI scope decoded; router not yet run | `request`, `context` |
+| `RequestRouted` | A route matched (not fired for a 404 / 405) | `context`, `route`, `handler`, `controller` |
+| `RequestComplete` | Final response **produced** (success and error paths); emitted just **before** it is sent, so `duration_s` excludes a streamed body | `request`, `response`, `status`, `duration_s`, `error`, `client_disconnected`, `context`, `route` |
+| `RequestFinished` | The request is **over**: last byte sent, client gone or timed out; exactly once, before background tasks run | `context`, `status`, `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `duration_s`, `error` |
 | `ShutdownBegin` | `lifespan.shutdown` or OS signal received | `app` |
+
+`RequestComplete` is **not** "sent": it fires when the response object exists. Use
+`RequestFinished` for latency including streaming, bytes sent and the abandoned (`499`) or timed-out
+(`504`) outcomes; both carry the request's `context` (route template, request id, trace, baggage). See
+[Request Context & Observability](observability.md).
 
 Three additional events relate to background tasks:
 
 | Event | When fired | Key fields |
 |---|---|---|
-| `BackgroundTaskStarted` | Just before a background task executes | `task_id`, `func` |
-| `BackgroundTaskComplete` | After successful completion | `task_id`, `func`, `duration_s` |
-| `BackgroundTaskFailed` | After an exception is raised | `task_id`, `func`, `error` |
+| `BackgroundTaskStarted` | Just before a background task executes | `task_id`, `func`, `context` |
+| `BackgroundTaskComplete` | After successful completion | `task_id`, `func`, `duration_s`, `context` |
+| `BackgroundTaskFailed` | After an exception is raised | `task_id`, `func`, `error`, `context` |
+
+`context` is the task's own request context (`kind="background"`): a child of the request that queued it.
+
+WebSocket connections emit three more ([WebSockets](websockets.md)):
+
+| Event | When fired | Key fields |
+|---|---|---|
+| `WebSocketConnected` | The connection was accepted | `context`, `subprotocol` |
+| `WebSocketMessageHandled` | After each inbound frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
+| `WebSocketClosed` | After `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
 
 The [application event bus](events.md) adds one more:
 

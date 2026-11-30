@@ -50,13 +50,24 @@ from ..signals import (
     AppLifecycleState,
     LifecycleStateChanged,
     RequestComplete,
+    RequestFinished,
     RequestReceived,
+    RequestRouted,
     ShutdownBegin,
     SignalBus,
     StartupBegin,
     StartupComplete,
     get_default_bus,
 )
+from .._context import (
+    _CURRENT as _CURRENT_CONTEXT,
+    ContextScope,
+    ObservabilityConfig,
+    ObservabilityRuntime,
+    RequestContext,
+    check_observability_config,
+)
+from . import _observe
 from ..background import BackgroundTasks as _BackgroundTasks, _BG_TASKS_ATTR
 from ..context import ApplicationContext, OperationScope
 from .._lifecycle import LifecycleScheduler
@@ -547,6 +558,21 @@ def _compile_handler_signature(
                     Extraction(
                         name=name,
                         source="execution_context",
+                        inner_type=ann,
+                        field_descriptor=fd,
+                        default=default,
+                        has_default=has_default,
+                        pipes=pipes,
+                    )
+                )
+                param_names.append(name)
+                continue
+            # RequestContext injection — the request's context, supplied at dispatch time.
+            if ann is RequestContext or (isinstance(ann, type) and issubclass(ann, RequestContext)):
+                extractions.append(
+                    Extraction(
+                        name=name,
+                        source="request_context",
                         inner_type=ann,
                         field_descriptor=fd,
                         default=default,
@@ -1340,8 +1366,43 @@ class LaurenApp:
         self._urls: UrlBuilder = UrlBuilder()
         #: Trusted reverse proxies (``proxy=``); ``None``: forwarding headers ignored.
         self._proxy: CompiledProxy | None = None
+        #: Request ids, ``Server-Timing`` and phase timings (``observability=``) plus this
+        #: app's bus; the factory replaces it with the validated configuration.
+        self._observability = ObservabilityRuntime(ObservabilityConfig(), self._signals)
 
     # -- Introspection -----------------------------------------------------
+
+    def context_scope(
+        self,
+        kind: str = "job",
+        *,
+        name: str = "",
+        request_id: str | None = None,
+        traceparent: str | None = None,
+        tracestate: str | None = None,
+        route: str | None = None,
+        handler: str | None = None,
+        baggage: Mapping[str, Any] | None = None,
+    ) -> ContextScope:
+        """A block that runs with a :class:`~lauren.RequestContext` set, for work that is not a request.
+
+        ``async with app.context_scope("job", request_id=job.id, traceparent=job.traceparent):``
+        gives a job, command or consumer the same correlation a request has:
+        ``current_context()`` inside returns it. A ``traceparent`` persisted when the
+        work was queued continues that trace; without ``request_id`` a fresh one is
+        minted on first read. The slot is reset on exit, whatever the block does.
+        """
+        return ContextScope(
+            kind,
+            runtime=self._observability,
+            name=name,
+            request_id=request_id,
+            traceparent=traceparent,
+            tracestate=tracestate,
+            route=route,
+            handler=handler,
+            baggage=baggage,
+        )
 
     def describe(self, *, include_metadata_values: bool = False) -> Any:
         """Return the versioned manifest of this compiled app, without starting it.
@@ -2468,6 +2529,10 @@ class LaurenApp:
             }
             if handler:
                 extra["handler"] = handler
+            ctx = _CURRENT_CONTEXT.get()
+            if ctx is not None:
+                extra["route"] = ctx.route or self._observability.unmatched
+                extra["request_id"] = ctx.request_id
             self._logger.log_record(LogRecord(level=level, message=message, context="Request", extra=extra))
         except Exception:
             logger.exception("Request logging failed (%s %s)", request.method, request.path)
@@ -2504,11 +2569,16 @@ class LaurenApp:
         # Tracks the handler qualname for request logging; set inside
         # _route_and_run once a route is matched.
         handler_qualname: str | None = None
+        # The request context ``__call__`` made current (``None`` when ``handle`` is
+        # driven directly); its ``timings`` dict exists only with phase timings on.
+        _ctx = _CURRENT_CONTEXT.get()
+        _tm = _ctx.timings if _ctx is not None else None
+        _sig = self._signals
         # Fire RequestReceived as the very first thing so listeners
         # see the request before any routing decisions have been made.
-        # The fast-path check on ``_listeners`` inside SignalBus.emit
-        # makes the no-listener case effectively free.
-        await self._signals.emit(RequestReceived(request=request))
+        # ``wants`` keeps the no-listener case from even building the event.
+        if _sig.wants(RequestReceived):
+            await _sig.emit(RequestReceived(request=request, context=_ctx))
         try:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
@@ -2528,12 +2598,16 @@ class LaurenApp:
                 # EventPublisher joins this request's DI scope through the lease.
                 request._lauren_lease = alloc  # type: ignore[attr-defined]
                 kwargs_dict = alloc.kwargs
+                if _ctx is not None:
+                    # ``ModuleRef.resolve`` of a request-scoped token reaches this request's scope here.
+                    _ctx._lease = alloc
 
                 async def _route_and_run(req: Request) -> Response:
                     """Routing → per-route middleware → guards → interceptors → handler."""
                     nonlocal captured_error, handler_qualname
 
                     # --- Routing ---
+                    _t_route = time.perf_counter() if _tm is not None else 0.0
                     try:
                         if self._host_routing:
                             entry, params, host_params = self._router.find_host(
@@ -2548,8 +2622,12 @@ class LaurenApp:
                                 req.method, self._routing_path(req) if self._match_raw_path else req.path
                             )
                     except RouteRedirect as redirect:
+                        if _ctx is not None:
+                            _ctx.route = self._observability.unmatched
                         return self._slash_redirect(req, redirect.path)
                     except (RouteNotFoundError, MethodNotAllowedError, BadRequestError) as e:
+                        if _ctx is not None:
+                            _ctx.route = self._observability.unmatched
                         if (
                             self._auto_options
                             and isinstance(e, MethodNotAllowedError)
@@ -2591,6 +2669,21 @@ class LaurenApp:
                     req._handler_class = compiled.controller_cls
                     req._handler_func = compiled.handler_fn
                     req._route_template = entry.path_template
+                    if _ctx is not None:
+                        # Low-cardinality labels for everything downstream (logs, metrics, spans).
+                        _ctx.route = _ctx._prefix + entry.path_template
+                        _ctx._routed = compiled
+                        if _tm is not None:
+                            _tm["routing"] = time.perf_counter() - _t_route
+                        if _sig.wants(RequestRouted):
+                            await _sig.emit(
+                                RequestRouted(
+                                    context=_ctx,
+                                    route=_ctx.route,
+                                    handler=_ctx.handler,
+                                    controller=_ctx.controller,
+                                )
+                            )
                     if compiled.form_plan is not None:
                         req.__dict__["__lauren_form_plan__"] = compiled.form_plan
                         if compiled.form_buffer_body:
@@ -2632,7 +2725,9 @@ class LaurenApp:
                             handler_func=compiled.handler_fn,
                             route_template=compiled.path_template,
                             metadata=compiled.metadata,
+                            request_context=_ctx,
                         )
+                        _t_guards = time.perf_counter() if _tm is not None else 0.0
                         for guard_cls in effective_guards:
                             # Global guards have no controller-module
                             # restriction; per-route guards resolve within
@@ -2654,6 +2749,8 @@ class LaurenApp:
                                     message=f"guard {guard_cls.__name__} denied the request",
                                     detail={"guard": guard_cls.__name__},
                                 )
+                        if _tm is not None:
+                            _tm["guards"] = time.perf_counter() - _t_guards
 
                         # Content-type gate: right after guards (401/403 still
                         # win), before interceptors and before any body byte
@@ -2676,6 +2773,7 @@ class LaurenApp:
 
                         # ------------ inner invocation (wrapped by interceptors) ---
                         async def _invoke_handler() -> Any:
+                            _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
                             # Instantiate controller + extract args
@@ -2710,6 +2808,10 @@ class LaurenApp:
                                     kwargs_dict[ext.name] = _bg
                                 elif ext.source == "deadline":
                                     kwargs_dict[ext.name] = _deadline_of(req2)
+                                elif ext.source == "request_context":
+                                    kwargs_dict[ext.name] = (
+                                        _ctx if _ctx is not None else _observe.detached_context(req2)
+                                    )
                                 elif ext.source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
@@ -2765,6 +2867,10 @@ class LaurenApp:
                                 if _descriptor is not None
                                 else compiled.handler_fn.__get__(controller, compiled.controller_cls)
                             )
+                            if _tm is not None:
+                                return await _observe.timed_call(
+                                    compiled, _bound, kwargs, req2, _tm, _t_extract
+                                )
                             if compiled.is_coroutine:
                                 return await _bound(**kwargs)
                             _bnd, _kw = _bound, kwargs
@@ -2816,7 +2922,9 @@ class LaurenApp:
                                 raw, encoder=_captured_effective_encoder, pagination=self._pagination
                             )
 
-                        call_handler: CallHandler = CallHandler(_coerced_invoke)
+                        call_handler: CallHandler = CallHandler(
+                            _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
+                        )
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
                             inter_inst = await self._container.resolve(
@@ -2985,7 +3093,11 @@ class LaurenApp:
                     # middleware (after ``call_next``) and global exception
                     # handlers never see a finalized dependency or create one
                     # that is never closed.
+                    if _ctx is not None:
+                        _ctx._lease = None
                     await self._finalize_request_scope(request_cache)
+                if _ctx is not None and self._observability.stamps:
+                    response = _observe.stamp_response(_ctx, response)
                 self._log_request(request, response, t0, handler=handler_qualname)
                 final_response = response
                 return response
@@ -2996,17 +3108,24 @@ class LaurenApp:
             # this coroutine was cancelled before producing anything —
             # in that case an observer would see a phantom event.
             if final_response is not None:
+                if _ctx is not None:
+                    _ctx._error = captured_error
+                    if _ctx.route is None:  # answered before routing (a middleware short-circuit)
+                        _ctx.route = self._observability.unmatched
                 try:
-                    await self._signals.emit(
-                        RequestComplete(
-                            request=request,
-                            response=final_response,
-                            status=final_response.status,
-                            duration_s=time.perf_counter() - t0,
-                            error=captured_error,
-                            client_disconnected=request._disconnected,
+                    if _sig.wants(RequestComplete):
+                        await _sig.emit(
+                            RequestComplete(
+                                request=request,
+                                response=final_response,
+                                status=final_response.status,
+                                duration_s=time.perf_counter() - t0,
+                                error=captured_error,
+                                client_disconnected=request._disconnected,
+                                context=_ctx,
+                                route=_ctx.route if _ctx is not None else None,
+                            )
                         )
-                    )
                 except Exception as _sig_exc:
                     # A signal listener error must never suppress the response
                     # that is already computed.  Log and continue so __call__
@@ -3050,7 +3169,13 @@ class LaurenApp:
                     child_scope = dict(self._forwarded_scope(scope, self._proxy) if self._proxy else scope)
                     child_scope["path"] = stripped
                     child_scope["root_path"] = (child_scope.get("root_path") or "") + own_prefix + prefix
-                    await sub(child_scope, receive, send)
+                    # The mounted app serves this request under a context that carries the
+                    # mount prefix (a lauren sub-app derives its own from it).
+                    _mount_token = _observe.enter_mount(self._observability, scope, prefix)
+                    try:
+                        await sub(child_scope, receive, send)
+                    finally:
+                        _observe.exit_mount(_mount_token)
                     return
         if scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
@@ -3110,6 +3235,16 @@ class LaurenApp:
         # Every encoder without a pinned ``fallback=`` follows this app's
         # json_fallback policy while the request (and its body) is produced.
         _fallback_token = _ACTIVE_FALLBACK.set(self._json_fallback)
+        # The request context: current for the whole lifecycle (handler, streamed body,
+        # background tasks) and reset in the ``finally`` below.
+        _obs = self._observability
+        _ctx = _observe.open_http(_obs, scope["method"], effective_path, headers)
+        _tm = _ctx.timings
+        _cancelled = False
+        response: Response | None = None
+        if _obs.signals is not None and _obs.signals.wants(RequestFinished):
+            # Somebody listens: learn what reached the server (bytes, whether it started).
+            send = _ctx._counter = _observe.CountingSend(send)
         try:
             response = await self.handle(request)
             _life = request._life
@@ -3121,6 +3256,7 @@ class LaurenApp:
                 return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
             try:
+                _t_send = time.perf_counter() if _tm is not None else 0.0
                 await _send_response(
                     response,
                     send,
@@ -3128,6 +3264,8 @@ class LaurenApp:
                     request=request,
                     pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
                 )
+                if _tm is not None:
+                    _tm["send"] = time.perf_counter() - _t_send
             except OSError:
                 # ASGI >= 2.4 servers raise OSError from send() once the client is
                 # gone: nobody to answer, and not an error of ours. The response was
@@ -3147,9 +3285,13 @@ class LaurenApp:
                 # Stop the disconnect watcher now: the response is complete, and
                 # a server answers receive() with http.disconnect from here on.
                 await _life.aclose()
+            # The request is over (the last byte, or the client left mid-stream); its
+            # background tasks, which run next, are not part of it.
+            await _observe.finish_http(_ctx, request, response)
             if _bg is not None and _bg._has_tasks():
                 await _bg._run(signals=self._signals, logger=self._logger)
         except asyncio.CancelledError:
+            _cancelled = True
             # Task was cancelled — by server shutdown, or by a server that
             # cancels the app when the connection drops. Servers advertising
             # ASGI spec 2.3 (uvicorn) never do that: the disconnect watcher and
@@ -3161,6 +3303,7 @@ class LaurenApp:
             raise
         except BaseException as exc:
             _cancel_background_tasks(request)
+            _ctx._error = exc
             # An unexpected exception escaped handle() (e.g. a BaseException
             # from a misbehaving signal listener that was not caught by the
             # try/except inside handle(), or a failure while rendering an
@@ -3206,6 +3349,9 @@ class LaurenApp:
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
                 self._in_flight.discard(task)
+            # Whatever ended the request (abandoned, send failed, cancelled, an error): it
+            # finishes exactly once, then the context slot is reset.
+            await _observe.end_http(_ctx, request, response, _cancelled)
             # Return the Request instance to the pool for reuse. Done
             # *after* ``_send_response`` (and background tasks) so any
             # awaitable body finishes first — if the body is a streaming
@@ -3298,6 +3444,8 @@ class LaurenApp:
         if task is not None:
             self._in_flight.add(task)
         _fallback_token = _ACTIVE_FALLBACK.set(self._json_fallback)
+        # The connection's context (``kind="websocket"``) stays current until the socket is closed.
+        _ws_ctx = _observe.open_websocket(self._observability, effective_path, scope.get("headers"))
         try:
             await handle_websocket(
                 self,
@@ -3324,6 +3472,7 @@ class LaurenApp:
                 "Unhandled error in WebSocket handler (path=%s)", scope.get("path", "?")
             )
         finally:
+            _observe.close_context(_ws_ctx)
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
                 self._in_flight.discard(task)
@@ -3952,6 +4101,7 @@ class LaurenFactory:
         default_cache_control: Mapping[str, Any] | str | None = None,
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
+        observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
         options: AppOptions | None = None,
@@ -4082,6 +4232,13 @@ class LaurenFactory:
         ``trust_deadline_header=True`` lets a caller shorten a route's budget
         with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
 
+        ``observability`` (an :class:`~lauren.ObservabilityConfig`) configures request
+        ids (the inbound header and whether to trust it, ``echo_request_id``, a
+        custom factory), the label of an unmatched route, per-phase timings and the
+        ``Server-Timing`` header. Every request runs under a
+        :class:`~lauren.RequestContext` regardless (``current_context()``); the
+        defaults add no header and record no timing.
+
         ``global_prefix`` (``"/api"``) prefixes every HTTP route and WebSocket
         gateway compiled from the module graph, outside the routing-tree path,
         module prefix, controller prefix and route path. The documentation
@@ -4126,6 +4283,7 @@ class LaurenFactory:
             error_format = plugin_run.error_format or error_format
         _log: Logger = logger or NullLogger()
         app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
+        observability_config = check_observability_config(observability)
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
                 f"routing must be a RoutingConfig, got {type(routing).__name__}",
@@ -5087,6 +5245,9 @@ class LaurenFactory:
         app._content = content_runtime
         app._urls = url_setup.builder
         app._proxy = url_setup.proxy
+        app._observability = ObservabilityRuntime(
+            observability_config, app._signals, debug=debug_config is not None
+        )
         # Install the JSON encoder — user-supplied wins, otherwise the
         # process-wide default (stdlib out of the box, swappable via
         # ``lauren.serialization.set_active_encoder``). Pinning the

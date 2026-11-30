@@ -195,6 +195,7 @@ nav:
     - Server-Sent Events: guides/server-sent-events.md
     - Typed Streaming: guides/typed-streaming.md
     - Request Deadlines & Client Disconnects: guides/request-deadlines.md
+    - Request Context & Observability: guides/observability.md
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md
@@ -245,6 +246,7 @@ nav:
     - Cache: reference/cache.md
     - Configuration: reference/config.md
     - Signals: reference/signals.md
+    - Request Context: reference/observability.md
     - Health: reference/health.md
     - Events: reference/events.md
     - Testing: reference/testing.md

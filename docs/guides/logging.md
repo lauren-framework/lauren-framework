@@ -477,6 +477,29 @@ config, in_memory = LoggingConfig.for_testing()
 
 `LoggingModule.forRoot(config)` returns a Lauren module you add to your `AppModule` imports list — the same pattern as NestJS's `LoggerModule.forRoot(...)`.
 
+### Request ids and routes in log lines
+
+Core gives every request a [request context](observability.md) — request id, route *template*, trace
+and baggage — readable anywhere with `current_context()`. The framework's own per-request line already
+carries `route` and `request_id` as structured fields; a logging processor (or any library code) that
+wants them on **every** line, background tasks included, reads the context instead of keeping its own
+`ContextVar` or minting its own id:
+
+```python
+from lauren import current_context
+
+def add_request_fields(event: dict) -> dict:    # a structlog / lauren-logging style processor
+    ctx = current_context()
+    if ctx is not None:
+        event.update(request_id=ctx.request_id, route=ctx.route, **ctx.baggage)
+        if ctx.trace is not None:
+            event["trace_id"] = ctx.trace.trace_id
+    return event
+```
+
+Background tasks run under a child context with the same request id, so their lines stay correlated
+with the request that queued them even after the response was sent.
+
 ---
 
 ## Errors at startup
@@ -496,3 +519,4 @@ If you only pass `logger=` without `global_providers`, the DI container has no `
 - [Interceptors](interceptors.md) — for response timing and structured tracing
 - [Custom Providers](custom-providers.md) — `use_value`, `use_factory`, `Token` for fine-grained logger wiring
 - [Signals & Lifecycle Events](signals.md) — `RequestComplete` signal for post-request log aggregation
+- [Request Context & Observability](observability.md) — `current_context()`, request ids, `RequestFinished` and `Server-Timing`
