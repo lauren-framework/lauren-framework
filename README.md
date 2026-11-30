@@ -294,8 +294,15 @@ core ideas:
   per-check timeouts, concurrency, single-flight and caching, details hidden by
   default, and `app.begin_draining()` to fail readiness before the socket closes.
 * **Lifecycle signals** — `SignalBus` with `StartupBegin`, `StartupComplete`,
-  `ShutdownBegin`, `RequestReceived`, `RequestComplete`, `LifecycleStateChanged`,
-  and more.
+  `ShutdownBegin`, `RequestReceived`, `RequestRouted`, `RequestComplete`,
+  `RequestFinished`, `LifecycleStateChanged`, and more.
+* **Request context & observability hooks** — `current_context()` / an injectable
+  `RequestContext` give any code the request id, the route *template*, the W3C trace
+  and `baggage` (tenant, user) of the request, WebSocket connection or background task
+  it runs in; `RequestFinished` reports the real end of a request (streamed bytes,
+  `499` abandoned, `504` timed out), `ObservabilityConfig` adds request-id echo, phase
+  timings and `Server-Timing`. Exporters live in companions. See
+  [Request Context & Observability](docs/guides/observability.md).
 * **Standards-based** — Built on [ASGI](https://asgi.readthedocs.io/) and
   [anyio](https://anyio.readthedocs.io/). Pydantic is optional (`pip install
   "lauren[pydantic]"`).
@@ -811,6 +818,7 @@ Form bodies and multipart uploads are parsed in-tree; no `python-multipart` need
 |---|---|
 | [`lauren-middlewares`](https://github.com/lauren-framework/lauren-middlewares) | CORS, rate-limit, GZip, security headers, request-id, trusted hosts, HTTPS redirect, body-size limit, timeout |
 | [`lauren-logging`](https://github.com/lauren-framework/lauren-logging) | Structured logging module with processor pipeline, contextvars binding, pluggable backends (stdlib, structlog, file, fan-out) |
+| `lauren-otel` (planned) | OpenTelemetry spans and HTTP-semantic-convention metrics built on `RequestRouted` / `RequestFinished`; optional Prometheus endpoint |
 | [`lauren-guards`](https://github.com/lauren-framework/lauren-guards) | Auth guards: JWT bearer, API key, basic auth, OAuth2 introspection, session cookie, RBAC/ABAC, CSRF, IP allowlist |
 
 ## Deployment
