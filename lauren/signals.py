@@ -26,7 +26,7 @@ app's running lifetime".
 Event taxonomy
 --------------
 
-Five built-in events are fired by the framework:
+These built-in events are fired by the framework:
 
 * :class:`StartupBegin` — the first ``lifespan.startup`` message has
   arrived; the DI graph is compiled but no ``@post_construct`` hooks
@@ -35,9 +35,15 @@ Five built-in events are fired by the framework:
   finished; the app is ready to accept traffic.
 * :class:`RequestReceived` — a new HTTP request has been decoded;
   the router has NOT run yet.
+* :class:`RequestRouted` — the router matched a route; ``context.route``,
+  ``handler`` and ``controller`` are set. Not fired for a 404 / 405.
 * :class:`RequestComplete` — the request pipeline has produced the final
   response, which is sent right after the listeners return. Also fires on
-  error paths, with the captured exception on the event.
+  error paths, with the captured exception on the event. It does **not** mean
+  the response was sent: use :class:`RequestFinished` for that.
+* :class:`RequestFinished` — the request is over: the response was sent (streamed
+  bodies included), the client left, or the request timed out. Exactly once per
+  HTTP request.
 * :class:`ShutdownBegin` — a ``lifespan.shutdown`` message arrived
   or a graceful-shutdown signal was received.
 
@@ -176,6 +182,9 @@ class RequestReceived(LifecycleEvent):
     #: The live incoming request. Safe to read path/method/headers;
     #: avoid calling ``.body()`` or iterating a ``ByteStream``.
     request: Any = None
+    #: The request's :class:`~lauren.RequestContext` (``None`` when the request
+    #: was not served through the ASGI entry point).
+    context: Any = None
 
 
 @dataclass
@@ -184,7 +193,9 @@ class RequestComplete(LifecycleEvent):
 
     Emitted just *before* the response is written to the client (the
     status, headers and body are final at this point), so listeners add
-    to the request's latency.
+    to the request's latency, and :attr:`duration_s` excludes sending the
+    body — a streamed body in particular. Use :class:`RequestFinished`
+    for "the request is over".
 
     Fires on both success and error paths. When the handler raised
     an exception that escaped the middleware chain, the exception
@@ -210,6 +221,71 @@ class RequestComplete(LifecycleEvent):
     #: closed request") and nothing is sent. A handler that finished anyway
     #: (``on_disconnect="continue"``, a shielded section) keeps its real status.
     client_disconnected: bool = False
+    #: The request's :class:`~lauren.RequestContext` (``None`` when the request
+    #: was not served through the ASGI entry point).
+    context: Any = None
+    #: The matched route template (``"<unmatched>"`` for a 404 / 405), the
+    #: low-cardinality label to use in metrics instead of ``request.path``.
+    route: str | None = None
+
+
+@dataclass
+class RequestRouted(LifecycleEvent):
+    """Fired right after the router matched a route, before middleware, guards and the handler.
+
+    Not fired for a request no route matched (404, 405, a trailing-slash
+    redirect): its ``context.route`` is the app's unmatched label.
+    """
+
+    #: The request's :class:`~lauren.RequestContext`.
+    context: Any = None
+    #: The route template, e.g. ``"/users/{id}"``.
+    route: str | None = None
+    #: ``"UserController.get_user"``.
+    handler: str | None = None
+    controller: str | None = None
+
+
+@dataclass
+class RequestFinished(LifecycleEvent):
+    """Fired exactly once per HTTP request, when the request is over.
+
+    That is after the last byte of the response was handed to the server
+    (:attr:`duration_s` therefore includes streaming), or when the client left
+    first, or when the request timed out. It is not "response sent": a client
+    that disconnects before any response starts is sent nothing, yet the request
+    still finishes. It fires before the request's background tasks run.
+
+    ========================================  ========  ==========================  =============
+    Outcome                                   status    ``client_disconnected``     ``timed_out``
+    ========================================  ========  ==========================  =============
+    Completed                                 as sent   ``False``                   ``False``
+    Client left before the response started   ``499``   ``True``                    ``False``
+    Client left mid-stream                    as sent   ``True``                    ``False``
+    Route ``timeout=`` expired                ``504``   ``False``                   ``True``
+    ========================================  ========  ==========================  =============
+
+    ``499`` never goes on the wire. Compute "error rate" from ``4xx`` / ``5xx``
+    without ``499`` (a client walking away is not a server fault).
+    """
+
+    #: The request's :class:`~lauren.RequestContext` (route, handler, baggage, timings, ...).
+    context: Any = None
+    #: The status sent (``499`` when the client left before a response started).
+    status: int = 0
+    #: Response body bytes handed to the server (``0`` for a file served through ``pathsend``).
+    bytes_sent: int = 0
+    #: The body was a stream (``StreamingResponse``, ``EventStream``, a file, ...).
+    streamed: bool = False
+    #: The client went away before the request completed.
+    client_disconnected: bool = False
+    #: The request exceeded its time budget (``timeout=``) and answered 504.
+    timed_out: bool = False
+    #: Seconds from the start of the request to this event, streaming included.
+    duration_s: float = 0.0
+    #: The exception that ended the request (an ``HTTPError`` that became the
+    #: response, the timeout, an unhandled error); ``None`` when the client left.
+    error: BaseException | None = None
 
 
 @dataclass
@@ -269,6 +345,9 @@ class BackgroundTaskStarted(LifecycleEvent):
 
     task_id: str = ""
     func: Any = None  # Callable[..., Any]
+    #: The task's own :class:`~lauren.RequestContext` (kind ``"background"``);
+    #: its ``parent`` is the request that queued it.
+    context: Any = None
 
 
 @dataclass
@@ -278,6 +357,7 @@ class BackgroundTaskComplete(LifecycleEvent):
     task_id: str = ""
     func: Any = None
     duration_s: float = 0.0
+    context: Any = None
 
 
 @dataclass
@@ -287,6 +367,7 @@ class BackgroundTaskFailed(LifecycleEvent):
     task_id: str = ""
     func: Any = None
     error: BaseException | None = None
+    context: Any = None
 
 
 @dataclass
@@ -377,6 +458,42 @@ class JobSkipped(LifecycleEvent):
     scheduled_at: Any = None
 
 
+@dataclass
+class WebSocketConnected(LifecycleEvent):
+    """Emitted once a WebSocket connection was accepted (guards passed, ``@on_connect`` ran)."""
+
+    #: The connection's :class:`~lauren.RequestContext` (kind ``"websocket"``; ``route`` is the gateway path template).
+    context: Any = None
+    #: The negotiated subprotocol, or ``None``.
+    subprotocol: str | None = None
+
+
+@dataclass
+class WebSocketMessageHandled(LifecycleEvent):
+    """Emitted after each inbound frame was dispatched to its ``@on_message`` handler."""
+
+    #: The frame's own context: a child of the connection's, with ``baggage["event"]``.
+    context: Any = None
+    #: The frame's event name (``"__binary__"`` for binary frames).
+    event: str = ""
+    #: Seconds spent validating, running guards and the handler, and replying.
+    duration_s: float = 0.0
+    #: The exception the frame failed with (``None`` on success).
+    error: BaseException | None = None
+
+
+@dataclass
+class WebSocketClosed(LifecycleEvent):
+    """Emitted after a connection's ``@on_disconnect`` hook ran and its scope was finalised."""
+
+    #: The connection's :class:`~lauren.RequestContext`.
+    context: Any = None
+    #: The close code (``None`` when it never became known).
+    close_code: int | None = None
+    #: Seconds from the upgrade to this event.
+    duration_s: float = 0.0
+
+
 # ---------------------------------------------------------------------------
 # Listener registration types
 # ---------------------------------------------------------------------------
@@ -428,7 +545,7 @@ class SignalBus:
                 app.logger.warn(\"slow request\", path=event.request.path)
     """
 
-    __slots__ = ("_listeners", "_logger")
+    __slots__ = ("_listeners", "_logger", "_wants")
 
     def __init__(self, logger: Logger | None = None) -> None:
         # Keyed on the exact event class registered. We emit by
@@ -437,6 +554,8 @@ class SignalBus:
         # up every subclass event.
         self._listeners: dict[type, list[Listener]] = {}
         self._logger = logger
+        #: ``wants()`` answers, dropped whenever the listener set changes.
+        self._wants: dict[type, bool] = {}
 
     # ------------------------------------------------------------------
     # Registration
@@ -460,6 +579,7 @@ class SignalBus:
             listeners = self._listeners.setdefault(event_type, [])
             if fn not in listeners:
                 listeners.append(fn)
+                self._wants.clear()
             return fn
 
         return decorator
@@ -479,6 +599,7 @@ class SignalBus:
             listeners.remove(fn)
         except ValueError:
             return False
+        self._wants.clear()
         return True
 
     def listener_count(self, event_type: type[LifecycleEvent]) -> int:
@@ -495,6 +616,20 @@ class SignalBus:
                 break
         return total
 
+    def wants(self, event_type: type[LifecycleEvent]) -> bool:
+        """``True`` when emitting ``event_type`` would reach at least one listener.
+
+        The framework asks before *building* an event, so an app nobody
+        subscribes to pays neither the object nor the call. The answer is cached
+        per event class and dropped whenever a listener is added, removed or
+        cleared (a listener on a base class such as ``LifecycleEvent`` counts).
+        """
+        try:
+            return self._wants[event_type]
+        except KeyError:
+            wanted = self._wants[event_type] = self.listener_count(event_type) > 0
+            return wanted
+
     def clear(self) -> None:
         """Remove every listener.
 
@@ -502,6 +637,7 @@ class SignalBus:
         is reused across cases.
         """
         self._listeners.clear()
+        self._wants.clear()
 
     # ------------------------------------------------------------------
     # Emission
@@ -734,7 +870,12 @@ __all__ = [
     "StartupBegin",
     "StartupComplete",
     "RequestReceived",
+    "RequestRouted",
     "RequestComplete",
+    "RequestFinished",
+    "WebSocketConnected",
+    "WebSocketMessageHandled",
+    "WebSocketClosed",
     "ShutdownBegin",
     "BackgroundTaskStarted",
     "BackgroundTaskComplete",

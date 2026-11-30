@@ -32,11 +32,13 @@ import asyncio
 import functools
 import inspect as _inspect
 import logging as _stdlib_logging
+import time as _time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Any, Awaitable, Callable, Iterable, TypeVar, get_args, get_origin, overload
 
+from ._context import _CURRENT, RequestContext, ScopeRef
 from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_levels, own_metadata, read_metadata
@@ -87,6 +89,7 @@ from ._wsproto import (
     check_protocol,
     negotiate_subprotocol,
 )
+from .signals import WebSocketClosed, WebSocketConnected, WebSocketMessageHandled
 from .types import Headers, Scope as DScope
 from .websockets import (
     WebSocket,
@@ -212,6 +215,9 @@ class WsConnectionContext:
 
     metadata: Mapping[str, Any] = field(default_factory=dict)
     """The gateway's ``@set_metadata`` / typed-key values (read-only, compiled at startup)."""
+
+    request_context: Any = None
+    """The connection's :class:`~lauren.RequestContext` (for a frame: that frame's child context)."""
 
     @overload
     def get_metadata(self, key: MetadataSetKey[_V]) -> tuple[_V, ...]: ...
@@ -950,6 +956,21 @@ def _compile_ws_signature(
             )
             continue
 
+        # Rule 2a': the connection's (or, in a message handler, the frame's)
+        # request context.
+        if ann is RequestContext or (isinstance(ann, type) and issubclass(ann, RequestContext)):
+            extractions.append(
+                Extraction(
+                    name=name,
+                    source="request_context",
+                    inner_type=ann,
+                    field_descriptor=None,
+                    default=default,
+                    has_default=has_default,
+                )
+            )
+            continue
+
         # Rule 2b: @on_error hooks accept the raised exception under
         # any of the conventional parameter names. The dispatcher
         # forwards it via the ``ws_error`` pseudo-source.
@@ -1210,6 +1231,15 @@ async def handle_websocket(
         await send({"type": "websocket.close", "code": 1008})
         return
 
+    # The connection's context (opened by ``LaurenApp``): the gateway's route template is
+    # its low-cardinality label, the gateway class its controller.
+    ws_ctx: RequestContext | None = _CURRENT.get()
+    if ws_ctx is not None:
+        ws_ctx.route = ws_ctx._prefix + entry.path_template
+        ws_ctx.controller = gateway.controller_cls.__name__
+        if gateway.owning_module is not None:
+            ws_ctx.module = gateway.owning_module.__name__
+
     ws = WebSocket(
         scope=scope,
         receive=receive,
@@ -1230,6 +1260,9 @@ async def handle_websocket(
     request_cache: dict[type, Any] = {}
     # EventPublisher (lauren.events) joins this connection's DI scope through it.
     ws._lauren_request_cache = request_cache  # type: ignore[attr-defined]
+    if ws_ctx is not None:
+        # ``ModuleRef.resolve`` of a request-scoped token reaches this connection's scope here.
+        ws_ctx._lease = ScopeRef(request_cache, {WebSocket: ws, type(ws): ws})
     container = app._container
     owning_module = gateway.owning_module
 
@@ -1328,6 +1361,7 @@ async def handle_websocket(
             metadata=compiled.metadata,
             event=event,
             payload=payload,
+            request_context=_CURRENT.get(),
         )
         for guard_cls in compiled.guards:
             guard = await container.resolve(
@@ -1407,6 +1441,7 @@ async def handle_websocket(
         handler_class=gateway.controller_cls,
         route_template=gateway.path_template,
         metadata=gateway.metadata,
+        request_context=ws_ctx,
     )
 
     # Resolve the framework_values map for DI lookups within guards/interceptors.
@@ -1503,6 +1538,12 @@ async def handle_websocket(
         await send({"type": "websocket.close", "code": 1011})
         await _finalize_scope(container, request_cache)
         return
+
+    # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
+    accepted = ws_ctx is not None and ws.connected
+    signals = ws_ctx._obs.signals if ws_ctx is not None else None
+    if accepted and signals is not None and signals.wants(WebSocketConnected):
+        await signals.emit(WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol))
 
     # ---- Message dispatch loop ----
 
@@ -1667,6 +1708,15 @@ async def handle_websocket(
             path=path,
             code=close_code,
         )
+        if accepted and signals is not None and signals.wants(WebSocketClosed):
+            assert ws_ctx is not None
+            await signals.emit(
+                WebSocketClosed(
+                    context=ws_ctx,
+                    close_code=close_code,
+                    duration_s=_time.perf_counter() - ws_ctx.started_at,
+                )
+            )
 
 
 #: ``_Reader.next`` result: no frame arrived within ``idle_timeout``.
@@ -2033,6 +2083,76 @@ async def _dispatch_frame(
     frame: InboundFrame,
     ws: WebSocket,
 ) -> None:
+    """Run one frame under its own request context (a child of the connection's) and report it.
+
+    ``current_context()`` inside the handler is a ``kind="websocket"`` child whose
+    ``baggage["event"]`` is the frame's event; ``WebSocketMessageHandled`` follows.
+    A frame that the connection loop would cancel (a ``$cancel`` frame, the
+    connection closing) reports nothing.
+    """
+    connection = _CURRENT.get()
+    if connection is None:
+        await _dispatch_frame_core(gateway, run_hook, frame, ws)
+        return
+    event = frame.event
+    compiled = gateway.messages.get(event) or gateway.messages.get(WILDCARD_EVENT)
+    context = connection.child(
+        "websocket",
+        handler=_message_label(gateway, compiled) if compiled is not None else None,
+        baggage={"event": event},
+    )
+    context._lease = connection._lease
+    token = _CURRENT.set(context)
+    started = _time.perf_counter()
+    try:
+        await _dispatch_frame_core(gateway, run_hook, frame, ws)
+    except asyncio.CancelledError:
+        _CURRENT.reset(token)
+        raise
+    except Exception as exc:
+        _CURRENT.reset(token)
+        await _report_message(
+            connection, context, event, started, exc.error if isinstance(exc, _FrameFailure) else exc
+        )
+        raise
+    else:
+        _CURRENT.reset(token)
+        await _report_message(connection, context, event, started, None)
+
+
+def _message_label(gateway: CompiledGateway, compiled: CompiledMessage) -> str:
+    """``"ChatGateway.send"``: a message handler's ``RequestContext.handler`` (built once per handler)."""
+    cached = compiled.__dict__.get("_lauren_obs_label")
+    if cached is None:
+        cached = compiled.__dict__["_lauren_obs_label"] = (
+            f"{gateway.controller_cls.__name__}.{compiled.handler_fn.__name__}"
+        )
+    return cached  # type: ignore[no-any-return]
+
+
+async def _report_message(
+    connection: RequestContext,
+    context: RequestContext,
+    event: str,
+    started: float,
+    error: BaseException | None,
+) -> None:
+    """Emit ``WebSocketMessageHandled`` for one frame, when somebody listens."""
+    signals = connection._obs.signals
+    if signals is not None and signals.wants(WebSocketMessageHandled):
+        await signals.emit(
+            WebSocketMessageHandled(
+                context=context, event=event, duration_s=_time.perf_counter() - started, error=error
+            )
+        )
+
+
+async def _dispatch_frame_core(
+    gateway: CompiledGateway,
+    run_hook: Callable[..., Awaitable[Any]],
+    frame: InboundFrame,
+    ws: WebSocket,
+) -> None:
     """Validate one frame, run its handler and send the reply the reply mode asks for.
 
     A failure of a frame that expects a correlated reply is wrapped in
@@ -2202,6 +2322,9 @@ async def _bind_ws_kwargs(
             continue
         if ext.source == "ws_error":
             kwargs[ext.name] = ws_error
+            continue
+        if ext.source == "request_context":
+            kwargs[ext.name] = _CURRENT.get() or RequestContext("websocket", None, ws.path)
             continue
         if ext.source == "ws_frame":
             kwargs[ext.name] = extra.get("__ws_frame__")

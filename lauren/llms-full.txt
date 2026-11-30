@@ -48,21 +48,22 @@ common mistakes.
 37. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
 38. [Typed Streaming](#typed-streaming)
 39. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
-40. [Socket.IO Compatibility](#socketio-compatibility)
-41. [Sessions](#sessions)
-42. [Stores & Caching](#stores--caching)
-43. [Codecs & content negotiation](#codecs--content-negotiation)
-44. [Configuration](#configuration)
-45. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
-46. [Static Files](#static-files)
-47. [Request Arena](#request-arena)
-48. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-49. [AI Documentation Access](#ai-documentation-access)
-50. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-51. [Plugins & Application Options](#plugins--application-options)
-52. [Configurable & Global Modules](#configurable--global-modules)
-53. [Companion Packages](#companion-packages)
-54. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+40. [Request Context & Observability](#request-context--observability)
+41. [Socket.IO Compatibility](#socketio-compatibility)
+42. [Sessions](#sessions)
+43. [Stores & Caching](#stores--caching)
+44. [Codecs & content negotiation](#codecs--content-negotiation)
+45. [Configuration](#configuration)
+46. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+47. [Static Files](#static-files)
+48. [Request Arena](#request-arena)
+49. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+50. [AI Documentation Access](#ai-documentation-access)
+51. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+52. [Plugins & Application Options](#plugins--application-options)
+53. [Configurable & Global Modules](#configurable--global-modules)
+54. [Companion Packages](#companion-packages)
+55. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -126,7 +127,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, options=None, plugins=())`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, observability=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -192,6 +193,7 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `on_disconnect` | `str` | `"continue"` | App default for a request whose client disconnects before the response starts: `"continue"` (finish the handler) or `"cancel"` (cancel guards, interceptors and handler; nothing is sent; telemetry status 499). A controller's or route's own `on_disconnect=` wins; streaming responses always stop. See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects) |
 | `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: no budget; a route or controller `timeout=None` opts out); exhausting it answers 504 `request_timeout` |
 | `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only: the header is client-chosen) |
+| `observability` | `ObservabilityConfig` | `None` | Request-id policy (`request_id_header`, `trust_inbound_request_id`, `echo_request_id`, `request_id_factory`), the `unmatched_route_label`, `phase_timings` and `server_timing` (`"off"` / `"debug"` / `"always"`); every request has a `RequestContext` regardless (see [Request Context & Observability](#request-context--observability); `StartupError` with `reason="observability_config"`) |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for` + the `ValidSignature` guard); `ValidSignature` without it fails with `reason="url_signing_disabled"` |
 
 `LaurenFactory.create_context(root_module, *, hosted_services=False, scheduler=False, drain_timeout=10.0, **create_kwargs)` builds the same app and wraps it in an `ApplicationContext` — the DI graph and lifecycle without HTTP, for scripts, commands and workers (see [Standalone Context & Commands](#standalone-context--commands)).
@@ -4302,7 +4304,7 @@ from lauren import SignalBus
 from lauren.signals import (
     StartupBegin, StartupComplete,
     ShutdownBegin,
-    RequestReceived, RequestComplete,
+    RequestReceived, RequestRouted, RequestComplete, RequestFinished,
     LifecycleEvent,
 )
 
@@ -4320,11 +4322,14 @@ Full event hierarchy:
 | `StartupBegin` | `lifespan.startup` arrives; `@post_construct` not yet run |
 | `StartupComplete` | All `@post_construct` hooks finished |
 | `ShutdownBegin` | `lifespan.shutdown` or OS signal received |
-| `RequestReceived` | ASGI scope parsed into a `Request` |
-| `RequestComplete` | Final response produced (also on errors); emitted just before it is sent |
-| `BackgroundTaskStarted` | Background task begins |
+| `RequestReceived` | ASGI scope parsed into a `Request` (`request`, `context`) |
+| `RequestRouted` | A route matched (`context`, `route`, `handler`, `controller`) |
+| `RequestComplete` | Final response produced (also on errors); emitted just **before** it is sent, so it is not "sent" and `duration_s` excludes a streamed body (`context`, `route` added) |
+| `RequestFinished` | The request is over: last byte sent, client gone or timed out; exactly once (`context`, `status`, `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `duration_s`, `error`) — see [Request Context & Observability](#request-context--observability) |
+| `BackgroundTaskStarted` | Background task begins (`task_id`, `func`, `context`) |
 | `BackgroundTaskComplete` | Background task finishes successfully |
 | `BackgroundTaskFailed` | Background task raises |
+| `WebSocketConnected` / `WebSocketMessageHandled` / `WebSocketClosed` | A WebSocket connection was accepted, a frame was dispatched, the connection closed (each carries `context`) |
 | `EventHandlerFailed` | An `@on_event` handler raised or was cancelled at shutdown (`event_type`, `handler`, `error`, `mode`, `event`) |
 | `HostedServiceStarted` / `HostedServiceStopped` / `HostedServiceFailed` | A hosted service starts (each restart too), ends for good, raises (see [Hosted Services & Scheduling](#hosted-services--scheduling)) |
 | `JobStarted` / `JobCompleted` / `JobFailed` / `JobSkipped` | A scheduled job run starts, completes, fails (timeouts, cancellation) or is skipped |
@@ -5403,6 +5408,127 @@ with TestClient(LaurenFactory.create(AiModule)) as client:
 ### Observability and tooling
 
 `RequestComplete.client_disconnected` is `True` whenever the client was known to be gone while the request was handled (status 499 when no response started). `ReflectedRoute` (`reflect_routes`, `get_all_routes`), `app.describe()` / `lauren routes --json` (`ManifestRoute.on_disconnect`, `.timeout`) and `lauren routes --with-chain` expose the resolved policy. In tests, `client.get(path, disconnect_after=0.05)` and leaving `with client.stream(...)` deliver `http.disconnect` like a real server.
+
+---
+
+## Request Context & Observability
+
+Every HTTP request, WebSocket connection and background task runs under a `RequestContext`
+(request id, route *template*, handler, W3C trace, `baggage`), readable anywhere with
+`current_context()` and injectable into handlers (`lauren.observability`; also importable from
+`lauren.context`). One `ContextVar` slot, set by `LaurenApp` with a token and reset in a `finally`:
+nothing outlives a request, two apps never share a value, sync handlers (worker threads), streamed
+bodies and background tasks see it. It never holds the pooled `Request`.
+
+| Need | API |
+|---|---|
+| Read the current request / route / trace from library code | `current_context() -> RequestContext \| None`, `require_context()` (raises `RuntimeError`) |
+| Get it in a handler / WebSocket hook | a `ctx: RequestContext` parameter (native injection, zero reflection); guards and interceptors: `ExecutionContext.request_context` / `WsConnectionContext.request_context` |
+| Carry the tenant or user to downstream code | `ctx.baggage["tenant_id"] = ...` (a guard writes, anything downstream reads) |
+| One id per request, echoed to the client | `ObservabilityConfig(echo_request_id=True)`; `ctx.request_id` |
+| Low-cardinality labels | `ctx.route` (`/users/{id}`; `"<unmatched>"` for 404 / 405 / redirects), `ctx.handler`, `ctx.controller`, `ctx.module` — never `ctx.path` / `request.path` |
+| Know when a request is really over | the `RequestFinished` event |
+| Continue the caller's trace | `ctx.trace` (`TraceContext`), `ctx.trace.child().to_headers()` |
+| Per-phase timings / `Server-Timing` | `ObservabilityConfig(phase_timings=True, server_timing="debug" \| "always")` |
+| Run a job / command / consumer with the same correlation | `async with app.context_scope("job", request_id=..., traceparent=...)` |
+
+`RequestContext` fields: `kind` (`"http"`, `"websocket"`, `"background"`, `"job"`, `"command"`), `method`, `path`
+(raw, high cardinality), `route`, `handler`, `controller`, `module`, `started_at` (`perf_counter`), `parent`, `baggage`,
+`timings` (phase -> seconds or `None`), `deadline` (the route's `Deadline`, `None` without `timeout=`),
+`client_disconnected`, and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
+same request id, a continued trace with a new span id, a copy of the baggage.
+
+```python run
+from lauren import (
+    ExecutionContext, LaurenFactory, ObservabilityConfig, RequestContext, RequestFinished, controller,
+    current_context, get, module, use_guards,
+)
+from lauren.testing import TestClient
+
+
+class TenantGuard:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        ctx.request_context.baggage["tenant_id"] = ctx.request.headers.get("x-tenant")
+        return True
+
+
+def audit_line() -> str:                       # library code: no request in hand
+    ctx = current_context()
+    return f"tenant={ctx.baggage['tenant_id']} route={ctx.route}"
+
+
+@use_guards(TenantGuard)
+@controller("/orders")
+class OrderController:
+    @get("/{order_id}")
+    async def show(self, order_id: str, ctx: RequestContext) -> dict:
+        return {"audit": audit_line(), "handler": ctx.handler, "id": ctx.request_id}
+
+
+@module(controllers=[OrderController])
+class AppModule: ...
+
+
+app = LaurenFactory.create(AppModule, observability=ObservabilityConfig(echo_request_id=True))
+routes: list[str] = []
+app.signals.on(RequestFinished)(lambda event: routes.append(event.context.route))
+
+with TestClient(app) as client:
+    response = client.get("/orders/42", headers={"x-tenant": "acme", "x-request-id": "req-7"})
+
+assert response.json() == {"audit": "tenant=acme route=/orders/{order_id}", "handler": "OrderController.show", "id": "req-7"}
+assert response.headers["x-request-id"] == "req-7"
+assert routes == ["/orders/{order_id}"] and current_context() is None
+```
+
+### Request ids and `ObservabilityConfig`
+
+`LaurenFactory.create(..., observability=ObservabilityConfig(...))` (also `Lauren(observability=...)`):
+`request_id_header="x-request-id"`, `trust_inbound_request_id=True` (a valid inbound id — at most 128 characters of
+`[A-Za-z0-9._:-]` — is adopted; anything else is replaced and kept in `ctx.baggage["inbound_request_id"]`),
+`echo_request_id=False` (adds the header to every response; never overrides one the application set and never mutates
+a shared `Response`), `request_id_factory=None` (default `uuid4().hex`), `unmatched_route_label="<unmatched>"`,
+`phase_timings=False`, `server_timing="off" | "debug" | "always"`. The id is minted lazily — only when something reads
+`ctx.request_id` (or `echo_request_id` is on). Invalid values raise `StartupError` (`reason="observability_config"`,
+`detail["field"]`). Defaults add no header, mint nothing and record no timing.
+
+### Trace context
+
+`TraceContext.parse(traceparent, tracestate=None)` follows W3C Trace Context Level 1 (lowercase hex, exact lengths,
+all-zero and version `ff` invalid, forward-compatible versions above `00`) and returns `None` for anything invalid,
+never an error. `trace.child()` keeps the trace id and mints a fresh span id; `trace.to_headers()` gives the headers for
+an outgoing call or a persisted job. Core never creates spans (`lauren-otel` does, with the OpenTelemetry propagators).
+
+### Events
+
+| Event | When | Payload |
+|---|---|---|
+| `RequestReceived` | the ASGI scope became a request | `request`, `context` |
+| `RequestRouted` | a route matched (not for 404 / 405) | `context`, `route`, `handler`, `controller` |
+| `RequestComplete` | the response object was produced, **before** it is sent (a streamed body is not in `duration_s`) | `request`, `response`, `status`, `duration_s`, `error`, `client_disconnected`, `context`, `route` |
+| `RequestFinished` | the request is over: last byte sent, client gone or timed out; exactly once, before background tasks run | `context`, `status`, `bytes_sent`, `streamed`, `client_disconnected`, `timed_out`, `duration_s`, `error` |
+| `BackgroundTaskStarted` / `Complete` / `Failed` | around a task | `task_id`, `func`, `context` (a `"background"` child of the request's) |
+| `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
+| `WebSocketMessageHandled` | after each inbound frame | `context` (a child with `baggage["event"]`), `event`, `duration_s`, `error` |
+| `WebSocketClosed` | after `@on_disconnect` and teardown | `context`, `close_code`, `duration_s` |
+
+`RequestFinished.status` follows request deadlines: `499` (never sent) with `client_disconnected=True` when the client left
+before the response started; the status already sent with `client_disconnected=True` when it left mid-stream; `504` with
+`timed_out=True` and the `RequestTimeoutError` when `timeout=` expired; a cancelled request task reports `499` with
+`client_disconnected=False`. Exclude `499` from error rates. `ctx.client_disconnected` flips as soon as the framework sees the
+disconnect, and `ctx.deadline` is the route's `Deadline`. `app.signals.wants(EventType)` says whether anyone listens; events
+nobody listens to are never built.
+
+### Phase timings, mounts, jobs
+
+`phase_timings=True` fills `ctx.timings` with `routing`, `guards`, `extraction` (controller DI + argument binding), `handler`,
+`serialization`, `send` and `total` (seconds; the first five sum to at most `total`). `server_timing="debug"` (only with
+`debug=`) or `"always"` adds `Server-Timing: routing;dur=0.04, guards;dur=0.31, ...` (the phases that finished before the
+headers were sent). A Lauren sub-app mounted with `mounts=` keeps the parent's request id and trace and prefixes `route` with
+the mount prefix; a foreign ASGI mount sees `route == "<mount:/prefix>"`. `ModuleRef.resolve` of a `Scope.REQUEST` token works
+inside a request or WebSocket connection (the request's own instance); elsewhere it still raises
+`LifecycleViolationError` (`reason="request_scope_unavailable"`). `client.capture(...)` (`TestClient`, `AsyncTestClient`,
+`WsTestClient`) records the events in tests. Exporters (OpenTelemetry spans, Prometheus) are companion packages.
 
 ---
 

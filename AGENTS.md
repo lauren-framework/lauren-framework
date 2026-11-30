@@ -136,6 +136,10 @@ nox -s ver_dec -- --patch
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
 | `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
+| `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
+| `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
+| `lauren/observability.py`         | Public observability surface (`RequestContext`, `ObservabilityConfig`, `TraceContext`, `current_context`, the request / WebSocket events) |
+| `lauren/_asgi/_observe.py`        | Dispatcher helpers: open / close the context, `RequestFinished` (`finish_http`), byte counting, response stamping, phase-timing seams |
 | `lauren/reflect/`                 | Full metadata introspection API — static readers, app readers, result types, WS composers |
 | `lauren/reflect/_reader.py`       | Static readers: `reflect_controller`, `reflect_routes`, `reflect_exception_handlers`, … |
 | `lauren/reflect/_app_reader.py`   | App readers: `get_all_routes`, `get_all_ws_gateways`, `get_route_metadata` |
@@ -351,6 +355,7 @@ Welcome aboard.
 | Add a background task | `lauren/background.py` | `skills/building-lauren-background-tasks/` |
 | Decouple modules with domain events | `lauren/events.py` | `skills/building-lauren-events/` |
 | Run a hosted service or a scheduled job | `lauren/scheduling.py` | `skills/building-lauren-scheduling/` |
+| Read the request id / route / trace anywhere, carry tenant ids, label metrics | `lauren/_context.py`, `lauren/observability.py` | `docs/guides/observability.md` |
 | Add liveness / readiness probes, drain before shutdown | `lauren/health.py`, `LaurenApp.lifecycle_state` | `skills/health-check-probes/` |
 | Run code outside HTTP / add an admin command | `lauren/context.py`, `lauren/commands.py` | `skills/building-lauren-commands/` |
 | Add session state | `lauren/sessions.py` | `skills/building-lauren-sessions/` |
@@ -388,6 +393,7 @@ Welcome aboard.
 | CORS, auth guards, structured logging | `skills/using-companion-packages/` |
 | Copy-paste: CRUD, health check, background job, SSE | `skills/common-patterns/` |
 | Liveness / readiness / startup probes, `@health_check`, draining | `skills/health-check-probes/` |
+| Request context, request ids, `RequestFinished`, route labels, `Server-Timing` | `skills/using-request-context/` |
 | Build a first-party or third-party companion package | `skills/building-companion-packages/` |
 
 Full index: [`skills/README.md`](skills/README.md)
@@ -413,6 +419,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Pagination, envelopes, `Link` headers, signed cursors | `docs/guides/pagination.md` |
 | Named routes, `url_for`, trusted proxies, signed URLs | `docs/guides/urls-and-proxies.md` |
 | Domain events between modules | `docs/guides/events.md` |
+| Request context, request ids, `RequestFinished`, trace propagation, `Server-Timing` | `docs/guides/observability.md` |
 | Health probes, lifecycle state, draining | `docs/guides/health-checks.md` |
 | Typed configuration | `docs/guides/configuration.md` |
 | Plugins, `AppOptions`, mounted sub-app lifecycle | `docs/guides/plugins.md` |
