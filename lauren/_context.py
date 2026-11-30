@@ -34,7 +34,6 @@ from .exceptions import StartupError
 
 if TYPE_CHECKING:
     from ._deadline import Deadline
-    from .signals import SignalBus
 
 #: What kind of work a context describes.
 ContextKind = Literal["http", "websocket", "background", "job", "command"]
@@ -141,9 +140,7 @@ class ObservabilityRuntime:
         "_factory",
     )
 
-    def __init__(
-        self, config: ObservabilityConfig, signals: SignalBus | None, *, debug: bool = False
-    ) -> None:
+    def __init__(self, config: ObservabilityConfig, signals: Any, *, debug: bool = False) -> None:
         self.config = config
         self.signals = signals
         self.header = config.request_id_header.lower()

@@ -29,7 +29,6 @@ from typing import (
 )
 from urllib.parse import parse_qsl, quote
 
-from ._context import note_disconnect
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
@@ -961,6 +960,8 @@ class Request(UrlAccess):
             life.watcher.fire()
         else:
             self._disconnected = True
+            from ._context import note_disconnect  # noqa: PLC0415 - cold path; keeps module import acyclic
+
             note_disconnect()
 
     def _truncated_body(self) -> ConnectionResetError:
