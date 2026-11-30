@@ -141,7 +141,7 @@ def _cases() -> list[tuple[Any, dict[str, Any], Check]]:
         (MiscController.response, {}, lambda r: _assert(isinstance(r, Response) and r.status == 202)),
         (MiscController.needs, {"id": 8}, _equals({"id": 8})),
         (MiscController.mna, {}, _raises(MethodNotAllowedError, allow=["POST", "PUT"])),
-        (MiscController.teapot, {}, _raises(ApiError, status=418, code="teapot")),
+        (MiscController.teapot, {}, _raises(ApiError, status=418, code="client_fixture_unmapped")),
     ]
 
 

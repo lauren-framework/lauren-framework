@@ -258,7 +258,9 @@ class MiscController:
 
     @get("/teapot")
     async def teapot(self) -> None:
-        raise HTTPError("short and stout", code="teapot", status_code=418, detail={"spout": True})
+        raise HTTPError(
+            "short and stout", code="client_fixture_unmapped", status_code=418, detail={"spout": True}
+        )
 
     @get("/method-not-allowed")
     async def mna(self) -> None:

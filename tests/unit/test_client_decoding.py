@@ -235,17 +235,17 @@ async def test_validation_errors_expose_their_issues() -> None:
 
 async def test_an_unknown_code_is_an_api_error_with_the_envelope_fields() -> None:
     with pytest.raises(ApiError) as caught:
-        await _api(reply(418, _envelope("teapot", "short and stout", {"spout": True}))).call(
+        await _api(reply(418, _envelope("client_fixture_unmapped", "short and stout", {"spout": True}))).call(
             UserController.get_user, id=1
         )
     err = caught.value
     assert (err.status, err.code, err.message, err.detail) == (
         418,
-        "teapot",
+        "client_fixture_unmapped",
         "short and stout",
         {"spout": True},
     )
-    assert err.to_payload() == _envelope("teapot", "short and stout", {"spout": True})
+    assert err.to_payload() == _envelope("client_fixture_unmapped", "short and stout", {"spout": True})
     from lauren.exceptions import LaurenError
 
     assert isinstance(err, Exception) and not isinstance(err, LaurenError)

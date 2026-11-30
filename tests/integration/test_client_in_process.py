@@ -230,7 +230,11 @@ async def test_validation_errors_carry_issues(api: ApiClient) -> None:
 async def test_an_unmapped_code_is_an_api_error(api: ApiClient) -> None:
     with pytest.raises(ApiError) as caught:
         await api.call(MiscController.teapot)
-    assert (caught.value.status, caught.value.code, caught.value.detail) == (418, "teapot", {"spout": True})
+    assert (caught.value.status, caught.value.code, caught.value.detail) == (
+        418,
+        "client_fixture_unmapped",
+        {"spout": True},
+    )
     assert not isinstance(caught.value, ExtractorError)
 
 
