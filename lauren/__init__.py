@@ -90,6 +90,7 @@ from ._arena import RequestAllocation, RequestArena
 from ._asgi import LaurenApp, LaurenFactory
 from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
+from .observability import ObservabilityConfig, RequestContext, TraceContext, current_context, require_context
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
 from ._di import DIContainer
 from ._di._advanced import Factory, Keyed, Lazy, ModuleRef
@@ -246,11 +247,16 @@ from .signals import (
     LifecycleEvent,
     LifecycleStateChanged,
     RequestComplete,
+    RequestFinished,
     RequestReceived,
+    RequestRouted,
     ShutdownBegin,
     SignalBus,
     StartupBegin,
     StartupComplete,
+    WebSocketClosed,
+    WebSocketConnected,
+    WebSocketMessageHandled,
 )
 from .sse import (
     EventStream,
@@ -616,8 +622,19 @@ __all__ = [
     "StartupComplete",
     "RequestReceived",
     "RequestComplete",
+    "RequestRouted",
+    "RequestFinished",
+    "WebSocketConnected",
+    "WebSocketMessageHandled",
+    "WebSocketClosed",
     "ShutdownBegin",
     "SignalBus",
+    # request context & observability (lauren.observability)
+    "RequestContext",
+    "ObservabilityConfig",
+    "TraceContext",
+    "current_context",
+    "require_context",
     "Depends",
     "ExtractionMarker",
     "StateExtractor",

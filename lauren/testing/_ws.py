@@ -9,10 +9,11 @@ a synchronous API running on the client's own loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json as jsonlib
 from collections import deque
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from .._ws_runtime import TEST_SESSION_KEY
 from ._transport import asgi_paths
@@ -413,6 +414,22 @@ class WsTestClient:
     def __init__(self, app: Any, *, timeout: float = 2.0) -> None:
         self._app = app
         self._timeout = timeout
+
+    @contextlib.contextmanager
+    def capture(self, *events: type) -> Iterator[list[Any]]:
+        """Collect the lifecycle events (all when none are named) the app emits inside the block.
+
+        Like ``TestClient.capture``; ``WebSocketConnected`` / ``WebSocketMessageHandled`` /
+        ``WebSocketClosed`` are the events a WebSocket session produces. The app must be a
+        ``LaurenApp`` (what ``LaurenFactory.create`` returns).
+        """
+        from ._client import _capture_on
+
+        bus = getattr(self._app, "signals", None)
+        if bus is None:
+            raise TypeError("capture() needs a LaurenApp (the result of LaurenFactory.create)")
+        with _capture_on(bus, events) as captured:
+            yield captured
 
     def connect(
         self,

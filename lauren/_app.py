@@ -117,6 +117,7 @@ class Lauren:
         asyncapi_url: str | None = None,
         asyncapi_docs_url: str | None = None,
         ws_limits: Any | None = None,
+        observability: Any | None = None,
     ) -> None:
         legacy = {
             "title": title,
@@ -214,6 +215,7 @@ class Lauren:
         self._asyncapi_url = asyncapi_url
         self._asyncapi_docs_url = asyncapi_docs_url
         self._ws_limits = ws_limits
+        self._observability = observability
         self._startup_handlers: list[Callable[[], Any]] = []
         self._shutdown_handlers: list[Callable[[], Any]] = []
 
@@ -613,6 +615,7 @@ class Lauren:
             asyncapi_url=self._asyncapi_url,
             asyncapi_docs_url=self._asyncapi_docs_url,
             ws_limits=self._ws_limits,
+            observability=self._observability,
         )
         # --- Startup hooks run inside LaurenApp.startup(), after every
         # @post_construct hook (not here, before singletons exist) ---------

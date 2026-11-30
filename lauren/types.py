@@ -29,6 +29,7 @@ from typing import (
 )
 from urllib.parse import parse_qsl, quote
 
+from ._context import note_disconnect
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
@@ -960,6 +961,7 @@ class Request(UrlAccess):
             life.watcher.fire()
         else:
             self._disconnected = True
+            note_disconnect()
 
     def _truncated_body(self) -> ConnectionResetError:
         """The error for a body that ended in ``http.disconnect`` (the client is gone)."""
@@ -1815,6 +1817,9 @@ class ExecutionContext:
     handler_func: Callable[..., Any] | None = None
     route_template: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: The request's :class:`~lauren.RequestContext` (request id, route, trace, baggage),
+    #: so a guard or interceptor needs no ``current_context()`` lookup.
+    request_context: Any = None
 
     @overload
     def get_metadata(self, key: MetadataSetKey[T]) -> tuple[T, ...]: ...

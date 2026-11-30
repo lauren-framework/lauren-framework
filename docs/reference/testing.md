@@ -216,6 +216,9 @@ async with client.connect("/chat/42") as ws:
 | `receive_event` | `receive_event() -> dict` | Receive the next JSON object frame |
 | `close` | `close(code=1000)` | Initiate the close handshake |
 
+`WsTestClient.capture(*events)` collects the app's lifecycle events emitted inside the block
+(`WebSocketConnected`, `WebSocketMessageHandled`, `WebSocketClosed`, ...), like `TestClient.capture`.
+
 `TestClient.websocket_connect(...)` yields a `WebSocketSession` with the same
 methods, synchronous, running on the client's loop and carrying the jar's
 cookies; every receive is bounded by `timeout`.

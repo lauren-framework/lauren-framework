@@ -12,6 +12,8 @@ from typing import Any, Callable
 
 import anyio.to_thread
 
+from ._context import _CURRENT
+
 _BG_TASKS_ATTR = "_lauren_bg_tasks"  # private key on request.state
 
 
@@ -146,7 +148,10 @@ class BackgroundTasks:
     signals. All tasks run in order regardless of individual failures.
 
     Tasks run in the same ``asyncio.Task`` as the request so they
-    participate in the graceful-shutdown drain automatically.
+    participate in the graceful-shutdown drain automatically. Each one runs
+    under its own :class:`~lauren.RequestContext` (``kind="background"``): a
+    child of the request's, with the same request id and trace, so log lines and
+    spans a task emits stay correlated with the request that queued it.
 
     .. warning::
 
@@ -195,6 +200,7 @@ class BackgroundTasks:
         )
 
         index = 0
+        request_context = _CURRENT.get()
         try:
             for index, (func, args, kwargs, handle) in enumerate(self._queue):
                 if handle.status == "cancelled":
@@ -202,8 +208,16 @@ class BackgroundTasks:
                 handle.status = "running"
                 t0 = time.perf_counter()
                 func_name = getattr(func, "__qualname__", repr(func))
+                # The task's own context (its parent is the request's), current while it runs.
+                task_context = None
+                context_token = None
+                if request_context is not None:
+                    task_context = request_context.child("background", handler=func_name)
+                    context_token = _CURRENT.set(task_context)
                 try:
-                    await signals.emit(BackgroundTaskStarted(task_id=handle.task_id, func=func))
+                    await signals.emit(
+                        BackgroundTaskStarted(task_id=handle.task_id, func=func, context=task_context)
+                    )
                     if inspect.iscoroutinefunction(func):
                         value = await func(*args, **kwargs)
                     else:
@@ -215,6 +229,7 @@ class BackgroundTasks:
                             task_id=handle.task_id,
                             func=func,
                             duration_s=time.perf_counter() - t0,
+                            context=task_context,
                         )
                     )
                 except Exception as exc:
@@ -228,8 +243,12 @@ class BackgroundTasks:
                             task_id=handle.task_id,
                             func=func,
                             error=exc,
+                            context=task_context,
                         )
                     )
+                finally:
+                    if context_token is not None:
+                        _CURRENT.reset(context_token)
         except asyncio.CancelledError:
             remaining = [h for _f, _a, _k, h in self._queue[index:] if not h.done]
             for handle in remaining:
