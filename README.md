@@ -112,6 +112,9 @@ core ideas:
 * **HTTP-correct routing.** GET routes serve HEAD automatically (headers only);
   typed path converters, host routing, trailing-slash policies and optional
   OPTIONS are configured once with `RoutingConfig`.
+* **Modules own their URLs and policies.** `@module(prefix=..., guards=[...])`,
+  `RouterModule` / `Route` for nested areas and `global_prefix=` put a whole
+  feature area under one prefix and one guard stack, validated at startup.
 * **AI-ready by default.** Public surface is mirrored in
   [`llms.txt` / `llms-full.txt`](https://lauren-py.dev/llms.txt) and exported
   in `__all__` — a CI hook keeps the two in lock-step.
@@ -467,6 +470,26 @@ class UsersModule:
 
 Circular dependency detection, missing export errors, and scope violations
 are all caught at startup — before your first request.
+
+A module also owns a URL prefix and a policy stack, so "everything in the admin
+area is guarded" is a property of the module, not of thirteen decorators:
+
+```python
+@module(
+    controllers=[AdminUsersController, AdminBillingController],
+    prefix="/admin",              # /admin/users, /admin/billing/...
+    guards=[AdminGuard],          # every route of those controllers
+    tags=["admin"],
+)
+class AdminModule:
+    pass
+
+app = LaurenFactory.create(AppModule, global_prefix="/api")   # /api/admin/users
+```
+
+`RouterModule.register([Route("/admin", AdminModule, children=[...])])` nests
+areas explicitly (`imports=` never routes); see the
+[module routing guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/module-routing.md).
 
 ## SSE / streaming
 

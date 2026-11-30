@@ -132,7 +132,10 @@
 "lauren.ReflectedRoute" = [
     "status_code", "responses_typed", "raises", "response_model", "handler", "name", "consumes",
     "produces", "max_body_size", "host", "guards", "interceptors", "middlewares", "on_disconnect", "timeout",
+    "owning_module",
 ]
+"lauren.RouterModule" = ["register"]
+"lauren.Route" = ["path", "module", "children"]
 "lauren.AppManifest" = [
     "manifest_version", "lauren_version", "app", "globals", "modules", "providers", "routes",
     "websocket_gateways", "mounts", "openapi", "sections", "to_dict", "to_json",

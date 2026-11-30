@@ -173,6 +173,7 @@ nav:
     - Inspecting Apps & CI Tooling: guides/tooling.md
 
     - HTTP Routing: guides/routing.md
+    - Module Routing & Layered Policies: guides/module-routing.md
     - Sync vs Async Handlers: guides/sync-handlers.md
     - Custom Extractors: guides/custom-extractors.md
     - Pipes: guides/pipes.md

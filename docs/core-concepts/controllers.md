@@ -42,7 +42,7 @@ What `@controller` does:
 
 ## What a controller does
 
-* **Routes requests** — every method decorated with `@get`/`@post`/`@put`/`@patch`/`@delete`/`@head`/`@options` becomes an HTTP handler at `prefix + path`.
+* **Routes requests** — every method decorated with `@get`/`@post`/`@put`/`@patch`/`@delete`/`@head`/`@options` becomes an HTTP handler at `prefix + path` — within the full pipeline `global prefix + module prefix + controller prefix + route path` (see [Module Routing & Layered Policies](../guides/module-routing.md)); a module's guards, interceptors, middlewares and exception handlers wrap the controller's own.
 * **Receives DI** — constructor parameters are resolved through the container (request-scoped by default).
 * **Composes guards and middleware** — class-level decorators apply to every method; route-level ones compose on top.
 * **Surfaces metadata to OpenAPI** — `tags`, `summary`, `description`, `deprecated`, and `security` flow into the generated schema.
