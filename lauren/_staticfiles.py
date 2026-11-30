@@ -76,6 +76,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from ._http._file import FileResponse
+from ._modules.configurable import ConfigurableModule, ModuleParts
 from .decorators import controller, get, module
 from .exceptions import StartupError
 from .extractors import Path as PathParam
@@ -129,6 +130,8 @@ class _Options:
     precompressed: tuple[str, ...] = ()
     immutable: re.Pattern[str] | None = None
     follow_symlinks: bool = True
+    #: The URL prefix the tree is mounted at (``"/"`` for the root).
+    prefix: str = "/"
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,19 +353,53 @@ def _option_error(option: str, message: str, **detail: Any) -> StartupError:
     )
 
 
-class StaticFilesModule:
+def _static_controller(opts: _Options) -> type:
+    """The controller serving one configured tree: ``GET <prefix>/`` and ``GET <prefix>/{*filepath}``."""
+
+    @controller(opts.prefix)
+    class _StaticFilesController:
+        @get("/", include_in_schema=False)
+        async def serve_index(self, request: Request) -> Response:
+            return await _serve_file(opts, "", request)
+
+        @get("/{*filepath}", include_in_schema=False)
+        async def serve_file(
+            self,
+            filepath: PathParam[str],  # type: ignore[type-arg]
+            request: Request,  # type: ignore[arg-type]
+        ) -> Response:
+            return await _serve_file(opts, filepath, request)  # type: ignore[arg-type]
+
+    return _StaticFilesController
+
+
+@module()
+class StaticFilesModule(ConfigurableModule[_Options]):
     """Factory for a static-file-serving feature module.
 
-    Call :meth:`for_root` to obtain a ``@module``-decorated class you can
-    import into your application module::
+    A :class:`~lauren.ConfigurableModule` template: call :meth:`for_root` to
+    obtain a configured ``@module`` class you can import into your application
+    module (the template itself cannot be imported)::
 
         @module(imports=[StaticFilesModule.for_root("/assets", directory="dist")])
         class AppModule:
             pass
+
+    Each distinct configuration is its own module, so several trees (``/static``
+    and ``/assets``) coexist; the same configuration imported twice is one module.
     """
 
+    # Configured trees must coexist, so there is no shared options provider; the
+    # options are validated by ``for_root`` itself.
+    provide_options = False
+    validate_options = False
+
     @classmethod
-    def for_root(
+    def module_parts(cls, options: _Options) -> ModuleParts:
+        return ModuleParts(controllers=(_static_controller(options),))
+
+    @classmethod
+    def for_root(  # type: ignore[override]
         cls,
         path: str,
         *,
@@ -488,39 +525,9 @@ class StaticFilesModule:
             precompressed=encodings,
             immutable=pattern,
             follow_symlinks=follow_symlinks,
+            prefix=_prefix,
         )
-
-        # ------------------------------------------------------------------
-        # Generated controller — closed over the options.
-        # Two routes:
-        #   GET /           → serve the index file at the root of the prefix
-        #   GET /{*filepath} → serve any file below the prefix
-        # ------------------------------------------------------------------
-
-        @controller(_prefix)
-        class _StaticFilesController:
-            @get("/", include_in_schema=False)
-            async def serve_index(self, request: Request) -> Response:
-                return await _serve_file(opts, "", request)
-
-            @get("/{*filepath}", include_in_schema=False)
-            async def serve_file(
-                self,
-                filepath: PathParam[str],  # type: ignore[type-arg]
-                request: Request,  # type: ignore[arg-type]
-            ) -> Response:
-                return await _serve_file(opts, filepath, request)  # type: ignore[arg-type]
-
-        # ------------------------------------------------------------------
-        # Generated module — each call returns a unique class so multiple
-        # mounts (e.g. "/static" and "/assets") coexist without conflicts.
-        # ------------------------------------------------------------------
-
-        @module(controllers=[_StaticFilesController])
-        class _ConfiguredStaticFilesModule:
-            """Auto-generated static files module."""
-
-        return _ConfiguredStaticFilesModule
+        return cls.configure(opts)
 
 
 __all__ = ["StaticFilesModule"]

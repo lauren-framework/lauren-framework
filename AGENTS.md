@@ -125,7 +125,11 @@ nox -s ver_dec -- --patch
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
 | `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
-| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation     |
+| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, global modules (`is_global`) |
+| `lauren/_modules/configurable.py` | `ConfigurableModule` (dynamic modules: `for_root`, `for_root_async`, `feature_module`, `module_parts`), configured-module identity, duplicate-configuration diagnostics |
+| `lauren/plugins.py`               | Public plugin surface (`LaurenPlugin`, `AppBuilder`, `AppOptions`, `ConfigurableModule`, `ModuleParts`) |
+| `lauren/_plugins/`                | Plugin phase of `LaurenFactory.create` (`_builder`: ordering, dedup, `requires`, conflicts, `PluginRun`) and the shared `AppOptions` model (`_options`) |
+| `lauren/_asgi/_mounts.py`         | Lifecycle of mounted sub-applications: start / stop of mounted Lauren apps, lifespan relay for foreign ASGI apps |
 | `lauren/_lifecycle/__init__.py`   | post_construct / pre_destruct scheduler; sync hooks run in thread pool via asyncio.to_thread (timeout-protected, event-loop-safe); second pass runs generator provider teardown (code after yield) for SINGLETON scope |
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
@@ -201,7 +205,9 @@ nox -s ver_dec -- --patch
 
 When fixing a logging, middleware or auth concern, **first check whether
 the right home is a companion package**, not core. The framework stays
-small on purpose; cross-cutting concerns live next door.
+small on purpose; cross-cutting concerns live next door. Companions ship a
+`LaurenPlugin` (installed with one entry in `plugins=[...]`) and/or a
+`ConfigurableModule` (`for_root` / `for_root_async`).
 
 - `lauren-middlewares` — CORS, rate limit, GZip, security headers,
   request id, trusted hosts, request log, HTTPS redirect, body size
@@ -357,6 +363,7 @@ Welcome aboard.
 | Debug a startup error | `lauren/exceptions.py` | **Common Errors** section below |
 | Port from FastAPI | `llms-full.txt` §Guards | `skills/migrating-from-fastapi/` |
 | Add CORS / auth guards / logging | `AGENTS.md` §Companion Packages | `skills/using-companion-packages/` |
+| Build a plugin or a `for_root` module for a companion | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-companion-packages/` |
 | Copy a production-ready pattern | `tests/integration/` | `skills/common-patterns/` |
 
 ## Skills Quick Index
@@ -408,6 +415,8 @@ Full index: [`skills/README.md`](skills/README.md)
 | Domain events between modules | `docs/guides/events.md` |
 | Health probes, lifecycle state, draining | `docs/guides/health-checks.md` |
 | Typed configuration | `docs/guides/configuration.md` |
+| Plugins, `AppOptions`, mounted sub-app lifecycle | `docs/guides/plugins.md` |
+| `ConfigurableModule`, global modules | `docs/guides/configurable-modules.md` |
 | Hosted services & scheduled jobs | `docs/guides/scheduling.md` |
 | Validation (stdlib models, constraints, `issues`, `ValidationPolicy`) | `docs/guides/validation.md` |
 | Standalone contexts, commands, `python -m lauren` | `docs/guides/commands-and-scripts.md` |
@@ -452,6 +461,11 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
 | `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
 | `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
+| `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |
+| `StartupError` (`reason="unconfigured_module"` / `"invalid_module_options"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`; `for_root_async` produced options the native engine rejects | Import `Template.for_root(...)`; fix the options (`detail["module"]`) |
+| `ModuleExportViolation` with `detail["call_sites"]` | One `ConfigurableModule` template configured twice with different options in one graph | Configure once with `is_global=True`, share one configured module, or use `feature_module(...)` |
+| `StartupError` (`reason="mount_startup_failed"`) | A mounted sub-application failed to start (`detail["mount"]` is its prefix; the cause is chained) | Fix the sub-application's startup |
+| `DecoratorUsageError` (`reason="duplicate_option"`) | An application option passed both flat and inside `options=AppOptions(...)` | Pass each option once |
 | `StartupError` (generic) | Missing required parameter in constructor injection | Add the type as a `@module` provider or import its module |
 
 ## Interceptor `CallHandler.handle()` contract (v1.4.2+)

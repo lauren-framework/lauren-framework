@@ -50,6 +50,8 @@ The top-level entry points for creating and running a Lauren application.
 | `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only) |
 | `default_cache_control` | `Mapping[str, Any] \| str` | `None` | `Cache-Control` for `GET` / `HEAD` `2xx` responses whose route and controller declare no `@cache_control` — a directive mapping (`{"max_age": 0, "private": True}`) or a header string — see [Conditional Requests & Cache-Control](../guides/conditional-requests.md#declarative-policy-cache_control-and-etag) |
 | `auto_etag` | `bool` | `False` | Give every `GET` / `HEAD` `200` response without an `ETag` a weak body-hash tag (`@etag(auto=True)` app-wide) |
+| `options` | `AppOptions` | `None` | Every option of this table as one frozen value, shared with `Lauren(options=...)` — see [Plugins & Application Options](../guides/plugins.md#one-options-model-appoptions); passing an option both ways raises `DecoratorUsageError` |
+| `plugins` | `Sequence[LaurenPlugin]` | `()` | [Plugins](../guides/plugins.md) installed in list order before the module graph is built (global middlewares, guards, providers, modules, mounts, lifecycle callbacks, OpenAPI / manifest contributions) |
 | `strict_request_scope` | `bool` | `False` | `True` raises `DIScopeViolationError` (`reason="no_active_scope"`) when a `Scope.REQUEST` provider is resolved outside a request, WebSocket connection or `app.scope()`; the default falls back to an untracked transient and warns once per provider — see [Dependency Injection](../guides/dependency-injection.md#request-scoped-providers-resolved-outside-any-scope) |
 
 ### `LaurenFactory.create_context()`
@@ -69,6 +71,8 @@ are off unless enabled. See [Commands & Scripts](../guides/commands-and-scripts.
 ## Lauren
 
 ::: lauren.Lauren
+
+`Lauren(...)` accepts every `LaurenFactory.create` option as a keyword argument (they are the fields of [`AppOptions`](../guides/plugins.md#one-options-model-appoptions); an unknown name is a `TypeError`) plus its own `title`, `version`, `description`, `servers` and `security_schemes`, and takes `options=AppOptions(...)` and `plugins=[...]`. Unlike the factory, `/openapi.json`, `/docs` and `/redoc` default to enabled.
 
 FastAPI-inspired imperative API. Routes are registered via decorator methods (`@app.get`, `@app.post`, etc.) and compiled lazily — by the ASGI lifespan, `await app.startup()`, or the first request. `await app.startup()` only compiles; the ASGI lifespan — and `TestClient`, on entering `with` or on its first request, and an `ApplicationContext` (`ApplicationContext.from_lauren(app)`) — also start the app: singletons are built, their `@post_construct` hooks run, and then the `on_startup` hooks run (before hosted services start and before any request; a failing hook raises `StartupError`).
 
@@ -109,7 +113,7 @@ app.include_module(UserModule)
 
 | Method | Description |
 |---|---|
-| `mount(path, app)` | Mount an ASGI sub-application at `path` |
+| `mount(path, app, *, lifespan=True)` | Mount an ASGI sub-application at `path`; mounted `LaurenApp` / `Lauren` apps start and stop with this app and foreign apps receive the ASGI lifespan (`lifespan=False` opts out) |
 | `url_path_for(target, /, *, route=None, **params)` | App-relative path of a named route or handler reference (`/users/7`) |
 | `startup()` | Run `@post_construct` hooks (then `Lauren.on_startup` hooks), start hosted services and emit lifecycle events |
 | `shutdown(drain_timeout)` | Gracefully stop: drain requests, run `@pre_destruct` |

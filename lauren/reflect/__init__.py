@@ -86,6 +86,7 @@ from ._reader import (
     reflect_exception_handlers,
     get_controller_metadata,
     get_module_metadata,
+    reflect_configured_module,
     # Phase 3 — user metadata + encoder
     reflect_user_metadata,
     reflect_encoder,
@@ -93,6 +94,7 @@ from ._reader import (
 )
 from ._types import (
     ReflectedComposition,
+    ReflectedConfiguredModule,
     ReflectedController,
     ReflectedError,
     ReflectedModule,
@@ -123,6 +125,7 @@ __all__ = [
     "reflect_exception_handlers",
     "get_controller_metadata",
     "get_module_metadata",
+    "reflect_configured_module",
     # User metadata + encoder
     "reflect_user_metadata",
     "reflect_encoder",
@@ -150,6 +153,7 @@ __all__ = [
     "ReflectedWsMessage",
     "ReflectedController",
     "ReflectedModule",
+    "ReflectedConfiguredModule",
     "ReflectedWsGateway",
     "ReflectedError",
     "ReflectedComposition",

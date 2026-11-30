@@ -12,6 +12,7 @@ from .._metadata import MetadataKey, MetadataSetKey
 from ._responses import static_route_responses
 from ._types import (
     ReflectedComposition,
+    ReflectedConfiguredModule,
     ReflectedController,
     ReflectedModule,
     ReflectedRoute,
@@ -40,6 +41,7 @@ __all__ = [
     "reflect_exception_handlers",
     "get_controller_metadata",
     "get_module_metadata",
+    "reflect_configured_module",
     # Phase 3 — user metadata + encoder
     "reflect_user_metadata",
     "reflect_encoder",
@@ -399,6 +401,26 @@ def get_module_metadata(cls: type) -> ReflectedModule | None:
     if mod_meta is None:
         return None
     return ReflectedModule(cls=cls, meta=mod_meta)
+
+
+def reflect_configured_module(cls: type) -> ReflectedConfiguredModule | None:
+    """Return what ``for_root`` / ``for_root_async`` recorded on *cls*, or ``None``.
+
+    *cls* is the class a ``ConfigurableModule`` call returned. Reads from
+    ``cls.__dict__`` only.
+    """
+    template = cls.__dict__.get("__lauren_configured_from__")
+    if template is None:
+        return None
+    meta = cls.__dict__.get(_MODULE_META)
+    return ReflectedConfiguredModule(
+        cls=cls,
+        template=template,
+        options=cls.__dict__.get("__lauren_module_options__"),
+        is_async=bool(cls.__dict__.get("__lauren_module_async__", False)),
+        is_global=bool(getattr(meta, "is_global", False)),
+        configured_at=str(cls.__dict__.get("__lauren_configured_at__", "")),
+    )
 
 
 # ---------------------------------------------------------------------------
