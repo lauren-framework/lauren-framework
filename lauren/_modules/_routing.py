@@ -40,7 +40,7 @@ def join_prefix(*parts: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ModulePlacement:
-    """Where a module sits in the routing tree (``tree_path == ""`` and no ancestors outside one)."""
+    """Where a routed module sits in its routing tree."""
 
     module: type
     #: The concatenated ``Route.path`` from the root of the tree down to this node.
@@ -77,24 +77,6 @@ class ModulePolicies:
             if value is not None:
                 return value
         return None
-
-    def classes(self) -> tuple[Any, ...]:
-        """Every policy class of the chain (for DI registration), in declaration order."""
-        return (*self.guards, *self.interceptors, *self.middlewares, *self.exception_handlers)
-
-    @property
-    def is_empty(self) -> bool:
-        """``True`` when the module adds nothing to a route (no policy at all)."""
-        return not (
-            self.guards
-            or self.interceptors
-            or self.middlewares
-            or self.exception_handlers
-            or self.tags
-            or self.metadata_levels
-            or self.on_disconnect
-            or self.timeout is not UNSET_TIMEOUT
-        )
 
 
 #: What a controller without an owning module (or an app without module policy) gets.

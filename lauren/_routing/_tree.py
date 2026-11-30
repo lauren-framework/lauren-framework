@@ -29,7 +29,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..decorators import MODULE_META, _check_module_path, module
+from ..decorators import _check_module_path, module
 from ..exceptions import DecoratorUsageError
 
 #: The attribute a generated routing-tree module carries (a tuple of :class:`Route`).
@@ -135,8 +135,6 @@ class RouterModule:
 
 def tree_of(module_cls: type) -> tuple[Route, ...] | None:
     """The routing tree a generated module carries (its own class only), or ``None``."""
-    if MODULE_META not in module_cls.__dict__:
-        return None
     tree: tuple[Route, ...] | None = module_cls.__dict__.get(ROUTER_TREE_META)
     return tree
 

@@ -122,7 +122,7 @@ class RouteComposer:
             self._excluded_paths[_key(entry)] = entry
         elif isinstance(entry, type) and entry in graph.modules:
             self._excluded_controllers.update(graph.modules[entry].controllers)
-        elif isinstance(entry, type) and entry in graph._controller_owner:
+        elif isinstance(entry, type) and graph.module_for_controller(entry) is not None:
             self._excluded_controllers.add(entry)
         elif isinstance(entry, type) and entry in graph.applied_substitutions:
             return
@@ -132,10 +132,6 @@ class RouteComposer:
                 "starting with '/'; list module classes, controller classes or exact pre-prefix paths",
                 detail={"reason": "unknown_prefix_exclusion", "entry": _describe_entry(entry)},
             )
-
-    @property
-    def global_prefix(self) -> str:
-        return self._global
 
     def _compose(self, ctrl_cls: type, controller_prefix: str, route_path: str) -> tuple[str, bool]:
         """``(final template, whether the global prefix was applied)``."""
@@ -186,19 +182,14 @@ def describe_conflict(
 ) -> None:
     """Name both handlers and the modules that own them in a conflict's ``detail``."""
 
-    def label(cls: type | None, fn: Any) -> str:
-        name = getattr(fn, "__qualname__", None) or getattr(cls, "__qualname__", None) or repr(fn)
-        return str(name)
+    def label(fn: Any) -> str:
+        return str(getattr(fn, "__qualname__", None) or repr(fn))
 
-    handlers = [label(existing_class, existing_handler)] if existing_handler is not None else []
-    modules: list[str] = []
-    for cls in (existing_class, handler_class):
-        owner = graph.module_for_controller(cls) if cls is not None else None
-        if owner is not None:
-            modules.append(owner.__name__)
-    handlers.append(label(handler_class, handler))
+    # The first registration, then the one that collided (a parameter-name conflict has no known first).
+    handlers = [label(fn) for fn in (existing_handler, handler) if fn is not None]
+    owners = [graph.module_for_controller(cls) for cls in (existing_class, handler_class) if cls is not None]
     exc.detail["handlers"] = handlers
-    exc.detail["modules"] = modules
+    exc.detail["modules"] = [owner.__name__ for owner in owners if owner is not None]
 
 
 __all__ = [

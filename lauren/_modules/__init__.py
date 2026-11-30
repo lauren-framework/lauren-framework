@@ -391,6 +391,37 @@ class ModuleGraph:
         """Return the module class that declares ``controller_cls``, or ``None``."""
         return self._controller_owner.get(controller_cls)
 
+    def describe_routing(self) -> list[str]:
+        """One line per module with a routing prefix or module-level policy: its effective prefix and chains.
+
+        The factory logs them at verbose level so "which guards cover this area?" is answerable from
+        the startup log.
+        """
+        lines: list[str] = []
+        for cls in self.modules:
+            policies = self._policies[cls]
+            prefix = self.route_prefix(cls)
+            chains = {
+                "guards": policies.guards,
+                "interceptors": policies.interceptors,
+                "middlewares": policies.middlewares,
+                "exception_handlers": policies.exception_handlers,
+            }
+            shown = [
+                f"{name}=[{', '.join(_describe_token(c) for c in chain)}]"
+                for name, chain in chains.items()
+                if chain
+            ]
+            if not prefix and not shown:
+                continue
+            ancestors = self._placements[cls].ancestors if cls in self._placements else ()
+            if ancestors:
+                shown.append(f"inherits from {' > '.join(a.__name__ for a in ancestors)}")
+            lines.append(
+                f"Module {cls.__name__}: prefix={prefix or '/'}" + "".join(f", {part}" for part in shown)
+            )
+        return lines
+
     def policy_classes(self) -> list[type]:
         """Every guard, interceptor, middleware and class-form exception handler named by a module, once each."""
         seen: dict[type, None] = {}

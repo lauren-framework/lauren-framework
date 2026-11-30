@@ -4182,6 +4182,8 @@ class LaurenFactory:
             controllers=len(graph.all_controllers),
             providers=len(graph.all_providers),
         )
+        for routing_line in graph.describe_routing():
+            _log.verbose(routing_line, context="ModuleGraph")
 
         # Effective paths: global prefix, routing-tree path, module prefix (computed once).
         composer = RouteComposer(graph, effective_global_prefix, global_prefix_exclude)
