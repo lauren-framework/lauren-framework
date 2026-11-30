@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable
 import anyio
 import anyio.to_thread
 
+from .._context import current_context
 from .._deadline import DEADLINE_HEADER, UNSET_TIMEOUT, Deadline, is_valid_timeout
 from .._disconnect import ensure_watcher, life_of
 from ..decorators import ON_DISCONNECT_POLICIES
@@ -116,6 +117,9 @@ class RoutePolicy:
         with scope:
             if timeout is not None:
                 life.deadline = Deadline(time.monotonic() + timeout, scope=scope)
+                context = current_context()
+                if context is not None:
+                    context.deadline = life.deadline  # library code reads the budget without a parameter
             cancel = scope.cancel
             watcher = ensure_watcher(request) if self.cancel else None
             if watcher is not None:

@@ -77,6 +77,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .._context import _CURRENT
 from .._typing import resolve_type_hints
 
 from ..exceptions import (
@@ -2012,10 +2013,23 @@ class DIContainer:
         for provider in providers:
             scope = self._terminal(provider, visibility).scope
             if scope == Scope.REQUEST:
+                # Inside a request or WebSocket connection the request context points at that
+                # request's scope: the instance is the one a handler would have been given.
+                context = _CURRENT.get()
+                lease = context._lease if context is not None else None
+                if lease is not None:
+                    return await self.resolve(
+                        token,
+                        request_cache=lease.request_cache,
+                        framework_values=dict(lease.framework_values),
+                        owning_module=visibility,
+                    )
                 label = _describe(token)
                 raise LifecycleViolationError(
-                    f"{label} is request-scoped: it lives inside a request, so ModuleRef.resolve cannot build "
-                    "it. Inject it into a request-scoped provider or a handler instead.",
+                    f"{label} is request-scoped: it lives inside a request, so ModuleRef.resolve can build "
+                    "it only while one is being served (a handler, a guard, a WebSocket message), not in a "
+                    "singleton's startup, a background task or a script. Elsewhere inject it into a "
+                    "request-scoped provider or a handler, or use `app.scope()`.",
                     detail={"token": label, "scope": scope.label, "reason": "request_scope_unavailable"},
                 )
         return await self.resolve(token, owning_module=visibility)

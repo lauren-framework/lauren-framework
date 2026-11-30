@@ -71,7 +71,7 @@ class MetricsModule:
 
 ```python
 import time
-from lauren import middleware, injectable, Scope
+from lauren import current_context, middleware, injectable, Scope
 from lauren.types import Request, Response
 
 @middleware()
@@ -84,9 +84,12 @@ class MetricsMiddleware:
         start = time.monotonic()
         response = await call_next(request)
         duration = time.monotonic() - start
+        ctx = current_context()
         self._metrics.record_request(
             method=request.method,
-            endpoint=request.path,                 # Request.url is a str
+            # The route TEMPLATE ("/users/{id}", "<unmatched>" for a 404): bounded cardinality.
+            # ``request.path`` would create one time series per id.
+            endpoint=ctx.route if ctx is not None and ctx.route else "<unmatched>",
             status=response.status_code,
             duration=duration,
         )

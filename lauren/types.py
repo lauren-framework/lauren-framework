@@ -960,6 +960,9 @@ class Request(UrlAccess):
             life.watcher.fire()
         else:
             self._disconnected = True
+            from ._context import note_disconnect  # noqa: PLC0415 - cold path; keeps module import acyclic
+
+            note_disconnect()
 
     def _truncated_body(self) -> ConnectionResetError:
         """The error for a body that ended in ``http.disconnect`` (the client is gone)."""
@@ -1815,6 +1818,9 @@ class ExecutionContext:
     handler_func: Callable[..., Any] | None = None
     route_template: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: The request's :class:`~lauren.RequestContext` (request id, route, trace, baggage),
+    #: so a guard or interceptor needs no ``current_context()`` lookup.
+    request_context: Any = None
 
     @overload
     def get_metadata(self, key: MetadataSetKey[T]) -> tuple[T, ...]: ...

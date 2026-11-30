@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from .._wsproto import WsLimits
     from ..asyncapi import AsyncAPIConfig
     from ..logging import Logger
+    from .._context import ObservabilityConfig
     from ..openapi import OpenAPIConfig
     from ..serialization import JSONEncoder
     from ..signals import SignalBus
@@ -123,6 +124,7 @@ class AppOptions:
     default_cache_control: Mapping[str, Any] | str | None = None
     auto_etag: bool = False
     ws_limits: WsLimits | None = None
+    observability: ObservabilityConfig | None = None
 
     def __post_init__(self) -> None:
         # Frozen options hold snapshots: a later change to the caller's list or

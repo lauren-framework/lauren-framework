@@ -154,6 +154,9 @@ class Watcher:
         self.fired = True
         request = self._request
         request._disconnected = True
+        from ._context import note_disconnect  # noqa: PLC0415 - cold path; keeps module import acyclic
+
+        note_disconnect()  # the request's context learns it as soon as the watcher does
         waiter = request._body_waiter
         if waiter is not None and not waiter.done():
             waiter.set_result(None)  # the task waiting for a body that will never complete can end
