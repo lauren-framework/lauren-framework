@@ -91,7 +91,7 @@ class TestForRoot:
         assert int(line) > 0
 
     def test_call_site_skips_framework_frames(self):
-        assert call_site().split(":")[0].endswith("test_configurable_module.py")
+        assert call_site().rsplit(":", 1)[0].endswith("test_configurable_module.py")
 
 
 class TestIdentity:
