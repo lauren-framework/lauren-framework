@@ -125,7 +125,11 @@ nox -s ver_dec -- --patch
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
 | `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
-| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation     |
+| `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, controller ownership (`controller_declared_twice`), `route_prefix` / `policies_for` lookups |
+| `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |
+| `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
+| `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
+| `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
 | `lauren/_lifecycle/__init__.py`   | post_construct / pre_destruct scheduler; sync hooks run in thread pool via asyncio.to_thread (timeout-protected, event-loop-safe); second pass runs generator provider teardown (code after yield) for SINGLETON scope |
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
@@ -335,6 +339,7 @@ Welcome aboard.
 | Wire DI / providers / lifecycle | `lauren/_di/__init__.py` | `skills/building-lauren-services/` |
 | Optional / lazy / keyed injection, `ModuleRef`, runtime resolution | `lauren/_di/_advanced.py` | `docs/guides/advanced-di.md` |
 | Add a guard, middleware, or interceptor | `lauren/decorators.py` | `skills/building-lauren-guards/` |
+| Prefix / guard a whole feature area, nest modules, serve the API under `/api` | `lauren/routing.py`, `lauren/_modules/_routing.py`, `lauren/_routing/_compose.py` | `docs/guides/module-routing.md`, `skills/building-lauren-apps/` §Module routing |
 | Define a custom route decorator | `compose`, `reject_bare_usage`, `MetadataKey` in `lauren/decorators.py` | `docs/guides/typed-metadata-and-state.md` |
 | Pass typed guard state to a handler | `StateKey`, `@provides_state`, `Annotated[T, Key]` | `docs/guides/typed-metadata-and-state.md` |
 | Add exception handlers | `lauren/decorators.py` | `skills/building-lauren-guards/` §Exception handlers |
@@ -399,6 +404,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Guards on WebSocket gateways | `docs/guides/custom-guards.md` §WebSocket gateways |
 | Reflect module — full introspection API | `docs/reference/reflect.md` |
 | Copying decorator metadata between objects | `@propagate_metadata` in `lauren.decorators`; `docs/guides/propagate-metadata.md` |
+| Module prefixes, layered module policies, `RouterModule`, `global_prefix` | `docs/guides/module-routing.md` |
 | Enumerating all HTTP routes / WS gateways at runtime | `get_all_routes`, `get_all_ws_gateways` in `lauren.reflect` |
 | SSE / streaming | `docs/guides/sse.md` |
 | Session management | `docs/guides/sessions.md` |
@@ -438,6 +444,9 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="debug_in_production"`) | `debug=` enabled while the configuration profile is production | Enable debug pages only in development |
 | `StartupError` (`reason="invalid_debug_config"` / `"invalid_problem_type_base"`) | `debug=` is not a bool / valid `DebugConfig`, or `problem_type_base` is not a non-empty string | Fix the value passed to `LaurenFactory.create` |
 | `UnresolvableParameterError` (`reason="bad_constraint"` / `"bad_pattern"` / `"unsupported_type"`) | A validation marker that cannot apply (`Ge` on a `str`, `MinLen > MaxLen`), an invalid `Pattern` regex, or (under `stdlib_models="enforce"`) a model field type the engine does not know | Fix the annotation named by `detail["class"]` / `["handler"]` / `["param"]` / `["field"]` |
+| `StartupError` (`reason="controller_declared_twice"`) | One controller listed in two modules' `controllers=[...]` (its prefix, policies and DI visibility come from one module) — `detail["modules"]` names both | List the controller in exactly one module |
+| `StartupError` (`reason="module_routed_twice"`) | A module holds two positions in `RouterModule` trees (or `include_module` was given two prefixes) — `detail["paths"]` lists both | Route each module once; `imports=` does not route |
+| `StartupError` (`reason="unknown_prefix_exclusion"` / `"invalid_global_prefix"`) | A `global_prefix_exclude` entry names no module, controller or route path of the app, or `global_prefix` is not `""` / a path starting with `/` | List module / controller classes or exact pre-prefix path templates; write `"/api"` |
 | `RouterConflictError` (`reason="duplicate_route_name"`) | Two routes share an explicit `name=` | Rename one (names are namespaced by `@controller(name=)` / `@module(name=)`) |
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |

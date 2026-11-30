@@ -99,10 +99,10 @@ lauren/                      — framework package
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
-├── _modules/                — module graph & visibility
+├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
 ├── _metadata.py             — typed metadata / state keys, merge policy, decorator composition, provenance checks (private)
 ├── _pagination/             — pagination: PaginationConfig resolution, paging plans ("pagination" source), cursor codec, Link URLs, Page rendering, OpenAPI contribution
-├── _routing/                — radix-tree HTTP router
+├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details
 ├── _scheduling/             — hosted-service supervisor, scheduler, cron parser, clocks, ScheduleModule (private)
 ├── _signing.py              — the shared HMAC signer (key rotation, constant-time verify, namespaces): sessions, cursors, signed URLs
 ├── _schema/                 — native validation engine: type compiler, validator nodes, issues,
@@ -321,6 +321,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Customize a routing 404/405 | A **global** `@exception_handler(RouteNotFoundError)` / `@exception_handler(MethodNotAllowedError)` (no matched route exists) |
 | Require a numeric URL segment to route as 404 (not extractor 422) | `@get("/{id:int}")` (or opt in to `RoutingConfig(infer_converters=True)`) |
 | Route by subdomain | `@controller(host="{tenant:slug}.example.com")`, `HostParam[str]`; validate the Host header separately |
+| Apply a guard / prefix / interceptor / tags to a whole feature area | `@module(prefix="/admin", guards=[...], interceptors=[...], tags=[...], metadata={...})`; nest areas with `RouterModule.register([Route("/admin", AdminModule, children=[...])])` (`lauren.routing`) |
+| Serve the whole API under `/api` (one container, one OpenAPI document) | `LaurenFactory.create(..., global_prefix="/api", global_prefix_exclude=[HealthModule, "/ping"])` — never a sub-app mount |
 | Answer with a standard HTTP error (400/404/409/429/503/…) | Raise the built-in (`NotFoundError`, `ConflictError`, `TooManyRequestsError(retry_after=…)`, …); subclass it for a domain `code` |
 | Send `WWW-Authenticate` / `Retry-After` / `Allow` / any header with an error | `UnauthorizedError(challenge=…)`, `retry_after=`, `MethodNotAllowedError(allow=…)`, `headers=` on any error |
 | Make a guard's `False` answer 401 instead of 403 | `deny_error = UnauthorizedError` class attribute on the guard |
@@ -550,6 +552,14 @@ exit).
   name-based `StateExtractor` still answers 422 with a deprecation warning
   unless `ValidationPolicy(missing_state="error")` is enabled.
 
+- ❌ Expecting `imports=` to propagate a prefix or a guard. `imports=` is a DI edge only (a module imported by two parents
+  would get two prefixes); nest areas with `RouterModule.register([Route(path, Module, children=[...])])` and read the merge
+  rules in `docs/guides/module-routing.md`. A module's `prefix=` applies to its **own** `controllers=[...]`; an ancestor in
+  the tree contributes its `Route.path` and policies, not its `prefix=`. A controller in two modules fails startup
+  (`reason="controller_declared_twice"`).
+- ❌ Removing an inherited module guard with a custom "skip" decorator, or writing `@use_guards` on a module class (ignored for
+  routing). Opt a route out with metadata the guard reads (`@set_metadata("public", True)` / a typed `MetadataKey`) so the
+  effective policy stays auditable; declare module policy with `@module(guards=[...])`.
 - ❌ Registering `@head` just to satisfy monitors — every GET route
   already serves HEAD by default with the GET headers and no body. Use an
   explicit HEAD handler only for specialised response generation; set
@@ -953,6 +963,11 @@ exit).
   Use `python -m lauren check TARGET` in CI, or `routes TARGET` to list routes;
   `lauren/_diagnostics.py` enriches common startup errors with hints.
 - `lauren/_asgi/__init__.py` — the request lifecycle, top to bottom.
+- `lauren/routing.py` / `lauren/_routing/_tree.py` / `lauren/_modules/_routing.py` / `lauren/_routing/_compose.py` — module
+  routing composition (F08): `RouterModule.register` + `Route` build the routing tree, `ModuleGraph.compile` (Phase 1)
+  places every module and builds its effective `ModulePolicies` (`graph.route_prefix(M)`, `graph.policies_for(M)`),
+  `RouteComposer` composes `global prefix + tree path + module prefix + controller prefix + route path` for Phase 5 / 5b,
+  and Phase 5 / `compile_gateways` prepend the module policies to the controller's tuples — the dispatcher is unchanged.
 - `lauren/_di/__init__.py` — provider graph & cycle detection.
 - `lauren/_di/custom.py` — `use_value` / `use_class` / `use_factory`
   / `use_existing` recipes, `Token`, `Inject`.

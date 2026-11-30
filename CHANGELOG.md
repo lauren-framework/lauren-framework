@@ -108,6 +108,24 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `emits`, `protocol`, `limits` (gateways).
 - A handler parameter annotated `InboundFrame` receives the decoded frame.
 
+- Module routing composition (F08). A module now owns a URL namespace and a policy stack:
+  `@module(prefix="/admin", guards=[...], interceptors=[...], middlewares=[...], exception_handlers=[...],
+  tags=[...], metadata={...}, on_disconnect=, timeout=)` prefixes every HTTP route and WebSocket gateway of the
+  module's own controllers and wraps them in its policies, validated at decoration time like the `use_*`
+  decorators. `LaurenFactory.create(global_prefix="/api", global_prefix_exclude=[...])` and
+  `Lauren(global_prefix=...)` put the whole API under one prefix (documentation routes, `mounts=` and `HealthModule`
+  probes stay absolute). The effective template is `global prefix + routing-tree path + module prefix + controller
+  prefix + route path`.
+- `RouterModule.register([Route(path, Module, children=[...])])` and `Route` (`lauren.routing`) declare an explicit
+  routing tree: descendants inherit their ancestors' path and policies, `imports=` still never routes, and a module
+  holds one position (`StartupError`, `reason="module_routed_twice"`). `Lauren.include_module(M, prefix=...)` is
+  `Route(prefix, M)` in the root tree.
+- One documented merge rule per concern (guards, interceptors, middlewares, exception handlers, metadata, OpenAPI
+  tags, `on_disconnect=` / `timeout=`, `@cache_control` / `@etag` / `@require_if_match`): module policies sit
+  outside the controller's and the route's and never replace them. `ReflectedRoute.owning_module`; the OpenAPI
+  document documents path parameters a handler does not read (a module prefix parameter used only by a guard).
+- Guide: Module Routing & Layered Policies.
+
 ### Changed
 
 - Static files are streamed from disk with a stat-based `ETag` and `Last-Modified` instead of being read into
@@ -135,6 +153,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `error` event instead of a bare JSON frame the Socket.IO client cannot parse.
 - WebSocket handler annotations are resolved with the framework's type-hint
   resolver (locally defined payload types work under `from __future__ import annotations`).
+
+- A controller listed in two modules now fails startup with one clear error naming both modules
+  (`StartupError`, `reason="controller_declared_twice"`) instead of an accidental route conflict; a route conflict
+  after composition names both handlers and both modules in `RouterConflictError.detail`
+  (`handlers`, `modules`).
 
 ### Fixed
 
