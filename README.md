@@ -273,6 +273,13 @@ core ideas:
   .override_provider(X).use_value(fake).compile()` swaps any provider, guard,
   middleware or module and is validated by the real factory. `AsyncTestClient`
   and an opt-in pytest plugin round it out.
+* **Typed clients** — `await api.call(UserController.get_user, id=42)` with
+  `lauren.client.ApiClient` calls a handler **by reference** (in-process for
+  tests, `httpx` between services) and returns the declared type: models,
+  `Created(value, location=...)`, streams of items, and the server's own error
+  classes rebuilt from the envelope. List parameters repeat their key, uploads
+  go multipart, and `generate_python_client` writes a standalone typed package
+  with a `--check`-style drift gate.
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
   streams files with `ETag` / `Last-Modified` validators and `Range`,
   `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
@@ -719,6 +726,26 @@ One event loop per client keeps startup-created resources (pools, `asyncio`
 primitives, background tasks) alive across requests. See the
 [testing guide](https://lauren-py.dev/guides/testing/).
 
+## Typed clients
+
+```python
+from lauren.client import ApiClient
+
+async with ApiClient.in_process(app) as api:               # no sockets; lifespan runs on enter / exit
+    user = await api.call(UserController.get_user, id=42)  # -> UserOut, not a dict
+    created = await api.call(UserController.create, body=CreateUser(name="Ada"))  # -> Created[UserOut]
+    assert created.location == f"/users/{created.value.id}"
+    try:
+        await api.call(UserController.get_user, id=999)
+    except NotFoundError as exc:                           # the class the server raised
+        assert exc.code == "not_found"
+```
+
+Parameters bind by handler parameter name through the compiled extraction plan, so the client
+sends exactly what the server reads. `ApiClient.http(base_url, app=...)` does the same over `httpx`
+between services, and `generate_python_client(app, package="users_client")` writes a standalone
+typed package. See the [typed clients guide](https://lauren-py.dev/guides/typed-clients/).
+
 ## Hosted services & scheduling
 
 ```python
@@ -834,7 +861,7 @@ full tables, the method and the pinned dependency set are on the
 | `orjson` | Faster JSON via `OrjsonEncoder` — opt in with `json_encoder=OrjsonEncoder()` or `json_encoder=auto_encoder()` |
 | `msgspec` | Alternative fast JSON encoder via `MsgspecEncoder` |
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
-| `httpx` | Only if you prefer `httpx.ASGITransport` in tests — `lauren.testing.TestClient` needs nothing extra |
+| `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 

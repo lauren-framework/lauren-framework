@@ -214,6 +214,7 @@ nav:
     - Stores & Caching: guides/caching.md
     - Typed Configuration: guides/configuration.md
     - Testing: guides/testing.md
+    - Typed API Clients: guides/typed-clients.md
     - DI with Data Model Types: guides/di-model-types.md
     - Logging in Production: guides/logging.md
     - Agent Skills: guides/agent-skills.md
@@ -250,6 +251,7 @@ nav:
     - Health: reference/health.md
     - Events: reference/events.md
     - Testing: reference/testing.md
+    - Client: reference/client.md
     - Cheat Sheet: reference/cheat-sheet.md
     - Error Catalog: reference/errors.md
   - Development:
