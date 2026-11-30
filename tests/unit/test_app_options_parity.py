@@ -72,12 +72,17 @@ class TestParity:
         assert APP_OPTION_NAMES == tuple(f.name for f in dataclasses.fields(AppOptions))
 
 
+def _is_sequence_option(name: str) -> bool:
+    """Options AppOptions stores as tuples (``global_prefix`` itself is a plain string)."""
+    return name.startswith("global_") and name != "global_prefix"
+
+
 def _sample(name: str) -> Any:
     """A value for option ``name`` that differs from its default and survives ``Lauren`` unchanged."""
     default = option_default(name)
     if isinstance(default, bool):
         return not default
-    if name.startswith("global_"):
+    if _is_sequence_option(name):
         return [type(f"Marker_{name}", (), {})]
     if name == "mounts":
         return {"/sub": object()}
@@ -105,7 +110,7 @@ class TestLaurenForwardsEveryOption:
         Lauren(**{name: value})._compile_now()
 
         forwarded = captured["options"].as_kwargs()[name]
-        if name.startswith("global_"):
+        if _is_sequence_option(name):
             assert forwarded == tuple(value)
         elif name == "mounts":
             assert forwarded == value

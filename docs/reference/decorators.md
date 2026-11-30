@@ -6,6 +6,17 @@ All user-facing class and method decorators exported by the framework.
 
 ::: lauren.module
 
+`@module(...)` also owns a URL namespace and a policy stack: `prefix=`, `guards=`,
+`interceptors=`, `middlewares=`, `exception_handlers=`, `tags=`, `metadata=`,
+`on_disconnect=` and `timeout=` apply to every route of the module's own controllers
+and are validated at decoration time like the `use_*` decorators. The path pipeline,
+the merge rules and the `RouterModule` / `Route` routing tree are in
+[Module Routing & Layered Policies](../guides/module-routing.md).
+
+::: lauren.RouterModule
+
+::: lauren.Route
+
 ::: lauren.controller
 
 ::: lauren.injectable

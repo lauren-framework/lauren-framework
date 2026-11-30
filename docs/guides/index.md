@@ -45,6 +45,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Automatic HEAD, optional OPTIONS, typed path converters, trailing slashes, raw-path matching, host routing and global 404/405 handlers.
 
+-   :material-sitemap-outline: [__Module Routing & Layered Policies__](module-routing.md)
+
+    ---
+    `@module(prefix=..., guards=[...])` owns a URL namespace and a policy stack; `RouterModule` nests feature areas, `global_prefix=` puts the whole API under one prefix, and every concern has one documented merge rule.
+
 -   :material-magnify-plus: [__Custom Extractors__](custom-extractors.md)
 
     ---

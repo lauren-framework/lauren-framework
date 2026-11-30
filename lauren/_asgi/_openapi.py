@@ -194,6 +194,8 @@ class _OpenAPIBuilder:
     def _route_info(self, entry: Any, compiled: Any) -> RouteInfo:
         route = entry.metadata["route_meta"]
         controller = entry.metadata["controller_meta"]
+        # Tags: the route's, else the controller's, else the owning module's (or its closest ancestor's).
+        module_tags = getattr(getattr(compiled, "module_policies", None), "tags", ())
         return RouteInfo(
             compiled.controller_cls if compiled else entry.handler_class,
             compiled.handler_fn if compiled else entry.handler,
@@ -201,7 +203,7 @@ class _OpenAPIBuilder:
             entry.path_template,
             getattr(compiled, "route_name", None) or route.name,
             tuple(getattr(compiled, "versions", ())),
-            tuple(route.tags or controller.tags),
+            tuple(route.tags or controller.tags or module_tags),
             getattr(compiled, "owning_module", None),
         )
 
@@ -324,6 +326,19 @@ class _OpenAPIBuilder:
                     if ext.has_default and ext.default is not ... and ext.default is not None:
                         schema.setdefault("default", copy.deepcopy(ext.default))
                 parameters.append(parameter)
+        # A path template parameter the handler does not read (a module / controller prefix
+        # parameter used by a guard, say) is still part of the URL: document it.
+        for name in entry.param_names:
+            if ("path", name) in seen:
+                continue
+            converter = entry.converters.get(name)
+            schema = (
+                dict(converter.openapi_schema())
+                if converter is not None
+                and not (is_builtin_converter(converter) and converter.name in ("str", "path"))
+                else {"type": "string"}
+            )
+            parameters.append({"name": name, "in": "path", "required": True, "schema": schema})
         if compiled is not None and _uses_if_match(compiled) and ("header", "if-match") not in seen:
             policy = compiled.http_policy
             parameters.append(

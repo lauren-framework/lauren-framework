@@ -111,7 +111,7 @@ from ._di.custom import (
 from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
-from .routing import PathConverter, RoutingConfig
+from .routing import PathConverter, Route, RouterModule, RoutingConfig
 from .asyncapi import AsyncAPIConfig
 from .openapi import OpenAPIConfig
 from .serialization import (
@@ -488,6 +488,8 @@ __all__ = [
     "RouteEntry",
     "RoutingConfig",
     "PathConverter",
+    "RouterModule",
+    "Route",
     # decorators
     "route",
     "any_method",

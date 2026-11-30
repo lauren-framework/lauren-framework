@@ -28,6 +28,25 @@ class AppModule:
     pass
 ```
 
+## Routing & policies
+
+Besides visibility, a module owns a **URL namespace** and a **policy stack** for its own controllers and WebSocket gateways:
+
+```python
+@module(
+    controllers=[AdminUsers, AdminBilling],
+    prefix="/admin",              # /admin/users, /admin/billing/...
+    guards=[AdminGuard],          # every route above, current and future
+    interceptors=[AuditInterceptor],
+    exception_handlers=[AdminErrors],
+    tags=["admin"],
+    metadata={"audit": True},
+)
+class AdminModule: ...
+```
+
+`imports=` stays a pure DI edge: it never carries a prefix or a policy. Nest feature areas with `RouterModule.register([Route("/admin", AdminModule, children=[...])])`, and put the whole API under one prefix with `LaurenFactory.create(..., global_prefix="/api")`. A controller belongs to exactly one module (`controller_declared_twice` otherwise). See [Module Routing & Layered Policies](../guides/module-routing.md).
+
 ## What a module does **not** do
 
 * **It does not run code.** A module is metadata. The decorated class body never executes any logic on import. Decorations attach a `ModuleMeta` payload; that's it.
@@ -86,6 +105,8 @@ A module that is configured per application (`MailerModule.for_root(options)`) i
 | `MissingProviderError` | A provider tries to inject something not visible from its module. |
 | `DuplicateBindingError` | The same class is registered as a provider twice. |
 | `MetadataInheritanceError` | A subclass of an `@module` class is registered without re-decoration. |
+| `StartupError` (`controller_declared_twice`) | A controller is listed in two modules' `controllers=[...]`. |
+| `StartupError` (`module_routed_twice`) | A module holds two positions in `RouterModule` trees. |
 | `StartupError` (`reason="unconfigured_module"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`. |
 
 All of these are caught in `LaurenFactory.create(...)` — no broken graphs make it to runtime.

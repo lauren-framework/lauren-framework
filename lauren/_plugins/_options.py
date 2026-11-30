@@ -125,6 +125,8 @@ class AppOptions:
     auto_etag: bool = False
     ws_limits: WsLimits | None = None
     observability: ObservabilityConfig | None = None
+    global_prefix: str | None = None
+    global_prefix_exclude: Iterable[Any] | None = None
 
     def __post_init__(self) -> None:
         # Frozen options hold snapshots: a later change to the caller's list or
@@ -135,6 +137,8 @@ class AppOptions:
                 object.__setattr__(self, name, tuple(value))
         if self.mounts is not None:
             object.__setattr__(self, "mounts", dict(self.mounts))
+        if self.global_prefix_exclude is not None and not isinstance(self.global_prefix_exclude, tuple):
+            object.__setattr__(self, "global_prefix_exclude", tuple(self.global_prefix_exclude))
 
     def as_kwargs(self) -> dict[str, Any]:
         """The options as the keyword arguments ``LaurenFactory.create`` takes."""

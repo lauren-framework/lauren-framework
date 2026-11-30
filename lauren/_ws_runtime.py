@@ -43,6 +43,7 @@ from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_levels, own_metadata, read_metadata
 from ._routing import RouteEntry, Router, raw_routing_path
+from ._routing._compose import describe_conflict
 from ._routing._converters import is_builtin_converter
 from .decorators import (
     USE_ENCODER,
@@ -60,6 +61,7 @@ from .exceptions import (
     LaurenError,
     MetadataInheritanceError,
     MiddlewareConfigError,
+    RouterConflictError,
     StartupError,
     UnresolvableParameterError,
 )
@@ -393,6 +395,7 @@ def compile_gateways(
     validation: Any = None,
     ws_limits: WsLimits | None = None,
     debug: bool = False,
+    composer: Any = None,
 ) -> dict[str, CompiledGateway]:
     """Walk ``module_graph``, build :class:`CompiledGateway` for every
     class that has its OWN ``@ws_controller`` marker.
@@ -414,6 +417,9 @@ def compile_gateways(
     with the same type compiler HTTP handlers use. ``ws_limits`` is the app's
     default :class:`~lauren.websockets.WsLimits` (a gateway's own wins);
     ``debug`` turns outbound-event validation on for gateways that do not say.
+    ``composer`` (:class:`~lauren._routing._compose.RouteComposer`) applies the global
+    prefix, the routing-tree path and the module prefix to each gateway's path; the
+    owning module's guards, interceptors and metadata come before the gateway's own.
     """
     from .reflect._reader import (  # noqa: PLC0415
         reflect_guards,
@@ -434,11 +440,12 @@ def compile_gateways(
                 f"gateway {cls.__name__} has an invalid wire protocol {protocol!r}: {problem}",
                 detail={"reason": "ws_protocol_invalid", "gateway": cls.__name__, "problem": problem},
             )
-        class_guards = reflect_guards(cls)
-        class_interceptors = reflect_interceptors(cls)
+        module_policies = module_graph.policies_for(owning_module)
+        class_guards = (*module_policies.guards, *reflect_guards(cls))
+        class_interceptors = (*module_policies.interceptors, *reflect_interceptors(cls))
         class_values, class_keys = own_metadata(cls)
         class_level = (f"gateway {cls.__qualname__}", class_values, class_keys)
-        class_metadata = merge_metadata_levels([class_level])
+        class_metadata = merge_metadata_levels([*module_policies.metadata_levels, class_level])
         connect_fn = hooks["on_connect"]
         connect_guards = tuple(getattr(connect_fn, USE_GUARDS, ()))
         connect_interceptors = tuple(getattr(connect_fn, USE_INTERCEPTORS, ()))
@@ -455,11 +462,32 @@ def compile_gateways(
         # slot is the synthetic ``"WEBSOCKET"`` pseudo-verb, which the
         # factory's WebSocket router accepts (``Router(methods=...)``).
         path = ctrl_meta.path or ""
+        if composer is not None:
+            path = composer.ws_path(cls, path)
         module_meta = (
             getattr(owning_module, "__dict__", {}).get("__lauren_module__") if owning_module else None
         )
         host = getattr(ctrl_meta, "host", None) or getattr(module_meta, "host", None)
-        entry = _add_ws_route(ws_router, path, cls, host=host)
+        try:
+            entry = _add_ws_route(ws_router, path, cls, host=host)
+        except RouterConflictError as exc:
+            existing = next(
+                (
+                    r.handler_class
+                    for r in ws_router.routes()
+                    if r.path_template == exc.detail.get("existing")
+                ),
+                None,
+            )
+            describe_conflict(
+                exc,
+                module_graph,
+                handler_class=cls,
+                handler=cls,
+                existing_class=existing,
+                existing_handler=existing,
+            )
+            raise
         param_names = tuple(entry.param_names)
         path_converters = entry.converters
 
