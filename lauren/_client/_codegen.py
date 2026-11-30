@@ -683,9 +683,11 @@ class _Render:
             for op in self.ops:
                 for index, (_, tp) in enumerate(op.success):
                     if tp is not None and op.stream is None:
-                        adapters.append(f"_{op.name}_{index} = TypeAdapter({tp.ann})")
+                        adapters.append(f"_{op.name}_{index}: TypeAdapter[{tp.ann}] = TypeAdapter({tp.ann})")
                 if op.stream == "ndjson":
-                    adapters.append(f"_{op.name}_item = TypeAdapter({op.item.ann})")
+                    adapters.append(
+                        f"_{op.name}_item: TypeAdapter[{op.item.ann}] = TypeAdapter({op.item.ann})"
+                    )
         parts = [
             "\n".join(head),
             "\n".join(adapters) if adapters else "",
