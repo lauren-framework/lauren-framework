@@ -198,6 +198,8 @@ nav:
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md
+    - Plugins & Application Options: guides/plugins.md
+    - Configurable & Global Modules: guides/configurable-modules.md
     - Socket.IO: guides/socketio.md
     - Circular Module Imports: guides/circular-module-imports.md
     - OpenAPI Contracts & Docs UIs: guides/openapi.md

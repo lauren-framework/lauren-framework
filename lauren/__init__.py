@@ -19,7 +19,12 @@ Core capabilities
 * Validation without a hard dependency: Pydantic models, msgspec structs,
   dataclasses, ``TypedDict`` and ``Discriminated[A | B, "key"]`` unions
   (Pydantic is optional).
-* Modules with imports / exports and circular-import detection.
+* Modules with imports / exports and circular-import detection; global
+  modules (``@module(is_global=True)``) and configurable dynamic modules
+  (``ConfigurableModule[Options]`` with ``for_root`` / ``for_root_async``).
+* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs a
+  companion package with one line (``LaurenPlugin`` / ``AppBuilder``), and
+  ``AppOptions`` is the one options model of ``create`` and ``Lauren(...)``.
 * Lifecycle hooks (``@post_construct``, ``@pre_destruct``) in topological
   order with timeouts.
 * Seven-phase startup (``LaurenFactory.create``) that fails fast on any
@@ -339,6 +344,7 @@ from .reflect import (
     error_catalog,
 )
 from ._staticfiles import StaticFilesModule
+from .plugins import AppBuilder, AppOptions, ConfigurableModule, LaurenPlugin, ModuleParts
 from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
 from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
@@ -430,6 +436,12 @@ __all__ = [
     "OpenAPIConfig",
     "AsyncAPIConfig",
     "LaurenFactory",
+    # plugins, shared application options and configurable modules (lauren.plugins)
+    "AppBuilder",
+    "AppOptions",
+    "ConfigurableModule",
+    "LaurenPlugin",
+    "ModuleParts",
     "DIContainer",
     "OperationScope",
     # lifecycle state and health probes (the rest lives in lauren.health)

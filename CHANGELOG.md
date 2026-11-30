@@ -37,6 +37,34 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   request's own instance, torn down with it); elsewhere it still raises `LifecycleViolationError`.
 - `WsTestClient.capture(*events)`, like `TestClient.capture`.
 - The per-request log line carries `route` and `request_id`.
+- Plugins (F25). `LaurenFactory.create(AppModule, plugins=[...])` (and `Lauren(plugins=[...])` /
+  `app.add_plugin(...)`) installs a companion package with one line. A `LaurenPlugin` (a `Protocol`: `name`,
+  optional `requires`, `on_app_init(app: AppBuilder)`, optional `on_app_built(app)`) contributes global middlewares
+  (positions `"outermost"` / `"outer"` / `"inner"` around the session engine and the user's list), guards,
+  interceptors, exception handlers, WebSocket guards / interceptors, providers, modules (`is_global=` too), mounts,
+  `on_startup` / `on_shutdown` callbacks, `extend_openapi(fn)` and `app.describe()` sections / advisories through
+  a validated `AppBuilder`. Duplicate names, missing or misordered `requires`, conflicting exclusive setters
+  (`set_json_encoder`, `set_error_format`) and exceptions inside a hook fail `create()` with a `StartupError`
+  naming the plugin and phase (`detail["reason"]` is `duplicate_plugin`, `plugin_dependency`, `option_conflict`,
+  `invalid_plugin` or `plugin_error`).
+- `AppOptions`: one frozen options model shared by `LaurenFactory.create(options=...)` and `Lauren(options=...)`.
+  `create` keeps its flat keywords; passing one option both ways raises `DecoratorUsageError`. `Lauren(...)` accepts
+  every `AppOptions` field by construction (a parity test fails when `create` gains an option `AppOptions` lacks);
+  `Lauren` also accepts `openapi_info=`, `openapi_servers=` and `openapi_security_schemes=` directly.
+- `ConfigurableModule[Options]`: first-class dynamic modules. `for_root(options, is_global=)` validates struct options
+  with the native engine and returns one memoised configured module per `(template, options)`;
+  `for_root_async(use_factory=, injects=, imports=)` builds the options from DI (validated at startup);
+  `feature_module(...)` and `module_parts(options) -> ModuleParts` cover per-feature and per-configuration pieces.
+  Importing an unconfigured template fails startup (`reason="unconfigured_module"`); configuring one template twice
+  with different options raises `ModuleExportViolation` with both `file:line` call sites. Overriding a template with
+  `override_module` replaces every configured instance. `lauren.reflect.reflect_configured_module(cls)` reads the
+  recorded configuration.
+- `@module(is_global=True)`: a module's exports become visible to every module without an import;
+  `app.describe().sections["global_modules"]` lists them.
+- `app.mount(path, app, *, lifespan=True)` / `Lauren.mount(...)` accept `lifespan=False` to keep a foreign ASGI
+  application out of the lifespan relay (see Fixed).
+- Guides: Plugins & Application Options, Configurable & Global Modules; `building-companion-packages` skill chapter
+  08.
 
 - HTTP validators and automatic conditional requests (F17). `Response.with_etag`, `with_last_modified`,
   `with_cache_control` and `with_vary` set validators and caching headers; a `2xx` `GET` / `HEAD` response that
@@ -185,6 +213,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Streaming responses (`EventStream`, `StreamingResponse[T]`, `Response.stream`, `Response.file`) now
   stop producing when the client disconnects, as `lauren/sse.py` always documented: the producer is
   cancelled (its `finally` runs) instead of running to completion into a closed connection.
+
+- Mounted sub-applications now share the parent's lifecycle: `startup()` starts every mounted `LaurenApp` /
+  `Lauren` (their `@post_construct` hooks used to run only if a request happened to reach them, and their
+  `@pre_destruct` hooks never) and `shutdown()` stops them before the parent's own hooks; a foreign ASGI
+  sub-application receives the ASGI lifespan protocol (one that does not speak lifespan is tolerated). A sub-app that
+  fails to start fails the parent with `StartupError(detail={"mount": prefix})`. A foreign ASGI test double that
+  records every scope now also sees one `lifespan` scope.
+- The imperative `@app.get(...)` silently dropped any per-route decorator added after a hand-written marker list
+  (`@cache_control`, `@etag`, `@require_if_match`, `@cache_response`, `@idempotent`, `@openapi_security`, ...). It now
+  carries every `__lauren_*` marker of the function.
+- `Lauren(...)` no longer copies `LaurenFactory.create`'s parameter list by hand, so it cannot lack an option the
+  factory has (see `AppOptions`).
 
 ### Security
 

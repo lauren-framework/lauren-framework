@@ -62,6 +62,21 @@ class DataModule: ...
 
 This explicit-by-default rule is what makes Lauren module graphs readable in large codebases. There are no "spooky" providers reachable just because they exist somewhere in the import tree.
 
+## Global modules
+
+Infrastructure that every module needs (configuration, logging, a database) can opt out of the import requirement:
+
+```python
+@module(providers=[ConfigService, Secrets], exports=[ConfigService], is_global=True)
+class CoreConfigModule: ...
+```
+
+A global module's **exports** (never `Secrets`, which stays private) are visible to every module without an import. The module must still be reachable from the root graph — imported once, typically by the root module, or added by a [plugin](../guides/plugins.md). Two global modules exporting one token raise the usual ambiguity error. Reserve global modules for infrastructure: the explicit import graph is what keeps the rest readable. See [Configurable & Global Modules](../guides/configurable-modules.md).
+
+## Dynamic modules
+
+A module that is configured per application (`MailerModule.for_root(options)`) is a `ConfigurableModule[Options]` template; `for_root` returns the configured module you import. The same configuration imported from several modules is one module; importing the unconfigured template fails startup. See [Configurable & Global Modules](../guides/configurable-modules.md).
+
 ## Errors raised at startup
 
 | Error | Meaning |
@@ -71,6 +86,7 @@ This explicit-by-default rule is what makes Lauren module graphs readable in lar
 | `MissingProviderError` | A provider tries to inject something not visible from its module. |
 | `DuplicateBindingError` | The same class is registered as a provider twice. |
 | `MetadataInheritanceError` | A subclass of an `@module` class is registered without re-decoration. |
+| `StartupError` (`reason="unconfigured_module"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`. |
 
 All of these are caught in `LaurenFactory.create(...)` — no broken graphs make it to runtime.
 

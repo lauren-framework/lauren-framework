@@ -8,7 +8,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Iterable
@@ -205,6 +205,8 @@ from .._urls._registry import UrlBuilder
 from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from ._mounts import MountLifecycle as _MountLifecycle
+from .._plugins import AppOptions, LaurenPlugin, PluginRun, fold_options, run_plugins
 from ._lifetime import (
     AppLifetime,
     abandon as _abandon,
@@ -1339,6 +1341,12 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # The same mounts in registration order (with their lifespan flag) and
+        # the sub-applications this app started — see ``_mounts.py``.
+        self._mount_log: list[tuple[str, Any, bool]] = []
+        self._mount_lifecycle = _MountLifecycle()
+        #: What the ``plugins=`` of ``LaurenFactory.create`` contributed (``None`` without plugins).
+        self._plugin_run: PluginRun | None = None
         # Provider-discovery index (Phase 6a of LaurenFactory.create).
         self._discovery: DiscoveryIndex = DiscoveryIndex.empty()
         # App-wide pagination config (``pagination=``); renders pages built
@@ -1595,7 +1603,7 @@ class LaurenApp:
 
     # -- Sub-application mounting ------------------------------------------
 
-    def mount(self, path: str, app: Any) -> None:
+    def mount(self, path: str, app: Any, *, lifespan: bool = True) -> None:
         """Mount an ASGI sub-application at *path*.
 
         All requests whose path starts with *path* (or equals it exactly) are
@@ -1614,6 +1622,15 @@ class LaurenApp:
 
         The same result can be achieved at build time via
         ``LaurenFactory.create(..., mounts={"/legacy": legacy_asgi_app})``.
+
+        The sub-application shares this app's lifetime: :meth:`startup` starts a
+        mounted :class:`LaurenApp` / :class:`~lauren.Lauren` (unless it is already
+        running) before this app reports ready, and :meth:`shutdown` stops it
+        again before this app's own ``@pre_destruct`` hooks. A foreign ASGI
+        application receives the ASGI lifespan protocol the same way — one that
+        does not speak lifespan is tolerated; pass ``lifespan=False`` to keep it
+        out of the lifespan altogether. Mount before :meth:`startup`: an
+        application mounted later is routed to but never started.
         """
         if not path:
             raise ValueError("mount path must not be empty")
@@ -1621,6 +1638,7 @@ class LaurenApp:
             path = "/" + path
         # Normalise: drop trailing slashes so prefix matching is uniform.
         path = path.rstrip("/")
+        self._mount_log.append((path, app, lifespan))
         self._mounts.append((path, app))
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
@@ -1778,12 +1796,17 @@ class LaurenApp:
             await self._lifecycle.run_post_construct()
             if self._startup_hooks:
                 await self._run_startup_hooks()
+            if self._mount_log:
+                # Mounted Lauren apps (and the lifespan of foreign ASGI apps) start
+                # before this app reports ready; a failure names the mount prefix.
+                await self._mount_lifecycle.start(self, self._mount_log, logger=self._logger)
             if self._scheduling is not None:
                 # Hosted services start in dependency order, then the scheduler
                 # is armed; nothing fires before StartupComplete.
                 await self._scheduling.start()
             self._app_state.seal()
         except Exception as exc:
+            await self._mount_lifecycle.stop(drain_timeout=1.0, logger=self._logger)
             await self._transition(AppLifecycleState.FAILED, f"{type(exc).__name__}: {exc}")
             raise
         except BaseException as exc:  # cancelled: do not await listeners
@@ -1888,6 +1911,10 @@ class LaurenApp:
         # services, so events emitted while they stop are delivered.
         if self._events is not None:
             await self._events._on_drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
+        # Mounted sub-applications stop with their parent, before its callbacks
+        # and ``@pre_destruct`` hooks (they started before the parent was ready).
+        if self._mount_lifecycle.active:
+            await self._mount_lifecycle.stop(drain_timeout=drain_timeout, logger=self._logger)
         # 2. User callbacks (reverse registration order).
         if self._on_shutdown_callbacks:
             self._logger.log(
@@ -4084,6 +4111,8 @@ class LaurenFactory:
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
         observability: ObservabilityConfig | None = None,
+        options: AppOptions | None = None,
+        plugins: Sequence[LaurenPlugin] = (),
     ) -> LaurenApp:
         """Build a :class:`LaurenApp` from a root ``@module`` class.
 
@@ -4216,7 +4245,40 @@ class LaurenFactory:
         ``Server-Timing`` header. Every request runs under a
         :class:`~lauren.RequestContext` regardless (``current_context()``); the
         defaults add no header and record no timing.
+
+        ``options`` (an :class:`~lauren.AppOptions`) carries every option above
+        as one value, shared with ``Lauren(options=...)``; passing an option both
+        ways raises :class:`~lauren.exceptions.DecoratorUsageError`. ``plugins``
+        installs :class:`~lauren.LaurenPlugin` instances: each contributes global
+        middlewares, guards, providers, modules, mounts and lifecycle callbacks
+        through an :class:`~lauren.AppBuilder` before the module graph is built
+        (global middleware order: plugin ``"outermost"``, the session engine,
+        plugin ``"outer"``, ``global_middlewares``, plugin ``"inner"``).
         """
+        # The keyword arguments exactly as passed. This must stay the first
+        # statement: ``locals()`` then holds nothing but the parameters, so a new
+        # option never needs listing a second time.
+        _flat = dict(locals())
+        for _own in ("root_module", "options", "plugins"):
+            del _flat[_own]
+        if options is not None:
+            # ``options=`` is the same options as flat keyword arguments: re-enter with them.
+            return LaurenFactory.create(
+                root_module, **fold_options(options, _flat).as_kwargs(), plugins=plugins
+            )
+        plugin_run: PluginRun | None = None
+        if plugins:
+            plugin_run = run_plugins(plugins, root_module, AppOptions(**_flat))
+            root_module = plugin_run.root_module
+            global_middlewares = plugin_run.middlewares(global_middlewares)
+            global_guards = plugin_run.extend("guards", global_guards)
+            global_interceptors = plugin_run.extend("interceptors", global_interceptors)
+            global_exception_handlers = plugin_run.extend("exception_handlers", global_exception_handlers)
+            global_providers = plugin_run.extend("providers", global_providers)
+            global_ws_guards = plugin_run.extend("ws_guards", global_ws_guards)
+            global_ws_interceptors = plugin_run.extend("ws_interceptors", global_ws_interceptors)
+            json_encoder = plugin_run.json_encoder or json_encoder
+            error_format = plugin_run.error_format or error_format
         _log: Logger = logger or NullLogger()
         app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
         observability_config = check_observability_config(observability)
@@ -4288,6 +4350,8 @@ class LaurenFactory:
                 "redoc_url": redoc_url,
             },
         )
+        if plugin_run is not None:
+            openapi_config = plugin_run.extend_openapi(openapi_config)
         asyncapi_config = _resolve_asyncapi(asyncapi, url=asyncapi_url, docs_url=asyncapi_docs_url)
         openapi_info = dict(openapi_config.info) if openapi_config.info is not None else None
         openapi_servers = [dict(value) for value in openapi_config.servers] or None
@@ -4320,12 +4384,16 @@ class LaurenFactory:
         graph = ModuleGraph()
         try:
             graph.compile(
-                root_module, substitutions=override_plan.modules if override_plan is not None else None
+                root_module,
+                substitutions=override_plan.modules if override_plan is not None else None,
+                global_modules=plugin_run.global_modules if plugin_run is not None else (),
             )
         except StartupError as exc:
             from .._diagnostics import enrich_startup_error
 
             raise enrich_startup_error(exc, graph=graph, controller=root_module)
+        if plugin_run is not None:
+            graph.root = plugin_run.user_root  # the synthetic root only wraps plugin modules
         _log.verbose(
             f"Phase 1/7 module graph built: {len(graph.modules)} module(s), "
             f"{len(graph.all_controllers)} controller(s), "
@@ -4385,7 +4453,10 @@ class LaurenFactory:
         # any unsafe config — at startup, never at runtime.
         if sessions is not None:
             session_engine_cls = configure_sessions(sessions, container)
-            effective_global_middlewares.insert(0, session_engine_cls)
+            # After the plugins' "outermost" middlewares, before everything else.
+            effective_global_middlewares.insert(
+                plugin_run.outermost_count if plugin_run is not None else 0, session_engine_cls
+            )
         # Global middleware lives outside any module — it is registered
         # without an owning module so it is universally visible.
         for mw in effective_global_middlewares:
@@ -5174,6 +5245,8 @@ class LaurenFactory:
         # both are fully equivalent.
         for mount_path, mount_app in (mounts or {}).items():
             app.mount(mount_path, mount_app)
+        if plugin_run is not None:
+            plugin_run.finish(app)
         _log.log(
             f"LaurenFactory.create completed ({format_duration_ms(time.perf_counter() - overall_t0)} total)",
             context="LaurenFactory",
@@ -5202,9 +5275,16 @@ class LaurenFactory:
         ``hosted_services=True`` for a worker); ``create_kwargs`` go to
         :meth:`create` unchanged.
         """
-        app = LaurenFactory.create(
-            root_module, hosted_services=hosted_services, scheduler=scheduler, **create_kwargs
-        )
+        if create_kwargs.get("options") is not None:
+            # This method's own ``hosted_services`` / ``scheduler`` win over the options'.
+            create_kwargs["options"] = create_kwargs["options"].replace(
+                hosted_services=hosted_services, scheduler=scheduler
+            )
+            app = LaurenFactory.create(root_module, **create_kwargs)
+        else:
+            app = LaurenFactory.create(
+                root_module, hosted_services=hosted_services, scheduler=scheduler, **create_kwargs
+            )
         return app.context(hosted_services=hosted_services, scheduler=scheduler, drain_timeout=drain_timeout)
 
 
