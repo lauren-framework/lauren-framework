@@ -91,7 +91,7 @@ claude mcp add --transport http lauren-docs https://lauren.uvwx.ai/api/mcp
 ```
 
 Configurations for Cursor, VS Code, Windsurf, Gemini CLI and stdio-only clients:
-[lauren-py.dev/mcp](https://lauren.uvwx.ai/mcp).
+[lauren.uvwx.ai/mcp](https://lauren.uvwx.ai/mcp).
 
 Full install guide and skills index: [docs/guides/agent-skills.md](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/agent-skills.md)
 
