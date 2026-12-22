@@ -40,11 +40,11 @@ That's the spine of nearly every Lauren app. The rest is depth.
     The full API surface, generated from docstrings — every decorator, extractor, type, and
     error code.
 
--   :material-package-variant: [__Companion packages__](https://github.com/lauren-framework/lauren-framework#companion-packages)
+-   :material-package-variant: [__Plugins & extension packages__](../guides/plugins.md)
 
     ---
-    `lauren-middlewares` (CORS, rate limit, …), `lauren-logging`, and `lauren-guards`
-    (JWT, API key, OAuth2, CSRF) — production cross-cutting concerns, next door.
+    Package cross-cutting concerns (CORS, rate limits, authentication) once and install them
+    with one line.
 
 </div>
 
@@ -59,12 +59,12 @@ turn it into a real service, try:
   or Postgres — the interfaces don't change, only the implementations.
 - **Make logout revocable everywhere.** The [Sessions guide](../guides/sessions.md#revocation)
   shows how a `revocation_store` turns "log out" into "log out on every device."
-- **Add real auth.** Replace the toy badge with [`lauren-guards`](https://github.com/lauren-framework/lauren-framework#companion-packages)'
-  `jwt_bearer` or `api_key`, and protect routes by role.
+- **Add real auth.** Replace the toy badge with a [guard](../guides/custom-guards.md) that
+  verifies a JWT or an API key, and protect routes by role.
 - **Type your streams.** Trade raw SSE for [`StreamingResponse[T]`](../guides/typed-streaming.md),
   which content-negotiates SSE / NDJSON / JSON Lines from the `Accept` header.
-- **Observe it.** Add structured logging with `lauren-logging` and request-id middleware from
-  `lauren-middlewares`.
+- **Observe it.** Add structured logging with your own [`Logger`](../guides/logging.md) and echo
+  request ids with [`ObservabilityConfig`](../guides/observability.md).
 
 ---
 

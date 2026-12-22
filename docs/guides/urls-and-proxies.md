@@ -204,7 +204,7 @@ is the forward-compatible spelling); `full_url` is the absolute URL.
 `root_path` and `base_url` too.
 
 !!! warning "The `Host` header is client-chosen"
-    Without a trusted proxy (or `lauren-middlewares`' `trusted_hosts`), an
+    Without a trusted proxy (or your own middleware with a host allow-list), an
     absolute URL built from the request echoes whatever `Host` the client
     sent. That is fine for links in the response to that client, but links
     stored or sent elsewhere (password-reset emails, webhooks, cached
@@ -284,7 +284,7 @@ them. A bad `trusted` entry fails `create()` (`StartupError`,
 `reason="invalid_proxy_config"`).
 
 The answer is computed once per request, before any middleware, so guards,
-handlers, sessions, rate limiters and the companion packages all see the same
+handlers, sessions, rate limiters and extension packages all see the same
 client, scheme and host. Mounted sub-applications receive it in their scope
 (`client`, `scheme`, `root_path`, `Host`), so a mounted Starlette or Lauren
 app agrees too. WebSocket connections are resolved the same way (`wss` behind
@@ -390,8 +390,8 @@ code 4403. A route or gateway guarded by `ValidSignature` without
 
 !!! note "Signed is not secret"
     Everyone holding the link can read its parameters. Keep TTLs short,
-    serve `Referrer-Policy: no-referrer` (`lauren-middlewares` security
-    headers) and do not log query strings of signed routes.
+    serve `Referrer-Policy: no-referrer` (from a middleware or the reverse
+    proxy) and do not log query strings of signed routes.
 
 ## Testing
 

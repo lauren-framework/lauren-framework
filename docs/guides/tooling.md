@@ -37,8 +37,8 @@ python -m lauren openapi export --out openapi.json myapp.modules:AppModule
 `routes` includes HTTP routes and WebSocket gateways; `--module` filters by
 owning module and `--with-chain` shows middleware, guards and interceptors.
 `openapi` can print JSON to standard output instead of writing a file. These
-are intentionally plain-text, stdlib-only fallbacks; the companion
-`lauren-cli` owns richer tables, dependency graphs and manifest comparisons.
+are intentionally plain-text and stdlib-only; build richer tables, dependency
+graphs or manifest comparisons on the manifest below.
 
 ## A versioned, deterministic manifest
 

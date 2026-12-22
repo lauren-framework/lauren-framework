@@ -334,18 +334,62 @@ def detect_errors(event: RequestComplete) -> None:
 
 ## Real-world: routing agent signals to WebSocket clients
 
-The `lauren-ai-chatbot` backend wires `SignalBus` to a WebSocket gateway so that every LLM token usage, tool call, and fund transfer is pushed to the browser in real time — without the HTTP SSE channel having to know about WebSockets at all.
+An AI chat backend can wire a `SignalBus` to a WebSocket gateway so that every LLM token usage, tool call, and fund transfer is pushed to the browser in real time — without the HTTP SSE channel having to know about WebSockets at all.
 
 ### Shared bus singleton
 
 Both `main.py` and `ai_module.py` need the same bus instance. Rather than importing from either of those (which would create a circular dependency), a dedicated module holds the singleton:
 
 ```python title="app/ai/signals.py"
-from lauren_ai import SignalBus
+from lauren.signals import SignalBus
 
 # One instance for the whole application.
 # Centralising it here avoids circular imports between main.py and ai_module.py.
 signal_bus: SignalBus = SignalBus()
+```
+
+### Application-defined events
+
+The events are your own `LifecycleEvent` subclasses; the agent loop emits them with
+`await signal_bus.emit(...)`:
+
+```python title="app/ai/events.py"
+from dataclasses import dataclass
+
+from lauren.signals import LifecycleEvent
+
+
+@dataclass
+class TokenUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass
+class ModelCallComplete(LifecycleEvent):
+    model: str = ""
+    usage: TokenUsage | None = None
+    cost_usd: float = 0.0
+    duration_ms: float = 0.0
+
+
+@dataclass
+class ToolCallStarted(LifecycleEvent):
+    tool_name: str = ""
+    tool_use_id: str = ""
+
+
+@dataclass
+class ToolCallComplete(LifecycleEvent):
+    tool_name: str = ""
+    tool_use_id: str = ""
+
+
+@dataclass
+class AgentRunComplete(LifecycleEvent):
+    turns: int = 0
+    total_cost_usd: float = 0.0
+    total_usage: TokenUsage | None = None
 ```
 
 ### Wiring signals to WebSocket delivery
@@ -354,8 +398,8 @@ signal_bus: SignalBus = SignalBus()
 
 ```python title="app/ws/event_forwarder.py"
 from lauren import Scope, injectable
-from lauren_ai import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 
+from app.ai.events import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 from app.ai.signals import signal_bus
 from app.ws.context import current_user_id
 
@@ -412,7 +456,7 @@ class EventForwarder:
 
 The handlers above call `current_user_id.get()` — a `contextvars.ContextVar` — to find out which user is currently running an agent. `SignalBus.emit` uses `asyncio.gather` internally, which **copies the calling task's `Context` into every spawned coroutine**. This means any `ContextVar` set before `emit` is visible inside the listeners without any extra wiring.
 
-The HTTP chat controller sets the variable before calling `AgentRunner.run()`:
+The HTTP chat controller sets the variable before running the agent loop (`AgentRunner` stands for your own):
 
 ```python title="app/ai/chat_banking_controller.py (excerpt)"
 async def generate():

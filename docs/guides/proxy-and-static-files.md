@@ -246,7 +246,7 @@ StaticFilesModule.for_root(
   served (with `Content-Encoding`, the original's `Content-Type`, its own `ETag`)
   when `Accept-Encoding` allows it; the order of the tuple is the server's
   preference. Every response from such a mount says `Vary: Accept-Encoding`.
-  Lauren does not compress on the fly — `lauren-middlewares.gzip` does that.
+  Lauren does not compress on the fly; use a middleware or the reverse proxy for that.
 - **`follow_symlinks=False`** — also refuse a symlink *inside* the tree (a link
   that leaves it is always a `403`). The default keeps today's behaviour.
 
