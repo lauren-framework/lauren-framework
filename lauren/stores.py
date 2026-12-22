@@ -21,7 +21,7 @@ them all::
 
 Core ships the protocol, the bounded :class:`MemoryStore`, :class:`Lock`,
 the session / revocation adapters and :class:`StoresModule`. Networked
-backends (Redis, …) live in companion packages and prove compliance with
+backends (Redis, …) live in extension packages and prove compliance with
 :func:`lauren.testing.store_contract.run_store_contract`.
 
 A store registered through :class:`StoresModule` or passed to

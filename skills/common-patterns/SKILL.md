@@ -136,7 +136,7 @@ def _cors_headers(origin: str) -> dict[str, str]:
 app = LaurenFactory.create(AppModule, global_middlewares=[CorsMiddleware])
 ```
 
-### Timing interceptor (from lauren-eats and lauren-ai-chatbot)
+### Timing interceptor (from lauren-eats)
 
 Global interceptor adding response time header:
 
@@ -186,7 +186,7 @@ class ChatController:
         # ... stream response
 ```
 
-### WebSocket gateway with auth token (from lauren-ai-chatbot)
+### WebSocket gateway with auth token
 
 WebSocket gateway using query-string token authentication:
 

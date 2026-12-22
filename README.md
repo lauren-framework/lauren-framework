@@ -258,6 +258,11 @@ core ideas:
   decoded with msgspec when installed (pydantic bodies in one pass);
   `ContentConfig(codecs=[MsgpackCodec()])` adds MessagePack, negotiated from
   `Accept` with `Vary: Accept` (406 with `strict_accept=True`).
+* **Real-time channels** — `ChannelsModule.for_root()` + `Channels`: topics that
+  reach WebSocket and SSE clients on every worker, `send_to_user`, presence with
+  diffs, `TopicPolicy` join authorization, `Last-Event-ID` replay and bounded
+  buffers for slow clients. The backplane is a small `PubSub` protocol (in-memory
+  in core) with a contract test suite for other backends.
 * **Stores & caching** — one async key-value `Store` protocol (bounded
   `MemoryStore` in core; Redis and friends plug in) behind sessions, session
   revocation, the `Cache` service (`get_or_set` with single-flight, tag
@@ -314,7 +319,7 @@ core ideas:
   and `baggage` (tenant, user) of the request, WebSocket connection or background task
   it runs in; `RequestFinished` reports the real end of a request (streamed bytes,
   `499` abandoned, `504` timed out), `ObservabilityConfig` adds request-id echo, phase
-  timings and `Server-Timing`. Exporters live in companions. See
+  timings and `Server-Timing`. Exporters are not in core. See
   [Request Context & Observability](docs/guides/observability.md).
 * **Standards-based** — Built on [ASGI](https://asgi.readthedocs.io/) and
   [anyio](https://anyio.readthedocs.io/). Pydantic is optional (`pip install
@@ -886,27 +891,25 @@ full tables, the method and the pinned dependency set are on the
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 
-## Companion packages
+## Extension packages
 
-A companion installs itself with one line: each ships a `LaurenPlugin` (global
+The core stays small: CORS, rate limiting, compression, CSRF tokens, host
+allow-lists, authentication schemes and telemetry exporters are not built in. Write them as a
+[middleware](https://lauren.uvwx.ai/guides/custom-middleware/) or
+[guard](https://lauren.uvwx.ai/guides/custom-guards/), or let the reverse proxy handle them.
+
+To reuse one across applications, package it as a `LaurenPlugin` (global
 middlewares, providers, modules and lifecycle callbacks behind one validated
-`AppBuilder`) and/or a `ConfigurableModule`:
+`AppBuilder`) and/or a `ConfigurableModule`. It then installs with one line:
 
 ```python
 app = LaurenFactory.create(
     AppModule,
-    plugins=[CorsPlugin(allow_origins=["https://app.example.com"]), LoggingPlugin(LoggingConfig.for_production())],
+    plugins=[CorsPlugin(allow_origins=["https://app.example.com"])],  # your plugin
 )
 ```
 
 See [Plugins & Application Options](https://lauren.uvwx.ai/guides/plugins/).
-
-| Package | Purpose |
-|---|---|
-| [`lauren-middlewares`](https://github.com/lauren-framework/lauren-middlewares) | CORS, rate-limit, GZip, security headers, request-id, trusted hosts, HTTPS redirect, body-size limit, timeout |
-| [`lauren-logging`](https://github.com/lauren-framework/lauren-logging) | Structured logging module with processor pipeline, contextvars binding, pluggable backends (stdlib, structlog, file, fan-out) |
-| `lauren-otel` (planned) | OpenTelemetry spans and HTTP-semantic-convention metrics built on `RequestRouted` / `RequestFinished`; optional Prometheus endpoint |
-| [`lauren-guards`](https://github.com/lauren-framework/lauren-guards) | Auth guards: JWT bearer, API key, basic auth, OAuth2 introspection, session cookie, RBAC/ABAC, CSRF, IP allowlist |
 
 ## Deployment
 

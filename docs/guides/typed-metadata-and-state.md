@@ -33,8 +33,8 @@ RateLimit = MetadataKey[int | None]("app.rate_limit", default=None)        # sca
 ```
 
 The key's *name* is what is stored — `ctx.get_metadata("app.roles")` still
-works, and so does every existing string reader. Namespace names the way
-packages do (`"lauren-guards.is_public"`) to avoid collisions.
+works, and so does every existing string reader. Namespace names with
+your package name (`"acme-auth.is_public"`) to avoid collisions.
 
 ## Metadata keys
 

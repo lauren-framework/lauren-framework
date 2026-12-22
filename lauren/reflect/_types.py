@@ -17,6 +17,7 @@ __all__ = [
     "ReflectedModule",
     "ReflectedConfiguredModule",
     "ReflectedWsGateway",
+    "ReflectedChannels",
     "ReflectedError",
     "ReflectedComposition",
 ]
@@ -290,3 +291,35 @@ class ReflectedComposition:
     decorators: tuple[str, ...]
     """A label per composed decorator, in written order (e.g. ``"use_guards"``,
     ``"app.roles('admin')"``, or a nested composition's name)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedChannels:
+    """The real-time channels configuration of an app.
+
+    Returned by :func:`~lauren.reflect.get_channels`.
+    """
+
+    backend: type
+    """The pub/sub backend class."""
+
+    distributed: bool
+    """Whether the backend connects several processes."""
+
+    presence_store: type
+    """The presence store class."""
+
+    presence_ttl: float
+    """Seconds after which the users of a crashed node are dropped."""
+
+    policies: tuple[tuple[str, type], ...]
+    """``(pattern, TopicPolicy class)``, in the order they are tried."""
+
+    default_policy: Literal["allow", "deny"]
+    """What happens to a join no policy covers."""
+
+    history: tuple[tuple[str, Any], ...]
+    """``(topic pattern, HistoryConfig)`` pairs."""
+
+    slow_consumer: Literal["drop_oldest", "close"]
+    """What a full WebSocket outbox does."""

@@ -251,9 +251,8 @@ def test_signal_on_failure(app, client):
 
 Background tasks run in the **current process**. For recurring work inside the
 process (`@interval`, `@cron`, `@run_once`) and long-running loops
-(`@hosted_service`), see [Scheduling & Hosted Services](scheduling.md). For
-deferred/persistent task queues see the planned `lauren-jobs` companion package
-which will add:
+(`@hosted_service`), see [Scheduling & Hosted Services](scheduling.md). Core
+has no deferred or persistent task queue. Use a separate job system when you need:
 
 - `delay=`, `run_at=` scheduling
 - Recurring tasks (`cron=`, `every=`)

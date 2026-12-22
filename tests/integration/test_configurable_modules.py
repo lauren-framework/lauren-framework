@@ -1,6 +1,6 @@
 """Configurable modules in a running application (F25, PRD section 5.3).
 
-The lauren-logging pattern (a ``for_root`` imported from two feature modules)
+The shared-logging-module pattern (a ``for_root`` imported from two feature modules)
 collided with itself; here the same configuration imported twice is one module,
 different configurations fail with both call sites, services keep their
 lifecycle, and the options of ``for_root_async`` come from DI.
@@ -81,7 +81,7 @@ def _feature(name: str, mailer_module: type) -> tuple[type, type]:
 
 class TestSharedConfiguration:
     def test_two_feature_modules_import_the_same_configuration(self):
-        """The lauren-logging probe: one ``for_root`` imported from two modules is one module."""
+        """The shared-module probe: one ``for_root`` imported from two modules is one module."""
         options = MailerOptions(host="smtp.internal")
         users, _ = _feature("users", MailerModule.for_root(options))
         billing, _ = _feature("billing", MailerModule.for_root(MailerOptions(host="smtp.internal")))

@@ -269,13 +269,10 @@ WebSocket close codes in the **4000–4999** range are reserved for application-
 
 ## Broadcasting and rooms
 
-`BroadcastGroup` maintains named sets of subscribers. It's the substrate for chat rooms, presence, real-time dashboards, and any other "fan-out a message to N connections" pattern. It is not registered by default and is not `@injectable` itself: declare one shared subclass with `@injectable(provides=[BroadcastGroup])` and list it in `providers=`; gateways then inject `BroadcastGroup`.
+`BroadcastGroup` maintains named sets of subscribers. It's the substrate for chat rooms, presence, real-time dashboards, and any other "fan-out a message to N connections" pattern. An app with a gateway has one shared instance to inject; to replace it, provide your own subclass with `@injectable(provides=[BroadcastGroup])`. A connection leaves its groups when it ends.
 
 ```python
-from lauren import BroadcastGroup, injectable
-
-@injectable(provides=[BroadcastGroup])     # one shared registry (singleton)
-class Rooms(BroadcastGroup): ...
+from lauren import BroadcastGroup
 
 @ws_controller("/chat/{room_id}")
 class ChatGateway:
@@ -304,19 +301,16 @@ class ChatGateway:
 
     @on_disconnect
     async def left(self, ws: WebSocket) -> None:
-        # Nothing unsubscribes ``ws`` for you — do it here, then announce.
-        await self._rooms.unsubscribe_all(ws)
+        # ``ws`` is unsubscribed after this hook; exclude it from the announcement.
         room_id = ws.path_params.get("room_id")
         if room_id:
             await self._rooms.broadcast(
                 room_id,
                 {"event": "presence", "type": "left"},
+                exclude=ws,
             )
 
-@module(
-    controllers=[ChatGateway],
-    providers=[Rooms],
-)
+@module(controllers=[ChatGateway])
 class AppModule:
     pass
 ```
@@ -327,30 +321,24 @@ class AppModule:
 |---|---|
 | `await group.subscribe(name, ws)` | Add `ws` to `name`. Idempotent. |
 | `await group.unsubscribe(name, ws)` | Remove. Safe even if not a member. |
-| `await group.unsubscribe_all(ws)` | Remove from every group. Call it from `@on_disconnect` — the runtime does not. |
+| `await group.unsubscribe_all(ws)` | Leave every group. Runs by itself after `@on_disconnect`. |
 | `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber. Returns the count of frames actually sent. Detects and prunes dead sockets automatically. |
 | `group.groups()` | List active group names. |
 | `group.member_count(name)` | Count subscribers in a group. |
 
 ### Multi-worker production
 
-The bundled `BroadcastGroup` is **single-process**. Two workers behind a load balancer each have their own independent membership map; clients in different worker processes don't see each other's broadcasts.
+The default `BroadcastGroup` connects the clients of **one process**. Import `ChannelsModule` with a networked backend and the injected `BroadcastGroup` reaches every worker, with no change to the gateway:
 
-For multi-worker production, **subclass `BroadcastGroup` and back the membership store with Redis Pub/Sub** (or NATS, MQTT, …). The same controller code works unchanged because the public API — `subscribe` / `unsubscribe` / `broadcast` / `unsubscribe_all` — stays the same:
-
+<!-- docs-contract: fragment -->
 ```python
-class RedisBroadcastGroup(BroadcastGroup):
-    def __init__(self, redis: Redis) -> None:
-        super().__init__()
-        self._redis = redis
-        # ... pub/sub plumbing ...
+from lauren import ChannelsModule
 
-    async def broadcast(self, group, message, **kw):
-        # Local fan-out + publish to other workers via Redis.
-        local = await super().broadcast(group, message, **kw)
-        await self._redis.publish(f"ws:{group}", json.dumps(message))
-        return local
+@module(imports=[ChannelsModule.for_root(pubsub=MyPubSub(url))], controllers=[ChatGateway])
+class AppModule: ...
 ```
+
+Its groups are then topics of [Real-Time Channels](channels.md), which also bring presence, private messages to a user, join policies and bounded buffers for slow clients. `members`, `member_count` and the count `broadcast` returns still describe the local process.
 
 ## Connection-scoped state
 
@@ -379,7 +367,7 @@ For *application*-level data that's read-only after startup (config, registries)
 
 ## Real-world: AI agent event push
 
-The `lauren-ai-chatbot` backend demonstrates a production-grade pattern where a WebSocket gateway acts as a live side-channel for agent observability events — tool calls, token usage, balance changes — while the primary response flows over SSE.
+An AI chat backend can use a WebSocket gateway as a live side-channel for agent observability events — tool calls, token usage, balance changes — while the primary response flows over SSE.
 
 ### The problem
 
@@ -446,13 +434,13 @@ Two points worth noting:
 
 ### EventForwarder — the signal-to-socket bridge
 
-`EventForwarder` is a **singleton** that holds all live WebSocket registrations and subscribes to `SignalBus` events in its constructor:
+`EventForwarder` is a **singleton** that holds all live WebSocket registrations and subscribes to `SignalBus` events in its constructor (the event classes are the application's own, defined in the [Signals guide](signals.md#application-defined-events)):
 
 ```python title="app/ws/event_forwarder.py"
 from lauren import Scope, injectable
 from lauren.websockets import WebSocket
-from lauren_ai import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 
+from app.ai.events import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 from app.ai.signals import signal_bus
 from app.banking.bank_db import BankDatabase, Transaction
 from app.ws.context import current_user_id
@@ -532,6 +520,9 @@ class EventForwarder:
             "balances": {tx.from_user: from_balance, tx.to_user: to_balance},
         })
 ```
+
+!!! tip
+    [Channels](channels.md) do this for you, on every worker: `identify(ws, user_id)` and `send_to_user(user_id, ...)`.
 
 Key design decisions:
 
@@ -1052,7 +1043,7 @@ the events the server pushes — built once at startup. See the
 ## Best practices
 
 * **Accept explicitly when authorising.** Calling `await ws.accept()` is the contract that signals "the handshake succeeded". Calling `close()` *before* `accept()` rejects the connection with the `4xxx` code you choose. Skip both, and the framework will accept by default — convenient for trivial gateways but error-prone for anything authenticated.
-* **Use `BroadcastGroup` for fan-out, not a list of WebSockets.** Dead-socket detection, race-safe membership, and multi-worker swap-in all come for free.
+* **Use `BroadcastGroup` or [`Channels`](channels.md) for fan-out, not a list of WebSockets.** Dead-socket detection, race-safe membership, disconnect cleanup and multi-worker delivery come for free.
 * **Keep `@on_message` handlers small.** They're the hot path. Expensive work (DB writes, blocking I/O) should be wrapped in an async task that doesn't block the dispatch loop.
 * **Disconnect cleanup is best-effort.** Don't put logic that *must* succeed inside `@on_disconnect` — the connection is already gone and the hook may itself fail. Lifecycle-critical work belongs in a `@pre_destruct` on a singleton service that the gateway uses.
 * **Mind the close codes.** `1000` is normal close; `1003` is "unexpected payload type"; `1011` is "internal error"; `4000–4999` is the application range. The browser receives them as `event.code` on `EventSource`/`WebSocket` close events, so consistency matters for client-side reconnection logic.

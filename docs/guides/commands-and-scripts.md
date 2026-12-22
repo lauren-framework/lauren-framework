@@ -287,11 +287,7 @@ lauren console: app.main:AppModule (started; hosted services and the scheduler a
 The console is a local operator tool with the app's full privileges: point it
 at read-only credentials when you inspect production.
 
-The runner needs nothing beyond `lauren`. The `lauren-cli` package adds
-`lauren exec`, `lauren commands` and `lauren console` with rich help, shell
-completion, IPython and automatic target detection; they call the same core
-runner (`lauren._commands._runner.main`, or `load_context()` plus the
-`ApplicationContext` API) in-process, so behaviour and exit codes match.
+The runner needs nothing beyond `lauren`.
 
 ---
 

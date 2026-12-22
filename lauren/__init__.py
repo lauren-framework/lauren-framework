@@ -22,8 +22,8 @@ Core capabilities
 * Modules with imports / exports and circular-import detection; global
   modules (``@module(is_global=True)``) and configurable dynamic modules
   (``ConfigurableModule[Options]`` with ``for_root`` / ``for_root_async``).
-* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs a
-  companion package with one line (``LaurenPlugin`` / ``AppBuilder``), and
+* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs an
+  extension package with one line (``LaurenPlugin`` / ``AppBuilder``), and
   ``AppOptions`` is the one options model of ``create`` and ``Lauren(...)``.
 * Lifecycle hooks (``@post_construct``, ``@pre_destruct``) in topological
   order with timeouts.
@@ -372,6 +372,17 @@ from .scheduling import (
     run_once,
 )
 from .cache import Cache, CacheModule, cache_response, idempotent
+from .channels import (
+    ChannelMessage,
+    Channels,
+    ChannelsModule,
+    HistoryConfig,
+    InMemoryPubSub,
+    Presence,
+    PresenceConfig,
+    PubSub,
+    TopicPolicy,
+)
 from .stores import Lock, MemoryStore, Store, StoreRegistry, StoresModule
 from .sessions import (
     InMemoryRevocationStore,
@@ -591,6 +602,16 @@ __all__ = [
     "CacheModule",
     "cache_response",
     "idempotent",
+    # real-time channels (backend protocols and stores live in lauren.channels)
+    "Channels",
+    "ChannelsModule",
+    "ChannelMessage",
+    "HistoryConfig",
+    "InMemoryPubSub",
+    "Presence",
+    "PresenceConfig",
+    "PubSub",
+    "TopicPolicy",
     # sessions
     "Session",
     "SessionConfig",

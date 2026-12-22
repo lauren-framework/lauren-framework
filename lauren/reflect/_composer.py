@@ -2,7 +2,7 @@
 Lauren's HTTP pipeline doesn't run (e.g. WebSocket connections).
 
 These functions are used internally by :func:`~lauren._ws_runtime.handle_websocket`
-and are also public so that extension authors (e.g. ``lauren-mcp``,
+and are also public so that extension authors (e.g. of
 third-party WS transports) can build their own guard/interceptor wiring
 without duplicating logic.
 """

@@ -3,7 +3,7 @@ name: websocket-rooms
 description: Implements WebSocket connection pooling and room-based broadcast in a Lauren application using BroadcastGroup. Use when building chat rooms, live feeds, or any feature where multiple WebSocket connections need to receive the same messages.
 ---
 
-> Use `codemap find "BroadcastGroup"` to check if a broadcast group is already registered before adding a new one.
+> For rooms across several workers, presence, or messages to a user, use `skills/building-lauren-channels/` instead.
 
 # WebSocket Connection Pool & Room Management
 
@@ -13,9 +13,9 @@ description: Implements WebSocket connection pooling and room-based broadcast in
 
 ```python
 from __future__ import annotations
-from lauren import injectable, Scope, module, Json
+from lauren import module, Json
 from lauren.websockets import (
-    ws_controller, on_connect, on_disconnect, on_message,
+    ws_controller, on_connect, on_message,
     WebSocket, BroadcastGroup,
 )
 from pydantic import BaseModel
@@ -24,14 +24,9 @@ class ChatMessage(BaseModel):
     room: str
     content: str
 
-# BroadcastGroup is not @injectable by default — subclass and register it.
-@injectable(scope=Scope.SINGLETON)
-class ChatRooms(BroadcastGroup):
-    pass
-
 @ws_controller("/ws/chat")
 class ChatGateway:
-    def __init__(self, rooms: ChatRooms) -> None:
+    def __init__(self, rooms: BroadcastGroup) -> None:
         self._rooms = rooms
 
     @on_connect
@@ -54,11 +49,9 @@ class ChatGateway:
         await self._rooms.unsubscribe(room, ws)
         await ws.send_json({"event": "left", "room": room})
 
-    @on_disconnect
-    async def disconnect(self, ws: WebSocket) -> None:
-        await self._rooms.unsubscribe_all(ws)
+    # No @on_disconnect needed: the connection leaves its rooms when it ends.
 
-@module(controllers=[ChatGateway], providers=[ChatRooms])
+@module(controllers=[ChatGateway])
 class ChatModule:
     pass
 ```
@@ -106,9 +99,9 @@ asyncio.run(test_join_and_broadcast())
 
 ## Key points
 
-- `BroadcastGroup` must be listed in `providers` in the module that owns the gateway.
+- One shared `BroadcastGroup` is injectable in every app with a gateway. Provide a subclass with `@injectable(provides=[BroadcastGroup])` to replace it.
 - `subscribe(room, ws)` is idempotent — calling it twice for the same connection has no effect.
-- `unsubscribe_all(ws)` removes the connection from every room it joined; always call this in `@on_disconnect`.
-- The default `BroadcastGroup` is in-process only. For multi-worker production deployments, subclass it with a Redis Pub/Sub backend using the same `subscribe / unsubscribe / broadcast / unsubscribe_all` surface.
+- `unsubscribe_all(ws)` removes the connection from every room it joined; it runs by itself after `@on_disconnect`.
+- The default `BroadcastGroup` is in-process only. Import `ChannelsModule.for_root(pubsub=...)` with a networked backend and the same injected `BroadcastGroup` reaches every worker.
 - Message routing is event-name based: `{"event": "join", ...}` dispatches to the `@on_message("join")` handler.
 - A handler's return value is the reply to a frame that carries a `ref` (`{"event", "ref", "ok", "data"}`); push typed events with `@emits(Model, event=...)` + `await ws.emit(...)`, and use `await ws.request(...)` in tests.

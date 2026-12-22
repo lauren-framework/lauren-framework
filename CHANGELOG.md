@@ -9,6 +9,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- Real-time channels (F27, `lauren.channels`, `docs/guides/channels.md`). `ChannelsModule.for_root()` makes `Channels`
+  injectable: `join` / `leave`, `broadcast(topic, data, event=...)`, `identify` + `send_to_user`, and
+  `stream(topic, last_event_id=...)`, which subscribes an SSE response to the same topics. Messages are encoded once,
+  delivery is at most once and never waits for a client: each WebSocket and stream has a bounded buffer
+  (`outbox_size`, `stream_buffer`, `slow_consumer="drop_oldest" | "close"`, `send_timeout`), and a client that lost
+  messages gets a `channels.lagged` event.
+- Presence: `Presence.track` / `update` / `untrack` / `list`, with `presence.state` and `presence.diff` events per
+  connection, over all nodes; users of a crashed node expire (`PresenceConfig(ttl=...)`).
+- `TopicPolicy` (`can_join`, `can_publish`) with `default_policy="allow" | "deny"`; `user:` and `conn:` topics of
+  others always need a policy. A refusal is a `forbidden` error reply, or close code 1008 from `@on_connect`.
+- `HistoryConfig`: recent messages per topic for `Last-Event-ID` replay, with a `channels.gap` event when they are gone.
+- The `PubSub` / `HistoryPubSub` and `PresenceStore` protocols for networked backends, `InMemoryPubSub` (one process;
+  `cluster(n)` links several nodes in tests), and the contract suites in `lauren.testing.channels_contract`. A
+  networked backend comes from an extension package or your own implementation of the protocol.
+- `lauren.reflect.get_channels(app)` and `WebSocket.connection_id`.
 - API versioning and deprecation (F09, `lauren.versioning`, `docs/guides/api-versioning.md`).
   `LaurenFactory.create(versioning=...)` (and `Lauren(versioning=...)`) takes `Versioning.uri()`, `.header()`,
   `.query()`, `.media_type()`, `.vendor_media_type()`, `.custom()` or `.any_of()`, with `default`, `supported`,
@@ -29,6 +44,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `get_route_plan`; a `versioning` section in the application manifest. `@cache_response` and `@idempotent` keep
   the versions of a path apart.
 
+### Changed
+
+- An app with a WebSocket gateway provides one shared `BroadcastGroup`; injecting it no longer needs a registered
+  subclass. A provider of your own still wins. With `ChannelsModule` imported, the injected group uses its backplane.
+
+### Fixed
+
+- A WebSocket leaves its `BroadcastGroup` groups after `@on_disconnect`, also when the connection is cancelled or a hook
+  fails. Before, a gateway that did not call `unsubscribe_all` leaked every closed socket until the next broadcast to
+  its groups. Calling it yourself remains valid.
+- `subscribe` on a connection that has already ended is a no-op instead of a leak, and `unsubscribe_all` no longer
+  scans every group.
+- Cancelling the connection task during `@on_connect` tears down the connection's request scope.
+
 ## [1.14.1] - 2026-12-22
 
 ### Security
@@ -37,6 +66,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   lauren-logging` or `pip install lauren-middlewares`. The distributions with those names on PyPI (0.1.0, uploaded
   2026-12-04) were not built from this project's repositories and have a different API; neither companion is on
   PyPI yet. If you installed them from PyPI, uninstall them. `lauren-guards` is not affected.
+- The docs, skills, docstrings and the JSON-over-cookie-session startup warning no longer reference companion packages; the
+  `using-companion-packages` skill is removed and `building-companion-packages` is now `building-extension-packages`.
 
 ## [1.14.0] - 2026-11-30
 

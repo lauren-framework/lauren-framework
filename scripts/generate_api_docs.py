@@ -395,6 +395,31 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.scheduling.InMemorySchedulerLock",
         "lauren.scheduling.ManualClock",
     ],
+    "channels.md": [
+        (
+            "# Channels\n\nTopics, presence and the pub/sub backplane for WebSocket and SSE clients.",
+            "",
+        ),
+        ("## Module", ""),
+        "lauren.channels.ChannelsModule",
+        "lauren.channels.HistoryConfig",
+        ("## Services", ""),
+        "lauren.channels.Channels",
+        "lauren.channels.Presence",
+        "lauren.channels.PresenceConfig",
+        ("## Authorization", ""),
+        "lauren.channels.TopicPolicy",
+        ("## Backends", ""),
+        "lauren.channels.PubSub",
+        "lauren.channels.HistoryPubSub",
+        "lauren.channels.Subscription",
+        "lauren.channels.ChannelMessage",
+        "lauren.channels.HistoryReplay",
+        "lauren.channels.InMemoryPubSub",
+        "lauren.channels.PresenceStore",
+        "lauren.channels.PresenceEntry",
+        "lauren.channels.InMemoryPresenceStore",
+    ],
     "stores.md": [
         (
             "# Stores\n\nThe async key-value `Store` behind sessions, revocation, the cache, "

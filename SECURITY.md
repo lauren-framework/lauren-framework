@@ -36,9 +36,8 @@ Out of scope:
 - Vulnerabilities in applications **built with** Lauren (report to the
   application owner)
 - Issues already fixed in the latest release
-- Security concerns in optional companion packages (`lauren-middlewares`,
-  `lauren-logging`, `lauren-guards`) — report those to their respective
-  repositories
+- Security concerns in separate extension packages — report those to the
+  maintainers of the package concerned
 
 ## Security-relevant design invariants
 

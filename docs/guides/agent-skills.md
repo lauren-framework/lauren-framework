@@ -112,6 +112,7 @@ npx skills add lauren-framework/lauren-framework --local
 |---|---|
 | [`rest-crud-endpoints`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/rest-crud-endpoints) | Full CRUD with correct 201 / 204 / 404 status codes |
 | [`graphql-integration`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/graphql-integration) | GraphQL endpoint mounting (Strawberry / Ariadne) |
+| [`building-lauren-channels`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/building-lauren-channels) | Topics, `send_to_user`, presence, `TopicPolicy`, resumable SSE, multi-worker `PubSub` backends |
 | [`websocket-rooms`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/websocket-rooms) | WebSocket room management with `BroadcastGroup` |
 | [`api-rate-limiting`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-rate-limiting) | Token-bucket rate limiting, `RateLimitGuard` |
 | [`api-versioning`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-versioning) | `@version` strategies, `@deprecated` with sunset headers, per-version OpenAPI |
@@ -165,8 +166,7 @@ npx skills add lauren-framework/lauren-framework --local
 | Skill | What it covers |
 |---|---|
 | [`migrating-from-fastapi`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/migrating-from-fastapi) | FastAPI → Lauren: routing, DI, middleware side-by-side |
-| [`using-companion-packages`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/using-companion-packages) | CORS, auth guards, structured logging together |
-| [`building-companion-packages`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/building-companion-packages) | Package layout, DI/module integration, `llms*.txt`, CI/CD, and publishing for companion packages |
+| [`building-extension-packages`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/building-extension-packages) | Package layout, DI/module integration, `llms*.txt`, CI/CD, and publishing for extension packages |
 | [`graceful-shutdown`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/graceful-shutdown) | Connection draining, `@pre_destruct` shutdown hooks |
 | [`docker-compose-setup`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/docker-compose-setup) | Multi-stage Dockerfile, docker-compose stack |
 

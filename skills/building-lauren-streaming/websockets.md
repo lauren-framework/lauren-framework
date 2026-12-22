@@ -110,7 +110,7 @@ Fan-out to a named set of connections. Safe for single-process deployments.
 ```python
 from lauren.websockets import BroadcastGroup
 
-# Provided as a singleton via DI (see "Wiring into a module"); inject into the gateway
+# One shared instance per app; inject it into the gateway
 class ChatGateway:
     def __init__(self, rooms: BroadcastGroup) -> None:
         self._rooms = rooms
@@ -118,42 +118,32 @@ class ChatGateway:
     @on_connect
     async def connected(self, ws: WebSocket) -> None:
         await ws.accept()
-        await self._rooms.subscribe("room1", ws)
-
-    @on_disconnect
-    async def gone(self, ws: WebSocket) -> None:
-        await self._rooms.unsubscribe_all(ws)
+        await self._rooms.subscribe("room1", ws)   # left automatically when the connection ends
 
 # Broadcasting
 await rooms.broadcast("room1", {"msg": "hello"})        # to all in group
-await rooms.broadcast("room1", data, exclude={ws})      # skip the sender
-await rooms.broadcast_text("room1", "raw text")
+await rooms.broadcast("room1", data, exclude=ws)        # skip the sender
+await rooms.broadcast("room1", "raw text")              # a plain text frame
 
 # Membership
 await rooms.subscribe("room1", ws)
 await rooms.unsubscribe("room1", ws)
 await rooms.unsubscribe_all(ws)       # remove ws from every group
 groups = rooms.groups()               # names of non-empty groups
-members = rooms.members("room1")      # frozenset[WebSocket]
+members = rooms.members("room1")      # list[WebSocket]
 ```
 
-For multi-process (multiple uvicorn workers), subclass `BroadcastGroup` and back it with Redis Pub/Sub.
+For several workers, presence or messages to a user, see `skills/building-lauren-channels/`:
+with `ChannelsModule` imported, the injected `BroadcastGroup` goes through its backplane.
 
 ---
 
 ## Wiring into a module
 
 ```python
-from lauren import injectable, module
-from lauren.websockets import BroadcastGroup
+from lauren import module
 
-@injectable(provides=[BroadcastGroup])   # BroadcastGroup itself is not @injectable
-class Rooms(BroadcastGroup): ...
-
-@module(
-    controllers=[ChatGateway],        # ws_controller classes go in controllers=
-    providers=[Rooms],                # gateways inject it as BroadcastGroup
-)
+@module(controllers=[ChatGateway])    # ws_controller classes go in controllers=
 class ChatModule:
     pass
 ```

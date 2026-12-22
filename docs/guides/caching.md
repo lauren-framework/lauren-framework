@@ -8,7 +8,7 @@
 Core ships the protocol, a bounded in-process `MemoryStore`, `Lock`, the
 session adapters and `StoresModule` (in `lauren.stores`), plus `CacheModule`,
 `Cache`, `@cache_response` and `@idempotent` (in `lauren.cache`). Networked
-backends — Redis, a database — belong in companion packages, so core keeps
+backends — Redis, a database — belong in extension packages, so core keeps
 zero third-party dependencies.
 
 ---
@@ -425,7 +425,7 @@ class StoreBackedLock:
 ## Several workers
 
 `MemoryStore` lives in one process. With several workers, give every feature a
-shared backend: implement `Store` over Redis (or use a companion package that
+shared backend: implement `Store` over Redis (or use an extension package that
 does) and pass it to `StoresModule.for_root(default=...)`. Implement
 `namespace()` by returning `PrefixedStore(self, prefix)` and prove the backend
 with the [contract suite](#testing):

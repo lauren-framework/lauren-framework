@@ -2,9 +2,8 @@
 
 The runner is stdlib-only and stateless: each invocation resolves one TARGET,
 builds exactly one :class:`~lauren.context.ApplicationContext`, and exits.
-``lauren-cli`` (``lauren exec`` / ``commands`` / ``console``) calls
-:func:`main` in-process, or :func:`load_context` plus the context API when it
-renders its own output.
+Other command-line front ends can call :func:`main` in-process, or
+:func:`load_context` plus the context API to render their own output.
 """
 
 from __future__ import annotations

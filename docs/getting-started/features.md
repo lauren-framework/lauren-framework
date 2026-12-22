@@ -307,6 +307,7 @@ Four phases, all logged: drain → `on_shutdown` callbacks → `@pre_destruct` h
 ## 16. WebSockets, SSE, and Socket.IO
 
 * **WebSockets** — `@ws_controller` gateways with `@on_connect`, `@on_message("event")`, and `@on_disconnect` hooks; typed Pydantic frames; `BroadcastGroup` for room-scoped fan-out.
+* **Channels** — `ChannelsModule.for_root()` + `Channels`: topics shared by WebSocket and SSE clients, `send_to_user`, presence, `TopicPolicy` authorization, `Last-Event-ID` replay, bounded buffers for slow clients, and a `PubSub` protocol for several workers ([guide](../guides/channels.md)).
 * **Server-Sent Events** — `Response.sse(async_iter)` or `EventStream` with `keep_alive=N` for long-lived browser streams and `Last-Event-ID` resumability.
 * **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter that lets the official `socket.io-client` connect with no glue.
 

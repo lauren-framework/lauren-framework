@@ -1,11 +1,11 @@
 # 02 — DI Integration
 
-Companion packages must participate in Lauren's DI container.  Classes that the
+Extension packages must participate in Lauren's DI container.  Classes that the
 host application can inject are decorated with `@injectable`; they are grouped
-into a `@module` (the companion's public API surface) and made available via
+into a `@module` (the package's public API surface) and made available via
 `imports=` in the host's root module.
 
-## Making companion classes injectable
+## Making extension classes injectable
 
 ```python
 from lauren import injectable, Scope
@@ -29,7 +29,7 @@ class CacheService:
 external connections or in-process state.  Use `Scope.REQUEST` for per-request
 contexts (e.g. a tracing span), `Scope.TRANSIENT` for cheap value objects.
 
-## Companion module with exports
+## Extension module with exports
 
 ```python
 from lauren import module, use_value
@@ -47,7 +47,7 @@ class _InternalCacheModule:
 `exports=` controls visibility: only exported tokens are resolvable by modules
 that `import` this one.  Internal helpers stay encapsulated.
 
-## Host application imports the companion module
+## Host application imports the extension module
 
 ```python
 from lauren import module
@@ -125,7 +125,7 @@ from ._config import CacheConfig
 from ._service import CacheService
 
 class CacheModule:
-    """Companion module for in-process caching.
+    """Extension module for in-process caching.
 
     Usage::
 
@@ -156,7 +156,7 @@ class CacheModule:
         return cls.for_root(CacheConfig(default_ttl_seconds=0))
 ```
 
-## Scope rules for companion packages
+## Scope rules for extension packages
 
 | Scope | Use when |
 |---|---|
@@ -164,5 +164,5 @@ class CacheModule:
 | `REQUEST` | Per-request tracing contexts, per-request DB sessions |
 | `TRANSIENT` | Cheap value objects, per-injection fresh state |
 
-A SINGLETON companion service **must not** depend on a REQUEST-scoped service —
+A SINGLETON extension service **must not** depend on a REQUEST-scoped service —
 Lauren raises `DIScopeViolationError` at startup if it detects this.

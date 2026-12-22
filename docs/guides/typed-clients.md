@@ -275,9 +275,9 @@ if not drift.ok:
 
 The same OpenAPI 3.1 document works with off-the-shelf generators (openapi-typescript, hey-api,
 orval, openapi-generator): F06 pins `operationId`s, `style` / `explode` for list parameters, per-status
-responses and error codes. A first-party TypeScript generator belongs to `lauren-cli`
-(`lauren generate client`, planned); everything it needs — the document, `ClientContract`, route plans —
-is the public surface described here.
+responses and error codes. Core has no TypeScript generator of
+its own; everything one needs — the document, `ClientContract`, route plans — is the public surface
+described here.
 
 ## Limits
 

@@ -193,6 +193,7 @@ nav:
     - Debug Error Pages: guides/debugging.md
     - WebSockets: guides/websockets.md
     - AsyncAPI for WebSockets: guides/asyncapi.md
+    - Real-Time Channels: guides/channels.md
     - Server-Sent Events: guides/server-sent-events.md
     - Typed Streaming: guides/typed-streaming.md
     - Request Deadlines & Client Disconnects: guides/request-deadlines.md
@@ -235,6 +236,7 @@ nav:
     - Pagination: reference/pagination.md
     - URLs & Proxies: reference/urls.md
     - WebSockets: reference/websockets.md
+    - Channels: reference/channels.md
     - Reflect: reference/reflect.md
     - SSE & Streaming: reference/sse.md
     - Dependency Injection: reference/di.md

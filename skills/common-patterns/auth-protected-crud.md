@@ -20,7 +20,6 @@ class ItemOut(BaseModel):
 ```python
 # app/items/item_service.py
 from lauren import injectable, Scope
-from lauren_guards import JwtBearerGuard
 
 @injectable(scope=Scope.SINGLETON)
 class ItemService:
@@ -52,12 +51,12 @@ class ItemService:
 # app/items/item_controller.py
 from lauren import ForbiddenError, NotFoundError, controller, get, post, delete, use_guards, Json
 from lauren.types import ExecutionContext
-from lauren_guards import JwtBearerGuard
 
+from app.auth.jwt import JWTBearerGuard
 from app.items.schemas import CreateItem, ItemOut
 from app.items.item_service import ItemService
 
-@use_guards(JwtBearerGuard)
+@use_guards(JWTBearerGuard)
 @controller("/api/items")
 class ItemController:
     def __init__(self, svc: ItemService) -> None:
@@ -94,11 +93,12 @@ class ItemController:
 ```python
 # app/items/item_module.py
 from lauren import module
+from app.auth.jwt import JWTBearerGuard, JWTService
 from app.items.item_controller import ItemController
 from app.items.item_service import ItemService
 
-@module(controllers=[ItemController], providers=[ItemService])
+@module(controllers=[ItemController], providers=[ItemService, JWTService, JWTBearerGuard])
 class ItemModule: ...
 ```
 
-`JwtBearerGuard` sets `request.state.user_id` (from the JWT `sub` claim) before any handler runs. Identity is never read from the request body.
+`JWTService` and `JWTBearerGuard` are the classes from the [jwt-tokens](../jwt-tokens/SKILL.md) skill, saved as `app/auth/jwt.py`. The guard sets `request.state.user_id` (from the JWT `sub` claim) before any handler runs. Identity is never read from the request body.

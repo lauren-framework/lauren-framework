@@ -111,5 +111,6 @@ def test_callback_mocked():
 
 - `OAuth2Service` is `SINGLETON` — one `httpx.AsyncClient` context per request, not shared.
 - Never store tokens in server-side state without encryption.
-- For production use `lauren-guards` `session_cookie` to store the access token securely.
+- In production keep the access token out of URLs and page scripts: store it in a server-side session
+  (`SessionConfig(store=...)`); the default signed cookie store is not encrypted.
 - Always validate the `state` parameter to prevent CSRF in real implementations.

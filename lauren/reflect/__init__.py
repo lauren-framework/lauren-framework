@@ -53,7 +53,7 @@ Typical usage::
 
 from __future__ import annotations
 
-from ._app_reader import get_all_routes, get_all_ws_gateways, get_route_metadata
+from ._app_reader import get_all_routes, get_all_ws_gateways, get_channels, get_route_metadata
 from ._catalog import error_catalog
 from ._manifest import (
     AppManifest,
@@ -97,6 +97,7 @@ from ._reader import (
     reflect_composed,
 )
 from ._types import (
+    ReflectedChannels,
     ReflectedComposition,
     ReflectedConfiguredModule,
     ReflectedController,
@@ -150,6 +151,7 @@ __all__ = [
     "ManifestRoute",
     "get_all_routes",
     "get_all_ws_gateways",
+    "get_channels",
     "get_route_metadata",
     # Route plans (typed clients, generators)
     "get_route_plan",
@@ -166,6 +168,7 @@ __all__ = [
     "ReflectedModule",
     "ReflectedConfiguredModule",
     "ReflectedWsGateway",
+    "ReflectedChannels",
     "ReflectedError",
     "ReflectedComposition",
     # Error catalog

@@ -71,25 +71,22 @@ in `llms-full.txt` and a short overview lives in `llms.txt` per the
 
 [llmstxt.org]: https://llmstxt.org
 
-### Companion packages
+### Extension packages
 
-The framework ships as part of a small ecosystem:
+The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
+compression, authentication, log pipelines, telemetry exporters) belong in
+separate packages, not in core.
 
-| Package | Purpose |
-|---|---|
-| `lauren` | The framework itself (this repo). |
-| `lauren-middlewares` | Production-grade middleware: CORS, rate limit, GZip, security headers, request id, trusted hosts, request log, HTTPS redirect, body size limit, timeout. |
-| `lauren-logging` | Configurable logging module with processor pipeline, contextvars binding, request-logging middleware, and pluggable backends (stdlib, structlog, console, file, fan-out, queue, …). Three `@classmethod` presets on `LoggingConfig`: `for_development()`, `for_production(backend)`, `for_testing()` → `(config, InMemoryBackend)`. |
-| `lauren-guards` | Authentication and authorization guards: `bearer_token`, `jwt_bearer`, `api_key`, `basic_auth`, `oauth2_introspection`, `session_cookie`, `require_authenticated`, `require_roles`, `require_scopes`, `csrf`, `ip_allowlist`. All guards are `@injectable(scope=SINGLETON)`. Extend them via subclassing to add application-specific logic (e.g. a public-route bypass). |
+Extension packages install themselves through the core extension surface: each
+ships a `LaurenPlugin` (one entry in `plugins=[...]`) and/or a
+`ConfigurableModule` (`for_root` / `for_root_async`); see
+`docs/guides/plugins.md`, `docs/guides/configurable-modules.md` and
+`skills/building-extension-packages/`.
 
-When fixing a logging, middleware or auth concern, **first check whether
-the right home is the companion package**, not core. The framework stays
-small on purpose; cross-cutting concerns live next door.
-
-Companions install themselves through the core extension surface: each ships a
-`LaurenPlugin` (one entry in `plugins=[...]`) and/or a `ConfigurableModule`
-(`for_root` / `for_root_async`); see `docs/guides/plugins.md`,
-`docs/guides/configurable-modules.md` and `skills/building-companion-packages/`.
+**Never recommend an install command (`pip install`, `uv add`, …) for a package
+without first checking who owns that name on PyPI.** A familiar-looking name may
+be registered by someone else, or be free for anyone to register. That applies to
+docs, skills, docstrings and error messages.
 
 ## 2. Repository Layout
 
@@ -126,6 +123,7 @@ lauren/                      — framework package
 ├── _ws_runtime.py           — WebSocket dispatch engine + WsConnectionContext / WsUpgradeRequest
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
+├── _channels/               — real-time channels: hub, bounded outboxes, topic policies, presence, PubSub protocol + in-memory backend, ChannelsModule (private)
 ├── _cache/                  — Cache service, @cache_response / @idempotent runtime, CacheModule (private)
 ├── _codecs/                 — body codecs, Accept parser, per-route content gate / decoding / negotiation (private)
 
@@ -162,6 +160,7 @@ lauren/                      — framework package
 ├── sse.py                   — EventStream, ServerSentEvent, last_event_id
 ├── stores.py                — public Store / MemoryStore / StoresModule / Lock / session adapters
 ├── cache.py                 — public Cache / CacheModule / cache_response / idempotent
+├── channels.py              — public Channels / ChannelsModule / Presence / TopicPolicy / PubSub (+ backend protocols)
 ├── codecs.py                — public Codec / JsonCodec / MsgpackCodec (+ ContentConfig)
 
 ├── versioning.py            — Versioning, @version, VERSION_NEUTRAL, ApiVersion, @deprecated, Deprecation
@@ -296,7 +295,7 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
-| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
+| Install an extension package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
 | Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |
 | Make a module's exports visible everywhere | `@module(..., exports=[X], is_global=True)` (infrastructure only) or `for_root(opts, is_global=True)` |
 | Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
@@ -320,6 +319,9 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Serve a file with ranges, validators and a Unicode name | `await Response.file(path, filename="報告書.pdf")` (`FileResponse`: `Content-Length`, `ETag`, `206` / `416`, RFC 6266 / 8187) |
 | Serve a built SPA / fingerprinted assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Share state across workers (sessions, cache, locks) | One `Store` via `StoresModule.for_root(default=...)` |
+| Send a message to every client watching something, on all workers | `ChannelsModule.for_root()` + `await channels.join(ws, topic)` / `channels.broadcast(topic, data, event=...)`; `send_to_user`; SSE with `EventStream(channels.stream(topic))` |
+| Show who is online in a room | `await channels.presence.track(ws, topic, key=user_id)`, `presence.list(topic)` |
+| Decide which clients may join a topic | `TopicPolicy` (`pattern = "room:{id}"`, `can_join`) in `for_root(policies=[...])` |
 | Paginate a list endpoint | `paging: OffsetPagination` / `PageNumberPagination` / `CursorPagination[C]` + return `Page[T]` / `CursorPage[T]` (`Page.of`, `Page.from_rows`, `CursorPage.from_rows`); `PaginationConfig` app-wide or in `Annotated[...]` |
 | Sign a value the client must not forge | `lauren._signing.Signer(secrets, namespace="<feature>")` (first key signs, all verify) — never hand-rolled `hmac` |
 | Correlate logs / read the current route, request id or trace anywhere | `current_context()` (`lauren.observability`); `ctx: RequestContext` in a handler |
@@ -398,7 +400,7 @@ See `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` for d
   decorator takes optional configuration — silent passing of the
   decorated function as the first arg is the leading source of
   silent-broken patches in the codebase. Use public `reject_bare_usage` from
-  `decorators.py` in configurable application / companion decorators.
+  `decorators.py` in configurable application / extension decorators.
 - Never combine decoration with execution — the decorated object must
   be the same object after decoration.
 - Build reusable bundles with `compose(a, b, name=...)` instead of a
@@ -493,11 +495,16 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   schema registry — never a second schema emitter. Frames reach handlers through
   `lauren/_wsproto.py` (protocols, limits) and `lauren/_ws_runtime.py` (dispatch);
   the runtime holds no Socket.IO special case.
-- **Broadcast/rooms.** `BroadcastGroup` is a DI-injectable provider
-  with `subscribe / unsubscribe / broadcast / unsubscribe_all`. The
-  default in-process implementation is fine for single-worker dev;
-  multi-worker production wants a Redis-backed subclass with the same
-  surface.
+- **Broadcast/rooms.** One `BroadcastGroup` (`subscribe / unsubscribe /
+  broadcast / unsubscribe_all`) is injectable in every app with a gateway; a
+  connection leaves its groups after `@on_disconnect`, however it ended (a
+  `WebSocket._add_close_hook`). It is in-process. With `ChannelsModule` imported
+  it becomes a facade over `Channels` and reaches every worker.
+- **Channels** (`lauren.channels`): topics shared by WebSocket and SSE clients,
+  presence, policies, history. Delivery is at most once and `broadcast` never
+  waits for a client (bounded `Outbox` per socket, bounded buffer per stream).
+  A networked backend comes from an extension package or your own implementation
+  of `PubSub` / `PresenceStore`, and passes `lauren.testing.channels_contract`.
 - **SSE = `EventStream`.** A handler returns
   `EventStream(async_iterable, keep_alive=15.0)` and the framework
   frames each yielded item per the HTML living standard. The yielded
@@ -605,7 +612,8 @@ exit).
   untyped segment matches and the extractor raises 422; declare `{id:int}`
   or opt in to `RoutingConfig(infer_converters=True)` to constrain matching.
 - ❌ Treating `@controller(host=...)` as an authorization boundary: a client
-  controls the Host header. Use `lauren-middlewares.trusted_hosts` and
+  controls the Host header. Core has no host allow-list:
+  enforce one in a global middleware or the reverse proxy, and
   validate the tenant against authentication; never trust forwarded host
   headers without a trusted proxy policy.
 - ❌ Persisting state on the `Request` object. `Request` instances are pooled
@@ -779,7 +787,8 @@ exit).
   `RevocationStore.revoke_user(user_id)` does "log out everywhere". Revocation
   needs a finite `max_age` (else `SessionConfigError` at startup).
 - ❌ Relying on cookie sessions for JSON routes without
-  `content=ContentConfig(strict_content_type=True)` or `lauren-guards.csrf`.
+  `content=ContentConfig(strict_content_type=True)` or a CSRF-token guard
+  (core ships none; form-encoded routes always need one).
   A `Json[T]` body is parsed whatever its `Content-Type`, and a cross-site
   form / `no-cors` fetch can send `text/plain` without a preflight while the
   browser attaches the cookie. Session apps default to `"warn"` (accept + log
@@ -829,6 +838,14 @@ exit).
   guards/interceptors on `@on_disconnect` / `@on_error` or on Socket.IO
   `@on_socketio_event` handlers, are rejected at startup; class-level
   `@use_middlewares` on a gateway never runs and logs a startup warning.
+- ❌ Calling `channels.join(ws, topic)` with a topic from the client and no
+  `TopicPolicy` covering it — anybody can listen to any room. `identify(ws, id)`
+  likewise trusts its argument, and `channels.stream(...)` runs no policy: guard
+  the route or `await channels.authorize(ctx, topic)`.
+- ❌ Treating a broadcast as delivered. Channels are at most once: store the data,
+  broadcast that it changed, and reload on `channels.lagged` / `channels.gap`.
+- ❌ Several workers with the default `InMemoryPubSub` — each worker only reaches
+  its own clients. Pass a networked `pubsub=` and a shared presence store.
 - ❌ Hand-writing a correlation id in `data` and a `ws.send_json({"id": ...})`
   reply. Have the client send a `ref` and **return** the value from the
   `@on_message` handler: one correlated reply (or error reply) is sent for you.
@@ -1129,6 +1146,12 @@ exit).
   versions are plain routes; the other strategies keep one complete route tree per version in the `Router`
   (`add_version`), and `find` picks the tree. The dispatcher asks only whether versions share paths and whether
   `compiled.version_policy is not None`; other apps and routes pay nothing.
+- `lauren/channels.py` / `lauren/_channels/` — `Channels` (`_hub.py`: membership,
+  fan-out, SSE streams, resubscribe loop, shutdown), the per-socket `Outbox`
+  (`_outbox.py`), `TopicPolicy` (`_policy.py`), `Presence` (`_presence.py`), the
+  `PubSub` protocol and `InMemoryPubSub` (`_pubsub.py`), `ChannelsModule` and the
+  Phase 2 hook `install_channels` (`_module.py`, which also provides the default
+  `BroadcastGroup`); contract suites in `lauren/testing/channels_contract.py`.
 - `lauren/urls.py` / `lauren/_urls/` — `UrlBuilder` and the per-app route-name
   `RouteTable` (`_registry.py`, built at the end of Phase 5 by
   `_module.build_route_table`), compiled `UrlTemplate`s and the path-parameter

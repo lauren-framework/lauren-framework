@@ -136,7 +136,7 @@ python -m lauren console  [-t TARGET] [TARGET]
 TARGET = `pkg.module:attr` (or `$LAUREN_TARGET`): `@module` class, `LaurenApp`,
 `Lauren()` app, `ApplicationContext`, or a zero-arg (async) factory. `exec`
 validates arguments before starting the app; `--yes` / `--verbose` work after
-COMMAND too. `lauren-cli` (`lauren exec` …) wraps the same runner.
+COMMAND too.
 
 ## Testing
 

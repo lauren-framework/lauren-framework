@@ -2,7 +2,7 @@
 
 ## Semantic versioning
 
-Companion packages follow [SemVer](https://semver.org/).  The version is
+Extension packages follow [SemVer](https://semver.org/).  The version is
 derived automatically from git tags via `setuptools-scm`:
 
 | Tag | Result on PyPI |
@@ -50,6 +50,10 @@ The `release.yml` workflow:
 
 ## Setting up PyPI Trusted Publishing
 
+Own the name before anyone else can: check that it is free on PyPI and register it
+(a pending trusted publisher does **not** reserve it, only the first upload does)
+before any README, doc or skill tells people to install it.
+
 One-time setup in the PyPI dashboard:
 
 1. Go to your PyPI project → **Manage** → **Publishing**
@@ -82,7 +86,7 @@ Verify the TestPyPI install:
 ```bash
 pip install --index-url https://test.pypi.org/simple/ \
             --extra-index-url https://pypi.org/simple/ \
-            lauren-cache==X.Y.Z
+            "<your-package>==X.Y.Z"
 python -c "from lauren_cache import CacheModule; print('OK')"
 ```
 
@@ -124,7 +128,7 @@ changelog:
 
 ## `skills/` distribution
 
-Companion packages should ship a `skills/` directory so AI agents can run:
+Extension packages should ship a `skills/` directory so AI agents can run:
 
 ```bash
 npx skills add lauren-framework/lauren-cache
@@ -144,4 +148,4 @@ skills/
     └── advanced-patterns.md
 ```
 
-Add the `/skills` redirect to `next.config.ts` if you have a companion website.
+Add the `/skills` redirect to `next.config.ts` if the package has its own website.

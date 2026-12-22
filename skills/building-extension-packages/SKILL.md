@@ -1,21 +1,20 @@
 ---
-name: building-companion-packages
+name: building-extension-packages
 description: >
-  Everything needed to build, test, release, and maintain a first-party or
-  third-party companion package for the Lauren framework — using lauren-ai as
-  the canonical reference implementation.
+  Everything needed to build, test, release, and maintain an
+  extension package for the Lauren framework.
 ---
 
-# Building Companion Packages
+# Building Extension Packages
 
-A **companion package** extends Lauren with a new capability domain (LLM agents,
+An **extension package** extends Lauren with a new capability domain (LLM agents,
 caching, queuing, observability, …) without bloating the core.  It ships as its
 own PyPI package, depends on `lauren`, and integrates through Lauren's DI
 container and module system.
 
-**Reference implementation:** [`lauren-ai`](https://github.com/lauren-framework/lauren-ai)
-— the official AI/LLM companion that adds `@agent`, `@tool`, `LLMModule`, and
-the full multi-model transport layer.
+> **`lauren-cache` is a made-up example name, not a published package: do not
+> install it.** Before you put an install command in any document, check who owns
+> the name on PyPI, and register your own name first ([07](07-publishing.md)).
 
 ---
 
@@ -24,7 +23,7 @@ the full multi-model transport layer.
 - Publish a standalone package that adds features to Lauren apps
 - Create an internal library that re-uses Lauren's DI and module system
 - Contribute a new domain package to the `lauren-framework` organisation
-- Scaffold a new companion quickly from `lauren-package-template`
+- Scaffold a new package quickly from `lauren-package-template`
 
 ---
 
@@ -72,8 +71,8 @@ nox                       # lint + tests + typecheck
 
 | Error | Cause | Fix |
 |---|---|---|
-| `MissingProviderError` at startup | Companion provider not listed in `providers=` or `imports=` | Add to the module's `providers=` or export from a sub-module and import it |
+| `MissingProviderError` at startup | The package's provider is not listed in `providers=` or `imports=` | Add to the module's `providers=` or export from a sub-module and import it |
 | `ModuleExportViolation` | Trying to export a token the module doesn't own | Only export tokens declared in this module's `providers=` |
-| `DIScopeViolationError` | SINGLETON depending on REQUEST-scoped companion service | Make the dependent service REQUEST-scoped too, or restructure |
+| `DIScopeViolationError` | SINGLETON depending on REQUEST-scoped extension service | Make the dependent service REQUEST-scoped too, or restructure |
 | `llms-full.txt out of sync` | Added a name to `__all__` without updating `llms-full.txt` | Run `nox -s llms_check` locally to see what's missing, then update the file |
 | CI fails on `nox -s tests` with import error | `lauren` not installed editable in CI | Ensure `pyproject.toml` has `[tool.uv.sources] lauren = {path="../lauren-framework", editable=true}` |

@@ -37,6 +37,7 @@ from .._http._policy import (
     parse_default_cache_control,
     require_if_match as _require_if_match,
 )
+from .._channels import install_channels
 from .._stores import install_stores
 from ..serialization import (
     _ACTIVE_FALLBACK,
@@ -1262,6 +1263,8 @@ class LaurenApp:
         # ``_running`` are derived from it.
         self._lifecycle_state = AppLifecycleState.CREATED
         self._in_flight: set[asyncio.Task[Any]] = set()
+        # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
+        self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
         # factory sets it and ``startup()`` resolves it before any hook runs.
         self._config_pending: Any = None
@@ -1886,6 +1889,8 @@ class LaurenApp:
         await self._signals.emit(ShutdownBegin(app=self))
         if self._scheduling is not None:
             self._scheduling.stop_firing()
+        if self._channels is not None:
+            self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
         # 1. Drain in-flight requests.
         if self._in_flight:
@@ -4615,6 +4620,10 @@ class LaurenFactory:
             graph, container, encoder=json_encoder if json_encoder is not None else get_active_encoder()
         )
 
+        # Real-time channels (``ChannelsModule.for_root``), or a default
+        # ``BroadcastGroup`` for apps with a WebSocket gateway and none of their own.
+        channels = install_channels(graph, container)
+
         # Install per-module visible-token sets. A module sees its own
         # providers, its own controllers, and anything re-exported by a
         # module it imports (transitively).
@@ -5036,8 +5045,8 @@ class LaurenFactory:
                 message = (
                     f"cookie-authenticated JSON POST routes accept cross-site simple requests "
                     f"({len(exposed)} route(s), e.g. {', '.join(exposed[:3])}); set "
-                    "content=ContentConfig(strict_content_type=True) (or install "
-                    "lauren-guards csrf and set strict_content_type explicitly). "
+                    "content=ContentConfig(strict_content_type=True) (or add a CSRF-token "
+                    "guard or middleware and set strict_content_type explicitly). "
                     "Mismatched Content-Types are only logged until then."
                 )
                 # ``logger`` is this function's parameter here; use the
@@ -5310,6 +5319,9 @@ class LaurenFactory:
             app._json_encoder = json_encoder
         else:
             app._json_encoder = get_active_encoder()
+        if channels is not None:
+            channels._bind(container=container, encoder=app._json_encoder)
+            app._channels = channels
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]
