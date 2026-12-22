@@ -2,9 +2,9 @@
 
 ## Install
 
-```bash
-pip install lauren-middlewares
-```
+> **Do not `pip install lauren-middlewares`.** The `lauren-middlewares` distribution on PyPI was not built from
+> this project's repository and has a different API. The package described here is not on PyPI yet;
+> its source is <https://github.com/lauren-framework/lauren-middlewares>.
 
 ## Basic setup
 
