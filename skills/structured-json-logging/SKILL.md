@@ -1,124 +1,86 @@
 ---
 name: structured-json-logging
-description: Adds structured JSON logging with per-request correlation IDs via a context-var middleware. Use when you need machine-parseable log lines that can be correlated across microservices or ingested by log aggregation platforms.
+description: Adds structured logging to a Lauren application with the built-in LoggingModule - JSON lines, request ids and summary lines, context that follows a request, secret redaction, choosing and combining backends, custom processors, and asserting on logs in tests. Use when asked to add logging or request logging, to correlate log lines with a request or trace, to keep secrets out of logs, or to debug missing, duplicated or uncorrelated log lines.
 ---
 
-> Use `codemap find "SymbolName"` to locate any symbol before reading — it gives
-> exact file + line range and is faster than grep across the whole repo.
+# Structured JSON Logging
 
-# Structured JSON Logging with Correlation IDs
+`lauren.logging` ships with `pip install lauren`. Do not write a JSON formatter, a correlation-id
+`ContextVar` or a request-id middleware by hand.
 
-## Overview
+## Wire it
 
-A `ContextVar` holds the current request's correlation ID. `CorrelationIdMiddleware`
-sets it from the incoming `X-Correlation-ID` header (or generates a UUID) and
-echoes it back in the response. `StructuredLogger` reads the context var when
-formatting each log record, producing JSON lines consumable by Datadog, Splunk,
-or Elasticsearch.
-
-## Context variable
-
-```python
-from contextvars import ContextVar
-
-correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
-```
-
-## JSONFormatter
-
-```python
-import json
-import logging
-
-class JSONFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        return json.dumps({
-            "level": record.levelname,
-            "message": record.getMessage(),
-            "logger": record.name,
-            "correlation_id": correlation_id.get(""),
-        })
-```
-
-## StructuredLogger (injectable singleton)
-
-```python
-from lauren import injectable, Scope
-
-@injectable(scope=Scope.SINGLETON)
-class StructuredLogger:
-    def __init__(self, name: str = "app"):
-        self._logger = logging.getLogger(name)
-        if not self._logger.handlers:
-            handler = logging.StreamHandler()
-            handler.setFormatter(JSONFormatter())
-            self._logger.addHandler(handler)
-            self._logger.setLevel(logging.DEBUG)
-
-    def info(self, message: str, **kwargs) -> None:
-        self._logger.info(message, extra=kwargs)
-
-    def error(self, message: str, **kwargs) -> None:
-        self._logger.error(message, extra=kwargs)
-
-    def warning(self, message: str, **kwargs) -> None:
-        self._logger.warning(message, extra=kwargs)
-```
-
-## Middleware
-
-```python
-import uuid
-from lauren import middleware, injectable, Scope
-from lauren.types import Request, Response
-
-@middleware()
-@injectable(scope=Scope.SINGLETON)
-class CorrelationIdMiddleware:
-    async def dispatch(self, request: Request, call_next) -> Response:
-        cid = request.headers.get("x-correlation-id", str(uuid.uuid4()))
-        correlation_id.set(cid)
-        response = await call_next(request)
-        response.headers["x-correlation-id"] = cid
-        return response
-```
-
-## Controller
-
-```python
-from lauren import controller, get, module
-
-@controller("/")
-class AppController:
-    def __init__(self, log: StructuredLogger) -> None:
-        self._log = log
-
-    @get("/hello")
-    async def hello(self) -> dict:
-        self._log.info("hello endpoint called")
-        return {"message": "hello"}
-
-@module(
-    controllers=[AppController],
-    providers=[StructuredLogger, CorrelationIdMiddleware],
+```python run
+from lauren import LaurenFactory, controller, get, module
+from lauren.logging import (
+    LoggingConfig, LoggingModule, LoggingService, QueueBackend, StdlibBackend, request_logging,
 )
-class AppModule:
-    pass
-```
 
-## Wiring with global middleware
-
-```python
-app = LaurenFactory.create(
-    AppModule,
-    global_middlewares=[CorrelationIdMiddleware],
+# for_production() adds ContextvarsProcessor() and RedactSecrets().
+LogModule = LoggingModule.for_root(
+    LoggingConfig.for_production(
+        QueueBackend(StdlibBackend(format="json")), global_tags={"service": "orders"}
+    ),
+    is_global=True,                    # every module can inject LoggingService
 )
+
+@controller("/orders")
+class OrdersController:
+    def __init__(self, log: LoggingService) -> None:
+        self.log = log.bind(component="orders")
+
+    @get("/{order_id:int}")
+    async def show(self, order_id: int) -> dict:
+        self.log.info("order read", order_id=order_id)
+        return {"id": order_id}
+
+@module(imports=[LogModule], controllers=[OrdersController])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule, global_middlewares=[request_logging()])
 ```
 
-## Notes
+Each line carries `request_id` and `route`. `request_logging()` returns the id in `X-Request-ID`
+and writes one summary line per request. For another header use
+`request_logging(header_name="x-correlation-id")`; at the edge, `trust_inbound=False`.
 
-- `correlation_id` is a `ContextVar` — it is isolated per async task and
-  thread, so concurrent requests never share state.
-- For production use consider `structlog`, which has richer processor pipelines and async-native support.
-- Add extra fields to `JSONFormatter.format` (timestamp, service name,
-  environment) to match your log schema.
+## Rules
+
+1. Log a constant message and put the data in fields: `log.info("order placed", order_id=7)`.
+2. `RedactSecrets()` goes last. It cannot clean what a later processor adds.
+3. Bind request data in a middleware, guard or async handler with `bind_context(tenant=...)`. It
+   ends with the request, after background tasks. A sync handler's bindings stay in its thread.
+4. Use `with scope(...)`, never `async with`.
+5. Put network or slow disk destinations behind `QueueBackend`.
+6. Use `log.exception("...")` in an `except` block, not `log.error(str(exc))`.
+7. One request line is enough: `request_logging()` or `lauren.middlewares.request_log()`, not both.
+
+Records here are `LogEvent`; `LogRecord` belongs to the framework's own logger
+(`LaurenFactory.create(logger=JsonLogger())`), which writes Lauren's startup and request lines.
+
+## Test it
+
+```python run
+from lauren.testing import TestClient
+
+config, captured = LoggingConfig.for_testing()
+
+@module(imports=[LoggingModule.for_root(config)], controllers=[OrdersController])
+class TestModule: ...
+
+TestClient(LaurenFactory.create(TestModule)).get("/orders/7")
+assert captured.find("order read")[0].extra == {"component": "orders", "order_id": 7}
+```
+
+## Troubleshoot
+
+| Symptom | Cause |
+|---|---|
+| No `request_id` on lines | `ContextvarsProcessor` is missing |
+| A bound secret is not masked | `RedactSecrets` comes before `ContextvarsProcessor` |
+| `[record withheld: ...]` | That processor raised; stderr has the exception type |
+| Records missing under load | `QueueBackend.dropped` is not zero |
+| Nothing is written, no error | The level, or a processor returning `None`; `for_testing()` raises errors |
+
+structlog (`lauren[structlog]`), OpenTelemetry (`lauren[otel]`), files and custom backends:
+[Logging Pipeline](../../docs/guides/logging-pipeline.md).

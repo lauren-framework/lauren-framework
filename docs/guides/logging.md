@@ -458,16 +458,18 @@ app = LaurenFactory.create(
 
 ## Log pipelines
 
-Core ships the `Logger` protocol and the loggers above, not a processor pipeline or a set of
-backends. For those, wrap the logging library you already use in a `Logger` (see the
-`AccessLog` / `JsonLogger` example above) and register it with `global_providers`.
+For your application's own lines, [`LoggingModule`](logging-pipeline.md) in the same package
+provides an injectable `LoggingService` with structured fields, context binding, secret redaction,
+sampling, and console, file, `logging` and structlog backends. It shares `LogLevel` with the loggers
+above, and the two can be used side by side.
 
 ### Request ids and routes in log lines
 
 Core gives every request a [request context](observability.md) — request id, route *template*, trace
 and baggage — readable anywhere with `current_context()`. The framework's own per-request line already
-carries `route` and `request_id` as structured fields; a logging processor (or any library code) that
-wants them on **every** line, background tasks included, reads the context instead of keeping its own
+carries `route` and `request_id` as structured fields; the pipeline's
+[`ContextvarsProcessor`](logging-pipeline.md#what-the-processor-adds) puts them on **every** line,
+background tasks included. A processor for another logging library reads the context instead of keeping its own
 `ContextVar` or minting its own id:
 
 ```python
@@ -500,6 +502,7 @@ If you only pass `logger=` without `global_providers`, the DI container has no `
 
 ## See also
 
+- [Logging Pipeline](logging-pipeline.md) — `LoggingModule`, processors and backends for application logs
 - [Custom Middleware](custom-middleware.md) — for per-request access logging patterns
 - [Interceptors](interceptors.md) — for response timing and structured tracing
 - [Custom Providers](custom-providers.md) — `use_value`, `use_factory`, `Token` for fine-grained logger wiring

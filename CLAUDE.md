@@ -73,9 +73,11 @@ in `llms-full.txt` and a short overview lives in `llms.txt` per the
 
 ### Extension packages
 
-The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
-compression, authentication, log pipelines, telemetry exporters) belong in
-separate packages, not in core.
+The middlewares most services need (`lauren.middlewares`: CORS, rate limiting,
+compression, security headers, ...) and the log pipeline (`lauren.logging`) are
+built in, without a required dependency and without being loaded by
+`import lauren`. Authentication, CSRF tokens, telemetry exporters and networked
+stores belong in separate packages.
 
 Extension packages install themselves through the core extension surface: each
 ships a `LaurenPlugin` (one entry in `plugins=[...]`) and/or a
@@ -141,7 +143,8 @@ lauren/                      — framework package
 ├── decorators.py            — user-facing @controller, @module, @get, …
 ├── exceptions.py            — the closed error catalog (docstrings feed docs/reference/errors.md)
 ├── extractors.py            — Path/Query/Json/Depends + pipes + custom extractors
-├── logging.py               — built-in NestJS-style logger
+├── logging/                 — `__init__.py`: built-in NestJS-style loggers + `LogLevel`; submodules (lazy): `LoggingModule` pipeline, backends/, processors/, context binding, request_logging
+├── middlewares/             — built-in middlewares (cors, rate_limit, gzip, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
 ├── serialization.py         — JSON encoders (stdlib, orjson, msgspec, pydantic)
 ├── background.py            — BackgroundTasks, TaskHandle (fire-and-forget after response)
 ├── context.py               — ApplicationContext (create_context) + OperationScope (app.scope())
@@ -295,7 +298,9 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
-| Install an extension package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
+| CORS, rate limits, gzip, security headers, access log | `from lauren.middlewares import cors, ...` in `global_middlewares=[...]`; never hand-rolled |
+| Structured application logs | `imports=[LoggingModule.for_root(LoggingConfig...)]`, inject `LoggingService` |
+| Install an extension package | `LaurenFactory.create(AppModule, plugins=[AuthPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
 | Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |
 | Make a module's exports visible everywhere | `@module(..., exports=[X], is_global=True)` (infrastructure only) or `for_root(opts, is_global=True)` |
 | Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
@@ -612,8 +617,7 @@ exit).
   untyped segment matches and the extractor raises 422; declare `{id:int}`
   or opt in to `RoutingConfig(infer_converters=True)` to constrain matching.
 - ❌ Treating `@controller(host=...)` as an authorization boundary: a client
-  controls the Host header. Core has no host allow-list:
-  enforce one in a global middleware or the reverse proxy, and
+  controls the Host header. Add `lauren.middlewares.trusted_hosts(...)`, and
   validate the tenant against authentication; never trust forwarded host
   headers without a trusted proxy policy.
 - ❌ Persisting state on the `Request` object. `Request` instances are pooled

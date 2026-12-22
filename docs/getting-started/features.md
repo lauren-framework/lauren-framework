@@ -289,6 +289,10 @@ Per-request traces fire at `DEBUG` for 2xx/3xx, `WARN` for 4xx, `ERROR` for 5xx.
 [Lauren] 18:22:01.314  INFO  [Shutdown]       Shutdown complete. Goodbye.
 ```
 
+For your application's own logs, `LoggingModule` in the same package provides an injectable `LoggingService` with structured fields, per-request context, secret redaction and several backends. See the [Logging Pipeline guide](../guides/logging-pipeline.md).
+
+CORS, rate limits, compression, security headers and more come with `lauren.middlewares`. See [Built-in Middlewares](../guides/middlewares.md).
+
 ## 15. Graceful shutdown with signals
 
 ```python

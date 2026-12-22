@@ -85,6 +85,8 @@ def record(event: RequestFinished) -> None:
 - The id is minted lazily; reading `ctx.request_id` in a logger is what forces it. An inbound id is accepted only
   if it is at most 128 characters of `[A-Za-z0-9._:-]` (the rest is replaced; the original stays in
   `baggage["inbound_request_id"]`).
+- Log lines: `lauren.logging`'s `ContextvarsProcessor` adds `request_id`, `route` and `trace_id`
+  ([`structured-json-logging`](../structured-json-logging/SKILL.md)).
 - Exporters are not in core: build spans and metrics from `RequestRouted` / `RequestFinished`.
 
 Test with `client.capture(RequestFinished)` (`TestClient`, `AsyncTestClient`, `WsTestClient`): it yields the

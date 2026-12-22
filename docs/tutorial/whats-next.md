@@ -43,7 +43,7 @@ That's the spine of nearly every Lauren app. The rest is depth.
 -   :material-package-variant: [__Plugins & extension packages__](../guides/plugins.md)
 
     ---
-    Package cross-cutting concerns (CORS, rate limits, authentication) once and install them
+    Package cross-cutting concerns (authentication, your conventions) once and install them
     with one line.
 
 </div>
@@ -63,7 +63,9 @@ turn it into a real service, try:
   verifies a JWT or an API key, and protect routes by role.
 - **Type your streams.** Trade raw SSE for [`StreamingResponse[T]`](../guides/typed-streaming.md),
   which content-negotiates SSE / NDJSON / JSON Lines from the `Accept` header.
-- **Observe it.** Add structured logging with your own [`Logger`](../guides/logging.md) and echo
+- **Harden it.** Add CORS, security headers and rate limits from
+  [`lauren.middlewares`](../guides/middlewares.md).
+- **Observe it.** Add structured logging with [`LoggingModule`](../guides/logging-pipeline.md) and echo
   request ids with [`ObservabilityConfig`](../guides/observability.md).
 
 ---

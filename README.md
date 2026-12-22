@@ -308,6 +308,16 @@ core ideas:
   classes rebuilt from the envelope. List parameters repeat their key, uploads
   go multipart, and `generate_python_client` writes a standalone typed package
   with a `--check`-style drift gate.
+* **Built-in middlewares** — `lauren.middlewares` has `cors`, `rate_limit`
+  (in memory or Redis), `gzip`, `security_headers`, `request_id`,
+  `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit` and
+  `timeout`. Forwarded headers only count from a proxy you trust. See
+  [Built-in Middlewares](docs/guides/middlewares.md).
+* **Structured logging** — `LoggingModule` provides an injectable
+  `LoggingService`: fields, context that follows a request into its background
+  tasks, secret redaction, sampling, and console, rotating-file, queue,
+  `logging` and structlog backends. See
+  [Logging Pipeline](docs/guides/logging-pipeline.md).
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
   streams files with `ETag` / `Last-Modified` validators and `Range`,
   `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
@@ -356,6 +366,9 @@ Optional extras:
 * `pip install "lauren[pydantic]"` — adds `pydantic>=2.0` for Pydantic-backed validation and `PydanticEncoder`.
 * `pip install "lauren[msgspec]"` — adds `msgspec>=0.18` for struct-based serialisation.
 * `pip install "lauren[full]"` — installs both.
+* `pip install "lauren[redis]"` — adds `redis>=5.0` for the shared rate-limit store.
+* `pip install "lauren[structlog]"` — adds `structlog>=24.0` for `StructlogBackend`.
+* `pip install "lauren[otel]"` — adds `opentelemetry-api>=1.20` for `OpenTelemetryProcessor`.
 
 ## Installation
 
@@ -908,13 +921,16 @@ full tables, the method and the pinned dependency set are on the
 | `msgspec` | Alternative fast JSON encoder via `MsgspecEncoder` |
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
 | `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
+| `redis` | `RedisRateLimitStore` of `lauren.middlewares` (`lauren[redis]`) |
+| `structlog` / `opentelemetry-api` | `StructlogBackend` and `OpenTelemetryProcessor` of `lauren.logging` (`lauren[structlog]`, `lauren[otel]`) |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 
 ## Extension packages
 
-The core stays small: CORS, rate limiting, compression, CSRF tokens, host
-allow-lists, authentication schemes and telemetry exporters are not built in. Write them as a
+CORS, rate limiting, compression, security headers, host allow-lists and structured logging are
+[built in](https://lauren.uvwx.ai/guides/middlewares/). CSRF tokens, authentication schemes and
+telemetry exporters are not. Write them as a
 [middleware](https://lauren.uvwx.ai/guides/custom-middleware/) or
 [guard](https://lauren.uvwx.ai/guides/custom-guards/), or let the reverse proxy handle them.
 
@@ -925,7 +941,7 @@ middlewares, providers, modules and lifecycle callbacks behind one validated
 ```python
 app = LaurenFactory.create(
     AppModule,
-    plugins=[CorsPlugin(allow_origins=["https://app.example.com"])],  # your plugin
+    plugins=[TenancyPlugin(header="x-tenant")],  # your plugin
 )
 ```
 
