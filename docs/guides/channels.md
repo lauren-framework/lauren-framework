@@ -231,7 +231,8 @@ ChannelsModule.for_root(
 )
 ```
 
-Core ships no networked backend. A backend implements `PubSub` (`node_id`,
+Core ships no networked backend: use an extension package or your own
+implementation of the protocol. A backend implements `PubSub` (`node_id`,
 `start`, `close`, `publish`, `subscribe`), plus `HistoryPubSub` for `history=`, and
 sends `message.to_wire()` / `ChannelMessage.from_wire(raw)`. Prove it with the suite
 that core's own backends pass:

@@ -1,7 +1,7 @@
 """Contract suites for channel backends: ``PubSub`` and ``PresenceStore``.
 
-Core's in-memory backends and any companion backend (Redis, NATS, …) prove
-themselves with the same checks::
+Core's in-memory backends and any networked one, from an extension package or
+your own, prove themselves with the same checks::
 
     import pytest
     from lauren.channels import InMemoryPubSub

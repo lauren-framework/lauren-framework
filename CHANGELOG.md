@@ -20,8 +20,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   others always need a policy. A refusal is a `forbidden` error reply, or close code 1008 from `@on_connect`.
 - `HistoryConfig`: recent messages per topic for `Last-Event-ID` replay, with a `channels.gap` event when they are gone.
 - The `PubSub` / `HistoryPubSub` and `PresenceStore` protocols for networked backends, `InMemoryPubSub` (one process;
-  `cluster(n)` links several nodes in tests), and the contract suites in `lauren.testing.channels_contract`. Core ships
-  no networked backend.
+  `cluster(n)` links several nodes in tests), and the contract suites in `lauren.testing.channels_contract`. A
+  networked backend comes from an extension package or your own implementation of the protocol.
 - `lauren.reflect.get_channels(app)` and `WebSocket.connection_id`.
 
 ### Changed

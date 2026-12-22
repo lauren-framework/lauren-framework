@@ -496,8 +496,8 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
 - **Channels** (`lauren.channels`): topics shared by WebSocket and SSE clients,
   presence, policies, history. Delivery is at most once and `broadcast` never
   waits for a client (bounded `Outbox` per socket, bounded buffer per stream).
-  Networked backends live in companions, implement `PubSub` / `PresenceStore`
-  and pass `lauren.testing.channels_contract`; core gets no Redis dependency.
+  A networked backend comes from an extension package or your own implementation
+  of `PubSub` / `PresenceStore`, and passes `lauren.testing.channels_contract`.
 - **SSE = `EventStream`.** A handler returns
   `EventStream(async_iterable, keep_alive=15.0)` and the framework
   frames each yielded item per the HTML living standard. The yielded

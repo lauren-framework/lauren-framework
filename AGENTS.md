@@ -165,7 +165,7 @@ nox -s ver_dec -- --patch
 | `lauren/cache.py`                 | Public caching surface (`Cache`, `TypedCache`, `CacheModule`, `CacheCodec`, `JsonCacheCodec`, `cache_response`, `idempotent`, policies) |
 | `lauren/channels.py`              | Public real-time surface (`Channels`, `ChannelsModule`, `Presence`, `TopicPolicy`, `PubSub`, `PresenceStore`, …) |
 | `lauren/_channels/`               | Hub (`_hub`), bounded WebSocket outbox (`_outbox`), topic policies (`_policy`), presence (`_presence`), `PubSub` protocol + in-memory backend (`_pubsub`), topics / patterns / message (`_types`), `ChannelsModule` + Phase 2 `install_channels` (`_module`) |
-| `lauren/testing/channels_contract.py` | Shared `PubSub` / `PresenceStore` contract suites for core and companion backends |
+| `lauren/testing/channels_contract.py` | Shared `PubSub` / `PresenceStore` contract suites, for core's and any other backend |
 | `lauren/codecs.py`                | Public codec surface (`Codec`, `JsonCodec`, `MsgpackCodec`, `ContentConfig`) |
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |

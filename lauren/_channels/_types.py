@@ -72,7 +72,7 @@ class ChannelMessage:
         """Rebuild a message from :meth:`to_wire` output (``ValueError`` when malformed).
 
         ``id`` sets the message id for backends that assign it outside the
-        payload (a Redis Stream entry id).
+        payload (in the entry of a log, for example).
         """
         try:
             body = json.loads(raw)

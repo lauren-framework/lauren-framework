@@ -53,19 +53,19 @@ common mistakes.
 42. [Socket.IO Compatibility](#socketio-compatibility)
 43. [Sessions](#sessions)
 44. [Real-Time Channels](#real-time-channels)
-45. [Stores & Caching](#stores--caching)
-46. [Codecs & content negotiation](#codecs--content-negotiation)
-47. [Configuration](#configuration)
-48. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
-49. [Static Files](#static-files)
-50. [Request Arena](#request-arena)
-51. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-52. [AI Documentation Access](#ai-documentation-access)
-53. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-54. [Plugins & Application Options](#plugins--application-options)
-55. [Configurable & Global Modules](#configurable--global-modules)
-56. [Companion Packages](#companion-packages)
-57. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+44. [Stores & Caching](#stores--caching)
+45. [Codecs & content negotiation](#codecs--content-negotiation)
+46. [Configuration](#configuration)
+47. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+48. [Static Files](#static-files)
+49. [Request Arena](#request-arena)
+50. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+51. [AI Documentation Access](#ai-documentation-access)
+52. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+53. [Plugins & Application Options](#plugins--application-options)
+54. [Configurable & Global Modules](#configurable--global-modules)
+55. [Companion Packages](#companion-packages)
+56. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -6115,7 +6115,8 @@ meta=...)` merges, `untrack(ws, topic)` removes, `await list(topic)` returns
 `ChannelMessage.to_wire()` / `from_wire(raw)` is the shared wire format. A presence
 store implements `PresenceStore` (`track`, `untrack`, `list`, `touch_node`, `expire`).
 `InMemoryPubSub.cluster(n)` returns `n` linked nodes, to test several workers in one
-process with `InMemoryPresenceStore(distributed=True)`. Core has no networked backend.
+process with `InMemoryPresenceStore(distributed=True)`. A networked backend
+comes from an extension package or your own implementation of the protocol.
 
 `lauren.testing.channels_contract` is the suite every backend must pass:
 `run_pubsub_contract(make_nodes, *, checks=None, settle=5.0)` with
