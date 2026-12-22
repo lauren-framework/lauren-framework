@@ -456,26 +456,11 @@ app = LaurenFactory.create(
 
 ---
 
-## `lauren-logging` companion package
+## Log pipelines
 
-For advanced needs — processor pipelines, `contextvars` binding, per-request trace IDs, pluggable backends — use the `lauren-logging` companion package. It sits on top of stock `lauren>=1.0` and requires no framework changes.
-
-Three class-method presets cover the common cases:
-
-```python
-from lauren_logging import LoggingConfig, LoggingModule
-
-# Development: ConsoleLogger at DEBUG
-config = LoggingConfig.for_development()
-
-# Production: your chosen backend at INFO
-config = LoggingConfig.for_production(backend=MyBackend())
-
-# Testing: InMemoryBackend returned alongside the config
-config, in_memory = LoggingConfig.for_testing()
-```
-
-`LoggingModule.forRoot(config)` returns a Lauren module you add to your `AppModule` imports list — the same pattern as NestJS's `LoggerModule.forRoot(...)`.
+Core ships the `Logger` protocol and the loggers above, not a processor pipeline or a set of
+backends. For those, wrap the logging library you already use in a `Logger` (see the
+`AccessLog` / `JsonLogger` example above) and register it with `global_providers`.
 
 ### Request ids and routes in log lines
 
@@ -488,7 +473,7 @@ wants them on **every** line, background tasks included, reads the context inste
 ```python
 from lauren import current_context
 
-def add_request_fields(event: dict) -> dict:    # a structlog / lauren-logging style processor
+def add_request_fields(event: dict) -> dict:    # a structlog-style processor
     ctx = current_context()
     if ctx is not None:
         event.update(request_id=ctx.request_id, route=ctx.route, **ctx.baggage)

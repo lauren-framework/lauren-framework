@@ -1,7 +1,7 @@
 """The shared :class:`~lauren.stores.Store` contract suite.
 
 Every backend — core's ``MemoryStore`` and namespaced views, and any
-companion store (Redis, a database, …) — proves compliance by running the
+extension store (Redis, a database, …) — proves compliance by running the
 same checks::
 
     import pytest

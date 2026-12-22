@@ -13,16 +13,7 @@ convention.
 ```bash
 pip install -e ".[dev]"
 
-# All tests (3297 pass, ~60s on a modern laptop):
-pytest -q
-
-# Single layer:
-pytest tests/unit/ -q
-pytest tests/integration/ -q
-pytest tests/e2e/ -q
-pytest tests/property/ -q   # requires hypothesis (included in [dev])
-
-# Single file or pattern:
+# Only the tests that cover your change (never the full suite, see below):
 pytest tests/unit/test_websockets_decorators.py -v
 pytest -k "di and not websocket" -q
 
@@ -39,11 +30,27 @@ nox -s ver_inc -- --minor
 nox -s ver_dec -- --patch
 ```
 
+## Test Policy: the Full Suite Runs in CI on `dev`, Never Locally
+
+This is a repository rule, not a suggestion.
+
+1. **Never run the full test suite locally.** That means no `pytest`,
+   `pytest tests/`, `nox -s tests` or `nox -s coverage`, and no running every
+   layer one after another. Run only the test files or `-k` patterns that cover
+   your change, plus the static gates: `nox -s lint typecheck docs_contract
+   llms_check docs`.
+2. **Merge the change to `dev`.** Pushing to `dev` runs the full suite in
+   GitHub Actions (`.github/workflows/tests.yml`: every OS, every Python
+   version, all optional-dependency sets, and coverage).
+3. **Wait for `dev` to be green** (`gh run list --branch dev`). If it is red,
+   fix it on `dev` before merging anything else.
+4. **Only then merge `dev` into `main`.** Never merge a red or still-running
+   `dev`, and never merge a feature branch straight into `main`.
+
 ## What Agents Should Always Do
 
-1. **Run the full test suite before and after every change.** The
-   suite runs in ~60s for 3297 tests. A green `pytest -q` is the
-   objective acceptance signal for every pull request.
+1. **Follow the test policy above.** Run the tests that cover your change
+   locally; the full suite runs in GitHub Actions on `dev`.
 2. **Read `.CLAUDE.md` first.** It contains the design invariants. An
    agent proposal that violates those invariants should be rejected
    even if it passes tests.
@@ -166,7 +173,7 @@ nox -s ver_dec -- --patch
 | `lauren/codecs.py`                | Public codec surface (`Codec`, `JsonCodec`, `MsgpackCodec`, `ContentConfig`) |
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |
-| `lauren/testing/store_contract.py` | Shared `Store` contract suite (`run_store_contract`, `STORE_CONTRACT_CHECKS`) for core and companion backends |
+| `lauren/testing/store_contract.py` | Shared `Store` contract suite (`run_store_contract`, `STORE_CONTRACT_CHECKS`) for core and extension backends |
 | `lauren/_signing.py`              | The shared HMAC signer: key rotation, constant-time verify, per-feature `namespace` (sessions, pagination cursors, signed URLs) |
 | `lauren/urls.py`                  | Public URL surface (`URL`, `UrlBuilder`, `ProxyConfig`, `UrlSigningConfig`, `ValidSignature`) |
 | `lauren/_urls/`                   | Route names + `RouteTable` + `UrlBuilder` (`_registry`), URL templates and the path-parameter formatting hook (`_template`), `URL` + request `url_for` accessors (`_url`), name syntax (`_names`), `ProxyConfig` + `resolve_forwarded` (`_forwarded`), URL signer (`_signing`), factory hooks (`_module`) |
@@ -178,8 +185,7 @@ nox -s ver_dec -- --patch
 | `lauren/websockets.py`            | @ws_controller, @on_message, BroadcastGroup  |
 | `lauren/socketio.py`              | Engine.IO/Socket.IO adapter (public)         |
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
-| `lauren/logging.py`               | NestJS-style logger (built-in, separate from |
-|                                   | the optional `lauren-logging` companion)     |
+| `lauren/logging.py`               | NestJS-style logger (built-in)               |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
@@ -213,41 +219,21 @@ nox -s ver_dec -- --patch
 - Subclasses do NOT inherit `@injectable` / `@controller` / `@module`
   / `@middleware()` / `@ws_controller` / `@exception_handler` decoration.
 
-## Companion Packages
+## Extension Packages
 
-When fixing a logging, middleware or auth concern, **first check whether
-the right home is a companion package**, not core. The framework stays
-small on purpose; cross-cutting concerns live next door. Companions ship a
-`LaurenPlugin` (installed with one entry in `plugins=[...]`) and/or a
-`ConfigurableModule` (`for_root` / `for_root_async`).
+The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
+compression, authentication, log pipelines, telemetry exporters) belong in
+separate packages, not in core: before adding one here, check whether a
+middleware, guard or plugin outside the framework can do the job. An extension
+package ships a `LaurenPlugin` (installed with one entry in `plugins=[...]`)
+and/or a `ConfigurableModule` (`for_root` / `for_root_async`); see
+`skills/building-extension-packages/`.
 
-- `lauren-middlewares` — CORS, rate limit, GZip, security headers,
-  request id, trusted hosts, request log, HTTPS redirect, body size
-  limit, timeout. Each ships as a factory function returning a
-  `@middleware()`-decorated class.
-- `lauren-logging` — Configurable logging module (a NestJS-style
-  `LoggerModule.forRoot(...)`). Processor pipeline, contextvars
-  binding, request-logging middleware, pluggable backends. Built on
-  top of stock `lauren>=1.0` with no framework changes required.
-  Three `@classmethod` presets on `LoggingConfig` cover the common
-  cases without remembering every knob:
-  - `LoggingConfig.for_development()` → `ConsoleBackend` at `DEBUG`.
-  - `LoggingConfig.for_production(backend, ...)` → any backend at `INFO`.
-  - `LoggingConfig.for_testing()` → `(config, InMemoryBackend)` for assertions.
-- `lauren-guards` — Authentication and authorization guards. All guard
-  classes are decorated with `@injectable(scope=Scope.SINGLETON)` so
-  the DI container manages them. Guards are designed to be subclassed
-  for application-specific extensions (e.g. a public-route bypass).
-  - Authentication guards: `bearer_token`, `jwt_bearer`, `api_key`,
-    `basic_auth`, `oauth2_introspection`, `session_cookie`.
-  - Authorization guards: `require_authenticated`, `require_roles`,
-    `require_scopes`.
-  - Cross-cutting: `csrf` (double-submit-cookie), `ip_allowlist`.
-  - Password utilities: `BcryptHasher`, `Argon2Hasher`, `generate_token`.
-  - Session utilities: `InMemorySessionStore`, `sign_cookie`, `verify_cookie`.
-    Note: core now ships first-class sessions (`lauren.sessions`); the
-    `session_cookie` guard remains an authentication layer and may, in a
-    follow-up, build on core's `SessionStore` Protocol and signing.
+**Never recommend an install command (`pip install`, `uv add`, …) for a package
+without first checking who owns that name on PyPI.** A familiar-looking name may
+be registered by someone else, or be free for anyone to register. That applies to
+docs, skills, docstrings and error messages. Describe what core does not
+provide and show the core extension point instead.
 
 ## How to Propose Large Changes
 
@@ -267,13 +253,14 @@ Agents should not silently ship RFC-sized patches; always split them.
 
 A change is ready for merge when:
 
-- [ ] `pytest -q` passes.
+- [ ] The tests covering the change pass locally, and the full suite is green in
+      GitHub Actions on `dev` (never run it locally; see Test Policy).
 - [ ] `nox -s docs_contract` passes: every doc code block compiles, the
       `run` examples execute, documented attributes exist (new ones are
       added to `docs_contract.toml`), and generated fact regions are
       current (`python scripts/sync_doc_facts.py`).
 - [ ] New behaviour has at least one test in the matching layer, and
-      `nox -s coverage` stays above its 90 % branch-coverage floor.
+      the CI coverage job on `dev` stays above its 90 % branch-coverage floor.
 - [ ] Public API changes are reflected in `__all__`, `llms.txt`,
       and `llms-full.txt`.
 - [ ] User-facing additions have a doc page or section under `docs/`.
@@ -311,8 +298,9 @@ Checklist:
 - [ ] README.md, `docs/`, `skills/`, `lauren/llms.txt` and
       `lauren/llms-full.txt` describe the release; run
       `python scripts/sync_doc_facts.py` and `nox -s docs`.
-- [ ] `nox -s tests docs_contract llms_check lint typecheck docs` passes;
-      commit (`meta: prepare release vX.Y.Z`) and push `dev`.
+- [ ] `nox -s docs_contract llms_check lint typecheck docs` passes; commit
+      (`meta: prepare release vX.Y.Z`), push `dev`, and wait for the full suite
+      to be green in GitHub Actions on `dev`.
 - [ ] Open the PR from `dev` into `main` (check
       `git merge-tree --write-tree origin/main origin/dev` is clean first);
       wait for every GitHub Actions check to pass, then merge.
@@ -336,8 +324,9 @@ path to "I understand what I'm doing":
 2. Skim `tests/integration/`. Each file is a real-world usage pattern
    for one feature. The shapes there are the shapes the framework
    actually supports.
-3. Run `pytest -q` once. If it doesn't pass on a fresh clone, that's a
-   bug to report before doing anything else.
+3. Check that the latest GitHub Actions run on `dev` is green
+   (`gh run list --branch dev`). If it is red, report that before doing
+   anything else.
 4. Read `CLAUDE.md` rules 3 (strict inheritance) and 8 (the closed
    error catalog). They explain decisions that look strange until you
    know why.
@@ -377,8 +366,8 @@ Welcome aboard.
 | List routes, audit guards, validate an app without starting it | `lauren/reflect/_manifest.py`, `lauren/_diagnostics.py` | `skills/inspecting-lauren-apps/` |
 | Debug a startup error | `lauren/exceptions.py` | **Common Errors** section below |
 | Port from FastAPI | `llms-full.txt` §Guards | `skills/migrating-from-fastapi/` |
-| Add CORS / auth guards / logging | `AGENTS.md` §Companion Packages | `skills/using-companion-packages/` |
-| Build a plugin or a `for_root` module for a companion | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-companion-packages/` |
+| Add CORS / auth guards / logging | `AGENTS.md` §Extension Packages | `skills/security-headers-cors/`, `skills/jwt-tokens/`, `skills/api-key-auth/`, `skills/structured-json-logging/` |
+| Build a plugin or a `for_root` module for an extension package | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-extension-packages/` |
 | Copy a production-ready pattern | `tests/integration/` | `skills/common-patterns/` |
 
 ## Skills Quick Index
@@ -401,11 +390,13 @@ Welcome aboard.
 | `TestClient`, async tests, mock providers | `skills/testing-lauren-apps/` |
 | Typed clients: `ApiClient`, `build_contract`, `generate_python_client`, drift checks | `skills/generating-lauren-clients/` |
 | FastAPI → lauren side-by-side equivalents | `skills/migrating-from-fastapi/` |
-| CORS, auth guards, structured logging | `skills/using-companion-packages/` |
+| CORS and security headers | `skills/security-headers-cors/` |
+| JWT / API-key guards | `skills/jwt-tokens/`, `skills/api-key-auth/` |
+| Structured logging | `skills/structured-json-logging/` |
 | Copy-paste: CRUD, health check, background job, SSE | `skills/common-patterns/` |
 | Liveness / readiness / startup probes, `@health_check`, draining | `skills/health-check-probes/` |
 | Request context, request ids, `RequestFinished`, route labels, `Server-Timing` | `skills/using-request-context/` |
-| Build a first-party or third-party companion package | `skills/building-companion-packages/` |
+| Build an extension package | `skills/building-extension-packages/` |
 
 Full index: [`skills/README.md`](skills/README.md)
 

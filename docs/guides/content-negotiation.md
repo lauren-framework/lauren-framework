@@ -88,9 +88,9 @@ network position of an intranet app — that request is a CSRF.
 `ContentConfig(strict_content_type=True)` closes it: a JSON body parameter only
 accepts `application/json` and `application/*+json` (UTF-8), and a non-empty
 body **without** a `Content-Type` is a 415 too. The check runs after guards
-(401/403 still win) and before a single body byte is read. It is a backstop —
-lauren-guards' `csrf()` remains the complete defence for
-form-encoded routes.
+(401/403 still win) and before a single body byte is read. It is a backstop:
+form-encoded routes still need a CSRF token, which core does not provide — check
+one in a guard or middleware.
 
 The following compatibility policy applies to JSON and legacy `Form[dict]` /
 bare `Form`. Typed forms and uploads always enforce their accepted media types.

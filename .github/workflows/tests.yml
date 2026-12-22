@@ -80,7 +80,9 @@ jobs:
     # documented in noxfile.py's `coverage` docstring.
     name: coverage
     runs-on: ubuntu-latest
-    needs: [unit, integration]
+    # Not `unit`: its macOS jobs can wait hours for a hosted runner, and a
+    # cancelled one would skip coverage altogether.
+    needs: [integration]
     steps:
       - uses: actions/checkout@v4
       - name: Install uv

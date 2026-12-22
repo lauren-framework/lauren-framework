@@ -1,6 +1,6 @@
 # 03 — Module Factory Pattern
 
-Every companion package exposes its wiring through a **module factory** —
+Every extension package exposes its wiring through a **module factory** —
 a classmethod on a class (conventionally named `<Domain>Module`) that accepts
 configuration, wires the DI providers, and returns a fully-configured `@module`
 instance ready to be placed in `imports=[]`.
@@ -14,7 +14,7 @@ used throughout the Lauren ecosystem: `LLMModule.for_root(cfg)`,
 > module per configuration, a precise duplicate-configuration error, services with their
 > normal lifecycle) and the package should ship a `LaurenPlugin` for one-line installation
 > — see [08](08-plugins-and-configurable-modules.md). The hand-written factory below still
-> works and is what older companions use.
+> works and is what older packages use.
 
 ## Minimal factory
 
@@ -45,7 +45,7 @@ class AppModule:
 
 ## Full factory with `use_value`, `use_class`, `use_factory`
 
-Real companion modules typically combine all three provider kinds:
+Real extension modules typically combine all three provider kinds:
 
 ```python
 from lauren import module, Scope, use_value, use_class, use_factory
@@ -134,12 +134,12 @@ _LLMModule.__qualname__ = "LLMModule"   # appears in tracebacks
 
 ## `for_testing()` convention
 
-Every companion module should expose a `for_testing()` classmethod that wires
+Every extension module should expose a `for_testing()` classmethod that wires
 safe, zero-external-calls defaults.  This lets host applications write
 integration tests without setting up real infrastructure:
 
 ```python
-# Pattern used in lauren-ai
+# Pattern for a package that wraps an external API
 cfg, mock = LLMConfig.for_testing()
 # cfg.provider == "mock", mock is a MockTransport instance
 # mock.queue_response(…) / mock.queue_tool_use(…)

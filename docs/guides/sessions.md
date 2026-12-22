@@ -343,7 +343,7 @@ otherwise.
 | Forgery | HMAC-SHA256 signature, constant-time verify |
 | XSS theft | `HttpOnly` on |
 | Plaintext transport | `Secure` on |
-| CSRF | `SameSite=Lax`; JSON routes log mismatched `Content-Type`s (`strict_content_type="warn"`) — set `True` or pair with `lauren-guards.csrf` |
+| CSRF | `SameSite=Lax`; JSON routes log mismatched `Content-Type`s (`strict_content_type="warn"`) — set `True`; form-encoded routes need a CSRF token, which core does not provide |
 | Fixation | `regenerate_id()` at login |
 | Stale sessions | absolute `max_age` + optional `idle_timeout` / `rolling` |
 | Secret compromise | rotate by passing `secret=[new, old]` |
@@ -380,8 +380,9 @@ Until you choose, session-enabled apps run in `"warn"` mode: mismatched
 requests are accepted and logged once per route and media type, and
 `LaurenFactory.create` logs one startup warning listing the JSON `POST` routes
 (PUT/PATCH/DELETE need a CORS preflight cross-site, so CORS already guards them). Setting `strict_content_type` explicitly — `True`, `"warn"`, or `False`
-(for example after installing `lauren-guards.csrf`) — silences the startup
-warning. Form-encoded routes still need CSRF tokens: use `lauren-guards.csrf`.
+(for example after adding your own CSRF-token guard) — silences the startup
+warning. Form-encoded routes still need CSRF tokens. Core does not provide them: check a
+token in a guard or middleware.
 
 ### What fails at startup
 
@@ -443,13 +444,11 @@ storing `Set-Cookie` (opt in with `persist_cookies=True`). See the
 
 ---
 
-## Relationship to `lauren-guards`
+## Sessions and authentication
 
-Core `lauren.Session` is the general-purpose **session-state** mechanism. The
-companion `lauren-guards` package's `session_cookie` **guard** is an
-*authentication* layer that verifies a session and populates
-`request.state.user`. They compose. Don't confuse `lauren.Session` (a mutable
-request handle) with `lauren_guards.Session` (a frozen auth record).
+Core `lauren.Session` is the general-purpose **session-state** mechanism; it does
+not authenticate anyone. Gate routes with a [guard](custom-guards.md) that reads
+the session and populates `request.state.user`.
 
 ---
 

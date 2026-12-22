@@ -306,7 +306,7 @@ assert cursor_page.items == [10, 20] and cursor_page.next_cursor is not None
 
 ## Database queries
 
-Core computes `limit`, `offset` and cursor keysets; it does not build queries. Pass `paging.limit + 1` / `paging.offset` (or the keyset) to your repository and finish with `Page.from_rows` / `CursorPage.from_rows`. An ORM companion (the planned `lauren-sqlalchemy` `paginate(select, paging)`) builds on exactly these primitives.
+Core computes `limit`, `offset` and cursor keysets; it does not build queries. Pass `paging.limit + 1` / `paging.offset` (or the keyset) to your repository and finish with `Page.from_rows` / `CursorPage.from_rows`. An ORM helper such as `paginate(select, paging)` can be built on exactly these primitives.
 
 ## Errors
 

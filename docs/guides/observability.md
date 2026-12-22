@@ -19,7 +19,7 @@ repository, an ORM hook, an HTTP-client wrapper, a log formatter — reads it wi
 | Watch WebSocket connections and messages | `WebSocketConnected` / `WebSocketMessageHandled` / `WebSocketClosed` |
 
 Core only carries the context and emits events. Exporters (OpenTelemetry spans,
-Prometheus metrics) are companion packages that subscribe to the events below;
+Prometheus metrics) are separate code that subscribes to the events below;
 see [What is not in core](#what-is-not-in-core).
 
 ---
@@ -169,7 +169,7 @@ with TestClient(app) as client:
 
 - A rejected inbound value is kept (truncated) as `ctx.baggage["inbound_request_id"]`.
 - Edge services that must not honour client ids set `trust_inbound_request_id=False`.
-- A response that already has the header (set by your code or by a companion middleware) is not
+- A response that already has the header (set by your code or by a middleware) is not
   overridden, and a response object shared between requests is never mutated: a copy is stamped.
 - Invalid `ObservabilityConfig` values raise `StartupError` with
   `detail["reason"] == "observability_config"` and `detail["field"]` naming the field.
@@ -180,8 +180,8 @@ with TestClient(app) as client:
 ## Trace context
 
 Core parses the inbound W3C `traceparent` / `tracestate` with no dependencies and exposes
-them as a `TraceContext`. It never creates spans: `lauren-otel` (a companion) uses the
-OpenTelemetry propagators for that.
+them as a `TraceContext`. It never creates spans: use the
+OpenTelemetry SDK and its propagators for that.
 
 <!-- docs-contract: run -->
 ```python
@@ -383,8 +383,8 @@ class Notifier:                                  # a singleton
 
 The built-in per-request log line (`DEBUG`, `WARN` for 4xx, `ERROR` for 5xx, `INFO` for an
 abandoned 499) now carries `route` and `request_id` next to `path` and `handler`. They are added
-only when the record passes the level filter, so a filtered request log mints nothing. Structured
-logging stays in [`lauren-logging`](logging.md); its processors can read
+only when the record passes the level filter, so a filtered request log mints nothing. A structured
+logging processor (see [Logging](logging.md#request-ids-and-routes-in-log-lines)) can read
 `current_context()` to stamp `request_id`, `route` and the trace on **every** log line, including
 those from background tasks, which keep the request's id through their child context.
 
@@ -419,12 +419,10 @@ recorded by the time the block ends.
 
 ## What is not in core
 
-Core ships the context, ids, trace propagation, events and timings. Exporters are separate
-packages: **`lauren-otel`** (OpenTelemetry spans named `{method} {http.route}` and
-HTTP-semantic-convention metrics built from `RequestRouted` / `RequestFinished`, with an
-optional per-app Prometheus endpoint), **`lauren-logging`** (processors reading
-`current_context()`) and **`lauren-middlewares`** (`request_id()` delegating to the core id).
-Until they ship, the events above are the integration point; the `skills/opentelemetry-tracing`
+Core ships the context, ids, trace propagation, events and timings. It has no exporters: build
+OpenTelemetry spans (named `{method} {http.route}`) and HTTP-semantic-convention metrics from
+`RequestRouted` / `RequestFinished`, and let log processors read `current_context()`.
+The events above are the integration point; the `skills/opentelemetry-tracing`
 and `skills/prometheus-metrics` recipes use `request.path`, which is high-cardinality: label by
 `event.context.route` instead.
 
@@ -432,5 +430,5 @@ and `skills/prometheus-metrics` recipes use `request.path`, which is high-cardin
 
 - [Signals & Lifecycle Events](signals.md): the event bus
 - [Request Deadlines & Client Disconnects](request-deadlines.md): the `499` / `504` outcomes
-- [Logging](logging.md): the framework logger and `lauren-logging`
+- [Logging](logging.md): the framework logger
 - [WebSockets](websockets.md) and [Background Tasks](background-tasks.md)

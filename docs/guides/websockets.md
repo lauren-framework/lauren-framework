@@ -379,7 +379,7 @@ For *application*-level data that's read-only after startup (config, registries)
 
 ## Real-world: AI agent event push
 
-The `lauren-ai-chatbot` backend demonstrates a production-grade pattern where a WebSocket gateway acts as a live side-channel for agent observability events — tool calls, token usage, balance changes — while the primary response flows over SSE.
+An AI chat backend can use a WebSocket gateway as a live side-channel for agent observability events — tool calls, token usage, balance changes — while the primary response flows over SSE.
 
 ### The problem
 
@@ -446,13 +446,13 @@ Two points worth noting:
 
 ### EventForwarder — the signal-to-socket bridge
 
-`EventForwarder` is a **singleton** that holds all live WebSocket registrations and subscribes to `SignalBus` events in its constructor:
+`EventForwarder` is a **singleton** that holds all live WebSocket registrations and subscribes to `SignalBus` events in its constructor (the event classes are the application's own, defined in the [Signals guide](signals.md#application-defined-events)):
 
 ```python title="app/ws/event_forwarder.py"
 from lauren import Scope, injectable
 from lauren.websockets import WebSocket
-from lauren_ai import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 
+from app.ai.events import AgentRunComplete, ModelCallComplete, ToolCallComplete, ToolCallStarted
 from app.ai.signals import signal_bus
 from app.banking.bank_db import BankDatabase, Transaction
 from app.ws.context import current_user_id

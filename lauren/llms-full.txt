@@ -63,7 +63,7 @@ common mistakes.
 52. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
 53. [Plugins & Application Options](#plugins--application-options)
 54. [Configurable & Global Modules](#configurable--global-modules)
-55. [Companion Packages](#companion-packages)
+55. [Extension Packages](#extension-packages)
 56. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
@@ -528,7 +528,7 @@ with TestClient(routing_app) as routing_client:
 - **Method-agnostic**: `@route(path, methods=["POST", "PUT"])` appends one route per method; `@any_method(path)` answers every method unless an explicit method handler wins. Any-method routes never 405 and are omitted from OpenAPI. `Lauren` offers `app.route(...)` and `app.any_method(...)`.
 - **Trailing slashes**: `"ignore"` (default) treats `/x` and `/x/` as one route; `"strict"` distinguishes them; `"redirect"` answers the non-declared form with a method-preserving 308 and canonical `Location` including query string and root/mount prefix. `merge_slashes=True` collapses `//`, optionally redirecting to the merged URL.
 - **Raw paths**: the default routes on ASGI's percent-decoded `scope["path"]` (so `%2F` may become a separator). `match_raw_path=True` splits ASGI's `scope["raw_path"]` *before* per-segment strict UTF-8 decoding: `%2F` remains inside a capture, malformed escapes yield `BadRequestError` (400). If `raw_path` is missing, fall back to `path`; `TestClient` supplies realistic `path`/`raw_path`.
-- **Hosts**: `@controller(host="{tenant:slug}.example.com")`, `@module(host=...)` (default for its own controllers/gateways), `@ws_controller(host=...)` and `tenant: HostParam[str]`. Literal and typed parameter labels (no wildcard), case-insensitive host, port ignored. Exact hosts win over parameter hosts (fewer params then declaration order), then host-agnostic routes. Host and path params may not share a name. Host routing is **not authorization**: validate hosts with `lauren-middlewares.trusted_hosts`, authenticate tenants, and accept forwarded hosts only from trusted proxies (the router does not trust forwarded headers directly).
+- **Hosts**: `@controller(host="{tenant:slug}.example.com")`, `@module(host=...)` (default for its own controllers/gateways), `@ws_controller(host=...)` and `tenant: HostParam[str]`. Literal and typed parameter labels (no wildcard), case-insensitive host, port ignored. Exact hosts win over parameter hosts (fewer params then declaration order), then host-agnostic routes. Host and path params may not share a name. Host routing is **not authorization**: validate hosts in a global middleware or the reverse proxy (core has no host allow-list), authenticate tenants, and accept forwarded hosts only from trusted proxies (the router does not trust forwarded headers directly).
 - **Custom 404/405**: global `@exception_handler(RouteNotFoundError)` / `@exception_handler(MethodNotAllowedError)` can customize routing misses; there is no matched route whose controller/route handlers could run. A handled 405 response that remains status 405 gets `Allow` if the custom response omitted it.
 
 ---
@@ -3562,8 +3562,7 @@ python -m lauren console  [-t TARGET] [-v] [TARGET]
 
 Exit codes follow the table above; a malformed TARGET is a usage error (2), and
 an import failure or a TARGET of the wrong kind is 3. The runner is
-stdlib-only and keeps no state between runs; `lauren-cli`'s `lauren exec`,
-`lauren commands` and `lauren console` run it in-process.
+stdlib-only and keeps no state between runs.
 
 ### Testing commands
 
@@ -4246,7 +4245,7 @@ assert "def show(self, *, id: int) -> AccountOut:" in generated.files["client.py
   package (`httpx` only) with models, one error class per `x-lauren-error-codes` code, keyword-only typed
   sync / async methods, `py.typed` and `.lauren-client.json`. `ClientDrift.ok` / `.summary()` gate CI.
 - `OpenAPIConfig(transformers=[lauren_extensions])` adds `x-lauren-route-name` and `x-lauren-controller`
-  to every operation. A TypeScript generator belongs to `lauren-cli`; any OpenAPI 3.1 generator also works.
+  to every operation. Core has no TypeScript generator; any OpenAPI 3.1 generator works.
 
 ---
 
@@ -5742,7 +5741,7 @@ a shared `Response`), `request_id_factory=None` (default `uuid4().hex`), `unmatc
 `TraceContext.parse(traceparent, tracestate=None)` follows W3C Trace Context Level 1 (lowercase hex, exact lengths,
 all-zero and version `ff` invalid, forward-compatible versions above `00`) and returns `None` for anything invalid,
 never an error. `trace.child()` keeps the trace id and mints a fresh span id; `trace.to_headers()` gives the headers for
-an outgoing call or a persisted job. Core never creates spans (`lauren-otel` does, with the OpenTelemetry propagators).
+an outgoing call or a persisted job. Core never creates spans (use the OpenTelemetry SDK and its propagators).
 
 ### Events
 
@@ -5773,7 +5772,7 @@ headers were sent). A Lauren sub-app mounted with `mounts=` keeps the parent's r
 the mount prefix; a foreign ASGI mount sees `route == "<mount:/prefix>"`. `ModuleRef.resolve` of a `Scope.REQUEST` token works
 inside a request or WebSocket connection (the request's own instance); elsewhere it still raises
 `LifecycleViolationError` (`reason="request_scope_unavailable"`). `client.capture(...)` (`TestClient`, `AsyncTestClient`,
-`WsTestClient`) records the events in tests. Exporters (OpenTelemetry spans, Prometheus) are companion packages.
+`WsTestClient`) records the events in tests. Exporters (OpenTelemetry spans, Prometheus) are not in core.
 
 ---
 
@@ -5988,11 +5987,8 @@ otherwise.
 `LaurenFactory.create` for any invalid session policy — joins the
 `*ConfigError` family.
 
-> **Relationship to `lauren-guards`:** core `lauren.Session` is the
-> general-purpose session-state mechanism. `lauren-guards.session_cookie`
-> is an authentication *guard* that verifies a session and populates
-> `request.state.user`; the two compose. Don't confuse `lauren.Session`
-> (mutable request handle) with `lauren_guards.Session` (frozen auth row).
+> **Sessions are state, not authentication:** gate routes with a guard that
+> reads the session and populates `request.state.user`.
 
 ### CSRF and JSON routes
 
@@ -6005,7 +6001,7 @@ once per route × media type) and `LaurenFactory.create` logs one startup WARN
 listing the JSON POST routes (the method cross-site simple requests can use)
 until a policy is chosen. Fix:
 `content=ContentConfig(strict_content_type=True)` (text/plain JSON → 415), and
-`lauren-guards.csrf` for form-encoded routes. See
+a CSRF token checked in a guard or middleware for form-encoded routes (core does not provide one). See
 [Codecs & content negotiation](#codecs--content-negotiation).
 
 ---
@@ -6017,7 +6013,7 @@ sessions, session revocation, the `Cache` service, response caching,
 idempotency keys and locks. Core ships the protocol, a bounded `MemoryStore`,
 `Lock`, the session adapters, `StoresModule` (`lauren.stores`) and
 `CacheModule`, `Cache`, `@cache_response`, `@idempotent` (`lauren.cache`).
-Networked backends (Redis, …) live in companion packages; nothing here adds a
+Networked backends (Redis, …) live in extension packages; nothing here adds a
 dependency. `Store`, `MemoryStore`, `StoresModule`, `StoreRegistry`, `Lock`,
 `Cache`, `CacheModule`, `cache_response` and `idempotent` are also exported
 from `lauren`.
@@ -7138,7 +7134,7 @@ existing `detail` keys. When relevant, it also carries `detail["hints"]`
 `docs:` lines to ordinary tracebacks. These are calculated **only on startup
 failure**, never on the request path.
 
-The stdlib-only fallback needs no lauren-cli install:
+The stdlib-only commands need nothing beyond `lauren`:
 
 ```bash
 python -m lauren check pkg.app:AppModule
@@ -7153,8 +7149,7 @@ The target may also be an app object or zero-argument factory, and defaults to
 `$LAUREN_TARGET`. `check` exits 0 (compiled), 1 (startup validation error),
 2 (bad target/usage); none of these commands runs lifecycle hooks. `routes`
 includes HTTP and WS; `--module` filters, `--with-chain` shows policies.
-The optional lauren-cli owns richer graph rendering, advisories and manifest
-diffs. Never put I/O in a module import if you expect `check` to be side-effect
+Never put I/O in a module import if you expect `check` to be side-effect
 free — put connections in `@post_construct`.
 
 ### Result types
@@ -7658,103 +7653,22 @@ configured module is global with `for_root(options, is_global=True)`.
 
 ---
 
-## Companion Packages
+## Extension Packages
 
-The framework stays small on purpose; cross-cutting concerns live in
-companion packages that depend on stock `lauren>=1.0`. A companion installs itself
-with one line by shipping a `LaurenPlugin` (`LaurenFactory.create(AppModule,
+The framework stays small on purpose. Core does **not** provide CORS, rate
+limiting, response compression, HTTPS redirects, a `Host` allow-list, security
+headers, CSRF tokens, authentication schemes (JWT, API key, OAuth2, …), a log
+processor pipeline or telemetry exporters. Write a `@middleware()` class or a
+guard (see [Guards & Middleware](#guards--middleware)), or let the reverse proxy do it.
+
+To share such code between applications, put it in an extension package. It
+installs with one line by shipping a `LaurenPlugin` (`LaurenFactory.create(AppModule,
 plugins=[...])`, see [Plugins & Application Options](#plugins--application-options))
 and/or a `ConfigurableModule` (`Module.for_root(...)`, see
 [Configurable & Global Modules](#configurable--global-modules)).
 
-### `lauren-middlewares`
-
-Production-grade middlewares, each as a factory function returning a
-`@middleware()`-decorated class:
-
-* `cors(...)` — W3C CORS with origin allow-lists, regex,
-  credentials, expose-headers, preflight short-circuit.
-* `rate_limit(...)` — token-bucket per IP/key, pluggable store,
-  429 + `Retry-After`.
-* `gzip(...)` — compress responses ≥ threshold for compressible types.
-* `security_headers(...)` — OWASP defaults (HSTS, XCTO, XFO,
-  Referrer-Policy, Permissions-Policy, COOP/CORP, optional CSP).
-* `request_id(...)` — generate / propagate `X-Request-ID`.
-* `trusted_hosts(...)` — `Host` header allow-list with subdomain
-  wildcards.
-* `request_log(...)` — structured access log.
-* `https_redirect(...)` — HTTP → HTTPS with `X-Forwarded-Proto`.
-* `body_size_limit(...)` — early 413 on oversize POSTs.
-* `timeout(...)` — `asyncio.wait_for` wrapper, 504 on expiry.
-
-```bash
-pip install lauren-middlewares
-```
-
-```python
-from lauren import LaurenFactory
-from lauren_middlewares import (
-    cors, rate_limit, gzip, security_headers, request_id,
-)
-
-app = LaurenFactory.create(
-    AppModule,
-    global_middlewares=[
-        request_id(),
-        security_headers(),
-        cors(allow_origins=["https://app.example.com"]),
-        rate_limit(per_minute=60),
-        gzip(),
-    ],
-)
-```
-
-### `lauren-logging`
-
-Configurable logging module modelled after NestJS's
-`LoggerModule.forRoot`. Processor pipeline, contextvars binding,
-request-logging middleware, pluggable backends.
-
-```bash
-pip install lauren-logging                  # core
-pip install lauren-logging[structlog]       # structlog backend
-pip install lauren-logging[otel]            # OpenTelemetry processor
-```
-
-```python
-from lauren_logging import (
-    LoggingModule, LoggingConfig, LoggingService, ConsoleBackend,
-    ContextvarsProcessor, RedactSecrets,
-)
-
-LogModule = LoggingModule.configure(
-    LoggingConfig(
-        backend=ConsoleBackend(),
-        processors=[ContextvarsProcessor(), RedactSecrets()],
-    ),
-)
-
-@module(imports=[LogModule], controllers=[BillingController])
-class AppModule: ...
-
-@injectable()
-class BillingService:
-    def __init__(self, log: LoggingService) -> None:
-        self.log = log
-    def charge(self, user_id: int) -> None:
-        self.log.info("charged", user_id=user_id)
-```
-
-Backends: `ConsoleBackend`, `StdlibBackend`, `StructlogBackend`
-(extra), `FileBackend`, `RotatingFileBackend`, `FanOutBackend`,
-`QueueBackend`, `NullBackend`, `InMemoryBackend`.
-
-Processors: `ContextvarsProcessor`, `RedactSecrets`, `Sampler`,
-`RateLimit`, `TimestampProcessor`, `OpenTelemetryProcessor` (extra).
-
-Drop-in `request_logging()` middleware propagates `X-Request-ID`,
-binds contextvars, and emits a structured request-summary line per
-request.
+Do not guess package names: before installing or recommending an add-on package,
+check who owns its name on PyPI.
 
 ---
 
@@ -7763,7 +7677,7 @@ request.
 | Task | Pattern |
 |---|---|
 | Register a dependency | `@injectable()` on the class; add to `@module(providers=[...])` |
-| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
+| Install an extension package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
 | Write a `for_root` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` / `for_root_async(use_factory=..., injects=[...])` |
 | Make a module's exports app-wide | `@module(..., exports=[X], is_global=True)` (infrastructure only) |
 | Share options between `create()` and `Lauren(...)` | `AppOptions(...)` passed as `options=` |

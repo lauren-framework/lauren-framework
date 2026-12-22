@@ -484,8 +484,8 @@ never values:
 | Scoping | global root + module-scoped `for_feature` | — | `forRoot` / `forFeature` |
 | Pydantic | optional (dataclasses work) | required | n/a |
 
-!!! tip "lauren-cli"
-    `lauren dev` loads `.env` into the child process environment. With
+!!! tip "Development servers that load `.env`"
+    Some launchers load `.env` into the process environment themselves. With
     `ConfigModule` this is harmless: the process environment wins either way and
-    re-reading the same file yields the same values, so `lauren run`, plain
-    `uvicorn` and containers all see identical configuration.
+    re-reading the same file yields the same values, so such a
+    launcher, plain `uvicorn` and containers all see identical configuration.

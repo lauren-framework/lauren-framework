@@ -22,8 +22,8 @@ Core capabilities
 * Modules with imports / exports and circular-import detection; global
   modules (``@module(is_global=True)``) and configurable dynamic modules
   (``ConfigurableModule[Options]`` with ``for_root`` / ``for_root_async``).
-* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs a
-  companion package with one line (``LaurenPlugin`` / ``AppBuilder``), and
+* Plugins: ``LaurenFactory.create(AppModule, plugins=[...])`` installs an
+  extension package with one line (``LaurenPlugin`` / ``AppBuilder``), and
   ``AppOptions`` is the one options model of ``create`` and ``Lauren(...)``.
 * Lifecycle hooks (``@post_construct``, ``@pre_destruct``) in topological
   order with timeouts.
