@@ -1,6 +1,6 @@
 # 08 — Plugins and configurable modules
 
-A companion package installs itself into an application in two complementary
+An extension package installs itself into an application in two complementary
 ways. Ship **both** when the package needs more than one wiring step:
 
 | Mechanism | Use it for | Host writes |
@@ -15,8 +15,8 @@ importable on their own.
 ## A configurable module replaces a hand-rolled `for_root`
 
 Do not manufacture a `@module` class per call, wire options with `use_value` of
-pre-built services, or mutate `__signature__` / `__globals__` (the old patterns of
-`lauren-logging` and `lauren-ai`). Subclass `ConfigurableModule`:
+pre-built services, or mutate `__signature__` / `__globals__` (older, fragile
+patterns). Subclass `ConfigurableModule`:
 
 ```python fragment
 from dataclasses import dataclass

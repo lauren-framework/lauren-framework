@@ -119,7 +119,6 @@ app = LaurenFactory.create(
 
 - `correlation_id` is a `ContextVar` — it is isolated per async task and
   thread, so concurrent requests never share state.
-- For production use consider `structlog` (see `lauren-logging` companion
-  package) which has richer processor pipelines and async-native support.
+- For production use consider `structlog`, which has richer processor pipelines and async-native support.
 - Add extra fields to `JSONFormatter.format` (timestamp, service name,
   environment) to match your log schema.

@@ -11,7 +11,7 @@ description: Adds caching and shared state to a Lauren app on the unified key-va
 
 Every stateful feature — sessions, revocation, the cache, response caching,
 idempotency keys, locks — runs on one async key-value `Store`. Pick one backend
-(`MemoryStore` in core; a Redis `Store` from a companion or your own), register
+(`MemoryStore` in core; a Redis `Store` from an extension package or your own), register
 it once, and point everything at it.
 
 ## Wire it up

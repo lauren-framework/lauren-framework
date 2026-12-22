@@ -85,7 +85,7 @@ def record(event: RequestFinished) -> None:
 - The id is minted lazily; reading `ctx.request_id` in a logger is what forces it. An inbound id is accepted only
   if it is at most 128 characters of `[A-Za-z0-9._:-]` (the rest is replaced; the original stays in
   `baggage["inbound_request_id"]`).
-- Exporters are not in core: build spans and metrics from `RequestRouted` / `RequestFinished`, or use `lauren-otel`.
+- Exporters are not in core: build spans and metrics from `RequestRouted` / `RequestFinished`.
 
 Test with `client.capture(RequestFinished)` (`TestClient`, `AsyncTestClient`, `WsTestClient`): it yields the
 events in order with the same `context` objects the listeners see.

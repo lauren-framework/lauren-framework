@@ -2,8 +2,7 @@
 
 ## Directory layout
 
-Mirror the `tests/unit/` + `tests/integration/` split from `lauren-framework`
-and `lauren-ai`:
+Mirror the `tests/unit/` + `tests/integration/` split from `lauren-framework`:
 
 ```
 tests/
@@ -121,7 +120,7 @@ class TestCacheModuleWiring:
 
 ## Mock pattern for transport/external dependencies
 
-When a companion wraps an external service (HTTP, database, message queue),
+When an extension wraps an external service (HTTP, database, message queue),
 provide a `Mock*` class:
 
 ```python

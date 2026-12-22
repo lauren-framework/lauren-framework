@@ -143,8 +143,7 @@ with TestClient(app) as client:              # app built with sessions=SessionCo
 - `invalidate()` truly revokes a server-side session; a `SignedCookieSessionStore`
   cannot be revoked server-side (logout relies on the browser dropping the cookie).
 - The cookie store is **signed, not encrypted** — the client can read it.
-- Don't confuse core `lauren.Session` (mutable request handle) with
-  `lauren_guards.Session` (a frozen auth record). The `lauren-guards`
-  `session_cookie` guard is authentication; core sessions are state. They compose.
+- Sessions are state, not authentication: gate routes with a guard that reads the
+  session and populates `request.state.user`.
 - Never hand a live `Session` to `BackgroundTasks.add_task` — capture
   `session.as_dict()` or specific values (it is request-scoped).

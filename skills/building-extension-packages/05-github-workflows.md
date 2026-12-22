@@ -1,7 +1,7 @@
 # 05 — GitHub Actions Workflows
 
-Companion packages use the same **six-workflow** pattern as `lauren-framework`
-and `lauren-ai`.  All workflows call `nox` sessions, so they stay in sync with
+Extension packages use the same **six-workflow** pattern as `lauren-framework`.
+All workflows call `nox` sessions, so they stay in sync with
 the local developer experience automatically.
 
 ## The six files

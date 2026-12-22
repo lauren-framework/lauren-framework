@@ -69,8 +69,8 @@ if not drift.ok:
 ```
 
 The package needs `httpx` only. Add `OpenAPIConfig(transformers=[lauren_extensions])` so operations carry
-`x-lauren-route-name` / `x-lauren-controller`. Commit the output and run the check in CI. A TypeScript
-generator belongs to `lauren-cli`; any OpenAPI 3.1 generator works on the same document.
+`x-lauren-route-name` / `x-lauren-controller`. Commit the output and run the check in CI. For
+TypeScript, any OpenAPI 3.1 generator works on the same document.
 
 ## Do not
 
