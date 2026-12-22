@@ -49,6 +49,26 @@
 </a>
 </p>
 
+<p align="center">
+<a href="#security-warning">
+    <img src="https://img.shields.io/badge/%F0%9F%9B%91%20SECURITY%20WARNING-DO%20NOT%20INSTALL%20lauren--logging%20or%20lauren--middlewares-red?style=for-the-badge&labelColor=8B0000" alt="SECURITY WARNING: do not install lauren-logging or lauren-middlewares from PyPI">
+</a>
+</p>
+
+<a id="security-warning"></a>
+
+> [!CAUTION]
+> **🛑 Do NOT install `lauren-logging` or `lauren-middlewares` from PyPI. They are not ours.**
+>
+> Accounts unrelated to this project uploaded both packages on 2026-12-04 under names our documentation used. We
+> believe this is an attempted supply-chain attack, and any future version could contain malicious code.
+>
+> - **Already installed one?** Run `pip uninstall lauren-logging lauren-middlewares`, remove both from your
+>   requirements and lock files, and rotate any secrets that environment could read.
+> - **Our packages on PyPI** are [`lauren`](https://pypi.org/project/lauren/),
+>   [`lauren-guards`](https://pypi.org/project/lauren-guards/) and
+>   [`lauren-jobs`](https://pypi.org/project/lauren-jobs/).
+
 ---
 
 **Documentation**: <a href="https://lauren.uvwx.ai" target="_blank">https://lauren.uvwx.ai</a>
