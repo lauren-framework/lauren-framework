@@ -50,6 +50,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `@module(prefix=..., guards=[...])` owns a URL namespace and a policy stack; `RouterModule` nests feature areas, `global_prefix=` puts the whole API under one prefix, and every concern has one documented merge rule.
 
+-   :material-source-branch: [__API Versioning & Deprecation__](api-versioning.md)
+
+    ---
+    `@version` with path, header, query or media-type strategies, `@deprecated` with standard sunset headers, and one OpenAPI document per version.
+
 -   :material-magnify-plus: [__Custom Extractors__](custom-extractors.md)
 
     ---
@@ -119,6 +124,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed frames, request/reply with `ref`, `@emits` events, limits and heartbeats, concurrency with `$cancel`, `BroadcastGroup` rooms, in-process testing.
+
+-   :material-forum: [__Real-Time Channels__](channels.md)
+
+    ---
+    Topics for WebSocket and SSE clients on every worker: `Channels.broadcast`, `send_to_user`, presence, `TopicPolicy` join authorization, resumable SSE history, slow-client limits, pluggable `PubSub` backends.
 
 -   :material-broadcast: [__Server-Sent Events__](server-sent-events.md)
 
@@ -249,6 +259,16 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     Using `@dataclass`, Pydantic `BaseModel`, SQLAlchemy `DeclarativeBase`, and `SQLModel` with the DI container.
+
+-   :material-shield-check-outline: [__Built-in Middlewares__](middlewares.md)
+
+    ---
+    `lauren.middlewares`: CORS, rate limits, gzip, security headers, request ids, trusted hosts, access log, HTTPS redirect, body limit and timeout, in the right order and behind a proxy.
+
+-   :material-text-box-search-outline: [__Logging Pipeline__](logging-pipeline.md)
+
+    ---
+    `LoggingModule` and `LoggingService` for application logs: structured fields, context per request, secret redaction, sampling, console / file / queue / structlog backends.
 
 -   :material-text-box-outline: [__Logging in Production__](logging.md)
 

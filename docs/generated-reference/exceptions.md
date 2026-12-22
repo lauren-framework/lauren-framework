@@ -20,6 +20,24 @@ def to_payload(self) -> dict[str, Any]
 
 Return the canonical JSON payload for this error.
 
+#### `LaurenError.from_payload`
+
+```python
+def from_payload(cls, payload: Mapping[str, Any], status: int | None = None, headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None) -> Self
+```
+
+Rebuild an error from the wire envelope it was rendered as — the inverse of :meth:`to_payload`.
+
+``payload`` is the default ``{"error": {"code", "message", "detail"}}``
+envelope or an RFC 9457 / 7807 problem object (``detail`` is the message and
+the structured detail rides in ``context``). The instance gets its
+``message``, ``detail`` and class-specific fields (``MethodNotAllowedError.allow``,
+``TooManyRequestsError.retry_after``, ``ExtractorError.issues``) **without**
+calling ``__init__``, so subclasses with their own constructor signatures
+rebuild too. A ``code`` that differs from the class's, and a ``status``
+that does, are kept on the instance. ``headers`` are the response headers;
+reserved or invalid ones are skipped.
+
 ### `StartupError`
 
 ```python
@@ -392,6 +410,18 @@ The request body's ``Content-Type`` is not one the route accepts.
 Raised before the body is read when
 ``ContentConfig(strict_content_type=True)`` is in effect and a JSON body
 parameter receives a non-JSON (or missing) ``Content-Type``.
+
+### `PreconditionRequiredError`
+
+```python
+class PreconditionRequiredError
+```
+
+The request must be conditional: a route that requires ``If-Match`` got none.
+
+RFC 6585 §3 — the answer to an unconditional ``PUT`` / ``PATCH`` / ``DELETE``
+on a route declared with ``@require_if_match()``, which would otherwise be
+able to overwrite a concurrent update without noticing.
 
 ### `TooManyRequestsError`
 

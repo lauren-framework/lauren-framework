@@ -19,6 +19,7 @@ from ..decorators import PUBLIC_METADATA_KEY, controller, get, module, set_metad
 from ..exceptions import DecoratorUsageError, GuardConfigError, StartupError
 from ..logging import Logger
 from ..types import ExecutionContext, Request, Response
+from ..versioning import VERSION_NEUTRAL, version as api_version
 from ._indicators import memory_supported
 from ._meta import HEALTH_CHECK_META, LIVE, READY, STARTUP
 from ._runtime import HealthRuntime, compile_checks
@@ -215,6 +216,7 @@ def _make_controller(prefix: str) -> type:
     """A fresh probe controller per ``for_root`` call, so several mounts stay distinct classes."""
 
     @set_metadata(PUBLIC_METADATA_KEY, True)
+    @api_version(VERSION_NEUTRAL)
     @controller(prefix)
     class HealthController:
         """Generated probe endpoints (``lauren.health``); kept out of OpenAPI."""

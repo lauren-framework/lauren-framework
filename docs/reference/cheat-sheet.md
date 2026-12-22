@@ -181,8 +181,11 @@ class RequestId:
         resp = await call_next(request)
         return resp.with_header("x-request-id", request.state.rid)
 
-# Global:
-app = LaurenFactory.create(AppModule, global_middlewares=[RequestId])
+# Global, with built-in ones (first = outermost):
+from lauren.middlewares import cors, security_headers
+app = LaurenFactory.create(AppModule, global_middlewares=[
+    RequestId, security_headers(), cors(allow_origins=["https://app.example.com"]),
+])
 
 # Controller / route:
 @use_middlewares(Timing)

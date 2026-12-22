@@ -81,6 +81,19 @@ Walks the MRO the same way :meth:`emit` does, so a listener
 on ``LifecycleEvent`` is counted once for every concrete
 subclass. Primarily useful for tests and diagnostics.
 
+#### `SignalBus.wants`
+
+```python
+def wants(self, event_type: type[LifecycleEvent]) -> bool
+```
+
+``True`` when emitting ``event_type`` would reach at least one listener.
+
+The framework asks before *building* an event, so an app nobody
+subscribes to pays neither the object nor the call. The answer is cached
+per event class and dropped whenever a listener is added, removed or
+cleared (a listener on a base class such as ``LifecycleEvent`` counts).
+
 #### `SignalBus.clear`
 
 ```python
@@ -167,7 +180,7 @@ endpoints can be wired to flip a readiness flag.
 ### `RequestReceived`
 
 ```python
-class RequestReceived(timestamp: float = time.monotonic(), request: Any = None)
+class RequestReceived(timestamp: float = time.monotonic(), request: Any = None, context: Any = None)
 ```
 
 Fired as soon as the ASGI scope has been parsed into a :class:`Request`.
@@ -181,14 +194,16 @@ would flip the body into buffered mode and defeat any downstream
 ### `RequestComplete`
 
 ```python
-class RequestComplete(timestamp: float = time.monotonic(), request: Any = None, response: Any = None, status: int = 0, duration_s: float = 0.0, error: BaseException | None = None)
+class RequestComplete(timestamp: float = time.monotonic(), request: Any = None, response: Any = None, status: int = 0, duration_s: float = 0.0, error: BaseException | None = None, client_disconnected: bool = False, context: Any = None, route: str | None = None)
 ```
 
 Fired once the request pipeline has produced its final response.
 
 Emitted just *before* the response is written to the client (the
 status, headers and body are final at this point), so listeners add
-to the request's latency.
+to the request's latency, and :attr:`duration_s` excludes sending the
+body — a streamed body in particular. Use :class:`RequestFinished`
+for "the request is over".
 
 Fires on both success and error paths. When the handler raised
 an exception that escaped the middleware chain, the exception

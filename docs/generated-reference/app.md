@@ -13,7 +13,7 @@ Produces :class:`LaurenApp` instances via the 7-phase pipeline.
 #### `LaurenFactory.create`
 
 ```python
-def create(root_module: type, strict_lifecycle: bool = True, global_middlewares: Iterable[type] | None = None, global_guards: Iterable[type] | None = None, global_interceptors: Iterable[type] | None = None, global_exception_handlers: Iterable[Any] | None = None, global_providers: Iterable[Any] | None = None, global_ws_guards: Iterable[type] | None = None, global_ws_interceptors: Iterable[type] | None = None, max_body_size: int = 1048576, app_state: AppState | None = None, logger: Logger | None = None, openapi_info: Any = _OPENAPI_UNSET, openapi_servers: Any = _OPENAPI_UNSET, openapi_security_schemes: Any = _OPENAPI_UNSET, openapi_url: Any = _OPENAPI_UNSET, docs_url: Any = _OPENAPI_UNSET, redoc_url: Any = _OPENAPI_UNSET, openapi: OpenAPIConfig | None = None, arena: RequestArena | None = None, arena_capacity: int | None = None, json_encoder: JSONEncoder | None = None, signals: SignalBus | None = None, error_format: str = 'default', root_path: str = '', mounts: dict[str, Any] | None = None, sessions: SessionConfig | None = None, content: ContentConfig | None = None, problem_type_base: str | None = None, debug: bool | DebugConfig = False, lazy_startup: bool = True, hosted_services: bool = True, scheduler: bool = True, validation: ValidationPolicy | None = None, strict_request_scope: bool = False, response_validation: str = 'off', json_fallback: str = 'warn', pagination: PaginationConfig | None = None, routing: RoutingConfig | None = None, proxy: ProxyConfig | None = None, public_base_url: str | None = None, url_signing: UrlSigningConfig | None = None) -> LaurenApp
+def create(root_module: type, strict_lifecycle: bool = True, global_middlewares: Iterable[type] | None = None, global_guards: Iterable[type] | None = None, global_interceptors: Iterable[type] | None = None, global_exception_handlers: Iterable[Any] | None = None, global_providers: Iterable[Any] | None = None, global_ws_guards: Iterable[type] | None = None, global_ws_interceptors: Iterable[type] | None = None, max_body_size: int = 1048576, app_state: AppState | None = None, logger: Logger | None = None, openapi_info: Any = _OPENAPI_UNSET, openapi_servers: Any = _OPENAPI_UNSET, openapi_security_schemes: Any = _OPENAPI_UNSET, openapi_url: Any = _OPENAPI_UNSET, docs_url: Any = _OPENAPI_UNSET, redoc_url: Any = _OPENAPI_UNSET, openapi: OpenAPIConfig | None = None, asyncapi: AsyncAPIConfig | None = None, asyncapi_url: str | None = None, asyncapi_docs_url: str | None = None, arena: RequestArena | None = None, arena_capacity: int | None = None, json_encoder: JSONEncoder | None = None, signals: SignalBus | None = None, error_format: str = 'default', root_path: str = '', mounts: dict[str, Any] | None = None, sessions: SessionConfig | None = None, content: ContentConfig | None = None, problem_type_base: str | None = None, debug: bool | DebugConfig = False, lazy_startup: bool = True, hosted_services: bool = True, scheduler: bool = True, validation: ValidationPolicy | None = None, strict_request_scope: bool = False, response_validation: str = 'off', json_fallback: str = 'warn', pagination: PaginationConfig | None = None, routing: RoutingConfig | None = None, proxy: ProxyConfig | None = None, public_base_url: str | None = None, url_signing: UrlSigningConfig | None = None, on_disconnect: str = 'continue', default_timeout: float | None = None, trust_deadline_header: bool = False, default_cache_control: Mapping[str, Any] | str | None = None, auto_etag: bool = False, ws_limits: WsLimits | None = None, observability: ObservabilityConfig | None = None, global_prefix: str | None = None, global_prefix_exclude: Iterable[Any] | None = None, versioning: Versioning | None = None, options: AppOptions | None = None, plugins: Sequence[LaurenPlugin] = ()) -> LaurenApp
 ```
 
 Build a :class:`LaurenApp` from a root ``@module`` class.
@@ -46,6 +46,13 @@ without ``produces=`` (``default_produces``), the 406 policy
 (``malformed_body_status``). A media type named by a route's
 ``consumes=`` / ``produces=`` that no codec serves fails here
 (``reason="codec_not_registered"``).
+
+``default_cache_control`` (a mapping of directives such as
+``{"max_age": 0, "private": True}``, or a header string) is the
+``Cache-Control`` of every ``GET`` / ``HEAD`` 2xx response whose route
+and controller declare no ``@cache_control`` and whose handler set
+none; ``auto_etag=True`` gives every such response without an
+``ETag`` a weak body-hash tag (see :mod:`lauren.http_caching`).
 
 ``max_body_size`` is the app-wide body limit, also the ceiling for
 global middleware that reads the body before routing;
@@ -123,6 +130,49 @@ gateway is named here; two routes with one explicit ``name=`` raise
 :class:`~lauren.exceptions.RouterConflictError`
 (``reason="duplicate_route_name"``).
 
+``on_disconnect`` (``"continue"``, the default, or ``"cancel"``) is the
+app-wide policy for a request whose client disconnects before the
+response starts: ``"cancel"`` cancels the route's guards, interceptors
+and handler and sends nothing (status 499 in telemetry); a controller's
+or route's own ``on_disconnect=`` wins. Streaming responses are always
+cancelled when the client leaves. ``default_timeout`` (seconds) is the
+time budget of every route without its own ``timeout=`` (``None``: no
+budget); an exhausted budget answers 504 ``request_timeout``.
+``trust_deadline_header=True`` lets a caller shorten a route's budget
+with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
+
+``observability`` (an :class:`~lauren.ObservabilityConfig`) configures request
+ids (the inbound header and whether to trust it, ``echo_request_id``, a
+custom factory), the label of an unmatched route, per-phase timings and the
+``Server-Timing`` header. Every request runs under a
+:class:`~lauren.RequestContext` regardless (``current_context()``); the
+defaults add no header and record no timing.
+
+``global_prefix`` (``"/api"``) prefixes every HTTP route and WebSocket
+gateway compiled from the module graph, outside the routing-tree path,
+module prefix, controller prefix and route path. The documentation
+routes (``docs_url`` and friends), ``mounts=`` and ``HealthModule``
+probes keep their own absolute URLs. ``global_prefix_exclude`` lists
+what to keep unprefixed besides: module classes (every route of the
+module's own controllers), controller classes, or exact pre-prefix path
+templates; an entry that names nothing fails startup
+(``reason="unknown_prefix_exclusion"``).
+
+``versioning`` (``Versioning.uri(default="1")``, ``.header(...)``, ``.query(...)``,
+``.media_type(...)``, ``.vendor_media_type(...)``, ``.custom(...)`` or ``.any_of(...)``;
+see :mod:`lauren.versioning`) enables ``@version(...)``: several versions of a route,
+selected before guards run. ``openapi_url="/openapi/{version}.json"`` then serves one
+document per version. ``None`` (the default) changes nothing.
+
+``options`` (an :class:`~lauren.AppOptions`) carries every option above
+as one value, shared with ``Lauren(options=...)``; passing an option both
+ways raises :class:`~lauren.exceptions.DecoratorUsageError`. ``plugins``
+installs :class:`~lauren.LaurenPlugin` instances: each contributes global
+middlewares, guards, providers, modules, mounts and lifecycle callbacks
+through an :class:`~lauren.AppBuilder` before the module graph is built
+(global middleware order: plugin ``"outermost"``, the session engine,
+plugin ``"outer"``, ``global_middlewares``, plugin ``"inner"``).
+
 #### `LaurenFactory.create_context`
 
 ```python
@@ -142,7 +192,7 @@ Hosted services and the scheduler are **off** by default (pass
 ### `Lauren`
 
 ```python
-class Lauren(title: Any = _OPENAPI_UNSET, version: Any = _OPENAPI_UNSET, description: Any = _OPENAPI_UNSET, openapi_url: Any = _OPENAPI_UNSET, docs_url: Any = _OPENAPI_UNSET, redoc_url: Any = _OPENAPI_UNSET, servers: Any = _OPENAPI_UNSET, security_schemes: Any = _OPENAPI_UNSET, openapi: OpenAPIConfig | None = None, debug: bool | DebugConfig = False, max_body_size: int = 1048576, strict_lifecycle: bool = True, app_state: AppState | None = None, logger: Any | None = None, global_middlewares: list[type] | None = None, global_guards: list[type] | None = None, global_interceptors: list[type] | None = None, global_exception_handlers: list[Any] | None = None, global_providers: list[Any] | None = None, global_ws_guards: list[type] | None = None, global_ws_interceptors: list[type] | None = None, sessions: Any | None = None, content: Any | None = None, json_encoder: Any | None = None, error_format: str = 'default', problem_type_base: str | None = None, root_path: str = '', mounts: dict[str, Any] | None = None, signals: Any | None = None, arena: Any | None = None, arena_capacity: int | None = None, lazy_startup: bool = True, hosted_services: bool = True, scheduler: bool = True, validation: Any | None = None, strict_request_scope: bool = False, response_validation: str = 'off', json_fallback: str = 'warn', pagination: Any | None = None, routing: Any | None = None, proxy: Any | None = None, public_base_url: str | None = None, url_signing: Any | None = None)
+class Lauren(title: Any = _OPENAPI_UNSET, version: Any = _OPENAPI_UNSET, description: Any = _OPENAPI_UNSET, servers: Any = _OPENAPI_UNSET, security_schemes: Any = _OPENAPI_UNSET, options: AppOptions | None = None, plugins: Sequence[LaurenPlugin] = (), option_kwargs: Any = {})
 ```
 
 A FastAPI-inspired ASGI application over lauren's module pipeline.
@@ -216,7 +266,7 @@ Register a handler for every method at ``path``, like :func:`lauren.any_method`.
 #### `Lauren.include_module`
 
 ```python
-def include_module(self, module_cls: type) -> None
+def include_module(self, module_cls: type, prefix: str | None = None) -> None
 ```
 
 Merge a NestJS-style ``@module`` class into this application.
@@ -224,6 +274,13 @@ Merge a NestJS-style ``@module`` class into this application.
 Every provider declared inside the included module (and anything it
 re-exports) becomes visible to the synthetic app-level module. Call
 as many times as needed before :meth:`startup`.
+
+``prefix="/admin"`` mounts the module's own controllers and gateways
+under that path (before the module's own ``prefix=``), exactly like
+``Route("/admin", module_cls)`` in a :class:`~lauren.RouterModule`
+tree, so the module's policies apply to everything under it. A module
+holds one position: including it again with a different prefix raises
+``StartupError`` (``reason="module_routed_twice"``).
 
 #### `Lauren.include_router`
 
@@ -304,13 +361,28 @@ Must be called before the application compiles.
 #### `Lauren.mount`
 
 ```python
-def mount(self, path: str, app: Any) -> None
+def mount(self, path: str, app: Any, lifespan: bool = True) -> None
 ```
 
 Mount an ASGI sub-application at *path* (see :meth:`LaurenApp.mount`).
 
 Buffered until the application compiles, like routes and modules;
-calling it afterwards raises :class:`LifecycleViolationError`.
+calling it afterwards raises :class:`LifecycleViolationError`. A mounted
+:class:`Lauren` / ``LaurenApp`` is started and stopped with this
+application, and a foreign ASGI app receives the lifespan protocol
+(``lifespan=False`` keeps it out).
+
+#### `Lauren.add_plugin`
+
+```python
+def add_plugin(self, plugin: LaurenPlugin) -> None
+```
+
+Install a :class:`~lauren.LaurenPlugin`, like ``plugins=[...]`` on the constructor.
+
+Plugins run in the order they were added (constructor ``plugins`` first)
+when the application compiles; calling this afterwards raises
+:class:`LifecycleViolationError`.
 
 #### `Lauren.url_path_for`
 
@@ -386,6 +458,16 @@ Requires the app to have been compiled (either via :meth:`startup`
 or an ASGI request). Raises :class:`LifecycleViolationError` if
 called before compilation.
 
+#### `Lauren.asyncapi`
+
+```python
+def asyncapi(self) -> dict[str, Any]
+```
+
+Return the AsyncAPI 3.0 document of the WebSocket gateways.
+
+Like :meth:`openapi`, available once the app is compiled.
+
 #### `Lauren.routes`
 
 ```python
@@ -428,6 +510,20 @@ A compiled, ready-to-serve ASGI application.
 
 Instances of this class are produced exclusively by :meth:`LaurenFactory.create`.
 
+#### `LaurenApp.context_scope`
+
+```python
+def context_scope(self, kind: str = 'job', name: str = '', request_id: str | None = None, traceparent: str | None = None, tracestate: str | None = None, route: str | None = None, handler: str | None = None, baggage: Mapping[str, Any] | None = None) -> ContextScope
+```
+
+A block that runs with a :class:`~lauren.RequestContext` set, for work that is not a request.
+
+``async with app.context_scope("job", request_id=job.id, traceparent=job.traceparent):``
+gives a job, command or consumer the same correlation a request has:
+``current_context()`` inside returns it. A ``traceparent`` persisted when the
+work was queued continues that trace; without ``request_id`` a fresh one is
+minted on first read. The slot is reset on exit, whatever the block does.
+
 #### `LaurenApp.describe`
 
 ```python
@@ -469,6 +565,14 @@ def openapi(self, document: str | None = None) -> dict[str, Any]
 
 Return an independent copy of a cached OpenAPI document.
 
+#### `LaurenApp.asyncapi`
+
+```python
+def asyncapi(self) -> dict[str, Any]
+```
+
+Return an independent copy of the cached AsyncAPI 3.0 document of the WebSocket gateways.
+
 #### `LaurenApp.on_shutdown`
 
 ```python
@@ -492,7 +596,7 @@ they can use the DI graph if needed.
 #### `LaurenApp.mount`
 
 ```python
-def mount(self, path: str, app: Any) -> None
+def mount(self, path: str, app: Any, lifespan: bool = True) -> None
 ```
 
 Mount an ASGI sub-application at *path*.
@@ -513,6 +617,15 @@ Example::
 
 The same result can be achieved at build time via
 ``LaurenFactory.create(..., mounts={"/legacy": legacy_asgi_app})``.
+
+The sub-application shares this app's lifetime: :meth:`startup` starts a
+mounted :class:`LaurenApp` / :class:`~lauren.Lauren` (unless it is already
+running) before this app reports ready, and :meth:`shutdown` stops it
+again before this app's own ``@pre_destruct`` hooks. A foreign ASGI
+application receives the ASGI lifespan protocol the same way — one that
+does not speak lifespan is tolerated; pass ``lifespan=False`` to keep it
+out of the lifespan altogether. Mount before :meth:`startup`: an
+application mounted later is routed to but never started.
 
 #### `LaurenApp.url_path_for`
 

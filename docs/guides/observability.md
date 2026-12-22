@@ -383,8 +383,8 @@ class Notifier:                                  # a singleton
 
 The built-in per-request log line (`DEBUG`, `WARN` for 4xx, `ERROR` for 5xx, `INFO` for an
 abandoned 499) now carries `route` and `request_id` next to `path` and `handler`. They are added
-only when the record passes the level filter, so a filtered request log mints nothing. A structured
-logging processor (see [Logging](logging.md#request-ids-and-routes-in-log-lines)) can read
+only when the record passes the level filter, so a filtered request log mints nothing. The
+[logging pipeline](logging-pipeline.md)'s `ContextvarsProcessor` reads
 `current_context()` to stamp `request_id`, `route` and the trace on **every** log line, including
 those from background tasks, which keep the request's id through their child context.
 
@@ -421,7 +421,8 @@ recorded by the time the block ends.
 
 Core ships the context, ids, trace propagation, events and timings. It has no exporters: build
 OpenTelemetry spans (named `{method} {http.route}`) and HTTP-semantic-convention metrics from
-`RequestRouted` / `RequestFinished`, and let log processors read `current_context()`.
+`RequestRouted` / `RequestFinished`. Log lines get the ids from the
+[logging pipeline](logging-pipeline.md), whose `OpenTelemetryProcessor` adds the active span's.
 The events above are the integration point; the `skills/opentelemetry-tracing`
 and `skills/prometheus-metrics` recipes use `request.path`, which is high-cardinality: label by
 `event.context.route` instead.
@@ -430,5 +431,6 @@ and `skills/prometheus-metrics` recipes use `request.path`, which is high-cardin
 
 - [Signals & Lifecycle Events](signals.md): the event bus
 - [Request Deadlines & Client Disconnects](request-deadlines.md): the `499` / `504` outcomes
-- [Logging](logging.md): the framework logger
+- [Logging](logging.md): the framework logger, and the [Logging Pipeline](logging-pipeline.md)
+- [Built-in Middlewares](middlewares.md#request-id): `request_id()`, whose id is this context's
 - [WebSockets](websockets.md) and [Background Tasks](background-tasks.md)

@@ -137,6 +137,8 @@ This is a repository rule, not a suggestion.
 | `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
 | `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
 | `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
+| `lauren/versioning.py`            | Public versioning surface: `@version`, `@deprecated`, `ApiVersion`, `Versioning`, `Deprecation`, `VERSION_NEUTRAL` |
+| `lauren/_versioning/`             | Version rules and dates (`_model.py`), strategies (`_strategies.py`), per-app resolution, selection, headers and per-version documents (`_runtime.py`) |
 | `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, global modules (`is_global`) |
 | `lauren/_modules/configurable.py` | `ConfigurableModule` (dynamic modules: `for_root`, `for_root_async`, `feature_module`, `module_parts`), configured-module identity, duplicate-configuration diagnostics |
 | `lauren/plugins.py`               | Public plugin surface (`LaurenPlugin`, `AppBuilder`, `AppOptions`, `ConfigurableModule`, `ModuleParts`) |
@@ -170,6 +172,9 @@ This is a repository rule, not a suggestion.
 | `lauren/stores.py`                | Public store surface (`Store`, `MemoryStore`, `PrefixedStore`, `StoresModule`, `StoreToken`, `StoreRegistry`, `Lock`, `StoreSessionStore`, `StoreRevocationStore`) |
 | `lauren/_stores/`                 | Store protocol + checks (`_protocol`), bounded `TTLMap` / `MemoryStore` (`_memory`), `PrefixedStore`, `Lock`, `StoresModule` + Phase 2 `install_stores` (`_module`), lifecycle adoption (`_lifecycle`) |
 | `lauren/cache.py`                 | Public caching surface (`Cache`, `TypedCache`, `CacheModule`, `CacheCodec`, `JsonCacheCodec`, `cache_response`, `idempotent`, policies) |
+| `lauren/channels.py`              | Public real-time surface (`Channels`, `ChannelsModule`, `Presence`, `TopicPolicy`, `PubSub`, `PresenceStore`, …) |
+| `lauren/_channels/`               | Hub (`_hub`), bounded WebSocket outbox (`_outbox`), topic policies (`_policy`), presence (`_presence`), `PubSub` protocol + in-memory backend (`_pubsub`), topics / patterns / message (`_types`), `ChannelsModule` + Phase 2 `install_channels` (`_module`) |
+| `lauren/testing/channels_contract.py` | Shared `PubSub` / `PresenceStore` contract suites, for core's and any other backend |
 | `lauren/codecs.py`                | Public codec surface (`Codec`, `JsonCodec`, `MsgpackCodec`, `ContentConfig`) |
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |
@@ -185,7 +190,9 @@ This is a repository rule, not a suggestion.
 | `lauren/websockets.py`            | @ws_controller, @on_message, BroadcastGroup  |
 | `lauren/socketio.py`              | Engine.IO/Socket.IO adapter (public)         |
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
-| `lauren/logging.py`               | NestJS-style logger (built-in)               |
+| `lauren/logging/__init__.py`      | NestJS-style framework loggers, `LogLevel`; lazy exports of the pipeline |
+| `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
+| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
@@ -221,11 +228,16 @@ This is a repository rule, not a suggestion.
 
 ## Extension Packages
 
-The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
-compression, authentication, log pipelines, telemetry exporters) belong in
-separate packages, not in core: before adding one here, check whether a
-middleware, guard or plugin outside the framework can do the job. An extension
-package ships a `LaurenPlugin` (installed with one entry in `plugins=[...]`)
+The middlewares most services need (CORS, rate limiting, compression, security
+headers, host allow-list, ...) and the log pipeline are part of the framework:
+`lauren.middlewares` and `lauren.logging`. Do not hand-roll them in examples or
+skills. They add no required dependency, and `import lauren` does not load them;
+keep it that way (`tests/unit/test_builtin_packages.py`).
+
+Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
+networked stores and brokers) belong in separate packages: before adding one
+here, check whether a middleware, guard or plugin outside the framework can do
+the job. An extension package ships a `LaurenPlugin` (installed with one entry in `plugins=[...]`)
 and/or a `ConfigurableModule` (`for_root` / `for_root_async`); see
 `skills/building-extension-packages/`.
 
@@ -343,6 +355,7 @@ Welcome aboard.
 | Optional / lazy / keyed injection, `ModuleRef`, runtime resolution | `lauren/_di/_advanced.py` | `docs/guides/advanced-di.md` |
 | Add a guard, middleware, or interceptor | `lauren/decorators.py` | `skills/building-lauren-guards/` |
 | Prefix / guard a whole feature area, nest modules, serve the API under `/api` | `lauren/routing.py`, `lauren/_modules/_routing.py`, `lauren/_routing/_compose.py` | `docs/guides/module-routing.md`, `skills/building-lauren-apps/` §Module routing |
+| Version an API, deprecate a route or a version | `lauren/versioning.py`, `lauren/_versioning/` | `docs/guides/api-versioning.md`, `skills/api-versioning/` |
 | Define a custom route decorator | `compose`, `reject_bare_usage`, `MetadataKey` in `lauren/decorators.py` | `docs/guides/typed-metadata-and-state.md` |
 | Pass typed guard state to a handler | `StateKey`, `@provides_state`, `Annotated[T, Key]` | `docs/guides/typed-metadata-and-state.md` |
 | Add exception handlers | `lauren/decorators.py` | `skills/building-lauren-guards/` §Exception handlers |
@@ -359,6 +372,7 @@ Welcome aboard.
 | Run code outside HTTP / add an admin command | `lauren/context.py`, `lauren/commands.py` | `skills/building-lauren-commands/` |
 | Add session state | `lauren/sessions.py` | `skills/building-lauren-sessions/` |
 | Cache data or responses, idempotency keys, shared stores | `lauren/cache.py`, `lauren/stores.py` | `skills/building-lauren-caching/` |
+| Broadcast to WebSocket / SSE clients, presence, topic authorization | `lauren/channels.py` | `skills/building-lauren-channels/` |
 | Paginate a list endpoint (offset, page number, cursor) | `lauren/pagination.py` | `skills/rest-crud-endpoints/` §Pagination |
 | Build URLs to routes, run behind a proxy, sign links | `lauren/urls.py` | `docs/guides/urls-and-proxies.md` |
 | Read typed configuration / secrets | `lauren/config.py` | `skills/building-lauren-config/` |
@@ -366,7 +380,9 @@ Welcome aboard.
 | List routes, audit guards, validate an app without starting it | `lauren/reflect/_manifest.py`, `lauren/_diagnostics.py` | `skills/inspecting-lauren-apps/` |
 | Debug a startup error | `lauren/exceptions.py` | **Common Errors** section below |
 | Port from FastAPI | `llms-full.txt` §Guards | `skills/migrating-from-fastapi/` |
-| Add CORS / auth guards / logging | `AGENTS.md` §Extension Packages | `skills/security-headers-cors/`, `skills/jwt-tokens/`, `skills/api-key-auth/`, `skills/structured-json-logging/` |
+| Add CORS / rate limits / security headers / access log | `lauren/middlewares/` | `docs/guides/middlewares.md`, `skills/security-headers-cors/`, `skills/api-rate-limiting/` |
+| Add structured application logs | `lauren/logging/` | `docs/guides/logging-pipeline.md`, `skills/structured-json-logging/` |
+| Add auth guards | `AGENTS.md` §Extension Packages | `skills/jwt-tokens/`, `skills/api-key-auth/` |
 | Build a plugin or a `for_root` module for an extension package | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-extension-packages/` |
 | Copy a production-ready pattern | `tests/integration/` | `skills/common-patterns/` |
 
@@ -379,6 +395,7 @@ Welcome aboard.
 | DI scopes, custom providers, lifecycle hooks | `skills/building-lauren-services/` |
 | Guards, interceptors, middleware | `skills/building-lauren-guards/` |
 | SSE, WebSocket gateways, `StreamingResponse` | `skills/building-lauren-streaming/` |
+| Real-time channels: topics, presence, `TopicPolicy`, multi-worker | `skills/building-lauren-channels/` |
 | `BackgroundTasks`, `TaskHandle` | `skills/building-lauren-background-tasks/` |
 | Domain events: `@on_event`, `EventBus`, `EventPublisher` | `skills/building-lauren-events/` |
 | Hosted services, `@interval` / `@cron` / `@run_once`, `ScheduleModule` | `skills/building-lauren-scheduling/` |
@@ -415,8 +432,10 @@ Full index: [`skills/README.md`](skills/README.md)
 | Reflect module — full introspection API | `docs/reference/reflect.md` |
 | Copying decorator metadata between objects | `@propagate_metadata` in `lauren.decorators`; `docs/guides/propagate-metadata.md` |
 | Module prefixes, layered module policies, `RouterModule`, `global_prefix` | `docs/guides/module-routing.md` |
+| API versions, `@deprecated`, sunset headers, per-version OpenAPI | `docs/guides/api-versioning.md` |
 | Enumerating all HTTP routes / WS gateways at runtime | `get_all_routes`, `get_all_ws_gateways` in `lauren.reflect` |
 | SSE / streaming | `docs/guides/sse.md` |
+| Channels, presence, pub/sub backends | `docs/guides/channels.md` |
 | Session management | `docs/guides/sessions.md` |
 | Stores, caching, response caching, idempotency keys | `docs/guides/caching.md` |
 | Pagination, envelopes, `Link` headers, signed cursors | `docs/guides/pagination.md` |
@@ -427,6 +446,8 @@ Full index: [`skills/README.md`](skills/README.md)
 | Typed configuration | `docs/guides/configuration.md` |
 | Plugins, `AppOptions`, mounted sub-app lifecycle | `docs/guides/plugins.md` |
 | `ConfigurableModule`, global modules | `docs/guides/configurable-modules.md` |
+| Built-in middlewares, their order, proxies | `docs/guides/middlewares.md` |
+| `LoggingModule`, processors, backends, redaction | `docs/guides/logging-pipeline.md` |
 | Hosted services & scheduled jobs | `docs/guides/scheduling.md` |
 | Validation (stdlib models, constraints, `issues`, `ValidationPolicy`) | `docs/guides/validation.md` |
 | Standalone contexts, commands, `python -m lauren` | `docs/guides/commands-and-scripts.md` |
@@ -461,10 +482,15 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="controller_declared_twice"`) | One controller listed in two modules' `controllers=[...]` (its prefix, policies and DI visibility come from one module) — `detail["modules"]` names both | List the controller in exactly one module |
 | `StartupError` (`reason="module_routed_twice"`) | A module holds two positions in `RouterModule` trees (or `include_module` was given two prefixes) — `detail["paths"]` lists both | Route each module once; `imports=` does not route |
 | `StartupError` (`reason="unknown_prefix_exclusion"` / `"invalid_global_prefix"`) | A `global_prefix_exclude` entry names no module, controller or route path of the app, or `global_prefix` is not `""` / a path starting with `/` | List module / controller classes or exact pre-prefix path templates; write `"/api"` |
+| `StartupError` (`reason="versioning_disabled"`) | `@version("2")` in an app without `versioning=` | Pass `versioning=Versioning.uri()` (or another strategy), or use `VERSION_NEUTRAL` |
+| `StartupError` (`reason="unsupported_version_declared"` / `"invalid_versioning"`) | A declared version is not in `supported=`, or a bad `versioning=` value | Add the version to `supported=`; build the option with a `Versioning` constructor |
+| `StartupError` (`reason="unknown_successor"` / `"invalid_deprecation"`) | `@deprecated(successor=...)` matches no usable route (or needs a parameter the old route lacks), or its dates / link are inconsistent | Name an existing route; use a timezone-aware `datetime` or a `date`, with `sunset` after `on` |
+| `StartupError` (`reason="gateway_version_unsupported"` / `"gateway_deprecation_unsupported"`) | `@version` on a gateway without path versions, or `@deprecated` on a gateway | Version gateways with `Versioning.uri()`; announce a retirement in a message |
 | `RouterConflictError` (`reason="duplicate_route_name"`) | Two routes share an explicit `name=` | Rename one (names are namespaced by `@controller(name=)` / `@module(name=)`) |
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |
 | `StartupError` (`reason="duplicate_store_name"` / `"invalid_store"`) | Two default stores / one store name registered twice, or a store factory that returned a non-`Store` | Configure each store once in `StoresModule.for_root(...)` |
+| `StartupError` (`reason="channels_config"` / `"channels_backend_invalid"` / `"presence_backend_mismatch"` / `"invalid_topic_pattern"`) | A bad `ChannelsModule.for_root(...)` option, a backend missing methods (or without history for `history=`), a shared presence store with a per-process backend, an ambiguous policy pattern | Fix the option the message names; import one `for_root()` class per app |
 | `StartupError` (`reason="pagination_secret_missing"`) | A route takes `CursorPagination` but no cursor secret is configured | `LaurenFactory.create(..., pagination=PaginationConfig(cursor_secret=...))` with a dedicated key (never the session secret) |
 | `StartupError` (`reason="invalid_pagination_config"`) | A `PaginationConfig` value is invalid (`default_limit > max_limit` at one level, duplicate parameter names, `envelope` set per parameter, …) — `detail["field"]` names it | Fix the field; `envelope` / `meta_keys` belong on the app-level config |
 | `StartupError` (`reason="codec_not_registered"`) | A route's `consumes=` (on a `Json[T]` body) or `produces=`, or `ContentConfig.default_produces`, names a media type no codec serves — `detail["media_type"]` / `["route"]` | Add the codec to `ContentConfig(codecs=[...])`, or read the body as `Bytes` |

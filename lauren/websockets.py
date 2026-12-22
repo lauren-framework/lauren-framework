@@ -48,6 +48,8 @@ from __future__ import annotations
 
 import asyncio
 import json as _jsonlib
+import logging
+import uuid
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -567,6 +569,9 @@ class WebSocket(UrlAccess):
     STATE_OPEN = "open"
     STATE_CLOSED = "closed"
 
+    #: The API version of the gateway's path (``Versioning.uri``), ``None`` when it has none.
+    api_version: str | None = None
+
     def __init__(
         self,
         *,
@@ -610,6 +615,15 @@ class WebSocket(UrlAccess):
         self._busy = False
         #: Serialises sends when frames are handled concurrently (the runtime sets it).
         self._send_lock: asyncio.Lock | None = None
+        self._connection_id: str | None = None
+        #: Cleanups run once after ``@on_disconnect``, by owner; ``None`` once they ran.
+        self._close_hooks: dict[Any, Callable[[], Awaitable[None]]] | None = {}
+        #: Frames queued by ``lauren.channels``; flushed once the handshake completes.
+        self._outbox: Any = None
+        #: Cancels the runtime's frame loop while it waits for a frame (see :meth:`_abort`).
+        self._read_scope: Any = None
+        #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
+        self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
         # handling of the ``websocket.disconnect`` message.
         self.close_code: int | None = None
@@ -715,6 +729,13 @@ class WebSocket(UrlAccess):
         return self._selected_subprotocol
 
     @property
+    def connection_id(self) -> str:
+        """A random id, unique to this connection and stable for its lifetime."""
+        if self._connection_id is None:
+            self._connection_id = uuid.uuid4().hex
+        return self._connection_id
+
+    @property
     def connected(self) -> bool:
         return self._state_code == self.STATE_OPEN
 
@@ -755,6 +776,8 @@ class WebSocket(UrlAccess):
         # Handshake frames of the gateway's wire protocol (Engine.IO ``OPEN``),
         # sent whether the runtime or ``@on_connect`` accepted.
         await self._protocol.on_open(self)
+        if self._outbox is not None:
+            self._outbox.kick()
 
     # -- Reception --------------------------------------------------------
 
@@ -922,7 +945,52 @@ class WebSocket(UrlAccess):
         finally:
             self._state_code = self.STATE_CLOSED
 
+    async def _abort(self, code: int, reason: str) -> None:
+        """Close a connection whose peer may not be reading, from outside its frame loop.
+
+        The close frame gets one second to go out; then the connection counts as
+        closed either way and the frame loop stops waiting for the peer.
+        """
+        if self._state_code == self.STATE_CLOSED:
+            return
+        try:
+            async with asyncio.timeout(1.0):
+                await self.close(code, reason)
+        except Exception:
+            pass  # the transport is stuck or gone; the state below is what counts
+        finally:
+            self._state_code = self.STATE_CLOSED
+            if self._read_scope is not None and not self._busy:
+                self._read_scope.cancel()
+
     # -- Internal ---------------------------------------------------------
+
+    def _add_close_hook(self, owner: Any, hook: Callable[[], Awaitable[None]]) -> bool:
+        """Run ``hook`` once after ``@on_disconnect``, however the connection ends.
+
+        One hook per ``owner``; returns ``False`` when the hooks already ran. An
+        owner writes to the socket from other tasks, so sends are serialised
+        from here on.
+        """
+        if self._close_hooks is None:
+            return False
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
+        self._close_hooks.setdefault(owner, hook)
+        return True
+
+    async def _run_close_hooks(self) -> None:
+        hooks, self._close_hooks = self._close_hooks, None
+        interrupted: asyncio.CancelledError | None = None
+        for hook in (hooks or {}).values():
+            try:
+                await hook()
+            except asyncio.CancelledError as exc:
+                interrupted = exc  # the remaining owners must still let go of the socket
+            except Exception:
+                logging.getLogger("lauren").exception("Error while releasing a closed WebSocket")
+        if interrupted is not None:
+            raise interrupted
 
     def _ensure_open(self, op: str) -> None:
         if self._state_code != self.STATE_OPEN:
@@ -977,10 +1045,6 @@ class BroadcastGroup:
 
     Usage::
 
-        @injectable(provides=[BroadcastGroup])
-        class BroadcastRegistry(BroadcastGroup):
-            pass  # register this in a module's providers=[...]
-
         @ws_controller("/chat/{room_id}")
         class ChatGateway:
             def __init__(self, rooms: BroadcastGroup) -> None:
@@ -991,11 +1055,13 @@ class BroadcastGroup:
                 rid = ws.path_params["room_id"]
                 await self._rooms.subscribe(rid, ws)
 
-    The default :class:`BroadcastGroup` is safe for single-process
-    deployments. Production multi-worker setups should subclass it and
-    back it with Redis Pub/Sub (or similar) — the same controller code
-    works unchanged because the fan-out surface is just ``subscribe``
-    / ``unsubscribe`` / ``broadcast``.
+    An app with a WebSocket gateway gets one shared :class:`BroadcastGroup` to
+    inject; bind your own with ``@injectable(provides=[BroadcastGroup])`` or
+    ``use_value`` to replace it. A connection leaves its groups when it closes.
+
+    Groups live in one process. Import ``ChannelsModule`` (:mod:`lauren.channels`)
+    and the injected :class:`BroadcastGroup` reaches every worker with no change
+    to the code using it; slow clients then no longer hold up a broadcast.
     """
 
     def __init__(self) -> None:
@@ -1003,41 +1069,49 @@ class BroadcastGroup:
         # ``set`` (identity-hashed) rather than a list so unsubscribe is
         # O(1) and double-subscribe is naturally idempotent.
         self._members: dict[str, set[WebSocket]] = {}
+        #: The groups of each member, so a disconnect does not scan every group.
+        self._joined: dict[WebSocket, set[str]] = {}
         self._lock = asyncio.Lock()
 
     # -- Membership -------------------------------------------------------
 
     async def subscribe(self, group: str, ws: WebSocket) -> None:
-        """Add ``ws`` to ``group``. Idempotent."""
+        """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected."""
         async with self._lock:
+            add_hook = getattr(ws, "_add_close_hook", None)
+            if add_hook is not None and not add_hook(self, lambda: self.unsubscribe_all(ws)):
+                return
             self._members.setdefault(group, set()).add(ws)
+            self._joined.setdefault(ws, set()).add(group)
+
+    def _discard(self, group: str, ws: WebSocket) -> None:
+        """Remove one membership (the lock is held); empty groups disappear."""
+        joined = self._joined.get(ws)
+        if joined is not None:
+            joined.discard(group)
+            if not joined:
+                del self._joined[ws]
+        bucket = self._members.get(group)
+        if bucket is not None:
+            bucket.discard(ws)
+            if not bucket:
+                del self._members[group]
 
     async def unsubscribe(self, group: str, ws: WebSocket) -> None:
         """Remove ``ws`` from ``group``. Safe to call if not a member."""
         async with self._lock:
-            bucket = self._members.get(group)
-            if bucket is not None:
-                bucket.discard(ws)
-                if not bucket:
-                    # Free the key so ``groups()`` returns only live rooms.
-                    del self._members[group]
+            self._discard(group, ws)
 
     async def unsubscribe_all(self, ws: WebSocket) -> None:
         """Remove ``ws`` from every group it's a member of.
 
-        The runtime does **not** call it for you: invoke it from the
-        gateway's ``@on_disconnect`` hook so subscriptions don't leak after
-        clients drop off (dead sockets are also pruned lazily by
-        :meth:`broadcast`).
+        Called automatically after ``@on_disconnect``; call it yourself only to
+        leave every group while staying connected, or to announce a departure to
+        the remaining members from ``@on_disconnect``.
         """
         async with self._lock:
-            empty: list[str] = []
-            for name, bucket in self._members.items():
-                bucket.discard(ws)
-                if not bucket:
-                    empty.append(name)
-            for name in empty:
-                del self._members[name]
+            for group in tuple(self._joined.get(ws, ())):
+                self._discard(group, ws)
 
     # -- Fan-out ----------------------------------------------------------
 
@@ -1086,12 +1160,8 @@ class BroadcastGroup:
                 dead.append(ws)
         if dead:
             async with self._lock:
-                bucket = self._members.get(group)
-                if bucket is not None:
-                    for ws in dead:
-                        bucket.discard(ws)
-                    if not bucket:
-                        del self._members[group]
+                for ws in dead:
+                    self._discard(group, ws)
         return sent
 
     # -- Introspection ----------------------------------------------------

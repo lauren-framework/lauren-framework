@@ -300,6 +300,12 @@ class MiddlewareConfigError(StartupError):
     code = "middleware_config"
 
 
+class MiddlewareOptionError(MiddlewareConfigError, ValueError):
+    """A factory in ``lauren.middlewares`` received an invalid option; also a :class:`ValueError`."""
+
+    code = "middleware_option"
+
+
 class GuardConfigError(StartupError):
     """A guard lacks ``can_activate(context)``, or ``@use_guards`` cannot run where placed."""
 
@@ -872,6 +878,7 @@ __all__ = [
     "UnresolvableParameterError",
     "DIScopeViolationError",
     "MiddlewareConfigError",
+    "MiddlewareOptionError",
     "GuardConfigError",
     "InterceptorConfigError",
     "ExceptionHandlerConfigError",

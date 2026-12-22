@@ -185,6 +185,7 @@ from .exceptions import (
     MetadataInheritanceError,
     MethodNotAllowedError,
     MiddlewareConfigError,
+    MiddlewareOptionError,
     MissingProviderError,
     MissingStateError,
     ModuleExportViolation,
@@ -372,6 +373,17 @@ from .scheduling import (
     run_once,
 )
 from .cache import Cache, CacheModule, cache_response, idempotent
+from .channels import (
+    ChannelMessage,
+    Channels,
+    ChannelsModule,
+    HistoryConfig,
+    InMemoryPubSub,
+    Presence,
+    PresenceConfig,
+    PubSub,
+    TopicPolicy,
+)
 from .stores import Lock, MemoryStore, Store, StoreRegistry, StoresModule
 from .sessions import (
     InMemoryRevocationStore,
@@ -406,6 +418,7 @@ from .types import (
     State,
 )
 from .validation import ValidationIssue, ValidationPolicy, validation_config
+from .versioning import VERSION_NEUTRAL, ApiVersion, Deprecation, Versioning, deprecated, version
 
 try:
     from importlib.metadata import PackageNotFoundError, version as _pkg_version
@@ -550,6 +563,12 @@ __all__ = [
     # named routes, URL generation, trusted proxies, signed URLs (lauren.urls)
     "URL",
     "UrlBuilder",
+    "VERSION_NEUTRAL",
+    "ApiVersion",
+    "Deprecation",
+    "Versioning",
+    "deprecated",
+    "version",
     "ProxyConfig",
     "UrlSigningConfig",
     "ValidSignature",
@@ -584,6 +603,16 @@ __all__ = [
     "CacheModule",
     "cache_response",
     "idempotent",
+    # real-time channels (backend protocols and stores live in lauren.channels)
+    "Channels",
+    "ChannelsModule",
+    "ChannelMessage",
+    "HistoryConfig",
+    "InMemoryPubSub",
+    "Presence",
+    "PresenceConfig",
+    "PubSub",
+    "TopicPolicy",
     # sessions
     "Session",
     "SessionConfig",
@@ -754,6 +783,7 @@ __all__ = [
     "UnresolvableParameterError",
     "DIScopeViolationError",
     "MiddlewareConfigError",
+    "MiddlewareOptionError",
     "GuardConfigError",
     "InterceptorConfigError",
     "ExceptionHandlerConfigError",

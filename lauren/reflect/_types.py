@@ -17,6 +17,7 @@ __all__ = [
     "ReflectedModule",
     "ReflectedConfiguredModule",
     "ReflectedWsGateway",
+    "ReflectedChannels",
     "ReflectedError",
     "ReflectedComposition",
 ]
@@ -131,6 +132,13 @@ class ReflectedRoute:
     :func:`~lauren.reflect.reflect_routes`, which cannot know its module). Its
     prefix and policies are already in :attr:`full_path`, :attr:`guards`,
     :attr:`interceptors` and :attr:`middlewares`."""
+    version: str | None = None
+    """The API version the route serves; ``None`` for a version-neutral route and from
+    :func:`~lauren.reflect.reflect_routes` (a version may come from the module or the app)."""
+    deprecation: Any = None
+    """The route's :class:`~lauren.versioning.Deprecation`: the effective one from
+    :func:`~lauren.reflect.get_all_routes`, the route's or controller's own from
+    :func:`~lauren.reflect.reflect_routes`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +245,8 @@ class ReflectedWsGateway:
     """The gateway's :class:`~lauren.websockets.WsProtocol` instance."""
     limits: Any = None
     """The effective :class:`~lauren.websockets.WsLimits`, or ``None``."""
+    version: str | None = None
+    """The API version in the gateway's path (``Versioning.uri``), or ``None``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,3 +291,35 @@ class ReflectedComposition:
     decorators: tuple[str, ...]
     """A label per composed decorator, in written order (e.g. ``"use_guards"``,
     ``"app.roles('admin')"``, or a nested composition's name)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectedChannels:
+    """The real-time channels configuration of an app.
+
+    Returned by :func:`~lauren.reflect.get_channels`.
+    """
+
+    backend: type
+    """The pub/sub backend class."""
+
+    distributed: bool
+    """Whether the backend connects several processes."""
+
+    presence_store: type
+    """The presence store class."""
+
+    presence_ttl: float
+    """Seconds after which the users of a crashed node are dropped."""
+
+    policies: tuple[tuple[str, type], ...]
+    """``(pattern, TopicPolicy class)``, in the order they are tried."""
+
+    default_policy: Literal["allow", "deny"]
+    """What happens to a join no policy covers."""
+
+    history: tuple[tuple[str, Any], ...]
+    """``(topic pattern, HistoryConfig)`` pairs."""
+
+    slow_consumer: Literal["drop_oldest", "close"]
+    """What a full WebSocket outbox does."""

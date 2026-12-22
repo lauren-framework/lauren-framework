@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Any, Awaitable, Callable, Iterable, TypeVar, get_args, get_origin, overload
 
+import anyio
+
 from ._context import _CURRENT, RequestContext, ScopeRef
 from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
@@ -55,6 +57,7 @@ from .decorators import (
 from .exceptions import (
     DecoratorUsageError,
     ExceptionHandlerConfigError,
+    ForbiddenError,
     GuardConfigError,
     HTTPError,
     InterceptorConfigError,
@@ -92,7 +95,7 @@ from ._wsproto import (
     negotiate_subprotocol,
 )
 from .signals import WebSocketClosed, WebSocketConnected, WebSocketMessageHandled
-from .types import Headers, Scope as DScope
+from .types import ExecutionContext, Headers, Scope as DScope
 from .websockets import (
     WebSocket,
     WebSocketDisconnect,
@@ -231,6 +234,11 @@ class WsConnectionContext:
         """Read metadata: a typed key returns its typed value (or its default); a string reads raw."""
         return read_metadata(self.metadata, key, default)
 
+    @property
+    def api_version(self) -> str | None:
+        """The API version of the gateway (``Versioning.uri``), ``None`` when it has none."""
+        return getattr(self.connection, "api_version", None)
+
 
 @dataclass(frozen=True, slots=True)
 class WsMessageContext(WsConnectionContext):
@@ -365,6 +373,8 @@ class CompiledGateway:
     #: Canonical host pattern of the gateway, captured during compilation.
     host: str | None = None
     route_name: str | None = None
+    #: API version of the gateway's path (``Versioning.uri``), else ``None``.
+    version: str | None = None
     #: The wire protocol every frame of this gateway goes through.
     protocol: Any = DEFAULT_PROTOCOL
     #: Effective per-connection limits (the gateway's own, else the app default).
@@ -396,6 +406,7 @@ def compile_gateways(
     ws_limits: WsLimits | None = None,
     debug: bool = False,
     composer: Any = None,
+    versions: Any = None,
 ) -> dict[str, CompiledGateway]:
     """Walk ``module_graph``, build :class:`CompiledGateway` for every
     class that has its OWN ``@ws_controller`` marker.
@@ -428,7 +439,14 @@ def compile_gateways(
     )
 
     gateways: dict[str, CompiledGateway] = {}
-    for cls in _iter_ws_controllers(module_graph):
+    controllers = _iter_ws_controllers(module_graph)
+    # A gateway serving several API versions compiles once per version.
+    targets = (
+        ((cls, None, "") for cls in controllers)
+        if versions is None
+        else versions.expand_gateways(controllers, module_graph)
+    )
+    for cls, version, version_segment in targets:
         ctrl_meta = own_ws_controller_meta(cls)
         hooks = discover_ws_hooks(cls)
         owning_module = module_graph.module_for_controller(cls)
@@ -463,13 +481,14 @@ def compile_gateways(
         # factory's WebSocket router accepts (``Router(methods=...)``).
         path = ctrl_meta.path or ""
         if composer is not None:
-            path = composer.ws_path(cls, path)
+            path = composer.ws_path(cls, path, version_segment)
         module_meta = (
             getattr(owning_module, "__dict__", {}).get("__lauren_module__") if owning_module else None
         )
         host = getattr(ctrl_meta, "host", None) or getattr(module_meta, "host", None)
         try:
             entry = _add_ws_route(ws_router, path, cls, host=host)
+            entry.version = version
         except RouterConflictError as exc:
             existing = next(
                 (
@@ -618,6 +637,7 @@ def compile_gateways(
             controller_cls=cls,
             path_template=entry.path_template,
             host=entry.host,
+            version=version,
             param_names=param_names,
             controller_meta=ctrl_meta,
             owning_module=owning_module,
@@ -1280,6 +1300,8 @@ async def handle_websocket(
     )
     if host_params:
         ws.host_params = dict(host_params)
+    if gateway.version is not None:
+        ws.api_version = gateway.version
     protocol = gateway.protocol
     ws._protocol = protocol
     # Outbound events are validated under ``debug=`` and in ``WsTestClient`` sessions.
@@ -1472,6 +1494,8 @@ async def handle_websocket(
         request_context=ws_ctx,
     )
 
+    ws._context = _ws_ctx
+
     # Resolve the framework_values map for DI lookups within guards/interceptors.
     _fv: dict[type, Any] = {WebSocket: ws, type(ws): ws}
 
@@ -1499,7 +1523,7 @@ async def handle_websocket(
                     if _denied_by:
                         close_frame["reason"] = _denial_reason(app, _denied_by[0])
                     await send(close_frame)
-                await _finalize_scope(container, request_cache)
+                await _release_connection(ws, container, request_cache)
                 return
 
         # --- Subprotocol negotiation: the client must offer one the protocol speaks ---
@@ -1512,7 +1536,7 @@ async def handle_websocket(
                 context="WebSocket",
                 path=path,
             )
-            await _finalize_scope(container, request_cache)
+            await _release_connection(ws, container, request_cache)
             return
         ws._negotiated_subprotocol = selected
 
@@ -1554,24 +1578,36 @@ async def handle_websocket(
             path=path,
             error=type(exc).__name__,
         )
-        await _finalize_scope(container, request_cache)
+        await _release_connection(ws, container, request_cache)
+        return
+    except asyncio.CancelledError:
+        await _release_connection(ws, container, request_cache)
+        raise
+    except ForbiddenError as exc:
+        # A topic policy (``lauren.channels``) refused a join in ``@on_connect``.
+        if not getattr(exc, "_lauren_ws_denial", False):
+            await _reject_failed_connect(ws, send)
+        else:
+            await ws.close(code=1008, reason=exc.code)
+        await _release_connection(ws, container, request_cache)
         return
     except Exception:
         # Any unexpected error during @on_connect → internal error
         # close. The hook machinery itself shouldn't leak exceptions to
         # the wire, so we log with traceback but send only the code.
-        import logging as _logging
-
-        _logging.getLogger("lauren").exception("Error in @on_connect")
-        await send({"type": "websocket.close", "code": 1011})
-        await _finalize_scope(container, request_cache)
+        await _reject_failed_connect(ws, send)
+        await _release_connection(ws, container, request_cache)
         return
 
     # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
     accepted = ws_ctx is not None and ws.connected
     signals = ws_ctx._obs.signals if ws_ctx is not None else None
     if accepted and signals is not None and signals.wants(WebSocketConnected):
-        await signals.emit(WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol))
+        try:
+            await signals.emit(WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol))
+        except asyncio.CancelledError:  # the frame loop's cleanup is not armed yet
+            await _release_connection(ws, container, request_cache)
+            raise
 
     # ---- Message dispatch loop ----
 
@@ -1582,6 +1618,9 @@ async def handle_websocket(
             frame, exc = exc.frame, exc.error
         if isinstance(exc, _Denied):
             await _emit_error_frame(ws, exc.error)
+            return
+        if frame is None and getattr(exc, "_lauren_ws_denial", False):
+            await _emit_error_frame(ws, exc)  # type: ignore[arg-type]
             return
         if isinstance(exc, WebSocketError) or (frame is not None and isinstance(exc, LaurenError)):
             # Validation + protocol errors (and, for a frame with a ``ref``, any
@@ -1646,7 +1685,8 @@ async def handle_websocket(
     heartbeat_task: asyncio.Task[None] | None = None
     runner: _FrameRunner | None = None
     if gateway.concurrency is not None and gateway.concurrency.max_in_flight > 1:
-        ws._send_lock = asyncio.Lock()
+        if ws._send_lock is None:
+            ws._send_lock = asyncio.Lock()
         runner = _FrameRunner(gateway, ws, _run_hook, _on_frame_error)
     if heartbeat_interval:
         ws._heartbeat_ack = asyncio.Event()
@@ -1654,79 +1694,82 @@ async def handle_websocket(
             _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
         )
     try:
-        while ws.connected:
-            try:
-                if reader is not None:
-                    received = await reader.next()
-                    if received is None:
-                        break
-                    if received is _IDLE:
-                        await ws.close(code=1001, reason="idle_timeout")
-                        break
-                    msg = received
-                else:
-                    msg = await ws.receive()
-            except WebSocketDisconnect as exc:
-                disconnect_reason = exc
-                break
-
-            mtype = msg.get("type")
-            if mtype != "websocket.receive":
-                # Other ASGI message types are rare here; just ignore
-                # and loop — the standard says only ``receive`` and
-                # ``disconnect`` flow from client → server.
-                continue
-
-            if limits is not None:
-                verdict = await _check_limits(ws, gateway, limits, limiter, msg)
-                if verdict == _FRAME_DROPPED:
-                    continue
-                if verdict == _FRAME_CLOSED:
+        with anyio.CancelScope() as ws._read_scope:  # ``ws._abort`` ends a loop waiting for its peer
+            while ws.connected:
+                try:
+                    if reader is not None:
+                        received = await reader.next()
+                        if received is None:
+                            break
+                        if received is _IDLE:
+                            await ws.close(code=1001, reason="idle_timeout")
+                            break
+                        msg = received
+                    else:
+                        msg = await ws.receive()
+                except WebSocketDisconnect as exc:
+                    disconnect_reason = exc
                     break
 
-            ws._busy = True
-            try:
-                if runner is not None:
-                    await runner.feed(msg)
-                elif "bytes" in msg and msg["bytes"] is not None:
-                    await _dispatch_binary(gateway, _run_hook, msg["bytes"], ws)
-                elif "text" in msg and msg["text"] is not None:
-                    await _dispatch_text(gateway, _run_hook, msg["text"], ws)
-            except WebSocketDisconnect as exc:
-                disconnect_reason = exc
-                break
-            except Exception as exc:
-                await _on_frame_error(exc)
-            finally:
-                ws._busy = False
-    finally:
-        # The heartbeat and the reader's stop watcher end with the loop.
-        if reader is not None:
-            reader.close()
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            await asyncio.gather(heartbeat_task, return_exceptions=True)
-        # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
-        if runner is not None:
-            await runner.close()
-        # ---- @on_disconnect + scope cleanup ----
-        try:
-            await _run_hook(
-                gateway.on_disconnect,
-                gateway.on_disconnect_extractions,
-            )
-        except Exception:
-            import logging as _logging
+                mtype = msg.get("type")
+                if mtype != "websocket.receive":
+                    # Other ASGI message types are rare here; just ignore
+                    # and loop — the standard says only ``receive`` and
+                    # ``disconnect`` flow from client → server.
+                    continue
 
-            _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
-        # If the loop exited without peer disconnect, ensure we emitted
-        # a close frame so the client doesn't hang.
-        if ws.connected:
+                if limits is not None:
+                    verdict = await _check_limits(ws, gateway, limits, limiter, msg)
+                    if verdict == _FRAME_DROPPED:
+                        continue
+                    if verdict == _FRAME_CLOSED:
+                        break
+
+                ws._busy = True
+                try:
+                    if runner is not None:
+                        await runner.feed(msg)
+                    elif "bytes" in msg and msg["bytes"] is not None:
+                        await _dispatch_binary(gateway, _run_hook, msg["bytes"], ws)
+                    elif "text" in msg and msg["text"] is not None:
+                        await _dispatch_text(gateway, _run_hook, msg["text"], ws)
+                except WebSocketDisconnect as exc:
+                    disconnect_reason = exc
+                    break
+                except Exception as exc:
+                    await _on_frame_error(exc)
+                finally:
+                    ws._busy = False
+    finally:
+        try:
+            # The heartbeat and the reader's stop watcher end with the loop.
+            if reader is not None:
+                reader.close()
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
+            # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
+            if runner is not None:
+                await runner.close()
+            # ---- @on_disconnect + scope cleanup ----
             try:
-                await ws.close(code=1000)
+                await _run_hook(
+                    gateway.on_disconnect,
+                    gateway.on_disconnect_extractions,
+                )
             except Exception:
-                pass
-        await _finalize_scope(container, request_cache)
+                import logging as _logging
+
+                _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
+            # If the loop exited without peer disconnect, ensure we emitted
+            # a close frame so the client doesn't hang.
+            if ws.connected:
+                try:
+                    await ws.close(code=1000)
+                except Exception:
+                    pass
+        finally:
+            await _release_connection(ws, container, request_cache)
 
         # Publish the disconnect code on the app logger for observability.
         close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
@@ -2309,6 +2352,20 @@ async def _emit_error_frame(ws: WebSocket, exc: LaurenError) -> None:
         pass
 
 
+async def _reject_failed_connect(ws: WebSocket, send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+    """``@on_connect`` raised something unexpected (the current exception): log it, close with 1011."""
+    _stdlib_logging.getLogger("lauren").exception("Error in @on_connect")
+    await send({"type": "websocket.close", "code": 1011})
+
+
+async def _release_connection(ws: WebSocket, container: DIContainer, request_cache: dict[type, Any]) -> None:
+    """The end of every connection: groups and channels let go of it, then its DI scope is torn down."""
+    try:
+        await ws._run_close_hooks()
+    finally:
+        await _finalize_scope(container, request_cache)
+
+
 async def _finalize_scope(
     container: DIContainer,
     request_cache: dict[type, Any],
@@ -2379,6 +2436,10 @@ async def _bind_ws_kwargs(
             container=container,
             request_cache=request_cache,
             owning_module=owning_module,
+            # ``ApiVersion`` reads the gateway's version from its context.
+            execution_context=ExecutionContext(request=request_like)  # type: ignore[arg-type]
+            if ext.source == "api_version"
+            else None,
         )
     return kwargs
 
@@ -2397,6 +2458,10 @@ class _WsRequestAdapter:
 
     def __init__(self, ws: WebSocket) -> None:
         self._ws = ws
+
+    @property
+    def api_version(self) -> str | None:
+        return self._ws.api_version
 
     @property
     def path_params(self) -> dict[str, str]:

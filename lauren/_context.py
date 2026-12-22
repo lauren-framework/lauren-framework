@@ -137,6 +137,7 @@ class ObservabilityRuntime:
         "timings",
         "server_timing",
         "stamps",
+        "render_error",
         "_factory",
     )
 
@@ -154,6 +155,9 @@ class ObservabilityRuntime:
         self.timings = config.phase_timings or self.server_timing
         #: Something is added to every response.
         self.stamps = self.echo or self.server_timing
+        #: ``LaurenApp._render_middleware_error``: ``(error, path) -> Response``, in the app's
+        #: ``error_format``.
+        self.render_error: Callable[..., Any] | None = None
         self._factory = config.request_id_factory
 
     def mint(self) -> str:
@@ -535,6 +539,45 @@ def note_disconnect() -> None:
         context.client_disconnected = True
 
 
+def assign_request_id(
+    request: Any,
+    *,
+    header: str,
+    state_attr: str,
+    trust: bool,
+    accept: re.Pattern[str],
+    generator: Callable[[], str] | None,
+) -> str:
+    """Choose the request id for a middleware and make it the framework's own.
+
+    The first match wins: the id a middleware further out already stored under
+    ``state_attr``, an acceptable inbound ``header``, ``generator()``, the current
+    context's id, a new one. With ``trust=False`` a value the client sent is never
+    returned, whoever accepted it. The current context takes the result, so
+    ``current_context().request_id``, an ``echo_request_id`` header and every middleware
+    name the same id. Storing it under ``state_attr`` is up to the caller.
+    """
+    context = _CURRENT.get()
+    runtime = context._obs if context is not None else DEFAULT_RUNTIME
+    inbound = request.headers.get(header)
+    sent_by_client = () if trust else (inbound, request.headers.get(runtime.header))
+
+    read = getattr(request.state, "get", None)
+    rid = read(state_attr) if read is not None else None
+    if not isinstance(rid, str) or not rid or rid in sent_by_client:
+        if trust and inbound and accept.fullmatch(inbound):
+            rid = inbound
+        elif generator is not None:
+            rid = generator()
+        else:
+            rid = context.request_id if context is not None else runtime.mint()
+            if rid in sent_by_client:
+                rid = runtime.mint()
+    if context is not None:
+        context._request_id = rid
+    return rid
+
+
 class ContextScope:
     """Run a block with a :class:`RequestContext` set, for work that is not an HTTP request.
 
@@ -611,6 +654,7 @@ __all__ = [
     "RequestContext",
     "SERVER_TIMING_MODES",
     "ScopeRef",
+    "assign_request_id",
     "check_observability_config",
     "current_context",
     "header_value",

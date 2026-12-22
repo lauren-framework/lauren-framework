@@ -67,7 +67,13 @@ def _param(param: ParamPlan) -> dict[str, Any]:
 
 def _operation(plan: RoutePlan, operation_id: str | None) -> dict[str, Any]:
     body = plan.body
+    versioned: dict[str, Any] = {}
+    if plan.version is not None:
+        versioned["version"] = plan.version
+    if plan.version_wire is not None:
+        versioned["version_wire"] = list(plan.version_wire)
     return {
+        **versioned,
         "operation_id": operation_id,
         "name": plan.name,
         "method": plan.method,
@@ -117,6 +123,10 @@ def _operation_ids(app: Any) -> dict[Any, str]:
     paths = document.get("paths", {})
     for entry in app.router.routes():
         operation = paths.get(getattr(entry, "path_format", None), {}).get(str(entry.method).lower())
+        if entry.version is not None and isinstance(operation, Mapping):
+            # Versions that share a path share its slot in the document; the others stay unnamed.
+            if operation.get("x-api-version") != entry.version:
+                continue
         if isinstance(operation, Mapping) and isinstance(operation.get("operationId"), str):
             ids[entry.handler_key] = operation["operationId"]
     return ids
@@ -224,6 +234,8 @@ def _plan_of(entry: Mapping[str, Any]) -> RoutePlan:
         stream=entry.get("stream"),
         stream_item=Any if entry.get("stream") == "items" else None,
         server_params=tuple((str(a), str(b)) for a, b in entry.get("server_params", ())),
+        version=entry.get("version"),
+        version_wire=tuple(entry["version_wire"]) if entry.get("version_wire") else None,
     )
 
 
@@ -236,19 +248,17 @@ def build_contract(app: Any) -> ClientContract:
     from ..reflect._plan import compiled_app
 
     app = compiled_app(app)
-    names = {
-        (r.method, (r.host or "") + r.path_template): r.name
-        for r in getattr(getattr(app, "_urls", None), "_table").http.routes
-    }
+    names = {r.key: r.name for r in getattr(getattr(app, "_urls", None), "_table").http.routes}
     ids = _operation_ids(app)
     operations: list[dict[str, Any]] = []
     errors: dict[tuple[str, int], dict[str, Any]] = {}
     for key, ch in sorted(
-        app._handlers.items(), key=lambda item: (item[1].path_template, item[0][0], item[1].host or "")
+        app._handlers.items(),
+        key=lambda item: (item[1].path_template, item[0][0], item[1].host or "", item[1].version or ""),
     ):
         if not ch.route_meta.include_in_schema:
             continue
-        plan = plan_from_handler(key[0], ch, names.get(key))
+        plan = plan_from_handler(key[0], ch, names.get(key), app=app)
         operations.append(_operation(plan, ids.get(key)))
         for cls in plan.raises:
             code, status = str(getattr(cls, "code", "")), int(getattr(cls, "status_code", 0) or 0)

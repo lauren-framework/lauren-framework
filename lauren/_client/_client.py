@@ -43,6 +43,7 @@ class _Core:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
     ) -> None:
         if (app is None) == (contract is None):
             raise TypeError(
@@ -50,6 +51,8 @@ class _Core:
             )
         self.validate_params = validate_params
         self.timeout = timeout
+        #: The API version calls are pinned to (``None``: the app's default version).
+        self.api_version = api_version
         self._errors = error_registry(errors)
         self._cache: dict[Any, _Bound] = {}
         self._app: Any = None
@@ -84,8 +87,8 @@ class _Core:
         return found
 
     def _resolve_app(self, target: Any, route: Any) -> _Bound:
-        named, method, ch = resolve_route(self._app, target, route)
-        plan = plan_from_handler(method, ch, named.name)
+        named, method, ch = _resolve_version(self._app, target, route, self.api_version)
+        plan = plan_from_handler(method, ch, named.name, app=self._app)
         return _Bound(
             plan, lambda values: named.template.expand(values, label=named.label), self._decoder(plan)
         )
@@ -110,6 +113,11 @@ class _Core:
             ]
         elif isinstance(route, str):
             matches = [(e, p) for e, p in matches if route in (e.get("operation_id"), e.get("name"))]
+        if self.api_version is not None:
+            # The pinned version, else a version-neutral operation.
+            matches = [m for m in matches if m[1].version == self.api_version] or [
+                m for m in matches if m[1].version is None
+            ]
         if not matches:
             known = sorted(
                 {
@@ -124,7 +132,9 @@ class _Core:
             )
         if len(matches) > 1:
             listing = ", ".join(f"{p.method} {p.path_template}" for _, p in matches)
-            raise LookupError(f"{target!r} matches {len(matches)} operations ({listing}); pass route=")
+            raise LookupError(
+                f"{target!r} matches {len(matches)} operations ({listing}); pass route= or pin the client with api_version="
+            )
         plan = matches[0][1]
         template = UrlTemplate(plan.path_template)
         return _Bound(plan, lambda values: template.expand(values, label=target), self._decoder(plan))
@@ -158,6 +168,19 @@ class _Core:
         return bound, request
 
 
+def _resolve_version(app: Any, target: Any, route: Any, version: str | None) -> tuple[Any, str, Any]:
+    """:func:`resolve_route` in the client's pinned API version; version-neutral routes serve any."""
+    try:
+        return resolve_route(app, target, route, version)
+    except LookupError:
+        if version is None:
+            raise
+        found = resolve_route(app, target, route)
+        if found[2].version is not None:
+            raise
+        return found
+
+
 def _as_contract(value: Any) -> ClientContract:
     if isinstance(value, ClientContract):
         return value
@@ -185,6 +208,8 @@ class ApiClient:
     or :meth:`from_contract` (no server import); give a custom :class:`Transport` to the
     constructor for anything else. ``validate_params=True`` validates argument values with
     the app's own validators before sending, to tell client bugs from server bugs.
+    ``api_version="2"`` pins every call to that version of a versioned app: the header, query
+    parameter or ``Accept`` value its ``versioning=`` expects is sent for you.
     """
 
     def __init__(
@@ -196,10 +221,16 @@ class ApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
     ) -> None:
         self._transport = transport
         self._core = _Core(
-            app=app, contract=contract, validate_params=validate_params, timeout=timeout, errors=errors
+            app=app,
+            contract=contract,
+            validate_params=validate_params,
+            timeout=timeout,
+            errors=errors,
+            api_version=api_version,
         )
 
     # -- constructors -------------------------------------------------------------
@@ -213,6 +244,7 @@ class ApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
         **options: Any,
     ) -> ApiClient:
         """A client that drives ``app`` through ASGI on the current event loop — no sockets.
@@ -222,7 +254,14 @@ class ApiClient:
         keyword options configure the :class:`~lauren.testing.AsyncTestClient` this builds.
         """
         transport = InProcessTransport(app, client=client, **options)
-        return cls(transport, app=app, validate_params=validate_params, timeout=timeout, errors=errors)
+        return cls(
+            transport,
+            app=app,
+            validate_params=validate_params,
+            timeout=timeout,
+            errors=errors,
+            api_version=api_version,
+        )
 
     @classmethod
     def http(
@@ -235,6 +274,7 @@ class ApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
         **options: Any,
     ) -> ApiClient:
         """A client for the service at ``base_url``; the contract comes from ``app=`` or ``contract=``.
@@ -251,6 +291,7 @@ class ApiClient:
             validate_params=validate_params,
             timeout=timeout,
             errors=errors,
+            api_version=api_version,
         )
 
     @classmethod
@@ -263,6 +304,7 @@ class ApiClient:
         client: Any = None,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
         **options: Any,
     ) -> ApiClient:
         """A client for an app the consumer cannot import, from a saved :class:`ClientContract`.
@@ -275,7 +317,7 @@ class ApiClient:
             if base_url is None:
                 raise TypeError("from_contract needs base_url= (HTTP) or transport=")
             transport = HttpxTransport(base_url, client=client, **options)
-        return cls(transport, contract=contract, timeout=timeout, errors=errors)
+        return cls(transport, contract=contract, timeout=timeout, errors=errors, api_version=api_version)
 
     @classmethod
     def sync_in_process(cls, app: Any, **options: Any) -> SyncApiClient:
@@ -411,10 +453,16 @@ class SyncApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
     ) -> None:
         self._transport = transport
         self._core = _Core(
-            app=app, contract=contract, validate_params=validate_params, timeout=timeout, errors=errors
+            app=app,
+            contract=contract,
+            validate_params=validate_params,
+            timeout=timeout,
+            errors=errors,
+            api_version=api_version,
         )
 
     @classmethod
@@ -426,11 +474,19 @@ class SyncApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
         **options: Any,
     ) -> SyncApiClient:
         """Drive ``app`` through a :class:`~lauren.testing.TestClient` (``client=`` shares an existing one)."""
         transport = SyncInProcessTransport(app, client=client, **options)
-        return cls(transport, app=app, validate_params=validate_params, timeout=timeout, errors=errors)
+        return cls(
+            transport,
+            app=app,
+            validate_params=validate_params,
+            timeout=timeout,
+            errors=errors,
+            api_version=api_version,
+        )
 
     @classmethod
     def http(
@@ -443,6 +499,7 @@ class SyncApiClient:
         validate_params: bool = False,
         timeout: float | None = None,
         errors: Iterable[type] = (),
+        api_version: str | None = None,
         **options: Any,
     ) -> SyncApiClient:
         """The blocking :meth:`ApiClient.http` on ``httpx.Client``."""
@@ -454,6 +511,7 @@ class SyncApiClient:
             validate_params=validate_params,
             timeout=timeout,
             errors=errors,
+            api_version=api_version,
         )
 
     @property

@@ -7,7 +7,7 @@ First-class WebSocket support via `@ws_controller` gateways.
 ### `ws_controller`
 
 ```python
-def ws_controller(path: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, host: str | None = None, name: str | None = None) -> Callable[[C], C]
+def ws_controller(path: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, host: str | None = None, name: str | None = None, protocol: WsProtocol | None = None, limits: WsLimits | None = None, heartbeat: float | None = None, on_message_denied: str = 'reply', strict_events: bool = False, validate_outbound: bool | None = None, concurrency: WsConcurrency | None = None) -> Callable[[C], C]
 ```
 
 Mark a class as a WebSocket gateway mounted at ``path``.
@@ -31,6 +31,18 @@ and registers the gateway at the module root. The bare form
 by ``@module(name=...)``); without it the gateway is reachable by its
 class name or by the class itself.
 
+``protocol`` selects the wire format (a :class:`WsProtocol` instance; the
+default is :class:`JsonEnvelopeProtocol`). ``limits`` (:class:`WsLimits`)
+bounds frame size, rate and idleness per connection, and ``heartbeat`` sends
+the protocol's heartbeat frame every N seconds. ``on_message_denied="close"``
+closes the connection (1008) when a per-message guard denies a frame instead
+of answering with an error. ``strict_events=True`` makes
+:meth:`WebSocket.emit` reject events not declared with :func:`emits`;
+``validate_outbound`` validates declared payloads before sending (default:
+on under ``debug=`` and in :class:`~lauren.testing.WsTestClient`).
+``concurrency`` (:class:`WsConcurrency`) opts in to handling several frames
+of one connection at once, with ``$cancel`` and FIFO lanes.
+
 ### `on_connect`
 
 ```python
@@ -53,7 +65,7 @@ lands wherever ``setattr`` will accept it.
 ### `on_message`
 
 ```python
-def on_message(event: str, summary: str | None = None, description: str | None = None) -> Callable[[F], F]
+def on_message(event: str, summary: str | None = None, description: str | None = None, reply: str = 'auto') -> Callable[[F], F]
 ```
 
 Route one inbound frame event to this method.
@@ -76,6 +88,13 @@ The wildcard event name ``"*"`` matches any event that has no
 specific handler — useful for a catch-all logger. The special name
 ``"__binary__"`` captures binary frames (``bytes``) rather than
 JSON-decoded text frames.
+
+The handler's return value is the frame's reply. ``reply="auto"`` (the
+default) answers a frame that carries a ``ref`` with exactly one correlated
+frame — the value, an acknowledgement for ``None``, or the error — and sends
+nothing for a frame without one; ``"always"`` also replies to frames
+without a ``ref``; ``"never"`` never replies. Names starting with ``$`` are
+reserved for framework control frames and are rejected at startup.
 
 ### `on_disconnect`
 
@@ -203,6 +222,29 @@ dataclasses, and standard JSON types via a permissive default
 handler so rich domain objects can be sent without manual
 coercion.
 
+#### `WebSocket.send_frame`
+
+```python
+def send_frame(self, frame: str | bytes) -> None
+```
+
+Send an encoded protocol frame: text as a text frame, bytes as a binary one.
+
+#### `WebSocket.emit`
+
+```python
+def emit(self, event: Any, data: Any = _NO_DATA) -> None
+```
+
+Push a server-to-client event through the gateway's wire protocol.
+
+``await ws.emit(TokenUsage(...))`` sends the event ``@emits`` registered
+for the object's type; ``await ws.emit("balance_changed", {...})``
+names the event explicitly (declared payloads are validated when the
+gateway validates outbound events; an undeclared name is refused under
+``strict_events=True``). The frame is encoded exactly like a reply
+(``{"event", "data"}`` for the default protocol).
+
 #### `WebSocket.close`
 
 ```python
@@ -232,10 +274,6 @@ auto-created on first reference — no extra ceremony.
 
 Usage::
 
-    @injectable(provides=[BroadcastGroup])
-    class BroadcastRegistry(BroadcastGroup):
-        pass  # register this in a module's providers=[...]
-
     @ws_controller("/chat/{room_id}")
     class ChatGateway:
         def __init__(self, rooms: BroadcastGroup) -> None:
@@ -246,11 +284,13 @@ Usage::
             rid = ws.path_params["room_id"]
             await self._rooms.subscribe(rid, ws)
 
-The default :class:`BroadcastGroup` is safe for single-process
-deployments. Production multi-worker setups should subclass it and
-back it with Redis Pub/Sub (or similar) — the same controller code
-works unchanged because the fan-out surface is just ``subscribe``
-/ ``unsubscribe`` / ``broadcast``.
+An app with a WebSocket gateway gets one shared :class:`BroadcastGroup` to
+inject; bind your own with ``@injectable(provides=[BroadcastGroup])`` or
+``use_value`` to replace it. A connection leaves its groups when it closes.
+
+Groups live in one process. Import ``ChannelsModule`` (:mod:`lauren.channels`)
+and the injected :class:`BroadcastGroup` reaches every worker with no change
+to the code using it; slow clients then no longer hold up a broadcast.
 
 #### `BroadcastGroup.subscribe`
 
@@ -258,7 +298,7 @@ works unchanged because the fan-out surface is just ``subscribe``
 def subscribe(self, group: str, ws: WebSocket) -> None
 ```
 
-Add ``ws`` to ``group``. Idempotent.
+Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected.
 
 #### `BroadcastGroup.unsubscribe`
 
@@ -276,10 +316,9 @@ def unsubscribe_all(self, ws: WebSocket) -> None
 
 Remove ``ws`` from every group it's a member of.
 
-The runtime does **not** call it for you: invoke it from the
-gateway's ``@on_disconnect`` hook so subscriptions don't leak after
-clients drop off (dead sockets are also pruned lazily by
-:meth:`broadcast`).
+Called automatically after ``@on_disconnect``; call it yourself only to
+leave every group while staying connected, or to announce a departure to
+the remaining members from ``@on_disconnect``.
 
 #### `BroadcastGroup.broadcast`
 
@@ -326,20 +365,22 @@ def socketio_controller(path: str, ping_interval_ms: int = 25000, ping_timeout_m
 
 Mount a class as a Socket.IO endpoint at ``path``.
 
-Internally:
+This is :func:`@ws_controller <lauren.ws_controller>` with
+``protocol=SocketIOProtocol(...)`` plus the event mapping: the decorator
 
-1. Discovers every method marked with :func:`on_socketio_event`.
-2. Synthesizes ``@on_connect`` / ``@on_message`` / ``@on_disconnect``
-   hooks on the class that drive the Socket.IO protocol state
-   machine, dispatching inbound packets to the user's
-   :func:`@on_socketio_event` methods.
-3. Applies :func:`@ws_controller <lauren.ws_controller>` so the
-   existing WebSocket runtime (DI, lifecycle, middleware) mounts
-   the route exactly like a hand-written WS gateway.
+1. discovers every method marked with :func:`on_socketio_event` and reads
+   each handler's arity once,
+2. attaches ``@on_connect`` / ``@on_message("*")`` / ``@on_disconnect``
+   methods that translate the protocol's connection lifecycle and Socket.IO
+   packets into calls of those handlers,
+3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
+   WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
+   like any hand-written gateway.
 
-The synthesised hooks live on the class's own ``__dict__``, never
-on a parent class, so the framework rule "inheritance does NOT
-propagate metadata" is preserved.
+The synthesised hooks live on the class's own ``__dict__``, never on a
+parent class, so the framework rule "inheritance does NOT propagate
+metadata" is preserved. The runtime holds no Socket.IO special case: the
+wire format arrives entirely through the protocol.
 
 ### `on_socketio_event`
 

@@ -28,7 +28,6 @@ my_project/
 │       │   ├── auth_module.py
 │       │   └── auth_guard.py
 │       ├── middlewares/
-│       │   ├── cors_middleware.py
 │       │   └── logging_middleware.py
 │       └── interceptors/
 │           └── timing_interceptor.py
@@ -53,13 +52,13 @@ load_dotenv()  # MUST run before any app module is imported
 
 from my_app.app_module import AppModule
 from my_app.interceptors.timing_interceptor import TimingInterceptor
-from my_app.middlewares.cors_middleware import CorsMiddleware
+from lauren.middlewares import cors
 from my_app.middlewares.logging_middleware import LoggingMiddleware
 from lauren import LaurenFactory
 
 app = LaurenFactory.create(
     AppModule,
-    global_middlewares=[CorsMiddleware, LoggingMiddleware],
+    global_middlewares=[cors(allow_origins=["https://app.example.com"]), LoggingMiddleware],
     global_interceptors=[TimingInterceptor],
 )
 ```

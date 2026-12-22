@@ -535,6 +535,8 @@ class Request(UrlAccess):
     # instance ``__dict__``, so an unset attribute reads as "no" and neither
     # ``__init__`` nor ``reset`` pays a store for a request that never needs them.
     _disconnected: bool = False
+    #: The version chosen from a header, query parameter, ... (set by version routing).
+    _api_version: str | None = None
     _body_complete: bool = False
     _body_truncated: bool = False
     _body_waiter: Any = None
@@ -1075,6 +1077,17 @@ class Request(UrlAccess):
 
     def get_matched_route(self) -> Any | None:
         return self._matched_route
+
+    @property
+    def api_version(self) -> str | None:
+        """The API version serving this request, known once it is routed.
+
+        ``None`` before routing, without ``versioning=``, and on a version-neutral route
+        reached by a request that names no known version.
+        """
+        if self._api_version is not None:
+            return self._api_version
+        return getattr(self._matched_route, "version", None)
 
 
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
@@ -1821,6 +1834,11 @@ class ExecutionContext:
     #: The request's :class:`~lauren.RequestContext` (request id, route, trace, baggage),
     #: so a guard or interceptor needs no ``current_context()`` lookup.
     request_context: Any = None
+
+    @property
+    def api_version(self) -> str | None:
+        """The API version serving this request (``request.api_version``), ``None`` when there is none."""
+        return getattr(self.request, "api_version", None)
 
     @overload
     def get_metadata(self, key: MetadataSetKey[T]) -> tuple[T, ...]: ...

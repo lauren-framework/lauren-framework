@@ -81,6 +81,7 @@ from .decorators import controller, get, module
 from .exceptions import StartupError
 from .extractors import Path as PathParam
 from .types import Headers, Request, Response
+from .versioning import VERSION_NEUTRAL, version
 
 
 DotfilesPolicy = Literal["deny", "allow_well_known", "allow"]
@@ -356,6 +357,7 @@ def _option_error(option: str, message: str, **detail: Any) -> StartupError:
 def _static_controller(opts: _Options) -> type:
     """The controller serving one configured tree: ``GET <prefix>/`` and ``GET <prefix>/{*filepath}``."""
 
+    @version(VERSION_NEUTRAL)
     @controller(opts.prefix)
     class _StaticFilesController:
         @get("/", include_in_schema=False)

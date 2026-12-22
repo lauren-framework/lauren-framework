@@ -1,94 +1,21 @@
 ---
 name: security-headers-cors
-description: Adds HTTP security headers (CSP, HSTS, X-Frame-Options, etc.) and a configurable CORS policy to a Lauren application using custom middleware. Use when hardening a production API against clickjacking, MIME sniffing, XSS, and cross-origin abuse.
+description: Hardens a Lauren application with the built-in middlewares of lauren.middlewares - CORS, security headers (CSP, HSTS, X-Frame-Options), trusted hosts, HTTPS redirect, body limits, compression, request ids, access log and timeouts - in the right order and behind a proxy. Use when asked to add or debug CORS or security headers, or to prepare a Lauren API for production.
 ---
 
-> Use `codemap find "SecurityHeadersMiddleware"` to locate any existing security middleware before adding new ones.
+# Security Headers, CORS and the Other Built-in Middlewares
 
-# Security Headers & CORS Policy Configuration
+`lauren.middlewares` ships with `pip install lauren`. Do not write a CORS or
+security-header middleware by hand.
 
-Two middleware classes cover the most common hardening requirements:
+## Start from this
 
-| Middleware | Purpose |
-|---|---|
-| `SecurityHeadersMiddleware` | Injects OWASP-recommended response headers on every reply. |
-| `SimpleCorsMiddleware` | Validates the `Origin` header and injects `Access-Control-*` headers. |
-
-## Default security headers
-
-```python
-DEFAULT_SECURITY_HEADERS = {
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "X-XSS-Protection": "1; mode=block",
-    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
-    "Content-Security-Policy": "default-src 'self'; script-src 'self'; object-src 'none'",
-    "Referrer-Policy": "strict-origin-when-cross-origin",
-    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
-}
-```
-
-## SecurityHeadersMiddleware
-
-```python
-from __future__ import annotations
-
-from lauren import middleware, injectable, Scope
-from lauren.types import Request, Response
-
-@middleware()
-@injectable(scope=Scope.SINGLETON)
-class SecurityHeadersMiddleware:
-    """Appends security headers to every outgoing response."""
-
-    def __init__(self, headers: dict | None = None) -> None:
-        self._headers = headers or DEFAULT_SECURITY_HEADERS
-
-    async def dispatch(self, request: Request, call_next) -> Response:
-        response = await call_next(request)
-        for key, value in self._headers.items():
-            response = response.with_header(key, value)
-        return response
-```
-
-## SimpleCorsMiddleware
-
-```python
-@middleware()
-@injectable(scope=Scope.SINGLETON)
-class SimpleCorsMiddleware:
-    """Basic CORS policy: validates Origin, adds Access-Control-* headers."""
-
-    def __init__(
-        self,
-        allow_origins: list[str] | None = None,
-        allow_methods: list[str] | None = None,
-        allow_headers: list[str] | None = None,
-    ) -> None:
-        self._allow_origins = set(allow_origins or ["*"])
-        self._allow_methods = allow_methods or ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
-        self._allow_headers = allow_headers or ["Content-Type", "Authorization"]
-
-    async def dispatch(self, request: Request, call_next) -> Response:
-        origin = request.headers.get("origin", "")
-        if "*" in self._allow_origins or origin in self._allow_origins:
-            response = await call_next(request)
-            cors_origin = origin if origin else "*"
-            response = response.with_header("Access-Control-Allow-Origin", cors_origin)
-            response = response.with_header(
-                "Access-Control-Allow-Methods", ", ".join(self._allow_methods)
-            )
-            response = response.with_header(
-                "Access-Control-Allow-Headers", ", ".join(self._allow_headers)
-            )
-            return response
-        return await call_next(request)
-```
-
-## Module wiring
-
-```python
-from lauren import module, controller, get, LaurenFactory
+```python run
+from lauren import LaurenFactory, ProxyConfig, controller, get, module
+from lauren.middlewares import (
+    body_size_limit, cors, gzip, https_redirect, rate_limit, request_id,
+    request_log, security_headers, timeout, trusted_hosts,
+)
 
 @controller("/api")
 class ApiController:
@@ -96,49 +23,62 @@ class ApiController:
     async def data(self) -> dict:
         return {"hello": "world"}
 
-@module(controllers=[ApiController], providers=[SecurityHeadersMiddleware, SimpleCorsMiddleware])
-class AppModule:
-    pass
+@module(controllers=[ApiController])
+class AppModule: ...
 
 app = LaurenFactory.create(
     AppModule,
-    global_middlewares=[SecurityHeadersMiddleware, SimpleCorsMiddleware],
+    global_middlewares=[                          # the first is the outermost
+        request_id(),
+        request_log(),
+        security_headers(
+            hsts="max-age=300",                   # raise it once every subdomain has HTTPS
+            csp="default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        ),
+        trusted_hosts(allowed_hosts=["api.example.com"]),
+        https_redirect(exempt_paths=["/health"]),
+        cors(allow_origins=["https://app.example.com"], allow_credentials=True,
+             allow_headers=["authorization", "content-type"]),
+        rate_limit(per_minute=100),               # inside cors: browsers can read a 429
+        body_size_limit(max_bytes=1_000_000),
+        gzip(),
+        timeout(seconds=30),
+    ],
+    proxy=ProxyConfig(trusted=["10.0.0.0/8"]),    # only behind a proxy: its real addresses
 )
 ```
 
-## Custom CSP per environment
+Leave out what the application does not need.
 
-Pass `headers=` to override defaults. Use `use_value` / `use_factory` to wire environment-specific configuration:
+## Check these
 
-```python
-from lauren._di.custom import use_factory
+- **Is there a reverse proxy or load balancer?** Then `proxy=ProxyConfig(trusted=[...])` is
+  required. Without it `https_redirect` loops and all clients share one rate limit. Never read
+  `X-Forwarded-*` yourself: use `request.scheme`, `request.host` and `request.client`.
+- **Is there more than one worker?** Share rate limits with `RedisRateLimitStore`; see
+  [`api-rate-limiting`](../api-rate-limiting/SKILL.md).
+- **Do health checks use an IP address as host?** Add it to `allowed_hosts`.
+- **Does every subdomain support HTTPS?** Only then use the default `hsts` (one year,
+  `includeSubDomains`).
+- **Does the page need its own CSP?** There is no default; `csp=` sets one. A header the handler
+  sets itself is kept.
+- **Are uploads larger than 1 MiB?** Raise the factory's `max_body_size` as well.
+- **Do URLs carry signatures?** Set `referrer_policy="no-referrer"` so that `sig` / `exp` do not
+  leak. See [URLs, Proxies & Signed Links](../../docs/guides/urls-and-proxies.md).
 
-def make_security_headers() -> SecurityHeadersMiddleware:
-    csp = os.environ.get("CSP_POLICY", "default-src 'self'")
-    return SecurityHeadersMiddleware(headers={
-        **DEFAULT_SECURITY_HEADERS,
-        "Content-Security-Policy": csp,
-    })
-```
+## When something is wrong
 
-## Production CORS with specific origins
+| Symptom | Cause |
+|---|---|
+| Endless redirects, or everybody gets `429` together | The proxy is not in `ProxyConfig(trusted=...)` |
+| `MiddlewareOptionError` about credentials | `allow_credentials=True` needs explicit origins |
+| `Authorization` is refused in a preflight | Name it in `allow_headers`; `*` does not cover it |
+| A CORS error for a `4xx` / `5xx` in the browser | A middleware outside `cors` answered or raised |
+| `412` for `If-Match` | `gzip` made the `ETag` weak; send `Cache-Control: no-transform` |
+| `UserWarning` about host validation | `trusted_hosts(allowed_hosts=["*"])` checks nothing |
+| No access log | Python's `logging` does not show `INFO` for `lauren.access` |
 
-```python
-CORS_ALLOW_ORIGINS = [
-    "https://app.example.com",
-    "https://admin.example.com",
-]
-
-app = LaurenFactory.create(
-    AppModule,
-    global_middlewares=[SecurityHeadersMiddleware, SimpleCorsMiddleware],
-    # Pass specific origins via global_providers + use_factory or subclass SimpleCorsMiddleware
-)
-```
-
-`SimpleCorsMiddleware` does not answer preflights or handle credentials, `Max-Age` or `Vary`, and core
-ships no CORS middleware. If you need them, add them here (see the
-[preflight-aware example](../migrating-from-fastapi/middleware.md#cors)) or configure the reverse proxy.
+Every option: [Built-in Middlewares](../../docs/guides/middlewares.md).
 
 ## Cache policy on authenticated routes
 
@@ -184,30 +124,20 @@ Start with `strict_content_type="warn"` to log offending clients first. Form-enc
 routes that use cookie auth still need a CSRF token; core does not provide one, so
 check it in a guard or middleware.
 
-## HTTPS redirect behind a reverse proxy
-
-Configure `proxy=ProxyConfig(trusted=["10.0.0.0/8"])` on `LaurenFactory.create`
-and have your proxy supply `X-Forwarded-Proto`. Middleware should read
-`request.scheme` (`"https"` for a client using TLS), **not** parse
-`X-Forwarded-Proto` itself or derive a scheme from `request.url` (which is
-`path?query` in 1.x). Core has no HTTPS redirect: do it in the reverse
-proxy, or in a middleware that reads `request.scheme` after `ProxyConfig`
-resolves the trusted peer. Only send HSTS over HTTPS; for
-signed URLs use `Referrer-Policy: no-referrer` to avoid leaking `sig`/`exp`
-through outbound links. See
-[URLs, Proxies & Signed Links](../../docs/guides/urls-and-proxies.md).
-
 ## Testing
 
-```python
-def test_security_headers_present():
-    client = build_client()
-    r = client.get("/api/data")
-    assert r.header("x-frame-options") == "DENY"
-    assert r.header("x-content-type-options") == "nosniff"
+```python run
+from lauren.testing import TestClient
 
-def test_cors_allow_origin_added():
-    client = build_client()
-    r = client.get("/api/data", headers={"origin": "https://app.example.com"})
-    assert r.header("access-control-allow-origin") == "https://app.example.com"
+client = TestClient(LaurenFactory.create(
+    AppModule,
+    global_middlewares=[security_headers(), cors(allow_origins=["https://app.example.com"])],
+))
+
+ok = client.get("/api/data", headers={"origin": "https://app.example.com"})
+assert ok.header("x-frame-options") == "DENY"
+assert ok.header("access-control-allow-origin") == "https://app.example.com"
+
+other = client.get("/api/data", headers={"origin": "https://evil.example"})
+assert other.header("access-control-allow-origin") is None
 ```

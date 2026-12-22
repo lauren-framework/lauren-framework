@@ -135,6 +135,9 @@ core ideas:
 * **Modules own their URLs and policies.** `@module(prefix=..., guards=[...])`,
   `RouterModule` / `Route` for nested areas and `global_prefix=` put a whole
   feature area under one prefix and one guard stack, validated at startup.
+* **API versions as routes, not `if` statements.** `@version("2")` gives each
+  version its own typed handler (path, header, query or media-type strategy);
+  `@deprecated(sunset=...)` announces its retirement with standard headers.
 * **AI-ready by default.** Public surface is mirrored in
   [`llms.txt` / `llms-full.txt`](https://lauren.uvwx.ai/llms.txt) and exported
   in `__all__` — a CI hook keeps the two in lock-step.
@@ -275,6 +278,11 @@ core ideas:
   decoded with msgspec when installed (pydantic bodies in one pass);
   `ContentConfig(codecs=[MsgpackCodec()])` adds MessagePack, negotiated from
   `Accept` with `Vary: Accept` (406 with `strict_accept=True`).
+* **Real-time channels** — `ChannelsModule.for_root()` + `Channels`: topics that
+  reach WebSocket and SSE clients on every worker, `send_to_user`, presence with
+  diffs, `TopicPolicy` join authorization, `Last-Event-ID` replay and bounded
+  buffers for slow clients. The backplane is a small `PubSub` protocol (in-memory
+  in core) with a contract test suite for other backends.
 * **Stores & caching** — one async key-value `Store` protocol (bounded
   `MemoryStore` in core; Redis and friends plug in) behind sessions, session
   revocation, the `Cache` service (`get_or_set` with single-flight, tag
@@ -300,6 +308,16 @@ core ideas:
   classes rebuilt from the envelope. List parameters repeat their key, uploads
   go multipart, and `generate_python_client` writes a standalone typed package
   with a `--check`-style drift gate.
+* **Built-in middlewares** — `lauren.middlewares` has `cors`, `rate_limit`
+  (in memory or Redis), `gzip`, `security_headers`, `request_id`,
+  `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit` and
+  `timeout`. Forwarded headers only count from a proxy you trust. See
+  [Built-in Middlewares](docs/guides/middlewares.md).
+* **Structured logging** — `LoggingModule` provides an injectable
+  `LoggingService`: fields, context that follows a request into its background
+  tasks, secret redaction, sampling, and console, rotating-file, queue,
+  `logging` and structlog backends. See
+  [Logging Pipeline](docs/guides/logging-pipeline.md).
 * **Static files** — `StaticFilesModule.for_root("/assets", directory="./public")`
   streams files with `ETag` / `Last-Modified` validators and `Range`,
   `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
@@ -348,6 +366,9 @@ Optional extras:
 * `pip install "lauren[pydantic]"` — adds `pydantic>=2.0` for Pydantic-backed validation and `PydanticEncoder`.
 * `pip install "lauren[msgspec]"` — adds `msgspec>=0.18` for struct-based serialisation.
 * `pip install "lauren[full]"` — installs both.
+* `pip install "lauren[redis]"` — adds `redis>=5.0` for the shared rate-limit store.
+* `pip install "lauren[structlog]"` — adds `structlog>=24.0` for `StructlogBackend`.
+* `pip install "lauren[otel]"` — adds `opentelemetry-api>=1.20` for `OpenTelemetryProcessor`.
 
 ## Installation
 
@@ -524,6 +545,24 @@ app = LaurenFactory.create(AppModule, global_prefix="/api")   # /api/admin/users
 `RouterModule.register([Route("/admin", AdminModule, children=[...])])` nests
 areas explicitly (`imports=` never routes); see the
 [module routing guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/module-routing.md).
+Two generations of an endpoint live side by side as two typed controllers:
+
+```python
+@version("1")
+@deprecated(sunset=date(2027, 3, 1), successor="users.show")   # Sunset + Link headers
+@controller("/users", name="users")
+class UsersV1: ...
+
+@version("2")
+@controller("/users", name="users")
+class UsersV2: ...
+
+app = LaurenFactory.create(AppModule, versioning=Versioning.uri())   # /v1/users, /v2/users
+```
+
+`Versioning.header()`, `.query()` and `.media_type()` keep one URL per resource; see the
+[API versioning guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/api-versioning.md).
+
 A module that is configured per application is a `ConfigurableModule`
 (`MailerModule.for_root(options)`, `for_root_async(...)`), and infrastructure
 modules can expose their exports app-wide with `@module(is_global=True)`.
@@ -882,13 +921,16 @@ full tables, the method and the pinned dependency set are on the
 | `msgspec` | Alternative fast JSON encoder via `MsgspecEncoder` |
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
 | `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
+| `redis` | `RedisRateLimitStore` of `lauren.middlewares` (`lauren[redis]`) |
+| `structlog` / `opentelemetry-api` | `StructlogBackend` and `OpenTelemetryProcessor` of `lauren.logging` (`lauren[structlog]`, `lauren[otel]`) |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
 
 ## Extension packages
 
-The core stays small: CORS, rate limiting, compression, CSRF tokens, host
-allow-lists, authentication schemes and telemetry exporters are not built in. Write them as a
+CORS, rate limiting, compression, security headers, host allow-lists and structured logging are
+[built in](https://lauren.uvwx.ai/guides/middlewares/). CSRF tokens, authentication schemes and
+telemetry exporters are not. Write them as a
 [middleware](https://lauren.uvwx.ai/guides/custom-middleware/) or
 [guard](https://lauren.uvwx.ai/guides/custom-guards/), or let the reverse proxy handle them.
 
@@ -899,7 +941,7 @@ middlewares, providers, modules and lifecycle callbacks behind one validated
 ```python
 app = LaurenFactory.create(
     AppModule,
-    plugins=[CorsPlugin(allow_origins=["https://app.example.com"])],  # your plugin
+    plugins=[TenancyPlugin(header="x-tenant")],  # your plugin
 )
 ```
 

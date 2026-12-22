@@ -148,12 +148,9 @@ class ChatGateway:
 Register in a module just like an HTTP controller:
 
 ```python
-from lauren import BroadcastGroup, injectable, module
+from lauren import module
 
-@injectable(provides=[BroadcastGroup])   # BroadcastGroup itself is not @injectable
-class Rooms(BroadcastGroup): ...
-
-@module(controllers=[ChatGateway], providers=[Rooms])
+@module(controllers=[ChatGateway])   # BroadcastGroup is injectable without registration
 class ChatModule:
     pass
 ```

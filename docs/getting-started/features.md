@@ -289,6 +289,10 @@ Per-request traces fire at `DEBUG` for 2xx/3xx, `WARN` for 4xx, `ERROR` for 5xx.
 [Lauren] 18:22:01.314  INFO  [Shutdown]       Shutdown complete. Goodbye.
 ```
 
+For your application's own logs, `LoggingModule` in the same package provides an injectable `LoggingService` with structured fields, per-request context, secret redaction and several backends. See the [Logging Pipeline guide](../guides/logging-pipeline.md).
+
+CORS, rate limits, compression, security headers and more come with `lauren.middlewares`. See [Built-in Middlewares](../guides/middlewares.md).
+
 ## 15. Graceful shutdown with signals
 
 ```python
@@ -307,6 +311,7 @@ Four phases, all logged: drain → `on_shutdown` callbacks → `@pre_destruct` h
 ## 16. WebSockets, SSE, and Socket.IO
 
 * **WebSockets** — `@ws_controller` gateways with `@on_connect`, `@on_message("event")`, and `@on_disconnect` hooks; typed Pydantic frames; `BroadcastGroup` for room-scoped fan-out.
+* **Channels** — `ChannelsModule.for_root()` + `Channels`: topics shared by WebSocket and SSE clients, `send_to_user`, presence, `TopicPolicy` authorization, `Last-Event-ID` replay, bounded buffers for slow clients, and a `PubSub` protocol for several workers ([guide](../guides/channels.md)).
 * **Server-Sent Events** — `Response.sse(async_iter)` or `EventStream` with `keep_alive=N` for long-lived browser streams and `Last-Event-ID` resumability.
 * **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter that lets the official `socket.io-client` connect with no glue.
 

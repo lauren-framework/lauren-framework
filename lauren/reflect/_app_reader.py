@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from ._responses import route_responses
-from ._types import ReflectedRoute, ReflectedWsGateway, ReflectedWsMessage
+from ._types import ReflectedChannels, ReflectedRoute, ReflectedWsGateway, ReflectedWsMessage
 
 if TYPE_CHECKING:
     pass
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "get_all_routes",
     "get_all_ws_gateways",
+    "get_channels",
     "get_route_metadata",
 ]
 
@@ -52,15 +53,12 @@ def get_all_routes(app: Any) -> tuple[ReflectedRoute, ...]:
     return tuple(result)
 
 
-def _route_names(app: Any, kind: str) -> dict[tuple[str, str], str | None]:
-    """``(method, path template) → route name`` from the app's URL registry."""
+def _route_names(app: Any, kind: str) -> dict[Any, str | None]:
+    """Compiled handler / gateway key → route name, from the app's URL registry."""
     table = getattr(getattr(app, "_urls", None), "_table", None)
     if table is None:
         return {}
-    return {
-        (r.method, (getattr(r, "host", None) or "") + r.path_template): r.name
-        for r in getattr(table, kind).routes
-    }
+    return {r.key: r.name for r in getattr(table, kind).routes}
 
 
 def _reflected(method: str, path_template: str, ch: Any, name: str | None = None) -> ReflectedRoute:
@@ -79,7 +77,9 @@ def _reflected(method: str, path_template: str, ch: Any, name: str | None = None
         description=rm.description,
         response_model=rm.response_model,
         responses=dict(rm.responses),
-        deprecated=rm.deprecated,
+        deprecated=rm.deprecated or getattr(ch, "deprecation", None) is not None,
+        version=getattr(ch, "version", None),
+        deprecation=getattr(ch, "deprecation", None),
         operation_id=rm.operation_id,
         include_in_schema=rm.include_in_schema,
         tags=tuple(rm.tags),
@@ -154,16 +154,40 @@ def get_all_ws_gateways(app: Any) -> tuple[ReflectedWsGateway, ...]:
                 messages=tuple(messages),
                 owning_module=gw.owning_module,
                 host=gw.host,
-                name=names.get(("WEBSOCKET", path_template)),
+                name=names.get(path_template),
                 emits=tuple(gw.emits.declared.values()),
                 protocol=gw.protocol,
                 limits=gw.limits,
+                version=getattr(gw, "version", None),
             )
         )
     return tuple(result)
 
 
-def get_route_metadata(app: Any, method: str, path: str, *, host: str | None = None) -> ReflectedRoute | None:
+def get_channels(app: Any) -> ReflectedChannels | None:
+    """Return the channels configuration of *app*, or ``None`` without ``ChannelsModule``.
+
+    Available as soon as ``LaurenFactory.create`` returned.
+    """
+    hub = getattr(app, "_channels", None)
+    if hub is None:
+        return None
+    options = hub._options
+    return ReflectedChannels(
+        backend=type(hub._pubsub),
+        distributed=bool(getattr(hub._pubsub, "distributed", True)),
+        presence_store=type(hub._store),
+        presence_ttl=hub.presence._ttl,
+        policies=tuple((pattern.source, cls) for pattern, cls in hub._policies.entries),
+        default_policy=options.default_policy,
+        history=tuple((pattern, hub._history.match(pattern)) for pattern in hub._history.patterns),
+        slow_consumer=options.slow_consumer,
+    )
+
+
+def get_route_metadata(
+    app: Any, method: str, path: str, *, host: str | None = None, version: str | None = None
+) -> ReflectedRoute | None:
     """Return the :class:`~lauren.reflect.ReflectedRoute` for *(method, path)*,
     or ``None`` if the route is not registered or the app has not started.
 
@@ -171,6 +195,8 @@ def get_route_metadata(app: Any, method: str, path: str, *, host: str | None = N
     ``"/users/{id}"``), not a concrete URL (e.g. ``"/users/42"``).
     For host-routed entries, pass the canonical host pattern as ``host=``;
     the returned ``full_path`` remains the path, not the internal lookup key.
+    When API versions share a path (``Versioning.header`` and friends), ``version=``
+    picks one; by default it is the app's default version, else the version-neutral route.
 
     Example::
 
@@ -181,9 +207,16 @@ def get_route_metadata(app: Any, method: str, path: str, *, host: str | None = N
     if not getattr(app, "_started", False):
         return None
     handlers: dict[Any, Any] = getattr(app, "_handlers", {})
-    ch = handlers.get((method.upper(), (host or "") + path))
-    if ch is None:
-        return None
-    return _reflected(
-        method.upper(), path, ch, _route_names(app, "http").get((method.upper(), (host or "") + path))
+    base = (host or "") + path
+    config = getattr(getattr(app, "_versions", None), "config", None)
+    wanted = version if version is not None or config is None else config.default
+    keys = (
+        [(method.upper(), base)]
+        if wanted is None
+        else [(method.upper(), f"{base}#{wanted}"), (method.upper(), base)]
     )
+    for key in keys:
+        ch = handlers.get(key)
+        if ch is not None and version in (None, ch.version):
+            return _reflected(method.upper(), path, ch, _route_names(app, "http").get(key))
+    return None

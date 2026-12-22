@@ -104,37 +104,19 @@ class AppModule:
     LaurenFactory.create() kwargs, not here."""
 ```
 
-### CORS middleware (from lauren-eats)
-
-Global middleware handling OPTIONS preflight and injecting CORS headers:
+### CORS
 
 ```python
-from lauren import middleware
-from lauren.types import CallNext, Request, Response
+from lauren.middlewares import cors
 
-ALLOWED_ORIGINS = frozenset({"http://localhost:3000", "http://127.0.0.1:3000"})
-
-@middleware()
-class CorsMiddleware:
-    async def dispatch(self, request: Request, call_next: CallNext) -> Response:
-        origin = request.headers.get("origin", "")
-        if request.method == "OPTIONS":
-            return Response(b"", status=204).with_headers(_cors_headers(origin))
-        response = await call_next(request)
-        return response.with_headers(_cors_headers(origin))
-
-def _cors_headers(origin: str) -> dict[str, str]:
-    allowed = origin if origin in ALLOWED_ORIGINS else "*"
-    return {
-        "access-control-allow-origin": allowed,
-        "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-        "access-control-allow-headers": "Content-Type, Authorization",
-        "access-control-max-age": "86400",
-    }
-
-# Register globally:
-app = LaurenFactory.create(AppModule, global_middlewares=[CorsMiddleware])
+app = LaurenFactory.create(
+    AppModule,
+    global_middlewares=[cors(allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"])],
+)
 ```
+
+`lauren.middlewares` also has rate limits, gzip, security headers and more: see
+[`security-headers-cors`](../security-headers-cors/SKILL.md).
 
 ### Timing interceptor (from lauren-eats)
 

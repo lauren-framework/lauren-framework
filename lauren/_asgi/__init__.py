@@ -37,6 +37,7 @@ from .._http._policy import (
     parse_default_cache_control,
     require_if_match as _require_if_match,
 )
+from .._channels import install_channels
 from .._stores import install_stores
 from ..serialization import (
     _ACTIVE_FALLBACK,
@@ -94,7 +95,6 @@ from ..decorators import (
     RouteMeta,
 )
 from ..exceptions import (
-    BadRequestError,
     ExceptionHandlerConfigError,
     ExtractorError,
     ForbiddenError,
@@ -103,7 +103,6 @@ from ..exceptions import (
     LaurenError,
     LifecycleViolationError,
     MethodNotAllowedError,
-    RouteNotFoundError,
     RouterConflictError,
     StartupError,
     UnsupportedMediaTypeError,
@@ -195,6 +194,8 @@ from .._pagination import (
     resolve_app as _resolve_pagination,
 )
 from .._pagination._config import BUILTIN_DEFAULTS as _PAGINATION_DEFAULTS
+from .._versioning._runtime import VersionRuntime
+from .._versioning._strategies import Versioning
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
 from .._urls._module import (
     build_route_table as _build_route_table,
@@ -383,6 +384,17 @@ class CompiledHandler:
     #: tree ancestors included). Its guards / interceptors / middlewares / exception handlers are
     #: already inside this handler's chains; OpenAPI tags, caching and reflection read the rest.
     module_policies: Any = None
+    #: The API version this handler serves (``None``: version-neutral, or no ``versioning=``).
+    version: str | None = None
+    #: Effective :class:`~lauren.versioning.Deprecation` (route > controller > module > version).
+    deprecation: Any = None
+    #: What versioning and deprecation add to responses, or ``None`` for nothing.
+    version_policy: Any = None
+
+    @property
+    def versions(self) -> tuple[str, ...]:
+        """:attr:`version` as the set OpenAPI documents filter on (empty: version-neutral)."""
+        return () if self.version is None else (self.version,)
 
 
 #: The only method of a cross-site "simple" request that carries a body
@@ -1251,6 +1263,8 @@ class LaurenApp:
         # ``_running`` are derived from it.
         self._lifecycle_state = AppLifecycleState.CREATED
         self._in_flight: set[asyncio.Task[Any]] = set()
+        # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
+        self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
         # factory sets it and ``startup()`` resolves it before any hook runs.
         self._config_pending: Any = None
@@ -1364,11 +1378,15 @@ class LaurenApp:
         #: The app's URL builder (named routes, ``public_base_url``, signing);
         #: the factory replaces this unbound one and binds the route table.
         self._urls: UrlBuilder = UrlBuilder()
+        # The ``versioning=`` option, compiled; ``_version_routing`` only when versions share paths.
+        self._versions: Any = None
+        self._version_routing: VersionRuntime | None = None
         #: Trusted reverse proxies (``proxy=``); ``None``: forwarding headers ignored.
         self._proxy: CompiledProxy | None = None
         #: Request ids, ``Server-Timing`` and phase timings (``observability=``) plus this
         #: app's bus; the factory replaces it with the validated configuration.
         self._observability = ObservabilityRuntime(ObservabilityConfig(), self._signals)
+        self._observability.render_error = self._render_middleware_error
 
     # -- Introspection -----------------------------------------------------
 
@@ -1872,6 +1890,8 @@ class LaurenApp:
         await self._signals.emit(ShutdownBegin(app=self))
         if self._scheduling is not None:
             self._scheduling.stop_firing()
+        if self._channels is not None:
+            self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
         # 1. Drain in-flight requests.
         if self._in_flight:
@@ -2378,6 +2398,16 @@ class LaurenApp:
         logger.warning(message)
         self._logger.warn(message, context="ResponseContract", route=route, error=type(exc).__name__)
 
+    def _render_middleware_error(self, err: LaurenError, path: str) -> Response:
+        """Render an error a built-in middleware answers with (reached through the request context)."""
+        return _error_response(
+            err,
+            error_format=self._error_format,
+            encoder=self._json_encoder,
+            instance=_instance_reference(path),
+            problem_type_base=self._problem_type_base,
+        )
+
     def _routing_path(self, request: Request) -> str:
         """The path the router matches: the raw path under ``match_raw_path``, else ``request.path``."""
         if self._match_raw_path:
@@ -2609,7 +2639,13 @@ class LaurenApp:
                     # --- Routing ---
                     _t_route = time.perf_counter() if _tm is not None else 0.0
                     try:
-                        if self._host_routing:
+                        if self._version_routing is not None:
+                            entry, params, host_params = self._version_routing.find(
+                                req, self._routing_path(req)
+                            )
+                            if host_params:
+                                req._host_params = MappingProxyType(host_params)
+                        elif self._host_routing:
                             entry, params, host_params = self._router.find_host(
                                 req.method,
                                 self._routing_path(req),
@@ -2625,7 +2661,8 @@ class LaurenApp:
                         if _ctx is not None:
                             _ctx.route = self._observability.unmatched
                         return self._slash_redirect(req, redirect.path)
-                    except (RouteNotFoundError, MethodNotAllowedError, BadRequestError) as e:
+                    except HTTPError as e:
+                        # No route, wrong method, malformed path, unsupported API version.
                         if _ctx is not None:
                             _ctx.route = self._observability.unmatched
                         if (
@@ -2765,6 +2802,8 @@ class LaurenApp:
                         _negotiated: str | None = None
                         if _negotiation is not None:
                             _accept = req2.headers.get("accept")
+                            if self._version_routing is not None:
+                                _accept = self._version_routing.plain_accept(_accept)
                             _negotiated = _negotiation.select(_accept)
                             if _negotiated is None and _negotiation.early:
                                 raise _negotiation.not_acceptable(_accept)
@@ -3000,7 +3039,11 @@ class LaurenApp:
                         self._log_unhandled(e, req, origin=route_origin)
                         return self._internal_error_response(e, encoder=effective_encoder, request=req)
 
+                    # ``Vary`` / ``Deprecation`` / ``Sunset`` / 410 after a sunset (``None``: nothing to do).
+                    _version_policy = compiled.version_policy
                     try:
+                        if _version_policy is not None:
+                            _version_policy.enter(req)
                         # Per-route onion chain (global mw already wraps
                         # _route_and_run). Built inside the route boundary
                         # so a middleware that fails to resolve (e.g. a
@@ -3030,9 +3073,10 @@ class LaurenApp:
                                 owning_module=mw_owning,
                             )
                             chain = _wrap_middleware(mw_instance, chain)
-                        return await chain(req)
+                        routed = await chain(req)
                     except Exception as e:
-                        return await _render_route_error(e)
+                        routed = await _render_route_error(e)
+                    return routed if _version_policy is None else _version_policy.apply(req, routed)
 
                 # Build global middleware onion around _route_and_run.
                 # Global middlewares see every request before routing, so they
@@ -4104,6 +4148,7 @@ class LaurenFactory:
         observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
+        versioning: Versioning | None = None,
         options: AppOptions | None = None,
         plugins: Sequence[LaurenPlugin] = (),
     ) -> LaurenApp:
@@ -4248,6 +4293,13 @@ class LaurenFactory:
         module's own controllers), controller classes, or exact pre-prefix path
         templates; an entry that names nothing fails startup
         (``reason="unknown_prefix_exclusion"``).
+
+        ``versioning`` (``Versioning.uri(default="1")``, ``.header(...)``, ``.query(...)``,
+        ``.media_type(...)``, ``.vendor_media_type(...)``, ``.custom(...)`` or ``.any_of(...)``;
+        see :mod:`lauren.versioning`) enables ``@version(...)``: several versions of a route,
+        selected before guards run. ``openapi_url="/openapi/{version}.json"`` then serves one
+        document per version. ``None`` (the default) changes nothing.
+
         ``options`` (an :class:`~lauren.AppOptions`) carries every option above
         as one value, shared with ``Lauren(options=...)``; passing an option both
         ways raises :class:`~lauren.exceptions.DecoratorUsageError`. ``plugins``
@@ -4342,6 +4394,7 @@ class LaurenFactory:
             logger=_log,
         )
 
+        api_versions = VersionRuntime(versioning, logger=_log)
         openapi_config = _resolve_openapi(
             openapi,
             {
@@ -4578,6 +4631,10 @@ class LaurenFactory:
             graph, container, encoder=json_encoder if json_encoder is not None else get_active_encoder()
         )
 
+        # Real-time channels (``ChannelsModule.for_root``), or a default
+        # ``BroadcastGroup`` for apps with a WebSocket gateway and none of their own.
+        channels = install_channels(graph, container)
+
         # Install per-module visible-token sets. A module sees its own
         # providers, its own controllers, and anything re-exported by a
         # module it imports (transitively).
@@ -4725,8 +4782,9 @@ class LaurenFactory:
                     "host",
                     None,
                 )
-                for rmeta in route_metas:
-                    full_path = composer.http_path(ctrl_cls, ctrl_meta.prefix, rmeta.path)
+                for rmeta, route_version, full_path in api_versions.expand(
+                    composer, ctrl_cls, ctrl_meta.prefix, fn, module_policies, route_metas
+                ):
                     if routing_config.infer_converters:
                         full_path = _infer_converters(full_path, fn)
                     try:
@@ -4742,6 +4800,8 @@ class LaurenFactory:
                                 "binding": binding,
                             },
                             host=ctrl_host,
+                            version=route_version,
+                            version_tree=api_versions.same_path and route_version is not None,
                         )
                     except RouterConflictError as exc:
                         from .._diagnostics import enrich_startup_error
@@ -4750,7 +4810,9 @@ class LaurenFactory:
                             (
                                 r
                                 for r in router.routes()
-                                if r.method == rmeta.method and r.path_template == full_path
+                                if r.method == rmeta.method
+                                and r.path_template in (full_path, exc.detail.get("existing"))
+                                and r.version == route_version
                             ),
                             None,
                         )
@@ -4912,6 +4974,7 @@ class LaurenFactory:
                         disconnect_policy=route_disconnect,
                         timeout=route_timeout,
                         lifetime=route_lifetime,
+                        version=route_version,
                     )
                     compiled_handlers[entry.handler_key] = compiled
                     _log.log(
@@ -4930,7 +4993,10 @@ class LaurenFactory:
         # document itself.
         from .._openapi._routes import register_docs_routes
 
-        docs_controller, bind_docs = register_docs_routes(router, compiled_handlers, openapi_config)
+        openapi_config, version_pages = api_versions.expand_documents(openapi_config)
+        docs_controller, bind_docs = register_docs_routes(
+            router, compiled_handlers, openapi_config, version_pages
+        )
         if docs_controller is not None:
             container.register(docs_controller)
         from .._asyncapi._routes import register_asyncapi_routes
@@ -5031,6 +5097,7 @@ class LaurenFactory:
             ws_limits=ws_limits,
             debug=debug_config is not None,
             composer=composer,
+            versions=api_versions,
         )
         composer.verify()
         ws_router.freeze()
@@ -5076,15 +5143,19 @@ class LaurenFactory:
             logger=_log,
             http_entries=router.routes(),
             ws_entries=ws_router.routes(),
+            default_version=versioning.default if versioning is not None else None,
+            version_query=api_versions.query_for,
         )
-        http_names = {(r.method, (r.host or "") + r.path_template): r.name for r in route_table.http.routes}
-        ws_names = {(r.host or "") + r.path_template: r.name for r in route_table.ws.routes}
+        http_names = {r.key: r.name for r in route_table.http.routes}
+        ws_names = {r.key: r.name for r in route_table.ws.routes}
         for entry in router.routes():
             entry.name = http_names.get(entry.handler_key)
             compiled_handlers[entry.handler_key].route_name = entry.name
         for entry in ws_router.routes():
             entry.name = ws_names.get(entry.handler_key[1])
             ws_gateways[entry.handler_key[1]].route_name = entry.name
+        # Deprecations, ``Vary`` and version reports: one policy per route that needs any.
+        api_versions.finish(compiled_handlers, ws_gateways, route_table, router)
 
         # State provenance: a parameter injecting a ``StateKey(...,
         # require_provider=True)`` needs a guard / middleware / interceptor in
@@ -5244,10 +5315,13 @@ class LaurenFactory:
         # to the same registry for request decoding and response negotiation.
         app._content = content_runtime
         app._urls = url_setup.builder
+        app._versions = api_versions
+        app._version_routing = api_versions if api_versions.same_path else None
         app._proxy = url_setup.proxy
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )
+        app._observability.render_error = app._render_middleware_error
         # Install the JSON encoder — user-supplied wins, otherwise the
         # process-wide default (stdlib out of the box, swappable via
         # ``lauren.serialization.set_active_encoder``). Pinning the
@@ -5257,6 +5331,9 @@ class LaurenFactory:
             app._json_encoder = json_encoder
         else:
             app._json_encoder = get_active_encoder()
+        if channels is not None:
+            channels._bind(container=container, encoder=app._json_encoder)
+            app._channels = channels
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]

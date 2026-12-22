@@ -1,13 +1,13 @@
 # Plugins & Application Options
 
 > An extension package installs itself with **one line**:
-> `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`.
+> `LaurenFactory.create(AppModule, plugins=[AuthPlugin(...), TenancyPlugin(...)])`.
 > A plugin contributes global middlewares, guards, providers, modules, mounts,
 > lifecycle callbacks and OpenAPI / manifest sections through a small, validated
 > builder — before the module graph is built, never on the request path.
 
-Lauren keeps cross-cutting concerns in extension packages (logging, CORS,
-authentication), so *how a package installs itself* is one of the framework's
+Cross-cutting concerns that are not [built in](middlewares.md) (authentication, telemetry
+exporters, your company's conventions) live in extension packages, so *how a package installs itself* is one of the framework's
 most important APIs. Without a plugin, a package hands you instructions for
 several places: an `imports=[...]` entry in one module, a
 `global_middlewares=[...]` entry on the factory, a provider in
@@ -209,7 +209,7 @@ lifetime:
 
 ## Writing an extension plugin
 
-1. Export one class (`CorsPlugin`, `LoggingPlugin`) with a stable, package-prefixed
+1. Export one class (`AuthPlugin`, `TenancyPlugin`) with a stable, package-prefixed
    `name`, and `requires` for plugins it depends on.
 2. Take configuration in `__init__`; do all contributions in `on_app_init`. Keep
    it synchronous — async work belongs in `app.on_startup(...)`.

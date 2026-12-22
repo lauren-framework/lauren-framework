@@ -126,47 +126,10 @@ class Timing:
 
 Note `request.get_route_template()` — using the templated path (`/users/{id}`) instead of the concrete one means your metric cardinality stays bounded.
 
-### Security headers
+### CORS, security headers, rate limits
 
-```python
-@middleware()
-class SecurityHeaders:
-    async def dispatch(self, request, call_next):
-        response = await call_next(request)
-        return response.with_headers({
-            "strict-transport-security": "max-age=31536000",
-            "x-content-type-options": "nosniff",
-            "x-frame-options": "DENY",
-            "referrer-policy": "no-referrer",
-        })
-```
-
-### CORS
-
-```python
-@middleware()
-class CORS:
-    def __init__(self, allowed: list[str]) -> None:
-        self.allowed = allowed
-
-    async def dispatch(self, request, call_next):
-        origin = request.headers.get("origin", "")
-        if request.method == "OPTIONS":
-            # Preflight short-circuit
-            return Response.empty(204).with_headers(self._cors_headers(origin))
-        response = await call_next(request)
-        return response.with_headers(self._cors_headers(origin))
-
-    def _cors_headers(self, origin: str) -> dict:
-        if origin in self.allowed:
-            return {
-                "access-control-allow-origin": origin,
-                "access-control-allow-credentials": "true",
-                "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-                "access-control-allow-headers": "*",
-            }
-        return {}
-```
+Do not write these yourself: they are easy to get wrong, and
+[`lauren.middlewares`](middlewares.md) has them.
 
 ### Short-circuiting (without calling `call_next`)
 
@@ -309,6 +272,7 @@ async def test_request_id_added():
 
 ## See also
 
+* [Built-in Middlewares](middlewares.md) — CORS, rate limits, compression, security headers, access logs and more.
 * [Custom Guards](custom-guards.md) — for the request-blocking decisions middleware shouldn't make.
 * [Custom Exception Handlers](custom-exception-handlers.md) — for typed-error → response mapping.
 * [Core Concepts → Request & Response](../core-concepts/request-response.md) — the immutable `Response` API your middleware will operate on.

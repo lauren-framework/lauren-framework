@@ -32,6 +32,7 @@ LaurenError
 │   ├── UnresolvableParameterError
 │   ├── DIScopeViolationError
 │   ├── MiddlewareConfigError
+│   │   └── MiddlewareOptionError
 │   ├── GuardConfigError
 │   ├── InterceptorConfigError
 │   ├── ExceptionHandlerConfigError
@@ -97,6 +98,7 @@ best-effort, so they are collected rather than aborting shutdown.
 | `UnresolvableParameterError` | `StartupError` | — | `unresolvable_parameter` | <span id="unresolvable-parameter"></span>A handler or provider parameter cannot be resolved to an extractor or dep. |
 | `DIScopeViolationError` | `StartupError` | — | `di_scope_violation` | <span id="di-scope-violation"></span>A singleton depends on a request-scoped provider (or similar). |
 | `MiddlewareConfigError` | `StartupError` | — | `middleware_config` | <span id="middleware-config"></span>A middleware lacks `dispatch(request, call_next)`, or `@use_middlewares` cannot run where placed. |
+| `MiddlewareOptionError` | `MiddlewareConfigError` | — | `middleware_option` | <span id="middleware-option"></span>A factory in `lauren.middlewares` received an invalid option; also a `ValueError`. |
 | `GuardConfigError` | `StartupError` | — | `guard_config` | <span id="guard-config"></span>A guard lacks `can_activate(context)`, or `@use_guards` cannot run where placed. |
 | `InterceptorConfigError` | `StartupError` | — | `interceptor_config` | <span id="interceptor-config"></span>An interceptor lacks `intercept(ctx, call_handler)`, or `@use_interceptors` cannot run where placed. |
 | `ExceptionHandlerConfigError` | `StartupError` | — | `exception_handler_config` | <span id="exception-handler-config"></span>An `@exception_handler` / `@use_exception_handlers` was misused. |

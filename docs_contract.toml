@@ -48,7 +48,7 @@
     "close_code", "close_reason", "accepted_subprotocol",
     "request", "expect_event", "cancel",
 ]
-"lauren.WebSocket" = ["emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
+"lauren.WebSocket" = ["connection_id", "emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
 "lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
 "lauren.WsConcurrency" = ["max_in_flight", "ordered", "ordering_key", "drain_timeout", "lane"]
 "lauren.InboundFrame" = ["event", "data", "ref", "has_data", "raw"]
@@ -209,6 +209,16 @@
 "lauren.websockets.BroadcastGroup" = [
     "subscribe", "unsubscribe", "unsubscribe_all", "broadcast", "groups", "members", "member_count",
 ]
+"lauren.channels.ChannelsModule" = ["for_root"]
+"lauren.channels.Channels" = [
+    "join", "leave", "leave_all", "identify", "broadcast", "send_to_user", "stream", "authorize",
+    "local_topics", "local_members", "local_count", "node_id",
+]
+"lauren.channels.Presence" = ["track", "update", "untrack", "list"]
+"lauren.channels.TopicPolicy" = ["pattern", "can_join", "can_publish"]
+"lauren.channels.InMemoryPubSub" = ["cluster", "start", "close", "publish", "subscribe", "publish_retained", "replay"]
+"lauren.channels.ChannelMessage" = ["to_wire", "from_wire"]
+"lauren.channels.PresenceStore" = ["track", "untrack", "list", "touch_node", "expire"]
 "lauren.WsConnectionContext" = [
     "request", "connection", "handler_class", "handler_func", "route_template", "metadata", "get_metadata",
 ]
@@ -371,3 +381,15 @@
 ]
 "lauren.ModuleParts" = ["controllers", "providers", "exports", "imports"]
 "lauren.reflect.ReflectedConfiguredModule" = ["cls", "template", "options", "is_async", "is_global", "configured_at"]
+"lauren.logging.LogLevel" = ["DEBUG", "VERBOSE", "INFO", "WARN", "ERROR", "CRITICAL", "SILENT", "parse"]
+"lauren.logging.LoggingModule" = ["for_root", "for_root_async"]
+"lauren.logging.LoggingConfig" = [
+    "backend", "level", "processors", "global_tags", "name", "for_development", "for_production", "for_testing",
+]
+"lauren.logging.LoggingService" = [
+    "config", "debug", "verbose", "info", "log", "warn", "error", "critical", "exception", "bind", "getChild", "flush", "close",
+]
+"lauren.logging.LogEvent" = ["level", "message", "logger_name", "extra", "exception", "exc_info", "trace_id", "span_id", "evolve"]
+"lauren.logging.QueueBackend" = ["dropped", "emit", "flush", "close"]
+"lauren.logging.InMemoryBackend" = ["messages", "find", "clear"]
+"lauren.middlewares.RedisRateLimitStore" = ["from_url", "aclose"]

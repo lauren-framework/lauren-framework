@@ -30,7 +30,7 @@ class ChatMessage(BaseModel):
 
 # ---------------------------------------------------------------------------
 # Injectable BroadcastGroup subclass
-# BroadcastGroup itself is not @injectable — subclass it and register.
+# A subclass gives this gateway its own registry, separate from the default one.
 # ---------------------------------------------------------------------------
 
 
