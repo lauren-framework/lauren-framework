@@ -64,11 +64,16 @@ def version_problem(values: Iterable[Any]) -> str | None:
     return None
 
 
-def natural_key(version: str) -> tuple[tuple[int, int, str], ...]:
-    """Sort key ordering ``"2"`` before ``"10"`` and dates chronologically."""
-    return tuple(
+def natural_key(version: str) -> tuple[tuple[tuple[int, int, str], ...], str]:
+    """Sort key ordering ``"2"`` before ``"10"`` and dates chronologically.
+
+    The version itself breaks ties (``"1.0"`` and ``"1.00"``), so the order never depends on
+    declaration order.
+    """
+    parts = tuple(
         (0, int(part), "") if part.isdigit() else (1, 0, part) for part in _DIGITS.split(version) if part
     )
+    return parts, version
 
 
 def _instant(value: date | datetime) -> datetime:

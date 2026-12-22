@@ -119,3 +119,7 @@ def test_the_natural_order_is_total(versions: list[str]) -> None:
     ordered = sorted(versions, key=natural_key)
     assert sorted(reversed(ordered), key=natural_key) == sorted(ordered, key=natural_key)
     assert sorted(map(str, range(12)), key=natural_key) == [str(i) for i in range(12)]
+
+
+def test_versions_of_equal_number_still_have_one_order() -> None:
+    assert sorted(["00", "0"], key=natural_key) == sorted(["0", "00"], key=natural_key) == ["0", "00"]

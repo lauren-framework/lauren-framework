@@ -192,7 +192,7 @@ class VendorStrategy(Strategy):
 
 @dataclass(frozen=True, slots=True)
 class CustomStrategy(Strategy):
-    extract: Callable[[Any], str | None] = lambda request: None
+    extract: Callable[[Any], str | None] = field(kw_only=True)
 
     def candidates(self, request: Any) -> tuple[str, ...]:
         value = self.extract(request)
@@ -407,7 +407,7 @@ class Versioning:
         if isinstance(vary, (str, bytes)):
             raise invalid_versioning(f"vary must be a list of header names, got {vary!r}")
         names = tuple(_check_token(name, "vary") for name in vary)
-        strategy = CustomStrategy("custom", names, 400, extract)
+        strategy = CustomStrategy("custom", names, 400, extract=extract)
         return cls._build((strategy,), default, supported, report, deprecations, clock, on_unsupported)
 
     @classmethod
