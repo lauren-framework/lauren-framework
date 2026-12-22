@@ -30,9 +30,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import MiddlewareOptionError, error_response
+from ._support import error_response
 
 logger = logging.getLogger("lauren.middlewares.rate_limit")
 
@@ -238,7 +238,9 @@ def rate_limit(
             found = await found
         bucket = f"{prefix}{found}"
         if len(bucket) > _MAX_KEY_LENGTH:
-            bucket = hashlib.sha256(bucket.encode("utf-8", "surrogatepass")).hexdigest()
+            # Only shortens the key: the store sees the same information either way.
+            digest = hashlib.sha256(bucket.encode("utf-8", "surrogatepass"), usedforsecurity=False)
+            bucket = digest.hexdigest()
 
         try:
             allowed, remaining, reset = await backend.consume(bucket, bucket_capacity, refill_per_second)

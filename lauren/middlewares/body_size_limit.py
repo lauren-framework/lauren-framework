@@ -19,10 +19,9 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError, RequestBodyTooLarge
 from ..types import CallNext, Request, Response
-from ..exceptions import RequestBodyTooLarge
-
-from ._support import MiddlewareOptionError, as_tuple, error_response
+from ._support import as_tuple, error_response
 
 
 class _LimitExceeded(RequestBodyTooLarge):

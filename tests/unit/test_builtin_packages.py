@@ -49,7 +49,8 @@ def test_every_public_name_exists(package):
 def test_lazy_names_are_listed_and_cached():
     assert set(lauren_logging._LAZY) <= set(lauren_logging.__all__)
     assert set(lauren_logging.__all__) <= set(dir(lauren_logging))
-    assert lauren_logging.LoggingService is lauren_logging.LoggingService
+    service = lauren_logging.LoggingService
+    assert vars(lauren_logging)["LoggingService"] is service
     with pytest.raises(AttributeError, match="no attribute 'Nope'"):
         lauren_logging.Nope  # noqa: B018
 

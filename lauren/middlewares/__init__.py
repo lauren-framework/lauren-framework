@@ -24,10 +24,10 @@ package. See ``docs/guides/middlewares.md``.
 
 from __future__ import annotations
 
-from ._support import MiddlewareOptionError
+from ..exceptions import MiddlewareOptionError
+from ._redis_rate_limit import RedisRateLimitStore
 from .body_size_limit import BodySizeLimitMiddleware, body_size_limit
 from .cors import CorsMiddleware, cors
-from ._redis_rate_limit import RedisRateLimitStore
 from .gzip import GZipMiddleware, gzip
 from .https_redirect import LOOPBACK_PROXIES, HttpsRedirectMiddleware, https_redirect
 from .rate_limit import (

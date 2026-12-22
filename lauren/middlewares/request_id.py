@@ -19,9 +19,9 @@ from typing import Any
 
 from .._context import assign_request_id
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import MiddlewareOptionError, reject_async
+from ._support import reject_async
 
 # Covers UUIDs, ULIDs, W3C trace IDs, base64 and "Root=1-...;Parent=..." forms, and
 # leaves out whitespace, quotes and markup.

@@ -42,4 +42,4 @@ them. Every option is keyword-only; an invalid one raises `MiddlewareOptionError
 
 ::: lauren.middlewares.LOOPBACK_PROXIES
 
-::: lauren.middlewares.MiddlewareOptionError
+::: lauren.MiddlewareOptionError

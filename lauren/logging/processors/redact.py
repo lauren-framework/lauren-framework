@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
-from re import Pattern
 from typing import Any
 
 from .._render import CIRCULAR, MAX_DEPTH, TOO_DEEP
@@ -130,10 +129,10 @@ class RedactSecrets:
         keys = _DEFAULT_KEY_PATTERNS if key_patterns is None else tuple(key_patterns)
         # Compiled one by one: Python rejects the inline ``(?i)`` flag in the
         # middle of a pattern, so they cannot be joined with ``|``.
-        self._key_res: tuple[Pattern[str], ...] = tuple(re.compile(p) for p in keys)
+        self._key_res: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in keys)
         self._default_text = message_patterns is None
         texts = _DEFAULT_TEXT_PATTERNS if message_patterns is None else message_patterns
-        self._message_res: tuple[Pattern[str], ...] = tuple(re.compile(p) for p in texts)
+        self._message_res: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in texts)
         self._marker = marker
         self._recurse = bool(recurse)
         self._scrub_values = bool(scrub_values)

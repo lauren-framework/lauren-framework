@@ -27,9 +27,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import MiddlewareOptionError, as_tuple, with_vary
+from ._support import as_tuple, with_vary
 
 _DEFAULT_COMPRESSIBLE = (
     "text/",

@@ -20,9 +20,9 @@ import math
 from typing import Any
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import MiddlewareOptionError, error_response
+from ._support import error_response
 
 
 def timeout(*, seconds: float) -> type[Any]:

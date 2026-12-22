@@ -44,7 +44,7 @@ class TestHttpsRedirectBehaviour:
         )
         response = await mw.dispatch(request, passthrough)
         assert response.status == 307
-        assert response.headers["location"].startswith("https://example.com")
+        assert response.headers["location"] == "https://example.com/x"
 
     async def test_default_status_is_307(self):
         mw = HttpsRedirectMiddleware()

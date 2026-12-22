@@ -12,7 +12,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `lauren.middlewares` (`docs/guides/middlewares.md`): `cors`, `rate_limit` (with `InMemoryRateLimitStore` and
   `RedisRateLimitStore`), `gzip`, `security_headers`, `request_id`, `trusted_hosts`, `request_log`, `https_redirect`,
   `body_size_limit` and `timeout`. Their refusals follow `error_format`, and an id chosen by `request_id` becomes
-  `current_context().request_id`.
+  `current_context().request_id`. An invalid option raises the new `MiddlewareOptionError` when the middleware
+  is created.
 - The logging pipeline in `lauren.logging` (`docs/guides/logging-pipeline.md`): `LoggingModule`, `LoggingConfig`,
   an injectable `LoggingService`, console / `logging` / structlog / file / queue / fan-out backends, processors for
   context, redaction, sampling and OpenTelemetry ids, `bind_context` / `scope`, and `request_logging`. The names load on

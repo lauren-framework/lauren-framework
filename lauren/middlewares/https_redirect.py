@@ -22,16 +22,9 @@ from typing import Any
 
 from .._urls._forwarded import CompiledProxy, ProxyConfig, compile_proxy
 from ..decorators import middleware
-from ..exceptions import StartupError
+from ..exceptions import MiddlewareOptionError, StartupError
 from ..types import CallNext, Request, Response
-
-from ._support import (
-    MiddlewareOptionError,
-    as_tuple,
-    client_authority,
-    error_response,
-    path_and_query,
-)
+from ._support import as_tuple, client_authority, error_response, path_and_query
 
 logger = logging.getLogger("lauren.middlewares.https_redirect")
 

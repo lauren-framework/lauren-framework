@@ -33,7 +33,7 @@ class TestHttpsRedirectIntegration:
         c = _build(https_redirect())
         r = c.get("/ping", headers={"host": "example.com", "x-forwarded-proto": "http"})
         assert r.status_code == 307
-        assert r.header("location").startswith("https://example.com")
+        assert r.header("location") == "https://example.com/ping"
 
     def test_https_request_passes_through(self):
         c = _build(https_redirect(trusted_proxies="*"))

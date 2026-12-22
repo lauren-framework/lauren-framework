@@ -9,17 +9,8 @@ from urllib.parse import urlsplit
 
 from .._context import current_context
 from .._urls._url import DEFAULT_PORTS, parse_authority
-from ..exceptions import HTTPError, MiddlewareConfigError
+from ..exceptions import HTTPError, MiddlewareOptionError
 from ..types import Request, Response
-
-
-class MiddlewareOptionError(MiddlewareConfigError, ValueError):
-    """A middleware factory received an invalid option.
-
-    It is Lauren's :class:`~lauren.exceptions.MiddlewareConfigError`, so it reads like
-    every other startup failure, and also a :class:`ValueError`, which is what a bad
-    argument raises elsewhere in Python.
-    """
 
 
 def as_tuple(value: str | Iterable[str]) -> tuple[str, ...]:

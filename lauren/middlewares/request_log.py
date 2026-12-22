@@ -22,9 +22,8 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from ..decorators import middleware
-from ..types import CallNext, Request, Response
 from ..exceptions import HTTPError
-
+from ..types import CallNext, Request, Response
 from ._support import as_tuple, reject_async
 
 logger = logging.getLogger("lauren.middlewares.request_log")

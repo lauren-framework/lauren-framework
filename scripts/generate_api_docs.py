@@ -487,7 +487,7 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         ("## Helpers", ""),
         "lauren.middlewares.json_emit",
         "lauren.middlewares.LOOPBACK_PROXIES",
-        "lauren.middlewares.MiddlewareOptionError",
+        "lauren.MiddlewareOptionError",
     ],
     "stores.md": [
         (

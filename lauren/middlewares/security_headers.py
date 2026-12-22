@@ -31,9 +31,8 @@ import re
 from typing import Any
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import MiddlewareOptionError
 
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 

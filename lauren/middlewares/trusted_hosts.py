@@ -24,15 +24,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..decorators import middleware
+from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-
-from ._support import (
-    MiddlewareOptionError,
-    as_tuple,
-    client_authority,
-    error_response,
-    path_and_query,
-)
+from ._support import as_tuple, client_authority, error_response, path_and_query
 
 _WILDCARD_WARNING = (
     "trusted_hosts(allowed_hosts=['*']) disables Host header validation entirely: every "

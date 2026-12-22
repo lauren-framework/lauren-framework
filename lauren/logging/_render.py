@@ -26,7 +26,7 @@ CIRCULAR = "<circular reference>"
 # C0 and C1 controls, DEL, the Unicode line separators and the bidi overrides: each
 # can start a new line, drive a terminal, or reorder what the reader sees.
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-_CONTROL_EXCEPT_LAYOUT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+_CONTROL_EXCEPT_LAYOUT = re.compile(rf"(?![\t\n]){_CONTROL.pattern}")
 _NAMED = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
