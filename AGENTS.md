@@ -163,6 +163,9 @@ nox -s ver_dec -- --patch
 | `lauren/stores.py`                | Public store surface (`Store`, `MemoryStore`, `PrefixedStore`, `StoresModule`, `StoreToken`, `StoreRegistry`, `Lock`, `StoreSessionStore`, `StoreRevocationStore`) |
 | `lauren/_stores/`                 | Store protocol + checks (`_protocol`), bounded `TTLMap` / `MemoryStore` (`_memory`), `PrefixedStore`, `Lock`, `StoresModule` + Phase 2 `install_stores` (`_module`), lifecycle adoption (`_lifecycle`) |
 | `lauren/cache.py`                 | Public caching surface (`Cache`, `TypedCache`, `CacheModule`, `CacheCodec`, `JsonCacheCodec`, `cache_response`, `idempotent`, policies) |
+| `lauren/channels.py`              | Public real-time surface (`Channels`, `ChannelsModule`, `Presence`, `TopicPolicy`, `PubSub`, `PresenceStore`, …) |
+| `lauren/_channels/`               | Hub (`_hub`), bounded WebSocket outbox (`_outbox`), topic policies (`_policy`), presence (`_presence`), `PubSub` protocol + in-memory backend (`_pubsub`), topics / patterns / message (`_types`), `ChannelsModule` + Phase 2 `install_channels` (`_module`) |
+| `lauren/testing/channels_contract.py` | Shared `PubSub` / `PresenceStore` contract suites for core and companion backends |
 | `lauren/codecs.py`                | Public codec surface (`Codec`, `JsonCodec`, `MsgpackCodec`, `ContentConfig`) |
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |
@@ -370,6 +373,7 @@ Welcome aboard.
 | Run code outside HTTP / add an admin command | `lauren/context.py`, `lauren/commands.py` | `skills/building-lauren-commands/` |
 | Add session state | `lauren/sessions.py` | `skills/building-lauren-sessions/` |
 | Cache data or responses, idempotency keys, shared stores | `lauren/cache.py`, `lauren/stores.py` | `skills/building-lauren-caching/` |
+| Broadcast to WebSocket / SSE clients, presence, topic authorization | `lauren/channels.py` | `skills/building-lauren-channels/` |
 | Paginate a list endpoint (offset, page number, cursor) | `lauren/pagination.py` | `skills/rest-crud-endpoints/` §Pagination |
 | Build URLs to routes, run behind a proxy, sign links | `lauren/urls.py` | `docs/guides/urls-and-proxies.md` |
 | Read typed configuration / secrets | `lauren/config.py` | `skills/building-lauren-config/` |
@@ -390,6 +394,7 @@ Welcome aboard.
 | DI scopes, custom providers, lifecycle hooks | `skills/building-lauren-services/` |
 | Guards, interceptors, middleware | `skills/building-lauren-guards/` |
 | SSE, WebSocket gateways, `StreamingResponse` | `skills/building-lauren-streaming/` |
+| Real-time channels: topics, presence, `TopicPolicy`, multi-worker | `skills/building-lauren-channels/` |
 | `BackgroundTasks`, `TaskHandle` | `skills/building-lauren-background-tasks/` |
 | Domain events: `@on_event`, `EventBus`, `EventPublisher` | `skills/building-lauren-events/` |
 | Hosted services, `@interval` / `@cron` / `@run_once`, `ScheduleModule` | `skills/building-lauren-scheduling/` |
@@ -426,6 +431,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Module prefixes, layered module policies, `RouterModule`, `global_prefix` | `docs/guides/module-routing.md` |
 | Enumerating all HTTP routes / WS gateways at runtime | `get_all_routes`, `get_all_ws_gateways` in `lauren.reflect` |
 | SSE / streaming | `docs/guides/sse.md` |
+| Channels, presence, pub/sub backends | `docs/guides/channels.md` |
 | Session management | `docs/guides/sessions.md` |
 | Stores, caching, response caching, idempotency keys | `docs/guides/caching.md` |
 | Pagination, envelopes, `Link` headers, signed cursors | `docs/guides/pagination.md` |
@@ -474,6 +480,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |
 | `StartupError` (`reason="duplicate_store_name"` / `"invalid_store"`) | Two default stores / one store name registered twice, or a store factory that returned a non-`Store` | Configure each store once in `StoresModule.for_root(...)` |
+| `StartupError` (`reason="channels_config"` / `"channels_backend_invalid"` / `"presence_backend_mismatch"` / `"invalid_topic_pattern"`) | A bad `ChannelsModule.for_root(...)` option, a backend missing methods (or without history for `history=`), a shared presence store with a per-process backend, an ambiguous policy pattern | Fix the option the message names; import one `for_root()` class per app |
 | `StartupError` (`reason="pagination_secret_missing"`) | A route takes `CursorPagination` but no cursor secret is configured | `LaurenFactory.create(..., pagination=PaginationConfig(cursor_secret=...))` with a dedicated key (never the session secret) |
 | `StartupError` (`reason="invalid_pagination_config"`) | A `PaginationConfig` value is invalid (`default_limit > max_limit` at one level, duplicate parameter names, `envelope` set per parameter, …) — `detail["field"]` names it | Fix the field; `envelope` / `meta_keys` belong on the app-level config |
 | `StartupError` (`reason="codec_not_registered"`) | A route's `consumes=` (on a `Json[T]` body) or `produces=`, or `ContentConfig.default_produces`, names a media type no codec serves — `detail["media_type"]` / `["route"]` | Add the codec to `ContentConfig(codecs=[...])`, or read the body as `Bytes` |

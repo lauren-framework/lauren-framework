@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from ._responses import route_responses
-from ._types import ReflectedRoute, ReflectedWsGateway, ReflectedWsMessage
+from ._types import ReflectedChannels, ReflectedRoute, ReflectedWsGateway, ReflectedWsMessage
 
 if TYPE_CHECKING:
     pass
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "get_all_routes",
     "get_all_ws_gateways",
+    "get_channels",
     "get_route_metadata",
 ]
 
@@ -161,6 +162,27 @@ def get_all_ws_gateways(app: Any) -> tuple[ReflectedWsGateway, ...]:
             )
         )
     return tuple(result)
+
+
+def get_channels(app: Any) -> ReflectedChannels | None:
+    """Return the channels configuration of *app*, or ``None`` without ``ChannelsModule``.
+
+    Available as soon as ``LaurenFactory.create`` returned.
+    """
+    hub = getattr(app, "_channels", None)
+    if hub is None:
+        return None
+    options = hub._options
+    return ReflectedChannels(
+        backend=type(hub._pubsub),
+        distributed=bool(getattr(hub._pubsub, "distributed", True)),
+        presence_store=type(hub._store),
+        presence_ttl=hub.presence._ttl,
+        policies=tuple((pattern.source, cls) for pattern, cls in hub._policies.entries),
+        default_policy=options.default_policy,
+        history=tuple((pattern, hub._history.match(pattern)) for pattern in hub._history.patterns),
+        slow_consumer=options.slow_consumer,
+    )
 
 
 def get_route_metadata(app: Any, method: str, path: str, *, host: str | None = None) -> ReflectedRoute | None:

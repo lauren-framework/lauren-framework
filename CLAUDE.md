@@ -121,6 +121,7 @@ lauren/                      — framework package
 ├── _ws_runtime.py           — WebSocket dispatch engine + WsConnectionContext / WsUpgradeRequest
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
+├── _channels/               — real-time channels: hub, bounded outboxes, topic policies, presence, PubSub protocol + in-memory backend, ChannelsModule (private)
 ├── _cache/                  — Cache service, @cache_response / @idempotent runtime, CacheModule (private)
 ├── _codecs/                 — body codecs, Accept parser, per-route content gate / decoding / negotiation (private)
 
@@ -156,6 +157,7 @@ lauren/                      — framework package
 ├── sse.py                   — EventStream, ServerSentEvent, last_event_id
 ├── stores.py                — public Store / MemoryStore / StoresModule / Lock / session adapters
 ├── cache.py                 — public Cache / CacheModule / cache_response / idempotent
+├── channels.py              — public Channels / ChannelsModule / Presence / TopicPolicy / PubSub (+ backend protocols)
 ├── codecs.py                — public Codec / JsonCodec / MsgpackCodec (+ ContentConfig)
 
 ├── urls.py                  — URL, UrlBuilder, ProxyConfig, UrlSigningConfig, ValidSignature (named routes, proxies, signed URLs)
@@ -313,6 +315,9 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Serve a file with ranges, validators and a Unicode name | `await Response.file(path, filename="報告書.pdf")` (`FileResponse`: `Content-Length`, `ETag`, `206` / `416`, RFC 6266 / 8187) |
 | Serve a built SPA / fingerprinted assets | `StaticFilesModule.for_root("/", directory="dist", immutable=r"\.[0-9a-f]{8,}\.", spa_fallback="index.html", precompressed=("br", "gzip"))` |
 | Share state across workers (sessions, cache, locks) | One `Store` via `StoresModule.for_root(default=...)` |
+| Send a message to every client watching something, on all workers | `ChannelsModule.for_root()` + `await channels.join(ws, topic)` / `channels.broadcast(topic, data, event=...)`; `send_to_user`; SSE with `EventStream(channels.stream(topic))` |
+| Show who is online in a room | `await channels.presence.track(ws, topic, key=user_id)`, `presence.list(topic)` |
+| Decide which clients may join a topic | `TopicPolicy` (`pattern = "room:{id}"`, `can_join`) in `for_root(policies=[...])` |
 | Paginate a list endpoint | `paging: OffsetPagination` / `PageNumberPagination` / `CursorPagination[C]` + return `Page[T]` / `CursorPage[T]` (`Page.of`, `Page.from_rows`, `CursorPage.from_rows`); `PaginationConfig` app-wide or in `Annotated[...]` |
 | Sign a value the client must not forge | `lauren._signing.Signer(secrets, namespace="<feature>")` (first key signs, all verify) — never hand-rolled `hmac` |
 | Correlate logs / read the current route, request id or trace anywhere | `current_context()` (`lauren.observability`); `ctx: RequestContext` in a handler |
@@ -483,11 +488,16 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
   schema registry — never a second schema emitter. Frames reach handlers through
   `lauren/_wsproto.py` (protocols, limits) and `lauren/_ws_runtime.py` (dispatch);
   the runtime holds no Socket.IO special case.
-- **Broadcast/rooms.** `BroadcastGroup` is a DI-injectable provider
-  with `subscribe / unsubscribe / broadcast / unsubscribe_all`. The
-  default in-process implementation is fine for single-worker dev;
-  multi-worker production wants a Redis-backed subclass with the same
-  surface.
+- **Broadcast/rooms.** One `BroadcastGroup` (`subscribe / unsubscribe /
+  broadcast / unsubscribe_all`) is injectable in every app with a gateway; a
+  connection leaves its groups after `@on_disconnect`, however it ended (a
+  `WebSocket._add_close_hook`). It is in-process. With `ChannelsModule` imported
+  it becomes a facade over `Channels` and reaches every worker.
+- **Channels** (`lauren.channels`): topics shared by WebSocket and SSE clients,
+  presence, policies, history. Delivery is at most once and `broadcast` never
+  waits for a client (bounded `Outbox` per socket, bounded buffer per stream).
+  Networked backends live in companions, implement `PubSub` / `PresenceStore`
+  and pass `lauren.testing.channels_contract`; core gets no Redis dependency.
 - **SSE = `EventStream`.** A handler returns
   `EventStream(async_iterable, keep_alive=15.0)` and the framework
   frames each yielded item per the HTML living standard. The yielded
@@ -814,6 +824,14 @@ exit).
   guards/interceptors on `@on_disconnect` / `@on_error` or on Socket.IO
   `@on_socketio_event` handlers, are rejected at startup; class-level
   `@use_middlewares` on a gateway never runs and logs a startup warning.
+- ❌ Calling `channels.join(ws, topic)` with a topic from the client and no
+  `TopicPolicy` covering it — anybody can listen to any room. `identify(ws, id)`
+  likewise trusts its argument, and `channels.stream(...)` runs no policy: guard
+  the route or `await channels.authorize(ctx, topic)`.
+- ❌ Treating a broadcast as delivered. Channels are at most once: store the data,
+  broadcast that it changed, and reload on `channels.lagged` / `channels.gap`.
+- ❌ Several workers with the default `InMemoryPubSub` — each worker only reaches
+  its own clients. Pass a networked `pubsub=` and a shared presence store.
 - ❌ Hand-writing a correlation id in `data` and a `ws.send_json({"id": ...})`
   reply. Have the client send a `ref` and **return** the value from the
   `@on_message` handler: one correlated reply (or error reply) is sent for you.
@@ -1109,6 +1127,12 @@ exit).
   `@cache_response` / `@idempotent` policies and their interceptors, compiled
   in Phase 5 by `compile_cache_routes`. Response-cache keying and header rules
   live together in `_cache/_response.py`.
+- `lauren/channels.py` / `lauren/_channels/` — `Channels` (`_hub.py`: membership,
+  fan-out, SSE streams, resubscribe loop, shutdown), the per-socket `Outbox`
+  (`_outbox.py`), `TopicPolicy` (`_policy.py`), `Presence` (`_presence.py`), the
+  `PubSub` protocol and `InMemoryPubSub` (`_pubsub.py`), `ChannelsModule` and the
+  Phase 2 hook `install_channels` (`_module.py`, which also provides the default
+  `BroadcastGroup`); contract suites in `lauren/testing/channels_contract.py`.
 - `lauren/urls.py` / `lauren/_urls/` — `UrlBuilder` and the per-app route-name
   `RouteTable` (`_registry.py`, built at the end of Phase 5 by
   `_module.build_route_table`), compiled `UrlTemplate`s and the path-parameter

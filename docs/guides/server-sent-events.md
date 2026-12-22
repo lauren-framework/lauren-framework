@@ -182,7 +182,9 @@ Two responsibilities for the producer:
 1. **Always set `id`** on events the client should be able to resume from. Without `id`, the browser cannot tell the server where it left off.
 2. **Respect the inbound cursor**. `last_event_id(request.headers)` returns the previous `id` on reconnect, or `None` on a brand-new connection.
 
-The browser handles the rest — automatic reconnect with exponential backoff, replaying the header, and dropping events the consumer has already seen.
+The browser handles the rest — automatic reconnect and replaying the header.
+
+For events that your application publishes while clients are connected, [`channels.stream(...)`](channels.md#server-sent-events) is a ready-made producer: fan-out to any number of clients, bounded buffers and `Last-Event-ID` replay.
 
 ## End-of-stream and cancellation
 

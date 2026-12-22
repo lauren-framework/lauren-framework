@@ -52,19 +52,20 @@ common mistakes.
 41. [Request Context & Observability](#request-context--observability)
 42. [Socket.IO Compatibility](#socketio-compatibility)
 43. [Sessions](#sessions)
-44. [Stores & Caching](#stores--caching)
-45. [Codecs & content negotiation](#codecs--content-negotiation)
-46. [Configuration](#configuration)
-47. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
-48. [Static Files](#static-files)
-49. [Request Arena](#request-arena)
-50. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-51. [AI Documentation Access](#ai-documentation-access)
-52. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-53. [Plugins & Application Options](#plugins--application-options)
-54. [Configurable & Global Modules](#configurable--global-modules)
-55. [Companion Packages](#companion-packages)
-56. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+44. [Real-Time Channels](#real-time-channels)
+45. [Stores & Caching](#stores--caching)
+46. [Codecs & content negotiation](#codecs--content-negotiation)
+47. [Configuration](#configuration)
+48. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+49. [Static Files](#static-files)
+50. [Request Arena](#request-arena)
+51. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+52. [AI Documentation Access](#ai-documentation-access)
+53. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+54. [Plugins & Application Options](#plugins--application-options)
+55. [Configurable & Global Modules](#configurable--global-modules)
+56. [Companion Packages](#companion-packages)
+57. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -4981,15 +4982,12 @@ See the **Reflect** section below for `WsConnectionContext`, `WsMessageContext`,
 ```python run
 from pydantic import BaseModel
 from lauren import (
-    BroadcastGroup, Json, WebSocket, injectable, module, ws_controller,
+    BroadcastGroup, Json, WebSocket, module, ws_controller,
     on_connect, on_disconnect, on_error, on_message,
 )
 
 class ChatMessage(BaseModel):
     text: str
-
-@injectable(provides=[BroadcastGroup])     # one shared room registry
-class Rooms(BroadcastGroup): ...
 
 @ws_controller("/chat/{room_id}")
 class ChatGateway:
@@ -5013,20 +5011,16 @@ class ChatGateway:
 
     @on_disconnect
     async def left(self, ws: WebSocket) -> None:
-        # Nothing unsubscribes ``ws`` for you — do it here (``broadcast``
-        # also prunes sockets whose send fails).
-        await self._rooms.unsubscribe_all(ws)
+        # ``ws`` leaves its groups by itself, right after this hook.
+        await self._rooms.broadcast(ws.path_params["room_id"], {"event": "chat.left"}, exclude=ws)
 
-@module(controllers=[ChatGateway], providers=[Rooms])
+@module(controllers=[ChatGateway])
 class ChatModule: ...
 ```
 
-`BroadcastGroup` is **not** registered by default and is not `@injectable`
-itself: subclass it with `@injectable(provides=[BroadcastGroup])` (as above)
-or bind an instance with `use_value(provide=BroadcastGroup,
-value=BroadcastGroup())`, and list that in `providers=` (or
-`global_providers=`). Injecting it otherwise fails at startup with
-`MissingProviderError`. Register the gateway in
+An app with a WebSocket gateway has one shared `BroadcastGroup` to inject. To
+replace it, provide a subclass with `@injectable(provides=[BroadcastGroup])` or
+an instance with `use_value(provide=BroadcastGroup, value=...)`. Register the gateway in
 a module's ``controllers=[…]`` list — same contract as HTTP controllers. ``@ws_controller`` auto-marks the class
 as ``@injectable(scope=Scope.REQUEST)`` so each connection gets its own
 instance.
@@ -5045,7 +5039,8 @@ instance.
 | `await ws.emit(obj)` / `await ws.emit("event", data)` | Push a server → client event through the gateway's protocol (`@emits` registry); see [Request/reply, outbound events and the wire envelope](#replies-outbound-events-and-the-wire-envelope). |
 | `await ws.close(code=1000, reason="")` | Initiate server-side close. Idempotent. |
 
-Properties: `path`, `path_template`, `path_params`, `headers`,
+Properties: `connection_id` (random, unique per connection), `path`,
+`path_template`, `path_params`, `headers`,
 `query_string`, `state`, `app_state`, `client_subprotocols`,
 `subprotocol`, `connected`, `connection_state`, `close_code`,
 `close_reason`, and the URL model — `client` (`ClientInfo`), `scheme`
@@ -5102,13 +5097,13 @@ injectable.
 |--------------------------------------------|-------------------------------------------------|
 | `await group.subscribe(name, ws)`          | Add ``ws`` to ``name``. Idempotent.             |
 | `await group.unsubscribe(name, ws)`        | Remove. Safe to call if not a member.           |
-| `await group.unsubscribe_all(ws)`          | Remove from every group. Call it from `@on_disconnect` — the runtime does not. |
+| `await group.unsubscribe_all(ws)`          | Leave every group. Runs by itself after `@on_disconnect`. |
 | `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets. |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
 
-The default implementation is single-process. Multi-worker production
-should subclass and back the membership store with Redis Pub/Sub —
-the same controller code works unchanged.
+Groups live in one process. With `ChannelsModule` imported (see
+[Real-Time Channels](#real-time-channels)) the injected `BroadcastGroup` reaches
+every worker; the same controller code works unchanged.
 
 ### Authorisation
 
@@ -6009,6 +6004,124 @@ until a policy is chosen. Fix:
 [Codecs & content negotiation](#codecs--content-negotiation).
 
 ---
+
+## Real-Time Channels
+
+`lauren.channels` delivers messages by **topic** to WebSocket and SSE clients on
+every node. Import `ChannelsModule.for_root()` once; `Channels`, `Presence`,
+`PubSub` and `BroadcastGroup` are then injectable in every module.
+
+```python run
+import asyncio
+from lauren import (
+    Channels, ChannelsModule, HistoryConfig, Json, LaurenFactory, Path, TopicPolicy, WebSocket,
+    injectable, module, on_connect, on_message, ws_controller,
+)
+from lauren.testing import WsTestClient
+
+@injectable()
+class RoomPolicy(TopicPolicy):
+    pattern = "room:{room_id}"                      # {name} = one segment, trailing * = the rest
+
+    def can_join(self, ctx, room_id: str) -> bool:  # sync or async; the base class denies
+        return room_id != "secret"
+
+@ws_controller("/chat/{room_id}")
+class ChatGateway:
+    def __init__(self, channels: Channels) -> None:
+        self.channels = channels
+
+    @on_connect
+    async def joined(self, ws: WebSocket, room_id: Path[str]) -> None:
+        await self.channels.join(ws, f"room:{room_id}")   # left automatically on disconnect
+        await self.channels.presence.track(ws, f"room:{room_id}", key=ws.connection_id)
+
+    @on_message("chat.send")
+    async def send(self, ws: WebSocket, room_id: Path[str], body: Json[dict]) -> None:
+        await self.channels.broadcast(f"room:{room_id}", body, event="chat.new", exclude=ws)
+
+@module(
+    imports=[ChannelsModule.for_root(policies=[RoomPolicy], history={"room:*": HistoryConfig(size=100, ttl=300)})],
+    controllers=[ChatGateway],
+)
+class ChannelsApp: ...
+
+async def main() -> None:
+    client = WsTestClient(LaurenFactory.create(ChannelsApp))
+    async with client.connect("/chat/1") as ann, client.connect("/chat/1") as bob:
+        await ann.send_event("chat.send", {"text": "hi"})
+        assert await bob.expect_event("chat.new") == {"text": "hi"}
+    async with client.connect("/chat/secret") as eve:
+        assert eve.close_code == 1008
+
+asyncio.run(main())
+```
+
+### `ChannelsModule.for_root(...)`
+
+| Option | Default | Meaning |
+|---|---|---|
+| `pubsub` | in-memory | A `PubSub` or a zero-argument factory. The default connects one process only. |
+| `presence` | `PresenceConfig()` | `PresenceConfig(ttl=30.0, store=None, clock=None)` |
+| `history` | none | `{topic pattern: HistoryConfig(size=100, ttl=300.0)}`; needs a `HistoryPubSub` backend |
+| `policies` / `default_policy` | `()` / `"allow"` | `TopicPolicy` classes; `"deny"` refuses joins no policy covers |
+| `slow_consumer` | `"drop_oldest"` | Full WebSocket outbox: drop and send `channels.lagged`, or `"close"` (1013) |
+| `outbox_size` / `stream_buffer` | `256` / `256` | Messages buffered per WebSocket / per SSE stream |
+| `send_timeout` | `10.0` | Seconds a client may take for one frame before it is disconnected |
+| `max_topics_per_connection` | `1000` | Further joins raise `ForbiddenError` (`reason="topic_limit"`) |
+
+Startup errors (`StartupError`, `detail["reason"]`): `channels_config`,
+`channels_backend_invalid`, `presence_backend_mismatch`, `invalid_topic_pattern`,
+`reserved_topic`.
+
+### `Channels`
+
+| Method | Purpose |
+|---|---|
+| `await join(ws, topic)` / `leave(ws, topic)` / `leave_all(ws)` | Membership; idempotent. `ws` may be a `SocketIOConnection`. |
+| `await identify(ws, user_id)` | Join `user:{user_id}`. The id must be verified; no policy runs. |
+| `await broadcast(topic, data, *, event=None, exclude=None, authorize=True) -> int` | Send to every subscriber on every node; returns the local count. Event defaults to `"message"`. |
+| `await send_to_user(user_id, data, *, event=None, authorize=True) -> int` | Every connection of a user. |
+| `stream(topic, *topics, last_event_id=None)` | Async iterator of `ServerSentEvent` for `EventStream(...)`. No policy runs: guard the route or call `authorize`. |
+| `await authorize(ctx, topic, action="join")` | Apply the policies outside a WebSocket hook. |
+| `local_topics()` / `local_members(topic)` / `local_count(topic)` / `node_id` / `presence` | This process. |
+
+- A denied join raises `ForbiddenError`: a `forbidden` error reply / frame, or
+  close code 1008 from `@on_connect`. `can_publish` applies to broadcasts made in
+  a WebSocket hook unless `authorize=False`; elsewhere nothing is checked.
+- `user:` and `conn:` topics other than the connection's own are refused without a
+  policy. Topics starting with `$` are reserved.
+- Delivery is **at most once** and never waits for a client. One task's successive
+  broadcasts to a topic stay in order; there is no order across publishers.
+- Topics with `history=` give SSE events an `id`; `last_event_id` replays what was
+  missed or yields one `channels.gap` event (`{"topic"}`).
+- `broadcast` raises when the backend is unreachable; local members may have the message.
+
+### Presence
+
+`await presence.track(ws, topic, key=user_id, meta={...})` (join first) sends the
+client `presence.state` and everyone `presence.diff` (`{"joins", "leaves"}`), both
+`{key: {"metas": [{..., "ref"}]}}` with one meta per connection. `update(ws, topic,
+meta=...)` merges, `untrack(ws, topic)` removes, `await list(topic)` returns
+`{key: [meta, ...]}` over all nodes. Users of a crashed node disappear after `ttl`
+(plus up to a third of it). Document the events with
+`@emits(PresenceDiff, event="presence.diff")` (`lauren.channels.PresenceDiff`).
+
+### Backends
+
+`PubSub` is a protocol: `node_id`, `start()`, `close()`, `publish(message) -> id`,
+`subscribe(*topics, patterns=()) -> Subscription`. `HistoryPubSub` adds
+`publish_retained(message, history)` and `replay(topic, after) -> HistoryReplay`.
+`ChannelMessage.to_wire()` / `from_wire(raw)` is the shared wire format. A presence
+store implements `PresenceStore` (`track`, `untrack`, `list`, `touch_node`, `expire`).
+`InMemoryPubSub.cluster(n)` returns `n` linked nodes, to test several workers in one
+process with `InMemoryPresenceStore(distributed=True)`. Core has no networked backend.
+
+`lauren.testing.channels_contract` is the suite every backend must pass:
+`run_pubsub_contract(make_nodes, *, checks=None, settle=5.0)` with
+`PUBSUB_CONTRACT_CHECKS` and `HISTORY_CONTRACT_CHECKS`, and
+`run_presence_store_contract(make_store, *, advance=None, checks=None)` with
+`PRESENCE_CONTRACT_CHECKS`.
 
 ## Stores & Caching
 
@@ -7062,7 +7175,7 @@ composition's name).
 These return empty tuple / `None` before `LaurenFactory.create()` has run startup.
 
 ```python
-from lauren.reflect import get_all_routes, get_all_ws_gateways, get_route_metadata
+from lauren.reflect import get_all_routes, get_all_ws_gateways, get_channels, get_route_metadata
 
 app = LaurenFactory.create(AppModule)
 TestClient(app)   # triggers startup
@@ -7081,6 +7194,7 @@ route = get_route_metadata(app, "GET", "/users/{id}")  # ReflectedRoute | None
 | `get_all_routes(app)` | `tuple[ReflectedRoute, ...]` |
 | `get_all_ws_gateways(app)` | `tuple[ReflectedWsGateway, ...]` |
 | `get_route_metadata(app, method, path)` | `ReflectedRoute \| None` |
+| `get_channels(app)` | `ReflectedChannels \| None` (backend, policies, history, presence) — works **before** startup |
 | `get_route_plan(app, handler, *, route=None)` | `RoutePlan` — works **before** startup (see Typed Clients) |
 
 ### Compiled application manifest (no lifecycle startup)

@@ -14,6 +14,7 @@ reference files (e.g. `extractors.md`, `custom-providers.md`).
 | [building-lauren-guards](building-lauren-guards/) | Guards (`can_activate`), interceptors (`CallHandler`), middleware (`dispatch`/`call_next`), `@exception_handler`, typed `MetadataKey` / `StateKey` policy, `compose`, `@provides_state`, `@use_guards` / `@use_interceptors` / `@use_middlewares` |
 | [rbac-engine](rbac-engine/) / [abac-evaluation](abac-evaluation/) | Guard policies using typed metadata (`MetadataKey` / `MetadataSetKey`), typed `StateKey` and reusable `compose` bundles |
 | [building-lauren-streaming](building-lauren-streaming/) | SSE (`EventStream`, `ServerSentEvent`), WebSocket gateways (`@ws_controller`), `StreamingResponse[T]`, Socket.IO adapter |
+| [building-lauren-channels](building-lauren-channels/) | Real-time channels: `ChannelsModule`, `Channels` topics for WebSocket and SSE clients, `send_to_user`, presence, `TopicPolicy`, history, `PubSub` backends |
 | [building-lauren-background-tasks](building-lauren-background-tasks/) | `BackgroundTasks`, `TaskHandle`, fire-and-forget patterns |
 | [building-lauren-events](building-lauren-events/) | Typed domain events between modules: `@on_event` handlers, `EventBus` / `EventPublisher`, delivery modes, priorities, error policies, after-commit emission, `recording()` / `drain()` |
 | [building-lauren-scheduling](building-lauren-scheduling/) | `@hosted_service` loops, `@interval` / `@cron` / `@run_once` jobs, `ScheduleModule`, `SchedulerRegistry`, `SchedulerLock`, `ManualClock` |

@@ -255,6 +255,11 @@ core ideas:
   decoded with msgspec when installed (pydantic bodies in one pass);
   `ContentConfig(codecs=[MsgpackCodec()])` adds MessagePack, negotiated from
   `Accept` with `Vary: Accept` (406 with `strict_accept=True`).
+* **Real-time channels** — `ChannelsModule.for_root()` + `Channels`: topics that
+  reach WebSocket and SSE clients on every worker, `send_to_user`, presence with
+  diffs, `TopicPolicy` join authorization, `Last-Event-ID` replay and bounded
+  buffers for slow clients. The backplane is a small `PubSub` protocol (in-memory
+  in core) with a contract test suite for other backends.
 * **Stores & caching** — one async key-value `Store` protocol (bounded
   `MemoryStore` in core; Redis and friends plug in) behind sessions, session
   revocation, the `Cache` service (`get_or_set` with single-flight, tag

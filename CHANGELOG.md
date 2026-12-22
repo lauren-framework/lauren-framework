@@ -7,6 +7,38 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Real-time channels (F27, `lauren.channels`, `docs/guides/channels.md`). `ChannelsModule.for_root()` makes `Channels`
+  injectable: `join` / `leave`, `broadcast(topic, data, event=...)`, `identify` + `send_to_user`, and
+  `stream(topic, last_event_id=...)`, which subscribes an SSE response to the same topics. Messages are encoded once,
+  delivery is at most once and never waits for a client: each WebSocket and stream has a bounded buffer
+  (`outbox_size`, `stream_buffer`, `slow_consumer="drop_oldest" | "close"`, `send_timeout`), and a client that lost
+  messages gets a `channels.lagged` event.
+- Presence: `Presence.track` / `update` / `untrack` / `list`, with `presence.state` and `presence.diff` events per
+  connection, over all nodes; users of a crashed node expire (`PresenceConfig(ttl=...)`).
+- `TopicPolicy` (`can_join`, `can_publish`) with `default_policy="allow" | "deny"`; `user:` and `conn:` topics of
+  others always need a policy. A refusal is a `forbidden` error reply, or close code 1008 from `@on_connect`.
+- `HistoryConfig`: recent messages per topic for `Last-Event-ID` replay, with a `channels.gap` event when they are gone.
+- The `PubSub` / `HistoryPubSub` and `PresenceStore` protocols for networked backends, `InMemoryPubSub` (one process;
+  `cluster(n)` links several nodes in tests), and the contract suites in `lauren.testing.channels_contract`. Core ships
+  no networked backend.
+- `lauren.reflect.get_channels(app)` and `WebSocket.connection_id`.
+
+### Changed
+
+- An app with a WebSocket gateway provides one shared `BroadcastGroup`; injecting it no longer needs a registered
+  subclass. A provider of your own still wins. With `ChannelsModule` imported, the injected group uses its backplane.
+
+### Fixed
+
+- A WebSocket leaves its `BroadcastGroup` groups after `@on_disconnect`, also when the connection is cancelled or a hook
+  fails. Before, a gateway that did not call `unsubscribe_all` leaked every closed socket until the next broadcast to
+  its groups. Calling it yourself remains valid.
+- `subscribe` on a connection that has already ended is a no-op instead of a leak, and `unsubscribe_all` no longer
+  scans every group.
+- Cancelling the connection task during `@on_connect` tears down the connection's request scope.
+
 ## [1.14.0] - 2026-11-30
 
 ### Added
