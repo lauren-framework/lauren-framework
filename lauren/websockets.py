@@ -569,6 +569,9 @@ class WebSocket(UrlAccess):
     STATE_OPEN = "open"
     STATE_CLOSED = "closed"
 
+    #: The API version of the gateway's path (``Versioning.uri``), ``None`` when it has none.
+    api_version: str | None = None
+
     def __init__(
         self,
         *,

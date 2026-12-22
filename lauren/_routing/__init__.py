@@ -34,6 +34,15 @@ Routes registered with ``host=`` live in one sub-router per host pattern.
 :meth:`Router.find_host` tries the exact-host router, then the matching
 parameterized host routers (fewer parameters first), then the host-agnostic
 tree. A router without host routes never pays for the step.
+
+Version routing
+---------------
+
+Routes registered with ``version_tree=True`` share their path with other API
+versions and live in one sub-router per version (:meth:`Router.version_tree`).
+:meth:`Router.freeze` completes each of them with the version-neutral routes,
+so one lookup in one tree has the usual semantics — priorities, 405, HEAD —
+for that version. The main tree keeps the neutral routes only.
 """
 
 from __future__ import annotations
@@ -92,18 +101,24 @@ class RouteEntry:
     host: str | None = None
     #: Host parameter names (``HostParam`` sources) of a host-routed entry.
     host_param_names: tuple[str, ...] = ()
-    #: ``(method, host + path_template)`` — the key of the app's compiled handler.
+    #: ``(method, host + path_template)`` — the key of the app's compiled handler;
+    #: a route that shares its path with other API versions appends ``#version``.
     handler_key: tuple[str, str] = field(init=False)
     _segments: tuple[Segment, ...] = field(default=(), repr=False, compare=False)
     _host_pattern: HostPattern | None = field(default=None, repr=False, compare=False)
 
     #: Full URL-generation name, assigned at startup (None for internal/ambiguous routes).
     name: str | None = None
+    #: The API version this route serves (``None``: version-neutral, or an app without versioning).
+    version: str | None = None
+    #: Whether the version is chosen from the request rather than the path.
+    version_tree: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.path_format:
             self.path_format = self.path_template
-        self.handler_key = (self.method, (self.host or "") + self.path_template)
+        key = (self.host or "") + self.path_template
+        self.handler_key = (self.method, f"{key}#{self.version}" if self.version_tree else key)
 
     def build_path(self, params: Mapping[str, Any] | None = None, /, **kwargs: Any) -> str:
         """Return this route's percent-encoded path for ``params`` (no root path, no query).
@@ -326,6 +341,8 @@ class Router:
         self._host_routers: dict[str, tuple[HostPattern, Router]] = {}
         self._exact_hosts: dict[str, Router] = {}
         self._param_hosts: list[tuple[HostPattern, Router]] = []
+        # API versions that share their paths: one complete tree per version.
+        self._version_routers: dict[str, Router] = {}
 
     # -- Configuration -------------------------------------------------------
 
@@ -354,8 +371,13 @@ class Router:
         handler_class: type | None = None,
         metadata: dict[str, Any] | None = None,
         host: str | None = None,
+        version: str | None = None,
+        version_tree: bool = False,
     ) -> RouteEntry:
         """Register ``method path`` (``method="*"`` for a method-agnostic route).
+
+        ``version`` labels the entry with its API version; ``version_tree=True``
+        registers it in that version's own tree instead of the main one.
 
         Raises :class:`RouterConflictError` for a duplicate route (same
         method, same template up to parameter names, same host) and for a
@@ -367,14 +389,57 @@ class Router:
         method = method.upper()
         if method != ANY_METHOD and method not in self._methods:
             raise ValueError(f"Unsupported HTTP method: {method}")
-        if host is None:
-            entry = self._insert(method, path, handler, handler_class, metadata, None)
-        else:
+        tree = self
+        if version_tree:
+            assert version is not None
+            tree = self.add_version(version)
+        pattern = None
+        if host is not None:
             pattern = self._parse_host(host, path)
-            sub = self._host_router(pattern)
-            entry = sub._insert(method, path, handler, handler_class, metadata, pattern)
+            if tree is not self:
+                self._host_router(pattern)  # ``has_hosts`` and host matching cover every version
+            tree = tree._host_router(pattern)
+        entry = tree._insert(method, path, handler, handler_class, metadata, pattern, version, version_tree)
         self._all_routes.append(entry)
         return entry
+
+    def add_version(self, version: str) -> Router:
+        """The route tree of ``version``, created on first use (before :meth:`freeze`)."""
+        tree = self._version_routers.get(version)
+        if tree is None:
+            tree = self._version_routers[version] = Router(self._config, methods=self._methods)
+        return tree
+
+    def version_tree(self, version: str) -> Router | None:
+        """The complete tree of one API version, ``None`` for an unknown version."""
+        return self._version_routers.get(version)
+
+    def _adopt_neutral(self, entries: Iterable[RouteEntry]) -> None:
+        """Add the version-neutral ``entries`` wherever this version has no route of its own."""
+        own: dict[int, tuple[frozenset[str], bool]] = {}
+        for entry in entries:
+            pattern = entry._host_pattern
+            tree = self if pattern is None else self._host_router(pattern)
+            node, is_static = tree._node_at(entry._segments)
+            methods, has_any = own.setdefault(
+                id(node), (frozenset(node.handlers), node.any_handler is not None)
+            )
+            if entry.method == ANY_METHOD:
+                if not has_any:
+                    node.any_handler = entry
+            elif (
+                has_any
+                or entry.method in methods
+                or (
+                    # The version's own GET already answers HEAD.
+                    entry.method == "HEAD" and self._auto_head and "GET" in methods
+                )
+            ):
+                continue
+            else:
+                node.handlers[entry.method] = entry
+            if not is_static:
+                tree._has_dynamic_routes = True
 
     def _parse_host(self, host: str, path: str) -> HostPattern:
         try:
@@ -410,6 +475,8 @@ class Router:
         handler_class: type | None,
         metadata: dict[str, Any] | None,
         host: HostPattern | None,
+        version: str | None = None,
+        version_tree: bool = False,
     ) -> RouteEntry:
         try:
             segments = parse_template(path, self._converters, keep_trailing_slash=self._keep_trailing)
@@ -432,23 +499,7 @@ class Router:
                     f"host parameter {clash[0]!r} of {host.source!r} is also a path parameter of {path}",
                     detail={"host": host.source, "path": path, "param": clash[0]},
                 )
-        node = self._root
-        is_static_route = True
-        for seg in segments:
-            if seg.kind == "static":
-                child = node.children_static.get(seg.text)
-                if child is None:
-                    child = _Node(kind="static", segment=seg.text)
-                    node.children_static[seg.text] = child
-                node = child
-            elif seg.kind == "param":
-                is_static_route = False
-                node = self._param_child(node, seg)
-            else:
-                is_static_route = False
-                if node.child_wildcard is None:
-                    node.child_wildcard = _Node(kind="wildcard", segment="*")
-                node = node.child_wildcard
+        node, is_static_route = self._node_at(segments)
         template = _canonical_path(segments)
         if method == ANY_METHOD:
             if node.any_handler is not None:
@@ -474,6 +525,8 @@ class Router:
             host_param_names=host.param_names if host is not None else (),
             _segments=tuple(segments),
             _host_pattern=host,
+            version=version,
+            version_tree=version_tree,
         )
         if method == ANY_METHOD:
             node.any_handler = entry
@@ -482,6 +535,27 @@ class Router:
         if not is_static_route:
             self._has_dynamic_routes = True
         return entry
+
+    def _node_at(self, segments: Iterable[Segment]) -> tuple[_Node, bool]:
+        """The node of a parsed template, created on demand, and whether it is fully static."""
+        node = self._root
+        is_static_route = True
+        for seg in segments:
+            if seg.kind == "static":
+                child = node.children_static.get(seg.text)
+                if child is None:
+                    child = _Node(kind="static", segment=seg.text)
+                    node.children_static[seg.text] = child
+                node = child
+            elif seg.kind == "param":
+                is_static_route = False
+                node = self._param_child(node, seg)
+            else:
+                is_static_route = False
+                if node.child_wildcard is None:
+                    node.child_wildcard = _Node(kind="wildcard", segment="*")
+                node = node.child_wildcard
+        return node, is_static_route
 
     def _param_child(self, node: _Node, seg: Segment) -> _Node:
         key = seg.node_key
@@ -515,6 +589,10 @@ class Router:
         self._collect_static_routes(self._root, [], self._static_table)
         for _, sub in self._host_routers.values():
             sub.freeze()
+        neutral = [entry for entry in self._all_routes if not entry.version_tree]
+        for tree in self._version_routers.values():
+            tree._adopt_neutral(neutral)
+            tree.freeze()
         self._frozen = True
 
     def _collect_static_routes(

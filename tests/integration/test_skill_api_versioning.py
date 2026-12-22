@@ -203,3 +203,46 @@ class TestContentNegotiationVersioning:
         )
         assert r.json()["version"] == "v2"
         assert "email" in r.json()["users"][0]
+
+
+# ---------------------------------------------------------------------------
+# The built-in feature (the skill's main recipe)
+# ---------------------------------------------------------------------------
+
+
+def test_builtin_versioning_recipe() -> None:
+    from datetime import date
+
+    from lauren import Versioning, deprecated, version
+
+    @version("1")
+    @deprecated(sunset=date(2099, 3, 1), successor="users.show")
+    @controller("/users", name="users")
+    class V1:
+        @get("/{id:int}", name="show")
+        async def show(self, id: int) -> dict:
+            return {"id": id, "name": "Ada Lovelace"}
+
+    @version("2")
+    @controller("/users", name="users")
+    class V2:
+        @get("/{id:int}", name="show")
+        async def show(self, id: int) -> dict:
+            return {"id": id, "first": "Ada", "last": "Lovelace"}
+
+    @module(controllers=[V1, V2])
+    class App: ...
+
+    app = LaurenFactory.create(
+        App,
+        global_prefix="/api",
+        versioning=Versioning.uri(default="2"),
+        openapi_url="/openapi/{version}.json",
+        docs_url="/docs",
+    )
+    with TestClient(app) as client:
+        old = client.get("/api/v1/users/7")
+        assert old.json()["name"] == "Ada Lovelace"
+        assert old.headers["link"] == '</api/v2/users/7>; rel="successor-version"'
+        assert client.get("/api/v2/users/7").json()["first"] == "Ada"
+        assert set(client.get("/openapi/2.json").json()["paths"]) == {"/api/v2/users/{id}"}

@@ -417,6 +417,7 @@ from .types import (
     State,
 )
 from .validation import ValidationIssue, ValidationPolicy, validation_config
+from .versioning import VERSION_NEUTRAL, ApiVersion, Deprecation, Versioning, deprecated, version
 
 try:
     from importlib.metadata import PackageNotFoundError, version as _pkg_version
@@ -561,6 +562,12 @@ __all__ = [
     # named routes, URL generation, trusted proxies, signed URLs (lauren.urls)
     "URL",
     "UrlBuilder",
+    "VERSION_NEUTRAL",
+    "ApiVersion",
+    "Deprecation",
+    "Versioning",
+    "deprecated",
+    "version",
     "ProxyConfig",
     "UrlSigningConfig",
     "ValidSignature",

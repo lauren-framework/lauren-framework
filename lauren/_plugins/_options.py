@@ -28,6 +28,7 @@ from .._openapi._runtime import UNSET as _UNSET
 from ..exceptions import DecoratorUsageError
 
 if TYPE_CHECKING:
+    from .._versioning._strategies import Versioning
     from .._arena import RequestArena
     from .._pagination import PaginationConfig
     from .._routing._config import RoutingConfig
@@ -127,6 +128,7 @@ class AppOptions:
     observability: ObservabilityConfig | None = None
     global_prefix: str | None = None
     global_prefix_exclude: Iterable[Any] | None = None
+    versioning: Versioning | None = None
 
     def __post_init__(self) -> None:
         # Frozen options hold snapshots: a later change to the caller's list or

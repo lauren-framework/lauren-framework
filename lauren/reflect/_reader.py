@@ -9,6 +9,7 @@ from typing import Any, ForwardRef, NamedTuple, TYPE_CHECKING, TypeVar, overload
 from .._deadline import UNSET_TIMEOUT
 from .._metadata import _UNSET, composed_records, own_metadata, read_metadata
 from .._metadata import MetadataKey, MetadataSetKey
+from .._versioning._model import DEPRECATION_META
 from ._responses import static_route_responses
 from ._types import (
     ReflectedComposition,
@@ -245,6 +246,7 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
         route_metas: list[Any] | None = getattr(val, _ROUTE_META, None)
         if not route_metas:
             continue
+        deprecation = getattr(val, DEPRECATION_META, None) or cls.__dict__.get(DEPRECATION_META)
         for rm in route_metas:
             status_code, responses_typed, raises = static_route_responses(cls, val, rm)
             result.append(
@@ -256,7 +258,8 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
                     description=rm.description,
                     response_model=rm.response_model,
                     responses=dict(rm.responses),
-                    deprecated=rm.deprecated,
+                    deprecated=rm.deprecated or deprecation is not None,
+                    deprecation=deprecation,
                     operation_id=rm.operation_id,
                     include_in_schema=rm.include_in_schema,
                     tags=tuple(rm.tags),

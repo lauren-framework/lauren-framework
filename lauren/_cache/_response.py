@@ -66,6 +66,7 @@ def response_cache_key(
     custom: Any = None,
     query_names: frozenset[str] | None = None,
     media_type: str | None = None,
+    api_version: str | None = None,
 ) -> str:
     """Return the store key of a response: ``resp:<route>:<sha256>``.
 
@@ -75,6 +76,7 @@ def response_cache_key(
     values (absent and empty differ). ``media_type`` is the representation
     negotiated from ``Accept`` on a route with several ``produces`` entries:
     one entry per representation, however the client spells its ``Accept``.
+    ``api_version`` keeps versions that share a path apart.
     """
     canonical_method = "GET" if method == "HEAD" else method
     query = sorted(
@@ -96,6 +98,8 @@ def response_cache_key(
     ]
     if media_type is not None:
         material.append(media_type)
+    if api_version is not None:
+        material.append({"api_version": api_version})
     encoded = json.dumps(material, separators=(",", ":"), ensure_ascii=False, default=repr).encode("utf-8")
     return f"resp:{route_template}:{hashlib.sha256(encoded).hexdigest()}"
 
@@ -184,6 +188,7 @@ class ResponseCacheInterceptor:
             custom=custom,
             query_names=policy.query,
             media_type=getattr(request, "_negotiated_media_type", None),
+            api_version=getattr(context, "api_version", None),
         )
         if not (policy.respect_client_no_cache and client_requests_no_cache(request.headers)):
             entry = await self._cache.read_entry(key)

@@ -50,6 +50,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `@module(prefix=..., guards=[...])` owns a URL namespace and a policy stack; `RouterModule` nests feature areas, `global_prefix=` puts the whole API under one prefix, and every concern has one documented merge rule.
 
+-   :material-source-branch: [__API Versioning & Deprecation__](api-versioning.md)
+
+    ---
+    `@version` with path, header, query or media-type strategies, `@deprecated` with standard sunset headers, and one OpenAPI document per version.
+
 -   :material-magnify-plus: [__Custom Extractors__](custom-extractors.md)
 
     ---

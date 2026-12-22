@@ -260,6 +260,11 @@ class UrlAccess:
     def _url_parts(self) -> tuple[str, str, int, str, Any]:  # pragma: no cover - abstract
         raise NotImplementedError
 
+    def _link_version(self) -> str | None:
+        """The API version links stay in unless ``version=`` says otherwise (this request's own)."""
+        version = getattr(self, "api_version", None)
+        return version if isinstance(version, str) else None
+
     @property
     def base_url(self) -> URL:
         """The public URL of the app root: ``scheme://host[:port]{root_path}/``."""
@@ -271,13 +276,14 @@ class UrlAccess:
 
         ``target`` is a route name or a handler reference
         (``UserController.show``); ``route=`` picks one route of a handler that
-        has several. Raises :class:`LookupError` (unknown target) or
+        has several and ``version=`` an API version (by default this request's
+        own). Raises :class:`LookupError` (unknown target) or
         :class:`ValueError` (missing / unexpected path parameters).
         """
         _, _, _, root, builder = self._url_parts()
         if builder is None:
             raise _unbound()
-        return URL(join_root(root, builder._route_path(target, route, params)))
+        return URL(join_root(root, builder._route_path(target, route, params, self._link_version())))
 
     def url_for(self, target: Any, /, *, route: str | None = None, **params: Any) -> URL:
         """The URL on the request's origin, overridden by a declared target host."""
@@ -290,6 +296,7 @@ class UrlAccess:
             params,
             origin=compose_origin(WS_TO_HTTP.get(scheme, scheme), host, port),
             root=root,
+            version=self._link_version(),
         )
 
     def ws_url_for(self, target: Any, /, **params: Any) -> URL:
@@ -297,7 +304,13 @@ class UrlAccess:
         scheme, host, port, root, builder = self._url_parts()
         if builder is None:
             raise _unbound()
-        return builder._ws_url(target, params, origin=compose_origin(scheme, host, port), root=root)
+        return builder._ws_url(
+            target,
+            params,
+            origin=compose_origin(scheme, host, port),
+            root=root,
+            version=self._link_version(),
+        )
 
 
 __all__ = [

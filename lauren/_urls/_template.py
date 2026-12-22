@@ -37,7 +37,7 @@ def _segment(text: str) -> str:
 
 
 class _Slot:
-    __slots__ = ("name", "wildcard", "converter", "to_url", "matches")
+    __slots__ = ("name", "wildcard", "converter", "to_url", "matches", "to_python")
 
     def __init__(self, name: str, wildcard: bool, converter: str | None, compiled: Any = None) -> None:
         self.name = name
@@ -45,6 +45,7 @@ class _Slot:
         self.converter = converter
         self.to_url = compiled.to_url if compiled is not None else formatter_for(converter)
         self.matches = compiled.matches if compiled is not None else None
+        self.to_python = compiled.to_python if compiled is not None else None
 
 
 class UrlTemplate:
@@ -86,6 +87,17 @@ class UrlTemplate:
         self._chunks = tuple(chunks)
         self._slots = tuple(slots)
         self.param_names: frozenset[str] = frozenset(slot.name for slot in slots)
+
+    def parse(self, params: Mapping[str, str]) -> dict[str, Any]:
+        """Raw path segments as the values :meth:`expand` takes; ``ValueError`` when one does not fit."""
+        out: dict[str, Any] = dict(params)
+        for slot in self._slots:
+            if slot.to_python is not None and slot.matches is not None and slot.name in params:
+                text = params[slot.name]
+                if not slot.matches(text):
+                    raise ValueError(f"{text!r} does not match path parameter {slot.name!r}")
+                out[slot.name] = slot.to_python(text)
+        return out
 
     def expand(self, params: Mapping[str, Any], *, label: str) -> str:
         """Build the encoded path; ``ValueError`` on missing / unexpected / empty parameters."""

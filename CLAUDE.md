@@ -127,6 +127,7 @@ lauren/                      — framework package
 ├── _cache/                  — Cache service, @cache_response / @idempotent runtime, CacheModule (private)
 ├── _codecs/                 — body codecs, Accept parser, per-route content gate / decoding / negotiation (private)
 
+├── _versioning/             — API versioning: version/date rules (_model), strategies (_strategies), startup resolution + selection + headers (_runtime) (private)
 ├── _urls/                   — route-name registry, URL templates, URL type, forwarded-header resolver, URL signer (private)
 ├── _schema/                 — native validation engine (F02); `_contract.py` = response projectors
 ├── responses.py             — typed results: Ok / Created / Accepted / NoContent / Status
@@ -162,6 +163,7 @@ lauren/                      — framework package
 ├── channels.py              — public Channels / ChannelsModule / Presence / TopicPolicy / PubSub (+ backend protocols)
 ├── codecs.py                — public Codec / JsonCodec / MsgpackCodec (+ ContentConfig)
 
+├── versioning.py            — Versioning, @version, VERSION_NEUTRAL, ApiVersion, @deprecated, Deprecation
 ├── urls.py                  — URL, UrlBuilder, ProxyConfig, UrlSigningConfig, ValidSignature (named routes, proxies, signed URLs)
 ├── socketio.py              — public Socket.IO controller surface
 ├── testing/                 — TestClient / AsyncTestClient, Test.create_testing_module, pytest_plugin
@@ -350,6 +352,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Customize a routing 404/405 | A **global** `@exception_handler(RouteNotFoundError)` / `@exception_handler(MethodNotAllowedError)` (no matched route exists) |
 | Require a numeric URL segment to route as 404 (not extractor 422) | `@get("/{id:int}")` (or opt in to `RoutingConfig(infer_converters=True)`) |
 | Route by subdomain | `@controller(host="{tenant:slug}.example.com")`, `HostParam[str]`; validate the Host header separately |
+| Ship a breaking change next to the old contract | `@version("2")` on a second controller + `LaurenFactory.create(..., versioning=Versioning.uri())` (`lauren.versioning`) |
+| Retire a route or a version | `@deprecated(on=..., sunset=..., successor=...)` or `Versioning(..., deprecations={"1": Deprecation(...)})` |
 | Apply a guard / prefix / interceptor / tags to a whole feature area | `@module(prefix="/admin", guards=[...], interceptors=[...], tags=[...], metadata={...})`; nest areas with `RouterModule.register([Route("/admin", AdminModule, children=[...])])` (`lauren.routing`) |
 | Serve the whole API under `/api` (one container, one OpenAPI document) | `LaurenFactory.create(..., global_prefix="/api", global_prefix_exclude=[HealthModule, "/ping"])` — never a sub-app mount |
 | Answer with a standard HTTP error (400/404/409/429/503/…) | Raise the built-in (`NotFoundError`, `ConflictError`, `TooManyRequestsError(retry_after=…)`, …); subclass it for a domain `code` |
@@ -592,6 +596,11 @@ exit).
   rules in `docs/guides/module-routing.md`. A module's `prefix=` applies to its **own** `controllers=[...]`; an ancestor in
   the tree contributes its `Route.path` and policies, not its `prefix=`. A controller in two modules fails startup
   (`reason="controller_declared_twice"`).
+- ❌ `if request.headers.get("x-api-version") == "2":` inside a handler. Two contracts then share one parameter plan and one
+  OpenAPI operation. Write one handler per version with `@version` and pick the strategy with `versioning=`.
+- ❌ Expecting `@version("2")` on a method to add to its controller's versions: the closest declaration replaces the outer
+  one. List every version the route serves. Turning on a header / query / media-type strategy for an existing API also needs
+  `default=`, or clients that send no version get an error.
 - ❌ Removing an inherited module guard with a custom "skip" decorator, or writing `@use_guards` on a module class (ignored for
   routing). Opt a route out with metadata the guard reads (`@set_metadata("public", True)` / a typed `MetadataKey`) so the
   effective policy stays auditable; declare module policy with `@module(guards=[...])`.
@@ -1132,6 +1141,11 @@ exit).
   `@cache_response` / `@idempotent` policies and their interceptors, compiled
   in Phase 5 by `compile_cache_routes`. Response-cache keying and header rules
   live together in `_cache/_response.py`.
+- `lauren/versioning.py` / `lauren/_versioning/` — API versioning (F09). `VersionRuntime` (`_runtime.py`) resolves
+  declarations in Phase 5 (`expand`), then `finish` compiles one `VersionPolicy` per route that needs headers. Path
+  versions are plain routes; the other strategies keep one complete route tree per version in the `Router`
+  (`add_version`), and `find` picks the tree. The dispatcher asks only whether versions share paths and whether
+  `compiled.version_policy is not None`; other apps and routes pay nothing.
 - `lauren/channels.py` / `lauren/_channels/` — `Channels` (`_hub.py`: membership,
   fan-out, SSE streams, resubscribe loop, shutdown), the per-socket `Outbox`
   (`_outbox.py`), `TopicPolicy` (`_policy.py`), `Presence` (`_presence.py`), the

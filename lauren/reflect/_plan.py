@@ -165,6 +165,13 @@ class RoutePlan:
     server_params: tuple[tuple[str, str], ...] = ()
     """``(name, source)`` of every handler parameter the server fills (``Request``, DI, sessions …)."""
 
+    version: str | None = None
+    """The API version the route serves (``None``: version-neutral)."""
+
+    version_wire: tuple[str, str, str] | None = None
+    """How a client asks for :attr:`version`: ``("header" | "query" | "accept", name, value)``;
+    ``None`` when the path says it or nothing is needed."""
+
     @property
     def key(self) -> tuple[str, str]:
         """``(METHOD, path_template)`` — unique per app and host."""
@@ -303,8 +310,11 @@ def _stream_kind(ch: Any) -> Literal["items", "sse"] | None:
     return None
 
 
-def plan_from_handler(method: str, ch: Any, name: str | None) -> RoutePlan:
-    """The :class:`RoutePlan` of one compiled handler (``name`` is its F10 route name)."""
+def plan_from_handler(method: str, ch: Any, name: str | None, *, app: Any = None) -> RoutePlan:
+    """The :class:`RoutePlan` of one compiled handler (``name`` is its F10 route name).
+
+    ``app`` tells how a client asks for the route's API version.
+    """
     from ._app_reader import _reflected
 
     reflected = _reflected(method, ch.path_template, ch, name)
@@ -370,6 +380,7 @@ def plan_from_handler(method: str, ch: Any, name: str | None) -> RoutePlan:
         if slot not in covered
     )
     table = ch.response_table
+    versions = getattr(app, "_versions", None)
     return RoutePlan(
         method=method,
         path_template=ch.path_template,
@@ -387,6 +398,8 @@ def plan_from_handler(method: str, ch: Any, name: str | None) -> RoutePlan:
         stream=_stream_kind(ch),
         stream_item=ch.streaming_item_type,
         server_params=tuple(server),
+        version=ch.version,
+        version_wire=versions.wire_for(ch.version) if versions is not None else None,
     )
 
 
@@ -398,7 +411,9 @@ def compiled_app(app: Any) -> Any:
     return app
 
 
-def resolve_route(app: Any, handler: Any, route: str | tuple[str, str] | None = None) -> tuple[Any, str, Any]:
+def resolve_route(
+    app: Any, handler: Any, route: str | tuple[str, str] | None = None, version: str | None = None
+) -> tuple[Any, str, Any]:
     """``(NamedRoute, method, CompiledHandler)`` of ``handler`` on ``app`` (``LookupError`` when none)."""
     app = compiled_app(app)
     table = getattr(getattr(app, "_urls", None), "_table", None)
@@ -407,8 +422,10 @@ def resolve_route(app: Any, handler: Any, route: str | tuple[str, str] | None = 
         raise LookupError("the app has no compiled routes; build it with LaurenFactory.create first")
     if isinstance(route, tuple):
         method, path = route[0].upper(), route[1]
-        listed = _candidates(table, handler)
+        listed = table.http_candidates(handler)
         picked = [r for r in listed if r.method == method and r.path_template == path]
+        if picked:
+            picked = table.pick_version(handler, picked, version, None)
         if len(picked) != 1:
             raise LookupError(
                 f"{_label(handler)} has no route {method} {path}; its routes: "
@@ -416,21 +433,24 @@ def resolve_route(app: Any, handler: Any, route: str | tuple[str, str] | None = 
             )
         named = picked[0]
     else:
-        named = table.http_route(handler, route)
-    ch = handlers.get((named.method, (named.host or "") + named.path_template))
+        named = table.http_route(handler, route, version=version)
+    ch = handlers.get(named.key)
     if ch is None:
         raise LookupError(f"{_label(handler)} ({named.method} {named.path_template}) is not a compiled route")
     return named, named.method, ch
 
 
-def get_route_plan(app: Any, handler: Any, *, route: str | tuple[str, str] | None = None) -> RoutePlan:
+def get_route_plan(
+    app: Any, handler: Any, *, route: str | tuple[str, str] | None = None, version: str | None = None
+) -> RoutePlan:
     """Return the :class:`RoutePlan` of ``handler`` on ``app``, before or after startup.
 
     ``handler`` is the route function (``UserController.get_user``, a ``Lauren``
     imperative function) or an F10 route name. A handler bound to several routes
     (stacked ``@get``) needs ``route=``: a route name, or ``(method, path_template)``.
-    ``LookupError`` lists the candidates when the choice is ambiguous and when no
-    route matches.
+    ``version=`` picks an API version of a versioned route (default: the app's default
+    version). ``LookupError`` lists the candidates when the choice is ambiguous and when
+    no route matches.
 
     Example::
 
@@ -438,14 +458,8 @@ def get_route_plan(app: Any, handler: Any, *, route: str | tuple[str, str] | Non
         plan.method, plan.path_template   # ("GET", "/users/{id}")
         [p.name for p in plan.params]     # ["id"]
     """
-    named, method, ch = resolve_route(app, handler, route)
-    return plan_from_handler(method, ch, named.name)
-
-
-def _candidates(table: Any, handler: Any) -> list[Any]:
-    if isinstance(handler, str):
-        return [table.http.lookup(handler)]
-    return list(table._candidates(handler))
+    named, method, ch = resolve_route(app, handler, route, version)
+    return plan_from_handler(method, ch, named.name, app=compiled_app(app))
 
 
 def _label(handler: Any) -> str:

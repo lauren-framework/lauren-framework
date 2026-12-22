@@ -375,9 +375,9 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
             status_code=ch.response_table.default_status
             if ch.response_table is not None
             else ch.route_meta.status_code,
-            version=getattr(ch.route_meta, "version", None),
+            version=ch.version,
             include_in_schema=ch.route_meta.include_in_schema,
-            deprecated=ch.route_meta.deprecated,
+            deprecated=ch.route_meta.deprecated or ch.deprecation is not None,
             tags=tuple(ch.route_meta.tags),
             operation_id=ch.route_meta.operation_id,
             on_disconnect=ch.disconnect_policy,
@@ -390,7 +390,8 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
             },
         )
         for (method, _), ch in sorted(
-            app._handlers.items(), key=lambda item: (item[1].path_template, item[0][0], item[1].host or "")
+            app._handlers.items(),
+            key=lambda item: (item[1].path_template, item[0][0], item[1].host or "", item[1].version or ""),
         )
     )
     gateways = tuple(
@@ -440,11 +441,14 @@ def describe_app(app: Any, *, include_metadata_values: bool = False) -> AppManif
         profile=profile.name if profile is not None else None,
         debug=app._debug is not None,
     )
-    # Plugin / global-module sections exist only for apps that use them, so the
+    # Versioning / plugin / global-module sections exist only for apps that use them, so the
     # manifest of every other app is unchanged.
     sections: dict[str, Any] = {}
     if graph.global_modules:
         sections["global_modules"] = sorted(_name(cls) for cls in graph.global_modules)
+    versioning = app._versions.manifest_section() if app._versions is not None else None
+    if versioning is not None:
+        sections["versioning"] = versioning
     if app._plugin_run is not None:
         sections.update(app._plugin_run.manifest_sections(app, _safe_value))
     return AppManifest(

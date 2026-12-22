@@ -63,6 +63,21 @@ when the decorator runs; duplicates fail at app startup.
 
 Method-list routes use `@route("/x", methods=["GET", "POST"])`; `@any_method("/x")` accepts every method (explicit verb handlers win). Typed path syntax and `host=` are covered in [HTTP Routing](../guides/routing.md).
 
+## Versioning & deprecation
+
+`@version` and `@deprecated` apply to a route, a controller or a module; the closest
+declaration wins. See [API Versioning & Deprecation](../guides/api-versioning.md).
+
+::: lauren.version
+
+::: lauren.deprecated
+
+::: lauren.Versioning
+
+::: lauren.Deprecation
+
+::: lauren.ApiVersion
+
 ## Middleware & Guards
 
 ::: lauren.middleware

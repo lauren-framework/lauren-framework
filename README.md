@@ -115,6 +115,9 @@ core ideas:
 * **Modules own their URLs and policies.** `@module(prefix=..., guards=[...])`,
   `RouterModule` / `Route` for nested areas and `global_prefix=` put a whole
   feature area under one prefix and one guard stack, validated at startup.
+* **API versions as routes, not `if` statements.** `@version("2")` gives each
+  version its own typed handler (path, header, query or media-type strategy);
+  `@deprecated(sunset=...)` announces its retirement with standard headers.
 * **AI-ready by default.** Public surface is mirrored in
   [`llms.txt` / `llms-full.txt`](https://lauren.uvwx.ai/llms.txt) and exported
   in `__all__` — a CI hook keeps the two in lock-step.
@@ -509,6 +512,24 @@ app = LaurenFactory.create(AppModule, global_prefix="/api")   # /api/admin/users
 `RouterModule.register([Route("/admin", AdminModule, children=[...])])` nests
 areas explicitly (`imports=` never routes); see the
 [module routing guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/module-routing.md).
+Two generations of an endpoint live side by side as two typed controllers:
+
+```python
+@version("1")
+@deprecated(sunset=date(2027, 3, 1), successor="users.show")   # Sunset + Link headers
+@controller("/users", name="users")
+class UsersV1: ...
+
+@version("2")
+@controller("/users", name="users")
+class UsersV2: ...
+
+app = LaurenFactory.create(AppModule, versioning=Versioning.uri())   # /v1/users, /v2/users
+```
+
+`Versioning.header()`, `.query()` and `.media_type()` keep one URL per resource; see the
+[API versioning guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/api-versioning.md).
+
 A module that is configured per application is a `ConfigurableModule`
 (`MailerModule.for_root(options)`, `for_root_async(...)`), and infrastructure
 modules can expose their exports app-wide with `@module(is_global=True)`.

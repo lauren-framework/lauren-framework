@@ -115,7 +115,7 @@ npx skills add lauren-framework/lauren-framework --local
 | [`building-lauren-channels`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/building-lauren-channels) | Topics, `send_to_user`, presence, `TopicPolicy`, resumable SSE, multi-worker `PubSub` backends |
 | [`websocket-rooms`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/websocket-rooms) | WebSocket room management with `BroadcastGroup` |
 | [`api-rate-limiting`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-rate-limiting) | Token-bucket rate limiting, `RateLimitGuard` |
-| [`api-versioning`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-versioning) | URL prefix, Accept-Version header, content negotiation |
+| [`api-versioning`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-versioning) | `@version` strategies, `@deprecated` with sunset headers, per-version OpenAPI |
 | [`message-queue`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/message-queue) | RabbitMQ / Kafka abstract producer & consumer |
 | [`event-sourcing`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/event-sourcing) | Append-only event store, aggregate rebuild, projections |
 | [`transactional-email`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/transactional-email) | SMTP / SendGrid / SES abstract email backend |

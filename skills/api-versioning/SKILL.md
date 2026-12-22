@@ -1,129 +1,118 @@
 ---
 name: api-versioning
-description: Implements API versioning in a Lauren application. Use when shipping breaking changes alongside an existing API, or when different clients need different response shapes. Covers URL-prefix versioning, Accept-Version header versioning, and content-negotiation versioning.
+description: Implements API versioning and deprecation in a Lauren application with @version, Versioning strategies (path, header, query, media type) and @deprecated. Use when shipping breaking changes alongside an existing API, when different clients need different response shapes, or when retiring an endpoint or a whole version with Deprecation and Sunset headers.
 ---
 
 > Use `codemap find "controller"` to list existing controllers before adding versioned ones.
 
 # API Versioning
 
-Lauren supports three versioning strategies. Choose based on your API contract requirements.
+Write **one handler per version** and choose where requests carry the version in `LaurenFactory.create(versioning=...)`. Never branch on the version inside a handler. The full guide is `docs/guides/api-versioning.md`.
 
-## Strategy 1 — URL prefix versioning (recommended)
+## Steps
 
-The simplest and most cacheable approach. Each version is a module that owns its URL prefix, so the `/api/vN` segment is written **once per version** instead of in every controller.
+1. Pick a strategy. Use path versions unless the API already promises another one.
+2. Put `@version("1")` on the existing controllers (or `version="1"` on their module).
+3. Add a second controller with `@version("2")` for the changed routes only. Routes that did not change can declare both: `@version("1", "2")`.
+4. Mark health, status and similar routes `@version(VERSION_NEUTRAL)`. `HealthModule` already is.
+5. Mark the old version `@deprecated(...)` when you know its dates.
 
 ```python
 from __future__ import annotations
-from lauren import controller, get, module
 
-@controller("/users")
+from datetime import date
+
+from lauren import LaurenFactory, Versioning, controller, deprecated, get, module, version
+
+
+@version("1")
+@deprecated(sunset=date(2027, 3, 1), successor="users.show")
+@controller("/users", name="users")
 class UsersV1Controller:
-    @get("/")
-    async def list(self) -> dict:
-        return {"version": "v1", "users": [{"id": 1, "name": "Alice"}]}
+    @get("/{id:int}", name="show")
+    async def show(self, id: int) -> dict:
+        return {"id": id, "name": "Ada Lovelace"}
 
-    @get("/{user_id}")
-    async def get_user(self, user_id: int) -> dict:
-        return {"version": "v1", "id": user_id, "name": "Alice"}
+
+@version("2")
+@controller("/users", name="users")
+class UsersV2Controller:
+    @get("/{id:int}", name="show")
+    async def show(self, id: int) -> dict:
+        return {"id": id, "first": "Ada", "last": "Lovelace"}
+
+
+@module(controllers=[UsersV1Controller, UsersV2Controller])
+class AppModule:
+    pass
+
+
+app = LaurenFactory.create(
+    AppModule,
+    global_prefix="/api",
+    versioning=Versioning.uri(default="2"),     # /api/v1/users/7, /api/v2/users/7
+    openapi_url="/openapi/{version}.json",      # one document per version
+    docs_url="/docs",
+)
+```
+
+## Strategies
+
+| Need | Use | Version 2 looks like |
+|---|---|---|
+| Public API, CDN caching, visible in logs | `Versioning.uri()` | `/v2/users` |
+| One URL per resource, clients you control | `Versioning.header("X-API-Version")` | `X-API-Version: 2` |
+| Azure-style query parameter | `Versioning.query("api-version")` | `?api-version=2` |
+| Versioned representations | `Versioning.media_type()` | `Accept: application/json; version=2` |
+| GitHub-style vendor types | `Versioning.vendor_media_type("application/vnd.acme.v{version}+json")` | `Accept: application/vnd.acme.v2+json` |
+| Migrating between two of them | `Versioning.any_of(Versioning.header(), Versioning.query())` | either |
+
+When you turn a non-path strategy on for an existing API, set `default=` to the current version. Without it, clients that send no version get an error.
+
+## Rules
+
+- The closest `@version` wins (route, controller, module, `default=`) and **replaces** the outer one.
+- Read the version with a `v: ApiVersion` parameter or `request.api_version`.
+- `@deprecated(on=, sunset=, link=, successor=, after_sunset="serve" | "warn" | "gone")`. `"gone"` answers 410 once the sunset date has passed.
+- `Versioning(..., deprecations={"1": Deprecation(...)})` retires a whole version; `report=True` lists supported versions in response headers.
+- Links from `request.url_path_for(...)` stay in the current version; pass `version="2"` to leave it.
+- Test one case per version, plus an unsupported version.
+
+## Without the feature
+
+Module prefixes alone also give path versions, with no `versioning=` option. You then have no version reporting, per-version documents or version-aware links:
+
+```python
+from lauren import controller, get, module
+
 
 @controller("/users")
-class UsersV2Controller:
+class UsersV1:
     @get("/")
-    async def list(self) -> dict:
-        return {
-            "version": "v2",
-            "users": [{"id": 1, "name": "Alice", "email": "alice@example.com"}],
-        }
+    async def index(self) -> dict:
+        return {"version": "v1"}
 
-    @get("/{user_id}")
-    async def get_user(self, user_id: int) -> dict:
-        return {"version": "v2", "id": user_id, "name": "Alice", "email": "alice@example.com"}
 
-@module(controllers=[UsersV1Controller], prefix="/api/v1")   # /api/v1/users
+@controller("/users")
+class UsersV2:
+    @get("/")
+    async def index(self) -> dict:
+        return {"version": "v2"}
+
+
+@module(controllers=[UsersV1], prefix="/api/v1")
 class V1Module:
     pass
 
-@module(controllers=[UsersV2Controller], prefix="/api/v2")   # /api/v2/users
+
+@module(controllers=[UsersV2], prefix="/api/v2")
 class V2Module:
     pass
 
-@module(imports=[V1Module, V2Module])
-class VersionedApiModule:
-    pass
-```
-
-Moving the whole API under `/api` is then one option, not a search-and-replace: put `prefix="/v1"` on the version modules and `LaurenFactory.create(..., global_prefix="/api")`. Hang a version's shared policy on its module too (`@module(prefix="/api/v1", guards=[...], tags=["v1"])`); see `docs/guides/module-routing.md`. (A dedicated versioning feature with deprecation headers is a separate roadmap item; module prefixes are the foundation it builds on.)
-
-## Strategy 2 — Accept-Version header versioning
-
-Route requests to different handlers based on a custom header. Use a guard or middleware to enforce the header.
-
-```python
-from lauren import controller, get, module
-from lauren.types import Request
-
-@controller("/api/users")
-class UsersController:
-    @get("/")
-    async def list(self, request: Request) -> dict:
-        version = request.headers.get("accept-version", "v1")
-        if version == "v2":
-            return {"version": "v2", "users": [{"id": 1, "name": "Alice", "email": "alice@example.com"}]}
-        return {"version": "v1", "users": [{"id": 1, "name": "Alice"}]}
-
-@module(controllers=[UsersController])
-class HeaderVersionedModule:
-    pass
-```
-
-## Strategy 3 — Content negotiation (Accept header)
-
-Use MIME type versioning for REST purists.
-
-```python
-from lauren import controller, get, module
-from lauren.types import Request, Response
-
-@controller("/api/users")
-class UsersController:
-    @get("/")
-    async def list(self, request: Request) -> Response:
-        accept = request.headers.get("accept", "")
-        if "application/vnd.myapp.v2+json" in accept:
-            return Response.json(
-                {"version": "v2", "users": [{"id": 1, "name": "Alice", "email": "alice@example.com"}]}
-            )
-        return Response.json({"version": "v1", "users": [{"id": 1, "name": "Alice"}]})
-
-@module(controllers=[UsersController])
-class ContentNegotiatedModule:
-    pass
-```
-
-## Organising versions into sub-modules
-
-For large APIs, put each version in its own module and import them into a root module:
-
-```python
-@module(controllers=[UsersV1Controller, OrdersV1Controller], prefix="/api/v1")
-class V1Module:
-    pass
-
-@module(controllers=[UsersV2Controller, OrdersV2Controller], prefix="/api/v2")
-class V2Module:
-    pass
 
 @module(imports=[V1Module, V2Module])
 class ApiModule:
     pass
 ```
 
-`imports=` only makes the modules part of the app: each module's prefix applies to its own controllers. To nest a version's feature modules under shared prefixes and policies, use `RouterModule.register([Route("/api/v1", V1Module, children=[Route("/billing", BillingV1Module)])])`.
-
-## Key points
-
-- URL-prefix versioning is the most explicit and works best with CDN caching and OpenAPI docs (`/api/v1/openapi.json` vs `/api/v2/openapi.json`). Write the prefix on the version's module (`@module(prefix="/api/v1")`), not on every controller.
-- Header versioning works well for internal APIs where you control clients.
-- Content negotiation satisfies strict REST constraints but is harder to test and document.
-- When deprecating a version, return a `Deprecation` or `Sunset` response header from a middleware.
+`imports=` never carries a prefix; nest version areas with `RouterModule.register([Route("/api/v1", V1Module, children=[...])])`. Do not combine these prefixes with `Versioning.uri()`, or the version appears twice in the path.

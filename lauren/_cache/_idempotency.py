@@ -35,11 +35,15 @@ REPLAYED_HEADER = "idempotent-replayed"
 
 
 def request_fingerprint(request: Request, route_template: str, body: bytes) -> str:
-    """SHA-256 over the method, route, path, query (order-insensitive) and body."""
+    """SHA-256 over the method, route, path, query (order-insensitive), API version and body."""
     query = sorted(
         ((k, v) for k, values in request.query_params.items() for v in values), key=lambda kv: kv[0]
     )
-    head = json.dumps([request.method, route_template, request.path, query], separators=(",", ":"))
+    material: list[object] = [request.method, route_template, request.path, query]
+    version = getattr(request, "api_version", None)
+    if version is not None:
+        material.append(version)
+    head = json.dumps(material, separators=(",", ":"))
     return hashlib.sha256(head.encode("utf-8") + b"\0" + body).hexdigest()
 
 

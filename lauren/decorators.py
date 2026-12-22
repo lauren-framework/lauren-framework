@@ -197,8 +197,11 @@ class ModuleMeta:
         on_disconnect: str | None = None,
         timeout: Any = UNSET_TIMEOUT,
         is_global: bool = False,
+        version: Any = None,
     ) -> None:
         self.controllers = tuple(controllers or [])
+        #: ``version=`` as declared; routes read the class's ``@version`` storage.
+        self.version = version
         self.providers = tuple(providers or [])
         # imports may contain ForwardRef/str entries that are resolved lazily
         # during ModuleGraph.compile() once all modules are loaded.
@@ -302,6 +305,7 @@ def module(
     on_disconnect: str | None = None,
     timeout: float | None = UNSET_TIMEOUT,
     is_global: bool = False,
+    version: Any = None,
 ) -> Callable[[C], C]:
     """Declare a module boundary.
 
@@ -349,6 +353,9 @@ def module(
     such as configuration or logging. The module must still be reachable from
     the root graph (imported once, or added by a plugin); two global modules
     exporting one token raise the usual ambiguity error.
+    ``version`` (``"2"``, a list of versions or ``VERSION_NEUTRAL``) is the API
+    version of the module's own routes that declare none, like ``@version(...)``
+    on the module class; it needs ``versioning=`` on the factory.
     """
     if args:
         _reject_bare_usage("module", args[0])
@@ -410,8 +417,13 @@ def module(
                 metadata=declared,
                 **lifetime,
                 is_global=is_global,
+                version=version,
             ),
         )
+        if version is not None:
+            from .versioning import version as declare_version
+
+            declare_version(*(version if isinstance(version, (list, tuple)) else (version,)))(cls)
         return cls
 
     return decorator
