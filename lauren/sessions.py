@@ -47,9 +47,8 @@ hold only a ``Request``.
 
 This is a general-purpose session mechanism (anonymous or authenticated,
 any JSON-compatible payload). For authentication *gating* — verifying a
-session and populating ``request.state.user`` — see the companion
-``lauren-guards`` package's ``session_cookie`` guard, which composes on
-top of a session id.
+session and populating ``request.state.user`` — write a guard that reads
+the session.
 """
 
 from __future__ import annotations

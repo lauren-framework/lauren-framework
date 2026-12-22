@@ -144,8 +144,8 @@ class MemoryStore:
     fake one to test TTLs without sleeping.
 
     Fine for development, tests and single-worker deployments; share state
-    across workers with a networked backend (e.g. the ``lauren-redis``
-    companion) that implements the same protocol.
+    across workers with a networked backend (e.g. Redis) that
+    implements the same protocol.
     """
 
     __slots__ = ("_map", "_lock", "__weakref__")

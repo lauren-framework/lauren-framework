@@ -1,6 +1,6 @@
 """Installing a package into an application with one line (F25).
 
-A companion package ships a :class:`LaurenPlugin`; the application lists it::
+An extension package ships a :class:`LaurenPlugin`; the application lists it::
 
     from lauren import AppBuilder, LaurenFactory, LaurenPlugin
 

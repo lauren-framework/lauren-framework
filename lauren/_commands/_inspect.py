@@ -1,6 +1,6 @@
 """Minimal, stdlib-only CLI for inspecting a compiled application.
 
-The richer lauren-cli package can build tables, graphs and contract diffs on
+Richer tooling can build tables, graphs and contract diffs on
 :func:`lauren.reflect.describe_app`. These core commands only compile the
 application; they never enter its lifecycle context or serve a request.
 """

@@ -736,8 +736,8 @@ class RequestTimeoutError(HTTPError):
 
     Not HTTP 408 — 408 means the *client* was too slow to send its request,
     which the ASGI server handles. This error means the handler (or an
-    upstream call it made) blew its deadline; the ``request_timeout`` code
-    matches the envelope lauren-middlewares' ``timeout`` middleware emits.
+    upstream call it made) blew its deadline; the envelope's code is
+    ``request_timeout``.
     ``retry_after=`` optionally sets ``Retry-After``.
     """
 
