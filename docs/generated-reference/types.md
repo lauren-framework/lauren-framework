@@ -57,6 +57,41 @@ request survives onto this one. This is a correctness invariant,
 not hygiene: a leaked attribute would be observable on an
 unrelated request served by the same pooled instance.
 
+#### `Request.is_disconnected`
+
+```python
+def is_disconnected(self) -> bool
+```
+
+Has the client gone away? Never blocks and never consumes body bytes.
+
+While the request body is incomplete this returns the current flag
+without touching ``receive()`` — peeking then could swallow a body
+chunk. Once the body is complete it asks the server (and starts no task).
+
+#### `Request.wait_disconnected`
+
+```python
+def wait_disconnected(self) -> None
+```
+
+Wait until the client goes away.
+
+Starts the request's disconnect watcher on first use; the watcher
+begins reading only after the request body is complete. A handler that
+declares a body it never reads is therefore not watched.
+
+#### `Request.shield`
+
+```python
+def shield(self) -> Shield
+```
+
+A block that a client disconnect or an expired deadline cannot cancel.
+
+Works as ``with`` and ``async with``; the cancellation takes effect at
+the first ``await`` after the block.
+
 #### `Request.body`
 
 ```python
@@ -207,21 +242,27 @@ def stream(cls, iterable: AsyncIterable[bytes], status: int = 200, media_type: s
 #### `Response.file`
 
 ```python
-def file(cls, path: str, media_type: str | None = None, filename: str | None = None, inline: bool = False, chunk_size: int = 65536, headers: 'Headers | None' = None) -> 'Response'
+def file(cls, path: str, media_type: str | None = None, filename: str | None = None, inline: bool = False, chunk_size: int = 65536, headers: 'Headers | None' = None, etag: Any = True, last_modified: bool = True, accept_ranges: bool = True, max_age: int | None = None) -> 'Response'
 ```
 
 Stream a file from the filesystem asynchronously.
 
-Uses ``anyio.open_file`` for non-blocking reads so the event loop
-is never blocked, even for large files.  MIME type is auto-detected
-from the file extension when ``media_type`` is omitted.
+Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+``stat`` so the event loop is never blocked, even for large files.
+MIME type is auto-detected from the file extension when
+``media_type`` is omitted. The response carries ``Content-Length``, a
+stat-based ``ETag``, ``Last-Modified`` and ``Accept-Ranges: bytes``;
+a conditional ``GET`` is answered ``304`` and a ``Range`` request
+``206`` / ``416`` without the handler doing anything (RFC 9110).
 
 :param path: Filesystem path to the file (``str`` or ``Path``).
 :param media_type: Content-Type override.  Detected automatically
     from the extension when ``None`` (falls back to
     ``application/octet-stream`` for unknown extensions).
 :param filename: Name sent in the ``Content-Disposition`` header.
-    Defaults to the basename of ``path``.
+    Defaults to the basename of ``path``. Any Unicode name works: a
+    non-ASCII name gets an ASCII fallback plus an RFC 8187
+    ``filename*`` parameter.
 :param inline: When ``True`` the browser displays the file inline
     (``Content-Disposition: inline``).  When ``False`` (the default)
     the browser opens a Save-As dialog
@@ -229,10 +270,18 @@ from the file extension when ``media_type`` is omitted.
 :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
 :param headers: Extra response headers merged before the
     Content-Type and Content-Disposition headers are applied.
+:param etag: ``True`` (default) for a strong stat-based ``ETag``
+    (``"<mtime_ns>-<size>"``), ``"weak"`` for a weak one, ``False``
+    for none, or a callable ``(path, stat_result) -> str`` (a content
+    hash, say).
+:param last_modified: Send ``Last-Modified`` from the file's mtime.
+:param accept_ranges: Honour ``Range`` requests (``Accept-Ranges: bytes``).
+:param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
 :raises FileNotFoundError: When ``path`` does not point to an
     existing file.
-:return: A streaming :class:`Response` ready to be returned from
-    a handler.
+:raises ValueError: When ``filename`` contains a control character.
+:return: A :class:`~lauren.http_caching.FileResponse` ready to be
+    returned from a handler.
 
 Example — serve a generated PDF::
 
@@ -312,6 +361,49 @@ def with_media_type(self, media_type: str) -> 'Response'
 ```python
 def with_body(self, body: bytes | str) -> 'Response'
 ```
+
+#### `Response.with_etag`
+
+```python
+def with_etag(self, tag: str, weak: bool = False) -> 'Response'
+```
+
+Set the ``ETag`` validator: ``with_etag("v42")`` sends ``"v42"``, ``weak=True`` sends ``W/"v42"``.
+
+An already-quoted tag (``'"v42"'``, ``'W/"v42"'``) is kept as given. A
+GET / HEAD carrying it is answered ``304`` when the client's
+``If-None-Match`` still matches.
+
+#### `Response.with_last_modified`
+
+```python
+def with_last_modified(self, when: 'datetime | int | float') -> 'Response'
+```
+
+Set ``Last-Modified`` from a ``datetime`` (naive means UTC) or POSIX timestamp.
+
+#### `Response.with_cache_control`
+
+```python
+def with_cache_control(self, directives: Any = {}) -> 'Response'
+```
+
+Set ``Cache-Control`` from directive keywords, replacing any earlier value.
+
+``max_age`` / ``s_maxage`` / ``stale_while_revalidate`` /
+``stale_if_error`` take seconds (or a ``timedelta``); ``public``,
+``private``, ``no_cache``, ``no_store``, ``must_revalidate``,
+``proxy_revalidate``, ``immutable`` and ``no_transform`` take
+``True``. Contradictions (``public`` with ``private``, ``no_store``
+with ``max_age``) raise :class:`ValueError`.
+
+#### `Response.with_vary`
+
+```python
+def with_vary(self, names: str = ()) -> 'Response'
+```
+
+Add header names to ``Vary``: merged with the existing value, case-insensitively, without repeats.
 
 #### `Response.with_cookie`
 

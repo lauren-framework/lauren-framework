@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-22
+
 ### Added
 
 - `lauren.middlewares` (`docs/guides/middlewares.md`): `cors`, `rate_limit` (with `InMemoryRateLimitStore` and
@@ -1592,7 +1594,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0
 [1.14.1]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.1
 [1.14.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.0
 [1.13.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.13.0

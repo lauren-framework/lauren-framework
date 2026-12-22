@@ -164,23 +164,41 @@ Store a valid signed session cookie holding ``data``, issued by the app's sessio
 ### `WsTestClient`
 
 ```python
-class WsTestClient(app: Any)
+class WsTestClient(app: Any, timeout: float = 2.0)
 ```
 
 Factory for :class:`WebSocketTestSession` bound to an ASGI app.
 
 Mirrors the ergonomic pattern of :class:`TestClient` — one client
 instance per app, one :class:`WebSocketTestSession` per connection.
-Use as::
+``timeout`` (seconds, default 2) bounds how long a session waits for the
+server to wind down on exit and for the reply / event ``request`` and
+``expect_event`` look for. Sessions also ask the runtime to validate
+outbound events declared with ``@emits``. Use as::
 
-    client = WsTestClient(app)
+    client = WsTestClient(app, timeout=5.0)
     async with client.connect("/chat/42", headers={...}) as ws:
-        ...
+        history = await ws.request("history.get", {"limit": 10})
+
+#### `WsTestClient.capture`
+
+```python
+def capture(self, events: type = ()) -> Iterator[list[Any]]
+```
+
+Collect the lifecycle events (all when none are named) the app emits inside the block.
+
+Like ``TestClient.capture``; ``WebSocketConnected`` / ``WebSocketMessageHandled`` /
+``WebSocketClosed`` are the events a WebSocket session produces. The app must be a
+``LaurenApp`` (what ``LaurenFactory.create`` returns).
 
 #### `WsTestClient.connect`
 
 ```python
-def connect(self, path: str, headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None, subprotocols: Iterable[str] | None = None, query_string: str = '', server_timeout: float = 2.0) -> WebSocketTestSession
+def connect(self, path: str, headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None, subprotocols: Iterable[str] | None = None, query_string: str = '', server_timeout: float | None = None, timeout: float | None = None) -> WebSocketTestSession
 ```
 
 Open a session; ``server_timeout`` bounds the server's wind-down on exit.
+
+Both timeouts default to the client's ``timeout``; ``timeout`` here
+overrides the wait of ``request`` / ``expect_event`` for this session only.

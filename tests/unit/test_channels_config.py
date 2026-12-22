@@ -6,7 +6,16 @@ from typing import Any
 
 import pytest
 
-from lauren import BadRequestError, BroadcastGroup, LaurenFactory, Scope, WebSocket, injectable, module, ws_controller
+from lauren import (
+    BadRequestError,
+    BroadcastGroup,
+    LaurenFactory,
+    Scope,
+    WebSocket,
+    injectable,
+    module,
+    ws_controller,
+)
 from lauren._channels._types import GlobTable, TopicPattern, check_topic
 from lauren.channels import (
     Channels,
@@ -61,11 +70,15 @@ def test_printable_topics_are_accepted(topic: str) -> None:
         ("lobby", "lobby", {}),
     ],
 )
-def test_policy_patterns_match_whole_segments(pattern: str, topic: str, expected: dict[str, str] | None) -> None:
+def test_policy_patterns_match_whole_segments(
+    pattern: str, topic: str, expected: dict[str, str] | None
+) -> None:
     assert TopicPattern(pattern).match(topic) == expected
 
 
-@pytest.mark.parametrize("pattern", ["", "a::b", "room:{}", "room:{a b}", "{a}:{a}", "ro*m", "*:a", "room:x{id}", None])
+@pytest.mark.parametrize(
+    "pattern", ["", "a::b", "room:{}", "room:{a b}", "{a}:{a}", "ro*m", "*:a", "room:x{id}", None]
+)
 def test_invalid_policy_patterns(pattern: Any) -> None:
     with pytest.raises(StartupError) as excinfo:
         TopicPattern(pattern)
@@ -75,14 +88,22 @@ def test_invalid_policy_patterns(pattern: Any) -> None:
 def test_the_longest_history_glob_wins() -> None:
     table = GlobTable([("room:*", 1), ("room:vip:*", 2), ("room:vip:9", 3), ("lobby", 4)])
 
-    assert [table.match(t) for t in ("room:1", "room:vip:1", "room:vip:9", "lobby", "lobby2")] == [1, 2, 3, 4, None]
+    assert [table.match(t) for t in ("room:1", "room:vip:1", "room:vip:9", "lobby", "lobby2")] == [
+        1,
+        2,
+        3,
+        4,
+        None,
+    ]
 
 
 # -- for_root ------------------------------------------------------------------------
 
 
 def _policy(name: str, topic_pattern: str, **namespace: Any) -> type[TopicPolicy]:
-    return type(name, (TopicPolicy,), {"pattern": topic_pattern, "can_join": lambda self, ctx, **p: True, **namespace})
+    return type(
+        name, (TopicPolicy,), {"pattern": topic_pattern, "can_join": lambda self, ctx, **p: True, **namespace}
+    )
 
 
 @injectable(scope=Scope.REQUEST)
@@ -119,7 +140,9 @@ def test_for_root_rejects_bad_configuration(options: dict[str, Any], reason: str
     assert excinfo.value.detail["reason"] == reason
 
 
-@pytest.mark.parametrize("build", [lambda: HistoryConfig(size=0), lambda: HistoryConfig(ttl=0), lambda: PresenceConfig(ttl=0)])
+@pytest.mark.parametrize(
+    "build", [lambda: HistoryConfig(size=0), lambda: HistoryConfig(ttl=0), lambda: PresenceConfig(ttl=0)]
+)
 def test_value_objects_validate_themselves(build: Any) -> None:
     with pytest.raises(StartupError):
         build()
@@ -149,9 +172,15 @@ class _NoHistory:
         ({"pubsub": lambda: object()}, "channels_backend_invalid"),
         ({"pubsub": _NoHistory, "history": {"a": HistoryConfig()}}, "channels_backend_invalid"),
         ({"presence": PresenceConfig(store=lambda: object())}, "channels_backend_invalid"),  # type: ignore[arg-type,return-value]
-        ({"presence": PresenceConfig(store=InMemoryPresenceStore(distributed=True))}, "presence_backend_mismatch"),
         (
-            {"pubsub": lambda: InMemoryPubSub.cluster(2)[0], "presence": PresenceConfig(store=InMemoryPresenceStore)},
+            {"presence": PresenceConfig(store=InMemoryPresenceStore(distributed=True))},
+            "presence_backend_mismatch",
+        ),
+        (
+            {
+                "pubsub": lambda: InMemoryPubSub.cluster(2)[0],
+                "presence": PresenceConfig(store=InMemoryPresenceStore),
+            },
             "presence_backend_mismatch",
         ),
     ],
@@ -170,7 +199,9 @@ def test_one_configuration_per_app() -> None:
 async def test_the_module_makes_every_token_injectable_from_any_module() -> None:
     @injectable()
     class Notifier:
-        def __init__(self, channels: Channels, presence: Presence, pubsub: PubSub, groups: BroadcastGroup) -> None:
+        def __init__(
+            self, channels: Channels, presence: Presence, pubsub: PubSub, groups: BroadcastGroup
+        ) -> None:
             self.parts = (channels, presence, pubsub, groups)
 
     @module(providers=[Notifier])

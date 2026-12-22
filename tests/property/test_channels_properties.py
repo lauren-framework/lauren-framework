@@ -106,7 +106,9 @@ _text = st.text('aZ9:*,"\\\n\x00é日👋', min_size=1, max_size=20)
     exclude=st.frozensets(_text, max_size=3),
     headers=st.dictionaries(_text, _text, max_size=3),
 )
-def test_any_message_survives_the_wire(topic: str, event: Any, data: bytes, exclude: Any, headers: Any) -> None:
+def test_any_message_survives_the_wire(
+    topic: str, event: Any, data: bytes, exclude: Any, headers: Any
+) -> None:
     message = ChannelMessage(
         topic, event, data, id="1", origin_node="n", exclude=exclude, headers=headers, format="bytes"
     )

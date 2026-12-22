@@ -49,6 +49,8 @@ or ``None`` if the route is not registered or the app has not started.
 ``"/users/{id}"``), not a concrete URL (e.g. ``"/users/42"``).
 For host-routed entries, pass the canonical host pattern as ``host=``;
 the returned ``full_path`` remains the path, not the internal lookup key.
+When API versions share a path (``Versioning.header`` and friends), ``version=``
+picks one; by default it is the app's default version, else the version-neutral route.
 
 Example::
 

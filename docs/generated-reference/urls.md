@@ -24,8 +24,9 @@ own root path, scheme and host.
 
 ``target`` is a route name (``"users.show"``) or a handler reference
 (``UserController.show``); ``route=`` picks one route of a handler that
-has several. Unknown targets raise :class:`LookupError`, wrong path
-parameters :class:`ValueError`.
+has several. ``version="2"`` picks an API version of a versioned route (by
+default the app's default version). Unknown targets raise
+:class:`LookupError`, wrong path parameters :class:`ValueError`.
 
 ### `ProxyConfig`
 
