@@ -13,14 +13,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `nox` is the canonical task runner (see `noxfile.py`). All sessions install the package
 in editable mode first, so no separate `pip install` step is needed.
 
+**Never run the full test suite locally.** Run only the tests that cover your
+change; merge to `dev`, let GitHub Actions run the full suite there, and merge
+`dev` to `main` only once it is green. See `AGENTS.md` § Test Policy. The
+sessions marked *CI only* below exist for the workflows.
+
 ```bash
 # Tests
-nox -s tests                        # full suite (unit + integration + e2e + property)
+nox -s tests                        # CI only: full suite (unit + integration + e2e + property)
 nox -s tests_unit                   # unit only  (tests/unit/)
 nox -s tests_integration            # integration only  (tests/integration/)
 nox -s tests_e2e                    # end-to-end only  (tests/e2e/)
 nox -s tests_property               # Hypothesis property tests (tests/property/)
-nox -s coverage                     # tests + optional backends; branch coverage fails below 90 %
+nox -s coverage                     # CI only: tests + optional backends; branch coverage fails below 90 %
 
 # Run a single test file / specific test without nox overhead
 pip install -e ".[dev]"             # one-time local install
@@ -370,7 +375,8 @@ See `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` for d
    documented attribute in `docs_contract.toml`. Never hard-code counts or
    file sizes in prose — link the generated table instead.
 6. Add a docs page under `docs/guides/` (or extend an existing one).
-7. Run the full suite (`pytest -q`) and `nox -s docs_contract`. Both must pass.
+7. Run the tests that cover the change and `nox -s docs_contract`, then merge to
+   `dev`: the full suite runs there in GitHub Actions, never locally.
 ```
 
 → *See `AGENTS.md §Definition-of-Done` for the merge-readiness checklist. See `skills/building-lauren-apps/` for project scaffolding.*
@@ -1222,9 +1228,10 @@ inspect it.
      defaults, removed behaviour. Regenerate what is generated:
      `python scripts/sync_doc_facts.py`, and `nox -s docs`, which also rewrites
      `docs/generated-reference/`. Never write the version number into prose.
-   - Run the gates: `nox -s tests docs_contract llms_check lint typecheck docs`
+   - Run the gates: `nox -s docs_contract llms_check lint typecheck docs`
      (add `build build_check` to dry-run the distributions).
-   - Commit to `dev` (`meta: prepare release vX.Y.Z`) and push `dev`.
+   - Commit to `dev` (`meta: prepare release vX.Y.Z`), push `dev`, and wait
+     for the full suite to be green in GitHub Actions on `dev`.
 2. **Open the release PR from `dev` into `main`**
    (`gh pr create --base main --head dev`) and wait until every GitHub Actions
    check on it passes (`gh pr checks <n> --watch`). Fix failures on `dev`.

@@ -11,10 +11,11 @@ git clone <repo-url>
 cd lauren-framework
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q
+pytest tests/unit/test_di.py -q
 ```
 
-If all tests pass, you're ready to go.
+If that file passes, you're ready to go. Do not run the full suite locally: it
+runs in GitHub Actions (see [Tests](#4-tests)).
 
 ## 2. Design Philosophy (Read First)
 
@@ -32,7 +33,7 @@ passes tests.
 
 ## 3. Branching & Commits
 
-- Branch from `main`. Use `feat/<short-name>`, `fix/<short-name>`, or
+- Branch from `dev` and open the pull request against `dev`. Use `feat/<short-name>`, `fix/<short-name>`, or
   `docs/<short-name>`.
 - Commit messages: `<scope>: <imperative sentence>`. Scopes are one
   of `di`, `asgi`, `routing`, `ws`, `typing`, `extractors`, `tests`,
@@ -49,7 +50,9 @@ passes tests.
   `tests/unit/` or `tests/integration/` directory.
 - Every bug fix requires a regression test that fails on `main` and
   passes on the branch.
-- `pytest -q` must stay green at every commit on your branch.
+- Never run the full suite locally. Run the tests that cover your change, merge
+  to `dev`, and let GitHub Actions run the full suite there. `dev` is merged to
+  `main` only when it is green (`AGENTS.md` § Test Policy).
 - Benchmarks go under `tests/benchmarks/` and are marked
   `@pytest.mark.benchmark`. They are excluded from the default run
   (see `nox -s benchmark`).

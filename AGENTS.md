@@ -13,16 +13,7 @@ convention.
 ```bash
 pip install -e ".[dev]"
 
-# All tests (3297 pass, ~60s on a modern laptop):
-pytest -q
-
-# Single layer:
-pytest tests/unit/ -q
-pytest tests/integration/ -q
-pytest tests/e2e/ -q
-pytest tests/property/ -q   # requires hypothesis (included in [dev])
-
-# Single file or pattern:
+# Only the tests that cover your change (never the full suite, see below):
 pytest tests/unit/test_websockets_decorators.py -v
 pytest -k "di and not websocket" -q
 
@@ -39,11 +30,27 @@ nox -s ver_inc -- --minor
 nox -s ver_dec -- --patch
 ```
 
+## Test Policy: the Full Suite Runs in CI on `dev`, Never Locally
+
+This is a repository rule, not a suggestion.
+
+1. **Never run the full test suite locally.** That means no `pytest`,
+   `pytest tests/`, `nox -s tests` or `nox -s coverage`, and no running every
+   layer one after another. Run only the test files or `-k` patterns that cover
+   your change, plus the static gates: `nox -s lint typecheck docs_contract
+   llms_check docs`.
+2. **Merge the change to `dev`.** Pushing to `dev` runs the full suite in
+   GitHub Actions (`.github/workflows/tests.yml`: every OS, every Python
+   version, all optional-dependency sets, and coverage).
+3. **Wait for `dev` to be green** (`gh run list --branch dev`). If it is red,
+   fix it on `dev` before merging anything else.
+4. **Only then merge `dev` into `main`.** Never merge a red or still-running
+   `dev`, and never merge a feature branch straight into `main`.
+
 ## What Agents Should Always Do
 
-1. **Run the full test suite before and after every change.** The
-   suite runs in ~60s for 3297 tests. A green `pytest -q` is the
-   objective acceptance signal for every pull request.
+1. **Follow the test policy above.** Run the tests that cover your change
+   locally; the full suite runs in GitHub Actions on `dev`.
 2. **Read `.CLAUDE.md` first.** It contains the design invariants. An
    agent proposal that violates those invariants should be rejected
    even if it passes tests.
@@ -267,13 +274,14 @@ Agents should not silently ship RFC-sized patches; always split them.
 
 A change is ready for merge when:
 
-- [ ] `pytest -q` passes.
+- [ ] The tests covering the change pass locally, and the full suite is green in
+      GitHub Actions on `dev` (never run it locally; see Test Policy).
 - [ ] `nox -s docs_contract` passes: every doc code block compiles, the
       `run` examples execute, documented attributes exist (new ones are
       added to `docs_contract.toml`), and generated fact regions are
       current (`python scripts/sync_doc_facts.py`).
 - [ ] New behaviour has at least one test in the matching layer, and
-      `nox -s coverage` stays above its 90 % branch-coverage floor.
+      the CI coverage job on `dev` stays above its 90 % branch-coverage floor.
 - [ ] Public API changes are reflected in `__all__`, `llms.txt`,
       and `llms-full.txt`.
 - [ ] User-facing additions have a doc page or section under `docs/`.
@@ -311,8 +319,9 @@ Checklist:
 - [ ] README.md, `docs/`, `skills/`, `lauren/llms.txt` and
       `lauren/llms-full.txt` describe the release; run
       `python scripts/sync_doc_facts.py` and `nox -s docs`.
-- [ ] `nox -s tests docs_contract llms_check lint typecheck docs` passes;
-      commit (`meta: prepare release vX.Y.Z`) and push `dev`.
+- [ ] `nox -s docs_contract llms_check lint typecheck docs` passes; commit
+      (`meta: prepare release vX.Y.Z`), push `dev`, and wait for the full suite
+      to be green in GitHub Actions on `dev`.
 - [ ] Open the PR from `dev` into `main` (check
       `git merge-tree --write-tree origin/main origin/dev` is clean first);
       wait for every GitHub Actions check to pass, then merge.
@@ -336,8 +345,9 @@ path to "I understand what I'm doing":
 2. Skim `tests/integration/`. Each file is a real-world usage pattern
    for one feature. The shapes there are the shapes the framework
    actually supports.
-3. Run `pytest -q` once. If it doesn't pass on a fresh clone, that's a
-   bug to report before doing anything else.
+3. Check that the latest GitHub Actions run on `dev` is green
+   (`gh run list --branch dev`). If it is red, report that before doing
+   anything else.
 4. Read `CLAUDE.md` rules 3 (strict inheritance) and 8 (the closed
    error catalog). They explain decisions that look strange until you
    know why.
