@@ -260,6 +260,16 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Using `@dataclass`, Pydantic `BaseModel`, SQLAlchemy `DeclarativeBase`, and `SQLModel` with the DI container.
 
+-   :material-shield-check-outline: [__Built-in Middlewares__](middlewares.md)
+
+    ---
+    `lauren.middlewares`: CORS, rate limits, gzip, security headers, request ids, trusted hosts, access log, HTTPS redirect, body limit and timeout, in the right order and behind a proxy.
+
+-   :material-text-box-search-outline: [__Logging Pipeline__](logging-pipeline.md)
+
+    ---
+    `LoggingModule` and `LoggingService` for application logs: structured fields, context per request, secret redaction, sampling, console / file / queue / structlog backends.
+
 -   :material-text-box-outline: [__Logging in Production__](logging.md)
 
     ---

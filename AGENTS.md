@@ -190,7 +190,9 @@ This is a repository rule, not a suggestion.
 | `lauren/websockets.py`            | @ws_controller, @on_message, BroadcastGroup  |
 | `lauren/socketio.py`              | Engine.IO/Socket.IO adapter (public)         |
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
-| `lauren/logging.py`               | NestJS-style logger (built-in)               |
+| `lauren/logging/__init__.py`      | NestJS-style framework loggers, `LogLevel`; lazy exports of the pipeline |
+| `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
+| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
@@ -226,11 +228,16 @@ This is a repository rule, not a suggestion.
 
 ## Extension Packages
 
-The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
-compression, authentication, log pipelines, telemetry exporters) belong in
-separate packages, not in core: before adding one here, check whether a
-middleware, guard or plugin outside the framework can do the job. An extension
-package ships a `LaurenPlugin` (installed with one entry in `plugins=[...]`)
+The middlewares most services need (CORS, rate limiting, compression, security
+headers, host allow-list, ...) and the log pipeline are part of the framework:
+`lauren.middlewares` and `lauren.logging`. Do not hand-roll them in examples or
+skills. They add no required dependency, and `import lauren` does not load them;
+keep it that way (`tests/unit/test_builtin_packages.py`).
+
+Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
+networked stores and brokers) belong in separate packages: before adding one
+here, check whether a middleware, guard or plugin outside the framework can do
+the job. An extension package ships a `LaurenPlugin` (installed with one entry in `plugins=[...]`)
 and/or a `ConfigurableModule` (`for_root` / `for_root_async`); see
 `skills/building-extension-packages/`.
 
@@ -373,7 +380,9 @@ Welcome aboard.
 | List routes, audit guards, validate an app without starting it | `lauren/reflect/_manifest.py`, `lauren/_diagnostics.py` | `skills/inspecting-lauren-apps/` |
 | Debug a startup error | `lauren/exceptions.py` | **Common Errors** section below |
 | Port from FastAPI | `llms-full.txt` §Guards | `skills/migrating-from-fastapi/` |
-| Add CORS / auth guards / logging | `AGENTS.md` §Extension Packages | `skills/security-headers-cors/`, `skills/jwt-tokens/`, `skills/api-key-auth/`, `skills/structured-json-logging/` |
+| Add CORS / rate limits / security headers / access log | `lauren/middlewares/` | `docs/guides/middlewares.md`, `skills/security-headers-cors/`, `skills/api-rate-limiting/` |
+| Add structured application logs | `lauren/logging/` | `docs/guides/logging-pipeline.md`, `skills/structured-json-logging/` |
+| Add auth guards | `AGENTS.md` §Extension Packages | `skills/jwt-tokens/`, `skills/api-key-auth/` |
 | Build a plugin or a `for_root` module for an extension package | `lauren/plugins.py`, `lauren/_modules/configurable.py` | `docs/guides/plugins.md`, `docs/guides/configurable-modules.md`, `skills/building-extension-packages/` |
 | Copy a production-ready pattern | `tests/integration/` | `skills/common-patterns/` |
 
@@ -437,6 +446,8 @@ Full index: [`skills/README.md`](skills/README.md)
 | Typed configuration | `docs/guides/configuration.md` |
 | Plugins, `AppOptions`, mounted sub-app lifecycle | `docs/guides/plugins.md` |
 | `ConfigurableModule`, global modules | `docs/guides/configurable-modules.md` |
+| Built-in middlewares, their order, proxies | `docs/guides/middlewares.md` |
+| `LoggingModule`, processors, backends, redaction | `docs/guides/logging-pipeline.md` |
 | Hosted services & scheduled jobs | `docs/guides/scheduling.md` |
 | Validation (stdlib models, constraints, `issues`, `ValidationPolicy`) | `docs/guides/validation.md` |
 | Standalone contexts, commands, `python -m lauren` | `docs/guides/commands-and-scripts.md` |

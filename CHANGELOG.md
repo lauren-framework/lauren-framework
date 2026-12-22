@@ -9,6 +9,32 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `lauren.middlewares` (`docs/guides/middlewares.md`): `cors`, `rate_limit` (with `InMemoryRateLimitStore` and
+  `RedisRateLimitStore`), `gzip`, `security_headers`, `request_id`, `trusted_hosts`, `request_log`, `https_redirect`,
+  `body_size_limit` and `timeout`. Their refusals follow `error_format`, and an id chosen by `request_id` becomes
+  `current_context().request_id`. An invalid option raises the new `MiddlewareOptionError` when the middleware
+  is created.
+- The logging pipeline in `lauren.logging` (`docs/guides/logging-pipeline.md`): `LoggingModule`, `LoggingConfig`,
+  an injectable `LoggingService`, console / `logging` / structlog / file / queue / fan-out backends, processors for
+  context, redaction, sampling and OpenTelemetry ids, `bind_context` / `scope`, and `request_logging`. The names load on
+  first use; the framework loggers and their `LogRecord` are unchanged.
+- Extras `redis`, `structlog` and `otel` for the optional parts. There is no new required dependency, and
+  `import lauren` loads none of this.
+
+  Both were developed as separate packages and are now built in; there will be no separate distributions. **The PyPI
+  packages named `lauren-logging` and `lauren-middlewares` are not ours: never install them.** If you used our
+  repositories, change the imports:
+
+  | Old import | New import |
+  |---|---|
+  | `from lauren_middlewares import ...` | `from lauren.middlewares import ...` |
+  | `from lauren_middlewares.ext.redis_rate_limit import RedisRateLimitStore` | `from lauren.middlewares import RedisRateLimitStore` |
+  | `from lauren_logging import ...` | `from lauren.logging import ...` |
+  | `from lauren_logging import LogRecord` | `from lauren.logging import LogEvent` |
+  | `from lauren_logging import LogLevel` | `from lauren.logging import LogLevel` (now the framework's) |
+  | `from lauren_logging.middleware import request_logging` | `from lauren.logging import request_logging` |
+  | `from lauren_logging.processors import OpenTelemetryProcessor` (`None` without the library) | `from lauren.logging import OpenTelemetryProcessor` (raises `ImportError` when created without it) |
+
 - Real-time channels (F27, `lauren.channels`, `docs/guides/channels.md`). `ChannelsModule.for_root()` makes `Channels`
   injectable: `join` / `leave`, `broadcast(topic, data, event=...)`, `identify` + `send_to_user`, and
   `stream(topic, last_event_id=...)`, which subscribes an SSE response to the same topics. Messages are encoded once,
@@ -46,6 +72,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `lauren.logging.LogLevel` has a `CRITICAL` member (50), also parsed from `"fatal"`. `LogLevel.parse("critical")` and
+  `LAUREN_LOG_LEVEL=critical` used to mean `INFO`; they now hide everything below `CRITICAL`.
 - An app with a WebSocket gateway provides one shared `BroadcastGroup`; injecting it no longer needs a registered
   subclass. A provider of your own still wins. With `ChannelsModule` imported, the injected group uses its backplane.
 

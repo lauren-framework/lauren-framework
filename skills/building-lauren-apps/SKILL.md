@@ -31,7 +31,7 @@ Serve: `uvicorn main:app --reload`
 ```python
 app = LaurenFactory.create(
     AppModule,
-    global_middlewares=[CorsMiddleware, LoggingMiddleware],  # run BEFORE routing
+    global_middlewares=[cors(allow_origins=[...]), LoggingMiddleware],  # run BEFORE routing
     global_guards=[AuthGuard],
     global_interceptors=[TimingInterceptor],
     global_exception_handlers=[ChatMessageErrorHandler],
@@ -209,7 +209,6 @@ src/
       users_service.py
       schemas.py
     middlewares/
-      cors_middleware.py
       logging_middleware.py
     interceptors/
       timing_interceptor.py

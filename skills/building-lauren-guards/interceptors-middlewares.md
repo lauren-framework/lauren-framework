@@ -97,11 +97,11 @@ class ApiController: ...
 
 # Method-level
 @get("/")
-@use_middlewares(RateLimitMiddleware)
+@use_middlewares(rate_limit(per_minute=60))          # lauren.middlewares
 async def index(self) -> dict: ...
 
 # Global (runs before routing — handles OPTIONS preflight)
-app = LaurenFactory.create(AppModule, global_middlewares=[CorsMiddleware, LoggingMiddleware])
+app = LaurenFactory.create(AppModule, global_middlewares=[cors(allow_origins=["https://app.example.com"]), LoggingMiddleware])
 ```
 
 **Key difference from interceptors:**

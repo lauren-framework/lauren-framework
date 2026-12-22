@@ -92,30 +92,17 @@ from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"])
 ```
 
-**Lauren** (core has no CORS middleware; write one, or let the reverse proxy answer):
+**Lauren:**
 ```python
-from lauren import LaurenFactory, middleware
-from lauren.types import Request, Response
+from lauren import LaurenFactory
+from lauren.middlewares import cors
 
-ALLOWED_ORIGINS = frozenset({"https://app.example.com"})
-
-@middleware()
-class CorsMiddleware:
-    async def dispatch(self, request: Request, call_next) -> Response:
-        origin = request.headers.get("origin")
-        preflight = request.method == "OPTIONS" and "access-control-request-method" in request.headers
-        response = Response(b"", status=204) if preflight else await call_next(request)
-        response = response.with_vary("Origin")
-        if origin not in ALLOWED_ORIGINS:
-            return response                       # no CORS headers: the browser blocks the read
-        response = response.with_header("Access-Control-Allow-Origin", origin)
-        if preflight:
-            response = response.with_headers({
-                "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE",
-                "Access-Control-Allow-Headers": "Content-Type, Authorization",
-            })
-        return response
-
-# Global middleware runs before routing, so it sees preflights. Pass the class, not an instance.
-app = LaurenFactory.create(AppModule, global_middlewares=[CorsMiddleware])
+app = LaurenFactory.create(
+    AppModule,
+    global_middlewares=[cors(allow_origins=["https://app.example.com"])],
+)
 ```
+
+`GZipMiddleware` is `gzip()`, `TrustedHostMiddleware` is `trusted_hosts(allowed_hosts=[...])` and
+`HTTPSRedirectMiddleware` is `https_redirect()`, all in `lauren.middlewares`. The first middleware in
+the list is the outermost; with `add_middleware` it was the last one added.

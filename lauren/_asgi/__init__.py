@@ -1386,6 +1386,7 @@ class LaurenApp:
         #: Request ids, ``Server-Timing`` and phase timings (``observability=``) plus this
         #: app's bus; the factory replaces it with the validated configuration.
         self._observability = ObservabilityRuntime(ObservabilityConfig(), self._signals)
+        self._observability.render_error = self._render_middleware_error
 
     # -- Introspection -----------------------------------------------------
 
@@ -2396,6 +2397,16 @@ class LaurenApp:
         )
         logger.warning(message)
         self._logger.warn(message, context="ResponseContract", route=route, error=type(exc).__name__)
+
+    def _render_middleware_error(self, err: LaurenError, path: str) -> Response:
+        """Render an error a built-in middleware answers with (reached through the request context)."""
+        return _error_response(
+            err,
+            error_format=self._error_format,
+            encoder=self._json_encoder,
+            instance=_instance_reference(path),
+            problem_type_base=self._problem_type_base,
+        )
 
     def _routing_path(self, request: Request) -> str:
         """The path the router matches: the raw path under ``match_raw_path``, else ``request.path``."""
@@ -5310,6 +5321,7 @@ class LaurenFactory:
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )
+        app._observability.render_error = app._render_middleware_error
         # Install the JSON encoder — user-supplied wins, otherwise the
         # process-wide default (stdlib out of the box, swappable via
         # ``lauren.serialization.set_active_encoder``). Pinning the

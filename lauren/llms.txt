@@ -11,6 +11,7 @@ pip install lauren                  # anyio only
 pip install "lauren[pydantic]"      # + pydantic>=2.0
 pip install "lauren[msgspec]"       # + msgspec>=0.18
 pip install "lauren[full]"          # pydantic + msgspec
+# also: lauren[redis] (shared rate limits), lauren[structlog], lauren[otel] (log processors)
 ```
 
 ## Core pillars
@@ -47,6 +48,8 @@ pip install "lauren[full]"          # pydantic + msgspec
 - **Pluggable JSON encoders** — `StdlibJSONEncoder` (default), `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`. Set app-wide via `LaurenFactory.create(json_encoder=…)`; override per-controller or per-route with `@use_encoder(enc)`. The encoder is threaded through every output path: handler responses, error bodies, SSE events, and WebSocket `send_json`.
 - **Strict inheritance**: subclasses are controllers / injectables / WS gateways / exception handlers / middlewares only when explicitly re-decorated.
 - **Structured logging** with NestJS-style `ConsoleLogger` (coloured) and `JsonLogger` (production); all four built-in loggers are `@injectable(provides=(Logger,))` — pass one in `global_providers=[ConsoleLogger]` and any service can declare `log: Logger` to receive it.
+- **Logging pipeline** (`lauren.logging`, loaded on first use) — `imports=[LoggingModule.for_root(LoggingConfig.for_production(ConsoleBackend(), global_tags={"service": "api"}))]`, inject `LoggingService`: `log.info("order placed", order_id=7)`, `bind()`, `exception()`; `bind_context()` / `scope()` follow the request; processors `ContextvarsProcessor`, `RedactSecrets` (last), `Sampler`, `RateLimit`, `OpenTelemetryProcessor`; backends `ConsoleBackend`, `StdlibBackend`, `StructlogBackend`, `RotatingFileBackend`, `QueueBackend`, `FanOutBackend`, `InMemoryBackend`; `request_logging()` is its request-line middleware. Records are `LogEvent` (the framework logger's are `LogRecord`); `LogLevel` is shared. Details: `docs/guides/logging-pipeline.md`.
+- **Built-in middlewares** (`lauren.middlewares`, not imported by `lauren`) — factories returning middleware classes for `global_middlewares=[...]` / `@use_middlewares(...)`: `cors`, `rate_limit` (`RedisRateLimitStore` for several workers), `gzip`, `security_headers`, `request_id`, `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit`, `timeout`. The first is the outermost. Behind a proxy set `proxy=ProxyConfig(trusted=[...])`. Details: `docs/guides/middlewares.md`.
 - **Graceful shutdown hooks** via `app.on_shutdown(fn)` plus `install_signal_handlers` for SIGTERM/SIGINT-driven drain (`shutdown_delay=` keeps serving while readiness fails).
 - **Lifecycle state** — `app.lifecycle_state` (`AppLifecycleState`: `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED`), `LifecycleStateChanged` on every transition, and `app.begin_draining()` to fail readiness before the server stops accepting connections.
 - **Health probes** — `HealthModule.for_root()` serves `/health/live`, `/health/ready`, `/health/startup` and a full report (`lauren.health`); `@health_check("name")` methods on singletons are discovered and validated at startup, run concurrently under per-check timeouts, single-flighted and optionally cached. Liveness never checks dependencies by default; details are hidden unless allowed (`details="always"` / `"when_authorized"` + guard); probe routes carry `PUBLIC_METADATA_KEY` for global guards; built-in event-loop-lag, disk and memory indicators; IETF `application/health+json` format.
@@ -80,7 +83,7 @@ See [full reference](llms-full.txt) for complete parameter documentation.
 
 ## Extension packages
 
-Core does not provide CORS, rate limiting, compression, HTTPS redirects, a `Host` allow-list, security headers, CSRF tokens, authentication schemes or telemetry exporters: write a `@middleware()` class or a guard, or use the reverse proxy. Reusable ones ship as a `LaurenPlugin` and/or a `ConfigurableModule`. Do not guess package names; check who owns a name on PyPI before installing or recommending it.
+CORS, rate limiting, compression, HTTPS redirects, a `Host` allow-list, security headers and a log pipeline are built in (`lauren.middlewares`, `lauren.logging`). CSRF tokens, authentication schemes and telemetry exporters are not: write a `@middleware()` class or a guard, or use the reverse proxy. Reusable ones ship as a `LaurenPlugin` and/or a `ConfigurableModule`. Do not guess package names; check who owns a name on PyPI before installing or recommending it.
 
 ## Documentation for LLMs
 

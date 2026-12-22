@@ -42,6 +42,8 @@ returns it as data.
 
 ::: lauren.MiddlewareConfigError
 
+::: lauren.MiddlewareOptionError
+
 ::: lauren.GuardConfigError
 
 ::: lauren.InterceptorConfigError

@@ -42,30 +42,32 @@ common mistakes.
 31. [Strict Decorator Inheritance](#strict-decorator-inheritance)
 32. [OpenAPI 3.1 Generation](#openapi-31-generation)
 33. [Logging](#logging)
-34. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
-35. [Health & Readiness](#health--readiness)
-36. [Application Events](#application-events)
-37. [WebSockets](#websockets)
-38. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
-39. [Typed Streaming](#typed-streaming)
-40. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
-41. [Request Context & Observability](#request-context--observability)
-42. [Socket.IO Compatibility](#socketio-compatibility)
-43. [Sessions](#sessions)
-44. [Real-Time Channels](#real-time-channels)
-44. [Stores & Caching](#stores--caching)
-45. [Codecs & content negotiation](#codecs--content-negotiation)
-46. [Configuration](#configuration)
-47. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
-48. [Static Files](#static-files)
-49. [Request Arena](#request-arena)
-50. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-51. [AI Documentation Access](#ai-documentation-access)
-52. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-53. [Plugins & Application Options](#plugins--application-options)
-54. [Configurable & Global Modules](#configurable--global-modules)
-55. [Extension Packages](#extension-packages)
-56. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+34. [Logging Pipeline](#logging-pipeline)
+35. [Built-in Middlewares](#built-in-middlewares)
+36. [Graceful Shutdown & Signals](#graceful-shutdown--signals)
+37. [Health & Readiness](#health--readiness)
+38. [Application Events](#application-events)
+39. [WebSockets](#websockets)
+40. [Server-Sent Events (`EventStream`)](#server-sent-events-eventstream)
+41. [Typed Streaming](#typed-streaming)
+42. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
+43. [Request Context & Observability](#request-context--observability)
+44. [Socket.IO Compatibility](#socketio-compatibility)
+45. [Sessions](#sessions)
+46. [Real-Time Channels](#real-time-channels)
+47. [Stores & Caching](#stores--caching)
+48. [Codecs & content negotiation](#codecs--content-negotiation)
+49. [Configuration](#configuration)
+50. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+51. [Static Files](#static-files)
+52. [Request Arena](#request-arena)
+53. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+54. [AI Documentation Access](#ai-documentation-access)
+55. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+56. [Plugins & Application Options](#plugins--application-options)
+57. [Configurable & Global Modules](#configurable--global-modules)
+58. [Extension Packages](#extension-packages)
+59. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -76,6 +78,9 @@ pip install lauren                  # core only (anyio required)
 pip install "lauren[pydantic]"      # adds pydantic>=2.0
 pip install "lauren[msgspec]"       # adds msgspec>=0.18
 pip install "lauren[full]"          # pydantic + msgspec
+pip install "lauren[redis]"         # redis>=5.0: lauren.middlewares.RedisRateLimitStore
+pip install "lauren[structlog]"     # structlog>=24.0: lauren.logging.StructlogBackend
+pip install "lauren[otel]"          # opentelemetry-api>=1.20: lauren.logging.OpenTelemetryProcessor
 ```
 
 Python 3.11+ required. `anyio>=4.0` is the only hard dependency (used
@@ -3831,6 +3836,7 @@ by `LaurenFactory.create` or at decoration time and are never HTTP-mapped;
 | `UnresolvableParameterError` | `StartupError` | — | `unresolvable_parameter` | <span id="unresolvable-parameter"></span>A handler or provider parameter cannot be resolved to an extractor or dep. |
 | `DIScopeViolationError` | `StartupError` | — | `di_scope_violation` | <span id="di-scope-violation"></span>A singleton depends on a request-scoped provider (or similar). |
 | `MiddlewareConfigError` | `StartupError` | — | `middleware_config` | <span id="middleware-config"></span>A middleware lacks `dispatch(request, call_next)`, or `@use_middlewares` cannot run where placed. |
+| `MiddlewareOptionError` | `MiddlewareConfigError` | — | `middleware_option` | <span id="middleware-option"></span>A factory in `lauren.middlewares` received an invalid option; also a `ValueError`. |
 | `GuardConfigError` | `StartupError` | — | `guard_config` | <span id="guard-config"></span>A guard lacks `can_activate(context)`, or `@use_guards` cannot run where placed. |
 | `InterceptorConfigError` | `StartupError` | — | `interceptor_config` | <span id="interceptor-config"></span>An interceptor lacks `intercept(ctx, call_handler)`, or `@use_interceptors` cannot run where placed. |
 | `ExceptionHandlerConfigError` | `StartupError` | — | `exception_handler_config` | <span id="exception-handler-config"></span>An `@exception_handler` / `@use_exception_handlers` was misused. |
@@ -4607,7 +4613,8 @@ Events emitted by the framework:
 | Each request (DEBUG level) | ``Request`` | DEBUG / WARN / ERROR |
 | Shutdown steps | ``Shutdown`` | INFO / WARN |
 
-Log levels (ascending): ``DEBUG``, ``VERBOSE``, ``INFO``, ``WARN``, ``ERROR``.
+Log levels (ascending): ``DEBUG``, ``VERBOSE``, ``INFO``, ``WARN``, ``ERROR``, ``CRITICAL``
+(and ``SILENT`` as a threshold). The framework does not log at ``CRITICAL``; the pipeline does.
 Per-request traces fire at ``DEBUG`` for 2xx/3xx, ``WARN`` for 4xx, ``ERROR``
 for 5xx, so production runs at ``INFO`` stay quiet unless something is wrong.
 
@@ -4619,6 +4626,131 @@ Custom loggers: implement the minimal protocol::
 
 or subclass ``lauren.logging._BaseLogger`` to inherit the ``log/debug/warn/
 error/verbose`` sugar methods.
+
+---
+
+## Logging Pipeline
+
+`lauren.logging` also holds the logging module for application code. These names load on
+first use; `import lauren` does not import them. The framework logger above keeps writing
+Lauren's own lines; both share `LogLevel`. The pipeline's record is `LogEvent`, not
+`LogRecord`.
+
+```python run
+from lauren import LaurenFactory, controller, get, injectable, module
+from lauren.logging import (
+    ContextvarsProcessor, LoggingConfig, LoggingModule, LoggingService,
+    RedactSecrets, bind_context, request_logging, scope,
+)
+from lauren.testing import TestClient
+
+# Presets: for_development(), for_production(backend, ...), for_testing().
+config, captured = LoggingConfig.for_testing(
+    processors=[ContextvarsProcessor(), RedactSecrets()],  # RedactSecrets last
+    global_tags={"service": "billing"},
+)
+
+@injectable()
+class Billing:
+    def __init__(self, log: LoggingService) -> None:
+        self.log = log.bind(component="billing")        # a BoundLogger
+
+    def charge(self, amount: int) -> None:
+        with scope(operation="charge"):                 # `with`, never `async with`
+            self.log.info("charged", amount=amount, api_key="sk-1")
+
+@controller("/pay")
+class PayController:
+    def __init__(self, billing: Billing) -> None:
+        self.billing = billing
+
+    @get("/{amount:int}")
+    async def pay(self, amount: int) -> dict:
+        bind_context(tenant="acme")                     # until the request ends
+        self.billing.charge(amount)
+        return {"ok": True}
+
+@module(imports=[LoggingModule.for_root(config)], controllers=[PayController], providers=[Billing])
+class PayModule: ...
+
+app = LaurenFactory.create(PayModule, global_middlewares=[request_logging()])
+TestClient(app).get("/pay/5", headers={"x-request-id": "r-1"})
+[line, summary] = captured.records
+assert line.extra["api_key"] == "[REDACTED]" and line.extra["request_id"] == "r-1"
+assert summary.message == "request" and summary.extra["status"] == 200
+```
+
+- `LoggingConfig(backend=, level="INFO", processors=(), global_tags=..., name=...)`.
+  `LoggingModule.for_root(config, is_global=False)`;
+  `LoggingModule.for_root_async(factory, injects=[Settings], imports=[CoreModule])`.
+- `LoggingService`: `debug`, `verbose`, `info` / `log`, `warn`, `error(msg, exc=)`, `critical`,
+  `exception(msg)`, `bind(**fields)`, `getChild(name)`, `flush()`, `close()`. Keyword arguments
+  become fields.
+- Context: `bind_context(**fields)` returns a token for `reset_context(token)`; `get_context()`,
+  `clear_context()`, `scope(**fields)`. `ContextvarsProcessor` adds the bindings and the request's
+  `request_id`, `route` and `trace_id`.
+- Backends: `ConsoleBackend`, `StdlibBackend(format="text" | "json")`,
+  `StructlogBackend` (`lauren[structlog]`), `FileBackend(path)`, `RotatingFileBackend(path,
+  max_bytes=, backups=)`, `FanOutBackend([...])`, `QueueBackend(inner)` (writes from a thread;
+  drops and counts when full), `InMemoryBackend`, `NullBackend`; or any object with `emit(event)`.
+- Processors run in order, between the level filter and the backend: `ContextvarsProcessor`,
+  `RedactSecrets`, `Sampler(rate=)`, `RateLimit(burst=, per_second=)`, `TimestampProcessor`,
+  `OpenTelemetryProcessor` (`lauren[otel]`); or any `LogEvent -> LogEvent | None`
+  (`event.evolve(...)`, `None` drops).
+- `request_logging(...)`: one summary line per request through `LoggingService` (the app must
+  import a `LoggingModule`), written when a stream ends. Do not combine it with
+  `lauren.middlewares.request_log`.
+
+---
+
+## Built-in Middlewares
+
+`lauren.middlewares` holds factories that return a configured middleware class, for
+`global_middlewares=[...]` or `@use_middlewares(...)`. Options are keyword-only; an invalid one
+raises `MiddlewareOptionError`. The default-option classes are exported too (`CorsMiddleware`, ...).
+
+```python run
+from lauren import LaurenFactory, ProxyConfig, module
+from lauren.middlewares import (
+    body_size_limit, cors, gzip, https_redirect, rate_limit, request_id,
+    request_log, security_headers, timeout, trusted_hosts,
+)
+
+@module()
+class HardenedModule: ...
+
+app = LaurenFactory.create(
+    HardenedModule,
+    global_middlewares=[                       # the first is the outermost
+        request_id(),
+        request_log(),
+        security_headers(hsts="max-age=300"),
+        trusted_hosts(allowed_hosts=["api.example.com"]),
+        https_redirect(exempt_paths=["/health"]),
+        cors(allow_origins=["https://app.example.com"], allow_credentials=True),
+        rate_limit(per_minute=100),
+        body_size_limit(max_bytes=1_000_000),
+        gzip(),
+        timeout(seconds=30),
+    ],
+    proxy=ProxyConfig(trusted=["10.0.0.0/8"]),  # only behind a proxy, with its addresses
+)
+```
+
+| Factory | Notes |
+|---|---|
+| `cors(allow_origins=, allow_origin_regex=, allow_credentials=, allow_headers=, expose_headers=, ...)` | Answers preflights (204). The regex must match the whole origin. Credentials with `"*"` is an error. |
+| `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
+| `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
+| `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
+| `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |
+| `trusted_hosts(allowed_hosts=, www_redirect=)` | 400 for other hosts; `"*.example.com"` excludes the apex. |
+| `request_log(emit=, extra_extractor=)` | One JSON line per request to the `lauren.access` logger of Python's `logging`. |
+| `https_redirect(permanent=, exempt_paths=, trusted_proxies=)` | Uses `request.scheme`; combine with `trusted_hosts`. |
+| `body_size_limit(max_bytes=, methods_with_body=)` | 413, also for chunked bodies; the factory's `max_body_size` still applies. |
+| `timeout(seconds=)` | 504. For handlers prefer `timeout=` on the route / `default_timeout=`. |
+
+Refusals follow `error_format`. Middlewares do not run for WebSocket connections.
 
 ---
 
@@ -7738,7 +7870,7 @@ Lauren serializes the return value automatically.
 ## Plugins & Application Options
 
 A **plugin** installs a package into an application with one line:
-`LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`.
+`LaurenFactory.create(AppModule, plugins=[AuthPlugin(...), TenancyPlugin(...)])`.
 `LaurenPlugin` is a `Protocol` (subclassing is optional): an object with a
 `name`, an optional `requires` tuple of plugin names, `on_app_init(app: AppBuilder)`
 and an optional `on_app_built(app: LaurenApp)`. `on_app_init` runs synchronously,
@@ -7948,11 +8080,12 @@ configured module is global with `for_root(options, is_global=True)`.
 
 ## Extension Packages
 
-The framework stays small on purpose. Core does **not** provide CORS, rate
-limiting, response compression, HTTPS redirects, a `Host` allow-list, security
-headers, CSRF tokens, authentication schemes (JWT, API key, OAuth2, …), a log
-processor pipeline or telemetry exporters. Write a `@middleware()` class or a
-guard (see [Guards & Middleware](#guards--middleware)), or let the reverse proxy do it.
+CORS, rate limiting, response compression, HTTPS redirects, a `Host` allow-list,
+security headers ([Built-in Middlewares](#built-in-middlewares)) and a log processor
+pipeline ([Logging Pipeline](#logging-pipeline)) are built in. CSRF tokens,
+authentication schemes (JWT, API key, OAuth2, …) and telemetry exporters are
+**not**: write a `@middleware()` class or a guard (see
+[Guards & Middleware](#guards--middleware)).
 
 To share such code between applications, put it in an extension package. It
 installs with one line by shipping a `LaurenPlugin` (`LaurenFactory.create(AppModule,
@@ -7970,7 +8103,7 @@ check who owns its name on PyPI.
 | Task | Pattern |
 |---|---|
 | Register a dependency | `@injectable()` on the class; add to `@module(providers=[...])` |
-| Install an extension package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
+| Install an extension package | `LaurenFactory.create(AppModule, plugins=[AuthPlugin(...)])`; write one with `class P(LaurenPlugin): name = "p"; def on_app_init(self, app: AppBuilder): app.add_global_middleware(...)` |
 | Write a `for_root` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` / `for_root_async(use_factory=..., injects=[...])` |
 | Make a module's exports app-wide | `@module(..., exports=[X], is_global=True)` (infrastructure only) |
 | Share options between `create()` and `Lauren(...)` | `AppOptions(...)` passed as `options=` |

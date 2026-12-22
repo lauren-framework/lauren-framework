@@ -1,123 +1,78 @@
 ---
 name: api-rate-limiting
-description: Implements per-client API rate limiting in a Lauren application using a token-bucket algorithm and a guard. Use when protecting endpoints from abuse, enforcing quotas, or adding fair-use policies.
+description: Limits request rates in a Lauren application with the built-in rate_limit middleware - per client, per user or per route, in memory or shared between workers in Redis. Use when protecting endpoints from abuse, enforcing quotas, adding fair-use policies, or debugging unexpected 429 responses.
 ---
 
-> Use `codemap find "use_guards"` to locate existing guard registrations before adding a new limiter.
+# API Rate Limiting
 
-# API Rate Limiting (Token Bucket)
+`rate_limit` in `lauren.middlewares` is a token bucket: `capacity` requests at once, refilled at the
+given rate. An empty bucket answers `429` with `Retry-After`. Do not write a limiter by hand.
 
-The pattern uses two injectable singletons:
-
-1. **`TokenBucketLimiter`** — stateful bucket store; one bucket per client key (e.g., IP address).
-2. **`RateLimitGuard`** — a guard that calls `consume()` and raises HTTP 429 on exhaustion.
-
-## Token bucket implementation
-
-```python
-from __future__ import annotations
-import time
-from lauren import injectable, Scope
-
-@injectable(scope=Scope.SINGLETON)
-class TokenBucketLimiter:
-    """Token-bucket rate limiter — thread-safe for single-process deployments."""
-
-    def __init__(self, capacity: int = 60, refill_rate: float = 1.0) -> None:
-        self._capacity = capacity
-        self._refill_rate = refill_rate  # tokens per second
-        self._buckets: dict[str, dict] = {}
-
-    def _get_bucket(self, key: str) -> dict:
-        if key not in self._buckets:
-            self._buckets[key] = {
-                "tokens": float(self._capacity),
-                "last_refill": time.monotonic(),
-            }
-        return self._buckets[key]
-
-    def consume(self, key: str, tokens: int = 1) -> bool:
-        bucket = self._get_bucket(key)
-        now = time.monotonic()
-        elapsed = now - bucket["last_refill"]
-        bucket["tokens"] = min(
-            float(self._capacity),
-            bucket["tokens"] + elapsed * self._refill_rate,
-        )
-        bucket["last_refill"] = now
-        if bucket["tokens"] >= tokens:
-            bucket["tokens"] -= tokens
-            return True
-        return False
-```
-
-## Rate limit guard
-
-```python
-from lauren import TooManyRequestsError, injectable, Scope
-from lauren.types import ExecutionContext
-
-class RateLimitError(TooManyRequestsError):   # built-in 429, domain code
-    code = "rate_limit_exceeded"
-
-@injectable(scope=Scope.SINGLETON)
-class RateLimitGuard:
-    def __init__(self, limiter: TokenBucketLimiter) -> None:
-        self._limiter = limiter
-
-    async def can_activate(self, ctx: ExecutionContext) -> bool:
-        client_ip = ctx.request.headers.get("x-forwarded-for", "127.0.0.1")
-        if not self._limiter.consume(client_ip):
-            raise RateLimitError("Rate limit exceeded", retry_after=1)   # Retry-After: 1
-        return True
-```
-
-## Controller with guard
-
-```python
-from lauren import controller, get, module, use_guards
-
-@use_guards(RateLimitGuard)
-@controller("/api")
-class RateLimitedController:
-    @get("/data")
-    async def data(self) -> dict:
-        return {"data": "ok"}
-
-@module(
-    controllers=[RateLimitedController],
-    providers=[RateLimitGuard, TokenBucketLimiter],
-)
-class RateLimitModule:
-    pass
-```
-
-## Customising capacity per route
-
-Apply `@use_guards` at the method level to use a different guard instance, or use `set_metadata` to pass the limit:
-
-```python
-from lauren import set_metadata, use_guards
+```python run
+from lauren import LaurenFactory, controller, get, module, use_middlewares
+from lauren.middlewares import client_ip_key, rate_limit
 
 @controller("/api")
-class MyController:
+class ApiController:
     @get("/cheap")
-    @use_guards(RateLimitGuard)
     async def cheap(self) -> dict:
         return {"ok": True}
 
     @get("/expensive")
-    @use_guards(RateLimitGuard)
-    @set_metadata("rate_limit_cost", 5)
+    @use_middlewares(rate_limit(per_minute=6, capacity=1, name="expensive"))
     async def expensive(self) -> dict:
         return {"ok": True}
+
+@module(controllers=[ApiController])
+class AppModule: ...
+
+app = LaurenFactory.create(
+    AppModule,
+    global_middlewares=[rate_limit(per_second=10, capacity=50, exempt=lambda r: r.path == "/health")],
+)
 ```
 
-Then read `ctx.get_metadata("rate_limit_cost", 1)` inside `can_activate`.
+## Per user instead of per address
 
-## Key points
+Global middlewares run before guards. Let an outer middleware that verified the credentials store
+the user, then key on it:
 
-- `TokenBucketLimiter` is a singleton so its state persists across requests within a process. For multi-worker setups, back the bucket store with Redis.
-- `RateLimitError` subclasses the built-in `TooManyRequestsError` (429) — the ASGI adapter converts it to a JSON 429 response automatically, and `retry_after=` adds the `Retry-After` header (seconds, a `timedelta`, or an aware `datetime`).
-- Use `x-forwarded-for` for IP extraction when behind a reverse proxy; validate trust level in production.
-- Applying `@use_guards` on the controller class applies the guard to all routes on that controller.
+```python run
+rate_limit(per_minute=60, key=lambda request: request.state.get("user_id") or client_ip_key(request))
+```
+
+A key taken from an unverified header lets clients pick a new bucket for every request.
+
+## Behind a proxy
+
+Configure `proxy=ProxyConfig(trusted=["10.0.0.0/8"])` on `LaurenFactory.create`, or all clients share
+the proxy's bucket. Do not read `X-Forwarded-For` yourself: clients can write anything into it.
+
+## Several workers
+
+The default store belongs to one process: four workers allow four times the limit. Share it
+(`pip install "lauren[redis]"`):
+
+```python fragment
+from lauren.middlewares import RedisRateLimitStore, rate_limit
+
+store = RedisRateLimitStore.from_url("redis://localhost:6379/0", socket_timeout=0.5)
+rate_limit(per_minute=60, store=store, fail_open=True)   # let requests through when Redis is down
+```
+
+Call `await store.aclose()` in an `on_shutdown` callback. Two *equal* limits in one store need
+different `name`s.
+
+## Test it
+
+```python run
+from lauren.testing import TestClient
+
+client = TestClient(app)
+assert client.get("/api/expensive").status_code == 200
+refused = client.get("/api/expensive")
+assert refused.status_code == 429 and refused.header("retry-after")
+```
+
+A limit that depends on business data (a paid quota) belongs in a guard that raises
+`TooManyRequestsError(retry_after=...)`. More: [Rate limiting](../../docs/guides/middlewares.md#rate-limiting).
