@@ -16,21 +16,63 @@ Log methods mirror NestJS's: :meth:`log` (INFO), :meth:`warn`, :meth:`error`,
 :meth:`debug`, :meth:`verbose`. Each accepts an optional ``context`` label
 (``[RouterExplorer]``) and free-form ``extra`` keyword arguments for
 structured logs.
+
+The logging pipeline
+--------------------
+
+The same package holds a configurable logging module for application code: an
+injectable :class:`LoggingService` with a processor pipeline (redaction, sampling,
+context), pluggable backends, context that follows a request, and a request-logging
+middleware::
+
+    from lauren.logging import ConsoleBackend, LoggingConfig, LoggingModule, request_logging
+
+    LogModule = LoggingModule.for_root(LoggingConfig.for_production(ConsoleBackend()))
+
+Those names load on first use, so an application that only uses the loggers above
+never imports them. The two halves share :class:`LogLevel`; the pipeline's record is
+:class:`LogEvent`, a different type from :class:`LogRecord`. See
+``docs/guides/logging-pipeline.md``.
 """
 
 from __future__ import annotations
 
 import enum
+import importlib
 import json
 import os
 import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Protocol, TextIO, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TextIO, runtime_checkable
 
-from .decorators import injectable
-from .types import Scope
+from ..decorators import injectable
+from ..types import Scope
+
+if TYPE_CHECKING:
+    from .backends import Backend, ExceptionInfo, LogEvent
+    from .backends.console import ConsoleBackend
+    from .backends.fanout import FanOutBackend
+    from .backends.file import FileBackend, RotatingFileBackend
+    from .backends.null import InMemoryBackend, NullBackend
+    from .backends.queue import QueueBackend
+    from .backends.stdlib import StdlibBackend
+    from .backends.structlog_backend import StructlogBackend
+    from .config import LoggingConfig
+    from .context import bind_context, clear_context, get_context, reset_context, scope
+    from .middleware import request_logging
+    from .module import LoggingModule
+    from .processors import (
+        ContextvarsProcessor,
+        OpenTelemetryProcessor,
+        Processor,
+        RateLimit,
+        RedactSecrets,
+        Sampler,
+        TimestampProcessor,
+    )
+    from .service import BoundLogger, LoggingService
 
 
 # ---------------------------------------------------------------------------
@@ -46,10 +88,16 @@ class LogLevel(int, enum.Enum):
     INFO = 20
     WARN = 30
     ERROR = 40
+    CRITICAL = 50
     SILENT = 100
 
     @classmethod
     def parse(cls, value: "str | int | LogLevel") -> "LogLevel":
+        """A level from an enum member, a number or a case-insensitive name.
+
+        Anything unknown is ``INFO``: the value often comes from an environment
+        variable, and a typo there must not silence the application.
+        """
         if isinstance(value, cls):
             return value
         if isinstance(value, int):
@@ -59,7 +107,7 @@ class LogLevel(int, enum.Enum):
                 return cls.INFO
         if isinstance(value, str):
             v = value.strip().upper()
-            aliases = {"WARNING": "WARN", "ERR": "ERROR"}
+            aliases = {"WARNING": "WARN", "ERR": "ERROR", "FATAL": "CRITICAL"}
             v = aliases.get(v, v)
             if v in cls.__members__:
                 return cls[v]
@@ -194,6 +242,7 @@ _LEVEL_COLOURS = {
     LogLevel.INFO: _ANSI["green"],
     LogLevel.WARN: _ANSI["yellow"],
     LogLevel.ERROR: _ANSI["red"],
+    LogLevel.CRITICAL: _ANSI["red"],
 }
 
 
@@ -203,6 +252,7 @@ _LEVEL_LABELS = {
     LogLevel.INFO: "INFO ",
     LogLevel.WARN: "WARN ",
     LogLevel.ERROR: "ERROR",
+    LogLevel.CRITICAL: "CRIT ",
 }
 
 
@@ -438,6 +488,58 @@ def format_duration_ms(seconds: float) -> str:
     return f"{seconds:.2f}s"
 
 
+# ---------------------------------------------------------------------------
+# The logging pipeline, loaded on first use
+# ---------------------------------------------------------------------------
+
+#: Public name -> submodule that defines it (see ``__getattr__``).
+_LAZY: dict[str, str] = {
+    "Backend": "backends",
+    "BoundLogger": "service",
+    "ConsoleBackend": "backends.console",
+    "ContextvarsProcessor": "processors",
+    "ExceptionInfo": "backends",
+    "FanOutBackend": "backends.fanout",
+    "FileBackend": "backends.file",
+    "InMemoryBackend": "backends.null",
+    "LogEvent": "backends",
+    "LoggingConfig": "config",
+    "LoggingModule": "module",
+    "LoggingService": "service",
+    "NullBackend": "backends.null",
+    "OpenTelemetryProcessor": "processors",
+    "Processor": "processors",
+    "QueueBackend": "backends.queue",
+    "RateLimit": "processors",
+    "RedactSecrets": "processors",
+    "RotatingFileBackend": "backends.file",
+    "Sampler": "processors",
+    "StdlibBackend": "backends.stdlib",
+    "StructlogBackend": "backends.structlog_backend",
+    "TimestampProcessor": "processors",
+    "bind_context": "context",
+    "clear_context": "context",
+    "get_context": "context",
+    "request_logging": "middleware",
+    "reset_context": "context",
+    "scope": "context",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Import a pipeline name on first use: ``import lauren`` must not pay for it."""
+    submodule = _LAZY.get(name)
+    if submodule is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{submodule}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY})
+
+
 __all__ = [
     "Logger",
     "LogLevel",
@@ -448,4 +550,34 @@ __all__ = [
     "InMemoryLogger",
     "default_logger",
     "format_duration_ms",
+    # The logging pipeline
+    "Backend",
+    "BoundLogger",
+    "ConsoleBackend",
+    "ContextvarsProcessor",
+    "ExceptionInfo",
+    "FanOutBackend",
+    "FileBackend",
+    "InMemoryBackend",
+    "LogEvent",
+    "LoggingConfig",
+    "LoggingModule",
+    "LoggingService",
+    "NullBackend",
+    "OpenTelemetryProcessor",
+    "Processor",
+    "QueueBackend",
+    "RateLimit",
+    "RedactSecrets",
+    "RotatingFileBackend",
+    "Sampler",
+    "StdlibBackend",
+    "StructlogBackend",
+    "TimestampProcessor",
+    "bind_context",
+    "clear_context",
+    "get_context",
+    "request_logging",
+    "reset_context",
+    "scope",
 ]
