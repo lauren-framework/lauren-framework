@@ -40,8 +40,8 @@ Closes #
 ## Tests
 
 - [ ] I added at least one test that fails on `main` and passes here, OR this PR is test/docs-only.
-- [ ] `nox -s tests` passes locally.
-- [ ] `nox -s coverage` does not lower coverage on the touched modules.
+- [ ] The tests covering this change pass locally (the full suite runs in GitHub Actions on `dev`, never locally).
+- [ ] CI coverage on the touched modules is not lower.
 
 ## Documentation
 

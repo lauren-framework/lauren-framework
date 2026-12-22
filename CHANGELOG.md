@@ -29,6 +29,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `get_route_plan`; a `versioning` section in the application manifest. `@cache_response` and `@idempotent` keep
   the versions of a path apart.
 
+## [1.14.1] - 2026-12-22
+
+### Security
+
+- The bundled `llms-full.txt` and the companion-package skill no longer tell readers to `pip install
+  lauren-logging` or `pip install lauren-middlewares`. The distributions with those names on PyPI (0.1.0, uploaded
+  2026-12-04) were not built from this project's repositories and have a different API; neither companion is on
+  PyPI yet. If you installed them from PyPI, uninstall them. `lauren-guards` is not affected.
+
 ## [1.14.0] - 2026-11-30
 
 ### Added
@@ -1524,7 +1533,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...HEAD
+[1.14.1]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.1
 [1.14.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.0
 [1.13.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.13.0
 [1.12.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.12.0

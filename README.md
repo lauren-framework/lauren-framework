@@ -51,9 +51,9 @@
 
 ---
 
-**Documentation**: <a href="https://lauren-py.dev" target="_blank">https://lauren-py.dev</a>
+**Documentation**: <a href="https://lauren.uvwx.ai" target="_blank">https://lauren.uvwx.ai</a>
 
-**Docs MCP server** (for AI coding agents): `https://lauren-py.dev/api/mcp` &mdash; <a href="https://lauren-py.dev/mcp" target="_blank">setup guide</a>
+**Docs MCP server** (for AI coding agents): `https://lauren.uvwx.ai/api/mcp` &mdash; <a href="https://lauren.uvwx.ai/mcp" target="_blank">setup guide</a>
 
 **Source Code**: <a href="https://github.com/lauren-framework/lauren-framework" target="_blank">https://github.com/lauren-framework/lauren-framework</a>
 
@@ -87,11 +87,11 @@ The docs site hosts a read-only MCP server so agents can search the current
 documentation instead of guessing from training data:
 
 ```bash
-claude mcp add --transport http lauren-docs https://lauren-py.dev/api/mcp
+claude mcp add --transport http lauren-docs https://lauren.uvwx.ai/api/mcp
 ```
 
 Configurations for Cursor, VS Code, Windsurf, Gemini CLI and stdio-only clients:
-[lauren-py.dev/mcp](https://lauren-py.dev/mcp).
+[lauren.uvwx.ai/mcp](https://lauren.uvwx.ai/mcp).
 
 Full install guide and skills index: [docs/guides/agent-skills.md](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/agent-skills.md)
 
@@ -119,7 +119,7 @@ core ideas:
   version its own typed handler (path, header, query or media-type strategy);
   `@deprecated(sunset=...)` announces its retirement with standard headers.
 * **AI-ready by default.** Public surface is mirrored in
-  [`llms.txt` / `llms-full.txt`](https://lauren-py.dev/llms.txt) and exported
+  [`llms.txt` / `llms-full.txt`](https://lauren.uvwx.ai/llms.txt) and exported
   in `__all__` — a CI hook keeps the two in lock-step.
 
 ## Features
@@ -727,7 +727,7 @@ app = LaurenFactory.create(AppModule)   # raises one ConfigValidationError listi
 Values come from `.env`, `.env.{profile}` and the environment (the environment
 always wins; `os.environ` is never written). Profiles, TOML / YAML / secret-file
 sources, feature-scoped settings and `load_settings(...)` for factory kwargs:
-see the [Typed Configuration guide](https://lauren-py.dev/guides/configuration/).
+see the [Typed Configuration guide](https://lauren.uvwx.ai/guides/configuration/).
 
 ## Testing
 
@@ -745,7 +745,7 @@ with TestClient(app) as client:                 # startup() on enter, shutdown()
 
 One event loop per client keeps startup-created resources (pools, `asyncio`
 primitives, background tasks) alive across requests. See the
-[testing guide](https://lauren-py.dev/guides/testing/).
+[testing guide](https://lauren.uvwx.ai/guides/testing/).
 
 ## Typed clients
 
@@ -765,7 +765,7 @@ async with ApiClient.in_process(app) as api:               # no sockets; lifespa
 Parameters bind by handler parameter name through the compiled extraction plan, so the client
 sends exactly what the server reads. `ApiClient.http(base_url, app=...)` does the same over `httpx`
 between services, and `generate_python_client(app, package="users_client")` writes a standalone
-typed package. See the [typed clients guide](https://lauren-py.dev/guides/typed-clients/).
+typed package. See the [typed clients guide](https://lauren.uvwx.ai/guides/typed-clients/).
 
 ## Hosted services & scheduling
 
@@ -795,7 +795,7 @@ class AppModule:
 Services start after `@post_construct` and stop, in reverse order, before
 `@pre_destruct`; jobs fire once the app is ready. Bad cron expressions, missing
 `ScheduleModule`, non-singleton providers and duplicate names fail at startup.
-See the [Scheduling guide](https://lauren-py.dev/guides/scheduling/).
+See the [Scheduling guide](https://lauren.uvwx.ai/guides/scheduling/).
 
 ## Commands
 
@@ -836,7 +836,7 @@ The command runs with the app started (`@post_construct` before,
 value. `python -m lauren commands` lists commands, `python -m lauren console`
 opens an async REPL on the app, and `LaurenFactory.create_context(AppModule)`
 does the same for your own scripts. See the
-[Commands & Scripts guide](https://lauren-py.dev/guides/commands-and-scripts/).
+[Commands & Scripts guide](https://lauren.uvwx.ai/guides/commands-and-scripts/).
 
 ## Performance
 
@@ -861,7 +861,7 @@ each application through
 `httpx.ASGITransport`: no socket, no server process, no TLS. Read them as the
 cost of the framework layer itself, not as a deployed-configuration number. The
 full tables, the method and the pinned dependency set are on the
-[benchmark page](https://lauren-py.dev/comparisons/performance-benchmarks/).
+[benchmark page](https://lauren.uvwx.ai/comparisons/performance-benchmarks/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lauren-framework/lauren-assets/refs/heads/main/framework/benchmarks/bench-throughput-dark.svg">
@@ -899,7 +899,7 @@ app = LaurenFactory.create(
 )
 ```
 
-See [Plugins & Application Options](https://lauren-py.dev/guides/plugins/).
+See [Plugins & Application Options](https://lauren.uvwx.ai/guides/plugins/).
 
 | Package | Purpose |
 |---|---|
@@ -935,7 +935,7 @@ lifecycle:
   preStop: {exec: {command: ["sleep", "5"]}}
 ```
 
-See the [health checks guide](https://lauren-py.dev/guides/health-checks/) for draining and `@health_check`.
+See the [health checks guide](https://lauren.uvwx.ai/guides/health-checks/) for draining and `@health_check`.
 
 ## Contributing
 
