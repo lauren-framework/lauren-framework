@@ -128,7 +128,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, observability=None, global_prefix=None, global_prefix_exclude=None, options=None, plugins=())`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -198,6 +198,7 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for` + the `ValidSignature` guard); `ValidSignature` without it fails with `reason="url_signing_disabled"` |
 | `global_prefix` | `str` | `None` | Prefix of every HTTP route and WebSocket gateway compiled from the module graph (`"/api"`): outside the routing-tree path, module `prefix=`, controller prefix and route path. Documentation routes (`docs_url` …), `mounts=` and `HealthModule` probes stay absolute; `StartupError` with `reason="invalid_global_prefix"` for anything that is not `""` or a path starting with `/` (see [Module routing composition](#module-routing-composition)) |
 | `global_prefix_exclude` | `Iterable[Any]` | `None` | What `global_prefix` skips: module classes (every route of the module's own controllers), controller classes, or exact pre-prefix path templates (`"/ping"`); an entry that names nothing fails with `reason="unknown_prefix_exclusion"` |
+| `versioning` | `Versioning` | `None` | Where requests carry the API version (`Versioning.uri()`, `.header()`, `.query()`, `.media_type()`, `.vendor_media_type()`, `.custom()`, `.any_of()`) and its `default`, `supported`, `report` and `deprecations`; `@version("2")` without it fails with `reason="versioning_disabled"` — see [API versioning](#api-versioning-and-deprecation) |
 
 `LaurenFactory.create_context(root_module, *, hosted_services=False, scheduler=False, drain_timeout=10.0, **create_kwargs)` builds the same app and wraps it in an `ApplicationContext` — the DI graph and lifecycle without HTTP, for scripts, commands and workers (see [Standalone Context & Commands](#standalone-context--commands)).
 
@@ -537,7 +538,7 @@ with TestClient(routing_app) as routing_client:
 
 ### `Request`
 
-Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none), `preconditions` (the conditional headers, with `check(etag=..., last_modified=...)` — see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)).
+Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `api_version` (the version serving the request, `None` without one), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none), `preconditions` (the conditional headers, with `check(etag=..., last_modified=...)` — see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)).
 
 URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `host` (trusted forwarded host, else the `Host` header, else the server; IPv6 keeps brackets), `port` (the scheme's default when the host names none), `root_path` (mounts, `root_path=`, a trusted `X-Forwarded-Prefix`), `base_url` (`URL("https://api.example.com/backend/")`), `full_url` (`URL("https://api.example.com/backend/users/7?x=1")`). URL building: `request.url_path_for(target, **params)`, `request.url_for(target, **params)` (absolute), `request.ws_url_for(gateway, **params)` — see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
 
@@ -1792,6 +1793,183 @@ Opt a route out of a module policy with metadata the guard reads (`@set_metadata
 ---
 
 ## Guards & Middleware
+
+### API versioning and deprecation
+
+Module `lauren.versioning` (`version`, `deprecated`, `Versioning`, `Deprecation`, `ApiVersion`, `VERSION_NEUTRAL`, all re-exported from `lauren`). Each version of an endpoint is its own route with its own plans, types and OpenAPI operation; the version is chosen in the router, before guards.
+
+```python run
+from lauren import LaurenFactory, Versioning, controller, get, module, version
+from lauren.testing import TestClient
+
+
+@version("1")
+@controller("/users")
+class UsersV1:
+    @get("/{id:int}")
+    async def show(self, id: int) -> dict:
+        return {"id": id, "name": "Ada Lovelace"}
+
+
+@version("2")
+@controller("/users")
+class UsersV2:
+    @get("/{id:int}")
+    async def show(self, id: int) -> dict:
+        return {"id": id, "first": "Ada", "last": "Lovelace"}
+
+
+@module(controllers=[UsersV1, UsersV2])
+class VersionedModule: ...
+
+
+app = LaurenFactory.create(VersionedModule, versioning=Versioning.uri())
+
+with TestClient(app) as client:
+    assert client.get("/v1/users/7").json()["name"] == "Ada Lovelace"
+    assert client.get("/v2/users/7").json()["first"] == "Ada"
+    assert client.get("/v3/users/7").status_code == 404
+```
+
+| Strategy | A request for version 2 | Unsupported version | `Vary` |
+|---|---|---|---|
+| `Versioning.uri("v")` | `GET /v2/users` | 404 | - |
+| `Versioning.header("X-API-Version")` | `X-API-Version: 2` | 400 | the header |
+| `Versioning.query("api-version")` | `GET /users?api-version=2` | 400 | - |
+| `Versioning.media_type("version")` | `Accept: application/json; version=2` | 406 | `Accept` |
+| `Versioning.vendor_media_type("application/vnd.acme.v{version}+json")` | `Accept: application/vnd.acme.v2+json` | 406 | `Accept` |
+| `Versioning.custom(extract, vary=[...])` | whatever `extract(request)` reads | 400 | `vary` |
+| `Versioning.any_of(a, b)` | the first one that finds a version | that of the first | all of them |
+
+| Option | Meaning |
+|---|---|
+| `default="1"` | The version of routes that declare none, and of requests that carry none |
+| `supported=["1", "2"]` | Allow-list and release order; declaring anything else fails startup |
+| `report=True` | Send `api-supported-versions` and `api-deprecated-versions` on every API response |
+| `deprecations={"1": Deprecation(...)}` | Deprecate a whole version (see below) |
+| `clock=` | The time source of `after_sunset`, for tests |
+
+**Declaring.** `@version(*versions)` on a route, controller or module (`@module(version="1")` also works). The closest declaration **replaces** the outer one, then `default` applies; class declarations are not inherited. `VERSION_NEUTRAL` routes answer every version and requests without one (`HealthModule` and `StaticFilesModule` are neutral); a versioned route beats a neutral one on the same path. Same method + path + version twice: `RouterConflictError`.
+
+```python run
+from lauren import (
+    VERSION_NEUTRAL, ApiVersion, LaurenFactory, Versioning, controller, get, module, version,
+)
+from lauren.testing import TestClient
+
+
+@controller("/orders")
+class Orders:                          # the module's version: 1
+    @get("/")
+    async def index(self) -> list[dict]:
+        return []
+
+    @version("2", "3")                 # this route: 2 and 3, not 1
+    @get("/summary")
+    async def summary(self, v: ApiVersion) -> dict:
+        return {"served_as": v}
+
+
+@version(VERSION_NEUTRAL)
+@controller("/status")
+class Status:
+    @get("/")
+    async def status(self) -> dict:
+        return {"status": "ok"}
+
+
+@module(controllers=[Orders], version="1")
+class OrdersModule: ...
+
+
+@module(imports=[OrdersModule], controllers=[Status])
+class VersionedModule: ...
+
+
+app = LaurenFactory.create(VersionedModule, versioning=Versioning.header())
+
+with TestClient(app) as client:
+    assert client.get("/orders", headers={"X-API-Version": "1"}).json() == []
+    assert client.get("/orders/summary", headers={"X-API-Version": "3"}).json() == {"served_as": "3"}
+    refused = client.get("/orders/summary", headers={"X-API-Version": "1"})
+    assert refused.json()["error"]["detail"]["supported"] == ["2", "3"]
+    assert client.get("/status").status_code == 200
+```
+
+**Reading.** `v: ApiVersion` (a plain string; `ApiVersion | None` on neutral routes), `request.api_version`, `ExecutionContext.api_version`, `ws.api_version`.
+
+**Unsupported version.** 404 / 400 / 406 per strategy with `detail={"reason": "unsupported_version", "requested": ..., "supported": [...]}`; `on_unsupported=400 | 404 | 406` overrides the status (not for `uri()`). 405, `Allow` and automatic HEAD / OPTIONS are per version; OPTIONS without a version lists every version's methods.
+
+**Deprecating.** `@deprecated(...)` works with or without `versioning=`; `Versioning(..., deprecations={"1": Deprecation(...)})` covers a whole version.
+
+```python run
+from datetime import date
+
+from lauren import LaurenFactory, Versioning, controller, deprecated, get, module, version
+from lauren.testing import TestClient
+
+
+@version("1")
+@controller("/users", name="users")
+class UsersV1:
+    @deprecated(
+        on=date(2026, 9, 1),
+        sunset=date(2099, 3, 1),
+        link="https://docs.example.com/migrate-v2",
+        successor="users.show",
+    )
+    @get("/{id:int}", name="show")
+    async def show(self, id: int) -> dict:
+        return {"id": id}
+
+
+@version("2")
+@controller("/users", name="users")
+class UsersV2:
+    @get("/{id:int}", name="show")
+    async def show(self, id: int) -> dict:
+        return {"id": id}
+
+
+@module(controllers=[UsersV1, UsersV2])
+class VersionedModule: ...
+
+
+app = LaurenFactory.create(VersionedModule, versioning=Versioning.uri())
+
+with TestClient(app) as client:
+    headers = client.get("/v1/users/7").headers
+    assert headers["deprecation"] == "@1788220800"                   # RFC 9745
+    assert headers["sunset"] == "Sun, 01 Mar 2099 00:00:00 GMT"       # RFC 8594
+    assert '</v2/users/7>; rel="successor-version"' in headers["link"]
+```
+
+| Argument | Effect |
+|---|---|
+| `on` | `Deprecation` header: when the route is, or will be, deprecated |
+| `sunset` | `Sunset` header: when it stops being served |
+| `link` | `Link: <...>; rel="deprecation"` to your migration page |
+| `successor` | `Link: <...>; rel="successor-version"`: a route name or handler reference, filled with the request's own path parameters |
+| `after_sunset` | `"serve"` (default), `"warn"` (serve and log one warning per route) or `"gone"` (410, `detail.reason="sunset"`) |
+
+**URLs.** `url_for` / `url_path_for` / `UrlBuilder` methods keep the current request's version when the target serves it, else its only version or `default`, else raise `LookupError`; `version="2"` chooses. Under `query()` links carry the parameter. A path parameter named `version` takes precedence over the keyword.
+
+**OpenAPI.** `openapi_url="/openapi/{version}.json"` serves one document per version (its operations plus neutral ones) and the docs UI at `docs_url` (default version, else newest) and `docs_url/<version>`. Operations carry `x-api-version`, `deprecated`, `x-sunset`. Without the placeholder one document covers all versions; on a shared path and method the default (else newest) version wins.
+
+**Clients and tools.** `ApiClient(..., api_version="2")` / `SyncApiClient(...)`; `@cache_response` and `@idempotent` keys include the version; `ReflectedRoute.version` / `.deprecation`; `get_route_metadata(app, method, path, version=)`; the manifest has a `versioning` section.
+
+**WebSockets.** Gateways are versioned under `uri()` only (`/v2/chat`).
+
+| `detail["reason"]` | Cause |
+|---|---|
+| `versioning_disabled` | `@version(...)` without `versioning=` |
+| `invalid_versioning` | A bad `versioning=` value: unknown default, duplicate or empty `supported`, `any_of(uri())` |
+| `unsupported_version_declared` | `@version("9")` is not in `supported=` |
+| `api_version_unavailable` | A required `ApiVersion` where a version can never be known |
+| `invalid_deprecation` | `sunset` before `on`, a naive `datetime`, `after_sunset="gone"` without `sunset`, an unsafe `link` |
+| `unknown_successor` | `successor=` matches no usable route |
+| `gateway_version_unsupported`, `gateway_deprecation_unsupported` | Gateways are versioned by path only, and cannot be deprecated |
+| `no_api_versions` | `{version}` in an OpenAPI URL, but the app has no versions |
 
 ### Guards (`GuardProtocol`)
 

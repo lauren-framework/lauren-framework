@@ -236,7 +236,19 @@ def _json_media(media_types: Iterable[str], codecs: Any) -> tuple[str, Any]:
 
 
 def accept_for(plan: RoutePlan) -> str:
-    """The ``Accept`` header the client sends for ``plan``."""
+    """The ``Accept`` header the client sends for ``plan`` (its API version included, if that travels there)."""
+    plain = _plain_accept(plan)
+    if plan.version_wire is None or plan.version_wire[0] != "accept":
+        return plain
+    return versioned_accept(plain, plan.version_wire[2])
+
+
+def versioned_accept(plain: str, versioned: str) -> str:
+    """``plain`` plus the media type naming the API version (alone when it stands for JSON anyway)."""
+    return versioned if plain == "application/json" else f"{plain}, {versioned};q=0.1"
+
+
+def _plain_accept(plan: RoutePlan) -> str:
     if plan.stream == "items":
         return "application/x-ndjson"
     if plan.stream == "sse":
@@ -327,6 +339,12 @@ def build_request(
         out_headers.append(("content-type", content_type))
     supplied = _header_items(headers)
     names = {key.lower() for key, _ in supplied}
+    if plan.version_wire is not None:
+        where, name, value = plan.version_wire
+        if where == "query":
+            query.append((name, value))
+        elif where == "header" and name.lower() not in names:
+            out_headers.append((name.lower(), value))
     if "accept" not in names:
         out_headers.append(("accept", accept_for(plan)))
     out_headers.extend(item for item in supplied)

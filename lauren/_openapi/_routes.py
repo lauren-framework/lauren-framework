@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +16,15 @@ from ._runtime import openapi_response
 
 
 def register_docs_routes(
-    router: Any, handlers: dict[Any, Any], config: OpenAPIConfig
+    router: Any,
+    handlers: dict[Any, Any],
+    config: OpenAPIConfig,
+    version_pages: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[type | None, Callable[[Any], None]]:
+    """Register the document and docs-UI routes.
+
+    ``version_pages`` maps a UI's path to its version selector (version → page path).
+    """
     from .._asgi._docs import (
         docs_init_js,
         docs_ui_css,
@@ -76,6 +83,7 @@ def register_docs_routes(
         init_path, css_path = base + "/init.js", base + "/style.css"
         oauth_path, oauth_script = base + "/oauth2-redirect.html", base + "/oauth2-redirect.js"
         title = str((config.info or {}).get("title", "API")) + f" — {ui.kind}"
+        pages = (version_pages or {}).get(ui.path, {})
 
         async def page(self: Any, request: Request) -> Response:
             oauth = request.url_path_for(names[oauth_path]) if ui.oauth2_redirect else None
@@ -89,6 +97,10 @@ def register_docs_routes(
                 oauth2_redirect_url=oauth,
                 css_url=request.url_path_for(names[css_path]),
                 asset_url=lambda url: asset_url(request, url),
+                versions=[
+                    (version, request.url_path_for(names[path]), path == ui.path)
+                    for version, path in pages.items()
+                ],
             )
             return Response(html.encode(), media_type="text/html; charset=utf-8")
 

@@ -113,19 +113,26 @@ def build_route_table(
     logger: Any,
     http_entries: Iterable[Any] = (),
     ws_entries: Iterable[Any] = (),
+    default_version: str | None = None,
+    version_query: Any = None,
 ) -> RouteTable:
-    """End of Phase 5: name every route and gateway, check uniqueness, bind the builder."""
+    """End of Phase 5: name every route and gateway, check uniqueness, bind the builder.
+
+    ``version_query(version)`` returns the query parameters that select an API version, if any.
+    """
     from ..decorators import CONTROLLER_META, MODULE_META
     from ..websockets import WS_CONTROLLER_META
 
     http_entry_map = {entry.handler_key: entry for entry in http_entries}
     ws_entry_map = {entry.handler_key[1]: entry for entry in ws_entries}
     handlers = [
-        ch for ch in compiled_handlers.values() if not getattr(ch.handler_fn, "__lauren_docs_stub__", False)
+        (key, ch)
+        for key, ch in compiled_handlers.items()
+        if not getattr(ch.handler_fn, "__lauren_docs_stub__", False)
     ]
-    counts = Counter((ch.controller_cls, ch.handler_fn) for ch in handlers)
+    counts = Counter((ch.controller_cls, ch.handler_fn, ch.version) for _, ch in handlers)
     http: list[RouteSpec] = []
-    for ch in handlers:
+    for key, ch in handlers:
         cls, fn = ch.controller_cls, ch.handler_fn
         local = getattr(ch.route_meta, "name", None)
         explicit = (
@@ -135,17 +142,17 @@ def build_route_table(
         )
         derived = None
         if local is None:
-            if counts[(cls, fn)] == 1:
+            if counts[(cls, fn, ch.version)] == 1:
                 derived = (
                     fn.__name__ if cls.__dict__.get(APP_ROUTES_FLAG) else f"{cls.__name__}.{fn.__name__}"
                 )
             else:
                 logger.verbose(
-                    f"{cls.__name__}.{fn.__name__} handles {counts[(cls, fn)]} routes without name=; "
+                    f"{cls.__name__}.{fn.__name__} handles {counts[(cls, fn, ch.version)]} routes without name=; "
                     f"{ch.route_meta.method} {ch.path_template} has no route name",
                     context="RouteNames",
                 )
-        entry = http_entry_map.get((ch.route_meta.method, (ch.host or "") + ch.path_template))
+        entry = http_entry_map.get(key)
         http.append(
             RouteSpec(
                 ch.route_meta.method,
@@ -158,6 +165,9 @@ def build_route_table(
                 segments=entry._segments if entry is not None else None,
                 host=ch.host,
                 host_pattern=entry._host_pattern if entry is not None else None,
+                version=ch.version,
+                query=version_query(ch.version) if version_query is not None else (),
+                key=key,
             )
         )
     ws: list[RouteSpec] = []
@@ -179,9 +189,16 @@ def build_route_table(
                 segments=entry._segments if entry is not None else None,
                 host=gateway.host,
                 host_pattern=entry._host_pattern if entry is not None else None,
+                version=gateway.version,
+                key=path_template,
             )
         )
-    table = RouteTable(http, ws, log=lambda message: logger.verbose(message, context="RouteNames"))
+    table = RouteTable(
+        http,
+        ws,
+        log=lambda message: logger.verbose(message, context="RouteNames"),
+        default_version=default_version,
+    )
     builder._bind(table)
     return table
 

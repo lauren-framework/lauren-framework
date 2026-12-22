@@ -171,6 +171,11 @@ class _OpenAPIBuilder:
         self.routes: list[RouteInfo] = []
         self.operation_ids: set[str] = set()
         self.where: dict[str, Any] = {}
+        versions = getattr(app, "_versions", None)
+        #: The app's compiled ``versioning=``, or ``None`` for an app without it.
+        self.versioning = versions if versions is not None and versions.config is not None else None
+        #: Handlers that serve several API versions in this document.
+        self.multi_version: set[tuple[Any, Any]] = set()
 
     def issue(
         self, reason: str, target: Any = None, where: Mapping[str, Any] | None = None, message: str = ""
@@ -214,7 +219,12 @@ class _OpenAPIBuilder:
         selected = (
             (not document.tags or bool(set(info.tags).intersection(document.tags)))
             and (not document.modules or info.module in document.modules)
-            and (not document.versions or bool(set(info.versions).intersection(document.versions)))
+            and (
+                not document.versions
+                or bool(set(info.versions).intersection(document.versions))
+                # A version-neutral route is part of every version.
+                or (self.versioning is not None and not info.versions)
+            )
         )
         if document.include is not None:
             try:
@@ -249,6 +259,12 @@ class _OpenAPIBuilder:
                 value += "_" + (
                     info.name.replace(".", "_") if meta.name and info.name else f"{info.method}_{ordinal}"
                 )
+        if (
+            info.versions
+            and not callable(self.config.operation_ids)
+            and (info.controller, info.handler) in self.multi_version
+        ):
+            value += "_v" + re.sub(r"[^A-Za-z0-9]+", "_", info.versions[0])
         if not isinstance(value, str) or not value.strip():
             self.issue("invalid_operation_id", info.handler, message="operation IDs must be nonempty strings")
             value = f"operation_{len(self.operation_ids) + 1}"
@@ -350,7 +366,42 @@ class _OpenAPIBuilder:
                     "schema": {"type": "string"},
                 }
             )
+        version = getattr(compiled, "version", None)
+        wire = self.versioning.wire_for(version) if self.versioning is not None else None
+        if wire is not None and wire.location != "accept" and (wire.location, wire.name) not in seen:
+            parameters.append(
+                {
+                    "name": wire.name,
+                    "in": wire.location,
+                    "required": version != self.versioning.config.default,  # type: ignore[union-attr]
+                    "description": "Selects this API version.",
+                    "schema": {"type": "string", "const": wire.value},
+                    "x-lauren-version": True,
+                }
+            )
         return parameters
+
+    def _shadowed(self, entries: list[Any]) -> set[Any]:
+        """Entries another API version replaces: a document has one operation per path and method.
+
+        Kept: the document's own version, else the default one, else the newest, else the
+        version-neutral route.
+        """
+        if self.versioning is None:
+            return set()
+        from .._versioning._runtime import _shape
+
+        order = {version: i for i, version in enumerate(self.versioning.versions)}
+        default = self.versioning.config.default
+        groups: dict[Any, dict[str | None, list[Any]]] = {}
+        for entry in entries:
+            key = entry.host, _shape(entry.path_template), entry.method
+            groups.setdefault(key, {}).setdefault(entry.version, []).append(entry.handler_key)
+        out: set[Any] = set()
+        for versions in groups.values():
+            kept = max(versions, key=lambda v: (v == default and v is not None, order.get(v, -1)))
+            out.update(key for version, keys in versions.items() if version != kept for key in keys)
+        return out
 
     @staticmethod
     def _array(schema: Mapping[str, Any]) -> bool:
@@ -628,7 +679,7 @@ class _OpenAPIBuilder:
 
     def build(self) -> dict[str, Any]:
         entries = []
-        counts: dict[tuple[Any, Any], int] = {}
+        counts: dict[tuple[Any, ...], int] = {}
         for entry in self.app.router.routes():
             if entry.method == ANY_METHOD:
                 continue
@@ -637,20 +688,30 @@ class _OpenAPIBuilder:
             meta, ctrl = entry.metadata["route_meta"], entry.metadata["controller_meta"]
             hidden = not meta.include_in_schema or not getattr(ctrl, "include_in_schema", True)
             if not hidden:
-                key = info.controller, info.handler
+                key = info.controller, info.handler, info.versions
                 counts[key] = counts.get(key, 0) + 1
             entries.append((entry, compiled, info, meta, ctrl, hidden))
         # The registry finalizes late collisions after all visible operations.
         # Do not emit hidden routes or wrapper types merely to reserve names.
         paths: dict[str, Any] = {}
         tag_info = {str(tag["name"]): dict(tag) for tag in self.config.tags if "name" in tag}
-        ordinals: dict[tuple[Any, Any], int] = {}
-        for entry, compiled, info, meta, ctrl, hidden in entries:
+        ordinals: dict[tuple[Any, ...], int] = {}
+        selected = []
+        for candidate in entries:
+            info = candidate[2]
             self.where = {"route": info.path_template, "method": info.method, "location": "operation"}
-            if not self._included(info, hidden):
-                continue
+            if self._included(info, candidate[5]):
+                selected.append(candidate)
+        shadowed = self._shadowed([candidate[0] for candidate in selected])
+        selected = [candidate for candidate in selected if candidate[0].handler_key not in shadowed]
+        served: dict[tuple[Any, Any], set[Any]] = {}
+        for _, _, info, *_ in selected:
+            served.setdefault((info.controller, info.handler), set()).add(info.versions)
+        self.multi_version = {target for target, versions in served.items() if len(versions) > 1}
+        for entry, compiled, info, meta, ctrl, _ in selected:
+            self.where = {"route": info.path_template, "method": info.method, "location": "operation"}
             self.routes.append(info)
-            key = info.controller, info.handler
+            key = info.controller, info.handler, info.versions
             ordinals[key] = ordinals.get(key, 0) + 1
             operation: dict[str, Any] = {
                 "operationId": self._operation_id(info, meta, counts.get(key, 1), ordinals[key])
@@ -663,8 +724,16 @@ class _OpenAPIBuilder:
                 operation["tags"] = list(info.tags)
                 for name in info.tags:
                     tag_info.setdefault(name, {"name": name})
-            if meta.deprecated or ctrl.deprecated:
+            deprecation = getattr(compiled, "deprecation", None)
+            if meta.deprecated or ctrl.deprecated or deprecation is not None:
                 operation["deprecated"] = True
+            if deprecation is not None and deprecation.sunset is not None:
+                operation["x-sunset"] = deprecation.sunset.isoformat()
+            if info.versions:
+                operation["x-api-version"] = info.versions[0]
+                wire = self.versioning.wire_for(info.versions[0]) if self.versioning is not None else None
+                if wire is not None and wire.location == "accept":
+                    operation["x-lauren-accept"] = wire.value
             parameters = self._parameters(compiled, entry)
             if parameters:
                 operation["parameters"] = parameters

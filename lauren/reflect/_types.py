@@ -131,6 +131,13 @@ class ReflectedRoute:
     :func:`~lauren.reflect.reflect_routes`, which cannot know its module). Its
     prefix and policies are already in :attr:`full_path`, :attr:`guards`,
     :attr:`interceptors` and :attr:`middlewares`."""
+    version: str | None = None
+    """The API version the route serves; ``None`` for a version-neutral route and from
+    :func:`~lauren.reflect.reflect_routes` (a version may come from the module or the app)."""
+    deprecation: Any = None
+    """The route's :class:`~lauren.versioning.Deprecation`: the effective one from
+    :func:`~lauren.reflect.get_all_routes`, the route's or controller's own from
+    :func:`~lauren.reflect.reflect_routes`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +244,8 @@ class ReflectedWsGateway:
     """The gateway's :class:`~lauren.websockets.WsProtocol` instance."""
     limits: Any = None
     """The effective :class:`~lauren.websockets.WsLimits`, or ``None``."""
+    version: str | None = None
+    """The API version in the gateway's path (``Versioning.uri``), or ``None``."""
 
 
 @dataclass(frozen=True, slots=True)

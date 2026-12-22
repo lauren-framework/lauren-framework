@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from ._encode import versioned_accept
 from ._codegen_runtime import ERRORS_HEAD, ERRORS_TAIL, RUNTIME
 
 __all__ = ["ClientDrift", "GeneratedClient", "generate_python_client"]
@@ -289,6 +290,8 @@ class _Param:
     where: str  # path | query | header | cookie
     type: _T
     required: bool
+    #: A fixed value the caller never passes (the operation's API version).
+    const: str | None = None
 
 
 @dataclass
@@ -364,6 +367,10 @@ def _build_ops(doc: Mapping[str, Any], types: _Types) -> list[_Op]:  # noqa: PLR
         for param in declared.values():
             if param.get("in") not in ("path", "query", "header", "cookie"):
                 continue
+            if param.get("x-lauren-version"):
+                fixed = str(param["schema"]["const"])
+                op.params.append(_Param("", param["name"], param["in"], _ANY, True, repr(fixed)))
+                continue
             py = _ident(param["name"])
             while py in taken:
                 py += "_"
@@ -374,6 +381,8 @@ def _build_ops(doc: Mapping[str, Any], types: _Types) -> list[_Op]:  # noqa: PLR
         _responses(op, operation.get("responses", {}), types)
         if operation.get("x-streaming") or op.stream:
             op.stream = op.stream or "ndjson"
+        if operation.get("x-lauren-accept"):
+            op.accept = versioned_accept(op.accept, str(operation["x-lauren-accept"]))
         ops.append(op)
     return ops
 
@@ -775,6 +784,8 @@ class _Render:
         required: list[str] = []
         optional: list[str] = []
         for p in op.params:
+            if p.const is not None:
+                continue
             (required if p.required else optional).append(
                 f"{p.py}: {p.type.ann}" if p.required else f"{p.py}: {_nullable(p.type.ann)} = None"
             )
@@ -812,10 +823,10 @@ class _Render:
             f'        """{op.doc}"""',
         ]
         by = {
-            where: ", ".join(f"{p.wire!r}: {p.py}" for p in op.params if p.where == where)
+            where: ", ".join(f"{p.wire!r}: {p.const or p.py}" for p in op.params if p.where == where)
             for where in ("path", "query", "header", "cookie")
         }
-        query = ", ".join(f"({p.wire!r}, {p.py})" for p in op.params if p.where == "query")
+        query = ", ".join(f"({p.wire!r}, {p.const or p.py})" for p in op.params if p.where == "query")
         extra = ""
         if op.body_kind == "json":
             if op.body_required:

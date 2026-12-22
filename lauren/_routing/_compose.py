@@ -1,6 +1,6 @@
 """Effective path composition: global prefix, module prefix, controller prefix, route path.
 
-``global_prefix + routing-tree path + module prefix + controller prefix + route path``
+``global_prefix + version segment + routing-tree path + module prefix + controller prefix + route path``
 is computed once in Phase 5 (HTTP routes) and Phase 5b (WebSocket gateways) by a
 :class:`RouteComposer`; the router only ever sees the final template. The composer
 also owns ``global_prefix_exclude=`` (modules, controllers and exact pre-prefix paths)
@@ -133,28 +133,35 @@ class RouteComposer:
                 detail={"reason": "unknown_prefix_exclusion", "entry": _describe_entry(entry)},
             )
 
-    def _compose(self, ctrl_cls: type, controller_prefix: str, route_path: str) -> tuple[str, bool]:
-        """``(final template, whether the global prefix was applied)``."""
+    def _compose(
+        self, ctrl_cls: type, controller_prefix: str, route_path: str, version: str = ""
+    ) -> tuple[str, bool]:
+        """``(final template, whether the global prefix was applied)``.
+
+        ``version`` is the API version's path segment (``"/v2"``): it follows the global prefix and
+        never takes part in exclusion matching.
+        """
         module_prefix = self._graph.route_prefix(self._graph.module_for_controller(ctrl_cls))
         pre = compose_route_path((module_prefix,), controller_prefix, route_path)
+        bare = compose_route_path((version, module_prefix), controller_prefix, route_path) if version else pre
         if not self._global:
-            return pre, False
+            return bare, False
         key = _key(pre)
         if key in self._excluded_paths:
             self._matched_paths.add(key)
-            return pre, False
+            return bare, False
         if ctrl_cls in self._excluded_controllers:
-            return pre, False
-        return compose_route_path((self._global, module_prefix), controller_prefix, route_path), True
+            return bare, False
+        return compose_route_path((self._global, version, module_prefix), controller_prefix, route_path), True
 
-    def http_path(self, ctrl_cls: type, controller_prefix: str, route_path: str) -> str:
-        """The final template of one HTTP route of ``ctrl_cls``."""
-        return self._compose(ctrl_cls, controller_prefix, route_path)[0]
+    def http_path(self, ctrl_cls: type, controller_prefix: str, route_path: str, version: str = "") -> str:
+        """The final template of one HTTP route of ``ctrl_cls`` (``version``: its path segment, if any)."""
+        return self._compose(ctrl_cls, controller_prefix, route_path, version)[0]
 
-    def ws_path(self, ctrl_cls: type, path: str) -> str:
+    def ws_path(self, ctrl_cls: type, path: str, version: str = "") -> str:
         """The final template of ``ctrl_cls``'s WebSocket gateway; ``path`` itself when no prefix applies."""
-        final, applied = self._compose(ctrl_cls, "", path)
-        if applied or self._graph.route_prefix(self._graph.module_for_controller(ctrl_cls)):
+        final, applied = self._compose(ctrl_cls, "", path, version)
+        if applied or version or self._graph.route_prefix(self._graph.module_for_controller(ctrl_cls)):
             return final
         return path
 

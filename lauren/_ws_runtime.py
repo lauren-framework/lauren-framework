@@ -92,7 +92,7 @@ from ._wsproto import (
     negotiate_subprotocol,
 )
 from .signals import WebSocketClosed, WebSocketConnected, WebSocketMessageHandled
-from .types import Headers, Scope as DScope
+from .types import ExecutionContext, Headers, Scope as DScope
 from .websockets import (
     WebSocket,
     WebSocketDisconnect,
@@ -231,6 +231,11 @@ class WsConnectionContext:
         """Read metadata: a typed key returns its typed value (or its default); a string reads raw."""
         return read_metadata(self.metadata, key, default)
 
+    @property
+    def api_version(self) -> str | None:
+        """The API version of the gateway (``Versioning.uri``), ``None`` when it has none."""
+        return getattr(self.connection, "api_version", None)
+
 
 @dataclass(frozen=True, slots=True)
 class WsMessageContext(WsConnectionContext):
@@ -365,6 +370,8 @@ class CompiledGateway:
     #: Canonical host pattern of the gateway, captured during compilation.
     host: str | None = None
     route_name: str | None = None
+    #: API version of the gateway's path (``Versioning.uri``), else ``None``.
+    version: str | None = None
     #: The wire protocol every frame of this gateway goes through.
     protocol: Any = DEFAULT_PROTOCOL
     #: Effective per-connection limits (the gateway's own, else the app default).
@@ -396,6 +403,7 @@ def compile_gateways(
     ws_limits: WsLimits | None = None,
     debug: bool = False,
     composer: Any = None,
+    versions: Any = None,
 ) -> dict[str, CompiledGateway]:
     """Walk ``module_graph``, build :class:`CompiledGateway` for every
     class that has its OWN ``@ws_controller`` marker.
@@ -428,7 +436,14 @@ def compile_gateways(
     )
 
     gateways: dict[str, CompiledGateway] = {}
-    for cls in _iter_ws_controllers(module_graph):
+    controllers = _iter_ws_controllers(module_graph)
+    # A gateway serving several API versions compiles once per version.
+    targets = (
+        ((cls, None, "") for cls in controllers)
+        if versions is None
+        else versions.expand_gateways(controllers, module_graph)
+    )
+    for cls, version, version_segment in targets:
         ctrl_meta = own_ws_controller_meta(cls)
         hooks = discover_ws_hooks(cls)
         owning_module = module_graph.module_for_controller(cls)
@@ -463,13 +478,14 @@ def compile_gateways(
         # factory's WebSocket router accepts (``Router(methods=...)``).
         path = ctrl_meta.path or ""
         if composer is not None:
-            path = composer.ws_path(cls, path)
+            path = composer.ws_path(cls, path, version_segment)
         module_meta = (
             getattr(owning_module, "__dict__", {}).get("__lauren_module__") if owning_module else None
         )
         host = getattr(ctrl_meta, "host", None) or getattr(module_meta, "host", None)
         try:
             entry = _add_ws_route(ws_router, path, cls, host=host)
+            entry.version = version
         except RouterConflictError as exc:
             existing = next(
                 (
@@ -618,6 +634,7 @@ def compile_gateways(
             controller_cls=cls,
             path_template=entry.path_template,
             host=entry.host,
+            version=version,
             param_names=param_names,
             controller_meta=ctrl_meta,
             owning_module=owning_module,
@@ -1280,6 +1297,8 @@ async def handle_websocket(
     )
     if host_params:
         ws.host_params = dict(host_params)
+    if gateway.version is not None:
+        ws.api_version = gateway.version
     protocol = gateway.protocol
     ws._protocol = protocol
     # Outbound events are validated under ``debug=`` and in ``WsTestClient`` sessions.
@@ -2379,6 +2398,10 @@ async def _bind_ws_kwargs(
             container=container,
             request_cache=request_cache,
             owning_module=owning_module,
+            # ``ApiVersion`` reads the gateway's version from its context.
+            execution_context=ExecutionContext(request=request_like)  # type: ignore[arg-type]
+            if ext.source == "api_version"
+            else None,
         )
     return kwargs
 
@@ -2397,6 +2420,10 @@ class _WsRequestAdapter:
 
     def __init__(self, ws: WebSocket) -> None:
         self._ws = ws
+
+    @property
+    def api_version(self) -> str | None:
+        return self._ws.api_version
 
     @property
     def path_params(self) -> dict[str, str]:

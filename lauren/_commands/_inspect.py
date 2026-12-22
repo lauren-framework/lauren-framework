@@ -127,8 +127,10 @@ async def _run(action: str, args: argparse.Namespace, out: TextIO, err: TextIO) 
                 display = ".".join(handler)
                 guards = ",".join(guard.rsplit(".", 1)[-1] for guard in route["guards"])
                 owner = (route["module"] or "-").rsplit(".", 1)[-1]
+                version = route.get("version")
+                path = route["path"] if version is None else f"{route['path']} (version {version})"
                 out.write(
-                    f"{route['method']:<7} {route['path']:<24} {route['name'] or '-':<16} "
+                    f"{route['method']:<7} {path:<24} {route['name'] or '-':<16} "
                     f"{display:<28} {guards or '-':<16} {owner}\n"
                 )
                 if args.with_chain:

@@ -72,7 +72,11 @@ class OpenAPIIssue:
 
 @dataclass(frozen=True)
 class OpenAPIDocument:
-    """Describe an additional OpenAPI document filtered over compiled routes."""
+    """Describe an additional OpenAPI document filtered over compiled routes.
+
+    ``versions=("2",)`` selects the routes of those API versions plus the version-neutral ones
+    (apps with ``versioning=``).
+    """
 
     url: str
     info: Mapping[str, Any] | None = None
@@ -133,7 +137,9 @@ class OpenAPIConfig:
     """Configure cached OpenAPI generation and documentation endpoints.
 
     Build at factory time whenever a document or UI URL is enabled. Disabled
-    docs build lazily on the first explicit ``app.openapi()`` call. Strict mode
+    docs build lazily on the first explicit ``app.openapi()`` call. A ``{version}``
+    placeholder in ``url`` (``"/openapi/{version}.json"``) serves one document per
+    API version of an app with ``versioning=``. Strict mode
     is opt-in in 1.x; otherwise document issues are logged and retained on the
     app. Existing factory OpenAPI kwargs remain supported, but cannot be mixed
     with this object.
@@ -157,7 +163,9 @@ class OpenAPIConfig:
     build: Literal["startup", "lazy"] | None = None
 
     def __post_init__(self) -> None:
-        _path(self.url, "openapi.url", optional=True)
+        # ``"/openapi/{version}.json"`` stands for one document per API version (``versioning=``).
+        placeholder = isinstance(self.url, str) and self.url.count("{version}") == 1
+        _path(self.url.replace("{version}", "0") if placeholder else self.url, "openapi.url", optional=True)  # type: ignore[union-attr]
         for name in ("strict", "include_500"):
             if type(getattr(self, name)) is not bool:
                 raise _invalid("invalid_config", f"openapi.{name} must be bool", field=name)

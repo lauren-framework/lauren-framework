@@ -9,7 +9,7 @@ Third-party bundles may have their own runtime stylesheet requirements.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from html import escape
 from typing import Any
 
@@ -54,6 +54,7 @@ def docs_ui_html(
     oauth2_redirect_url: str | None = None,
     css_url: str | None = None,
     asset_url: Callable[[str], str] | None = None,
+    versions: Sequence[tuple[str, str, bool]] = (),
 ) -> str:
     """Render a docs page whose only executable content is external scripts.
 
@@ -63,6 +64,8 @@ def docs_ui_html(
     older UMD bundles supplied through explicit URLs. ``asset_url`` optionally
     resolves only bundle JS/CSS URLs through the application's named routes;
     document, bootstrap, OAuth and layout stylesheet URLs are already resolved.
+    ``versions`` — ``(version, page URL, is this page)`` — adds links to the other
+    API versions' pages above the UI.
     """
     _validate_kind(kind)
     _validate_url(openapi_url, "openapi_url")
@@ -99,6 +102,12 @@ def docs_ui_html(
         if oauth2_redirect_url is not None
         else ""
     )
+    links = "".join(
+        f'<a href="{escape(_validate_url(url, "version_url"), quote=True)}"'
+        f"{' aria-current=' + chr(34) + 'page' + chr(34) if current else ''}>{escape(version)}</a>"
+        for version, url, current in versions
+    )
+    selector = f'  <nav id="docs-versions" aria-label="API version">{links}</nav>\n' if links else ""
     bundle_type = ' type="module"' if kind == "redoc" else " defer"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -109,7 +118,7 @@ def docs_ui_html(
 {styles_html}
 </head>
 <body data-docs-ui="{kind}" data-openapi-url="{escape(openapi_url, quote=True)}"{oauth_attribute}>
-  {containers[kind]}
+{selector}  {containers[kind]}
   <script id="docs-ui-bundle" src="{escape(bundle_js, quote=True)}"{bundle_type}></script>
   <script src="{escape(init_url, quote=True)}" defer></script>
 </body>
@@ -186,6 +195,8 @@ def docs_ui_css() -> str:
     return (
         "html,body{margin:0;padding:0;}\n"
         "#swagger-ui,#redoc,#scalar-api-reference,elements-api{display:block;min-height:100vh;}\n"
+        "#docs-versions{display:flex;gap:1rem;padding:.75rem 1.25rem;font:1rem system-ui,sans-serif;}\n"
+        "#docs-versions a{color:inherit;}#docs-versions a[aria-current]{font-weight:700;}\n"
     )
 
 
