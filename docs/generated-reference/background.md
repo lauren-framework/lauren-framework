@@ -24,7 +24,10 @@ caught, logged, and emitted as :class:`~lauren.signals.BackgroundTaskFailed`
 signals. All tasks run in order regardless of individual failures.
 
 Tasks run in the same ``asyncio.Task`` as the request so they
-participate in the graceful-shutdown drain automatically.
+participate in the graceful-shutdown drain automatically. Each one runs
+under its own :class:`~lauren.RequestContext` (``kind="background"``): a
+child of the request's, with the same request id and trace, so log lines and
+spans a task emits stay correlated with the request that queued it.
 
 .. warning::
 

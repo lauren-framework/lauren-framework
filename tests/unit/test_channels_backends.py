@@ -178,7 +178,17 @@ def test_wire_id_can_come_from_the_transport() -> None:
 
 
 @pytest.mark.parametrize(
-    "raw", [b"", b"{}", b"[]", b"null", b"\xff", b'{"v":2}', b'{"v":1,"t":"t","f":"x"}', b'{"v":1,"t":"t","f":"json"}']
+    "raw",
+    [
+        b"",
+        b"{}",
+        b"[]",
+        b"null",
+        b"\xff",
+        b'{"v":2}',
+        b'{"v":1,"t":"t","f":"x"}',
+        b'{"v":1,"t":"t","f":"json"}',
+    ],
 )
 def test_malformed_wire_messages_raise_value_error(raw: bytes) -> None:
     with pytest.raises(ValueError):

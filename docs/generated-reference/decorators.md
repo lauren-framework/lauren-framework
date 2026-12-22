@@ -7,7 +7,7 @@ All user-facing class and method decorators exported by the framework.
 ### `module`
 
 ```python
-def module(args: Any = (), controllers: list[type] | None = None, providers: list[type] | None = None, imports: list[type | ForwardRef | str] | None = None, exports: list[type] | None = None, host: str | None = None, name: str | None = None) -> Callable[[C], C]
+def module(args: Any = (), controllers: list[type] | None = None, providers: list[type] | None = None, imports: list[type | ForwardRef | str] | None = None, exports: list[type] | None = None, host: str | None = None, name: str | None = None, prefix: str = '', guards: Iterable[type | None] | None = None, interceptors: Iterable[type | None] | None = None, middlewares: Iterable[type | None] | None = None, exception_handlers: Iterable[Any] | None = None, tags: Iterable[str] | None = None, metadata: Mapping[str, Any] | None = None, on_disconnect: str | None = None, timeout: float | None = UNSET_TIMEOUT, is_global: bool = False, version: Any = None) -> Callable[[C], C]
 ```
 
 Declare a module boundary.
@@ -25,10 +25,45 @@ of the module's controllers: ``@module(name="accounts")`` +
 ``@controller(name="users")`` + ``@get(name="show")`` is
 ``"accounts.users.show"``.
 
+The routing section makes a module own its URL namespace and policy stack
+(``docs/guides/module-routing.md``):
+
+* ``prefix`` (``""`` or ``"/admin"``; ``{param}`` segments are fine, a
+  wildcard is not) prefixes every HTTP route and WebSocket gateway of the
+  module's **own** ``controllers=[...]``. The effective path is
+  ``global_prefix + routing-tree path + module prefix + controller prefix
+  + route path``.
+* ``guards``, ``interceptors``, ``middlewares`` and ``exception_handlers``
+  take what ``@use_guards`` / ``@use_interceptors`` / ``@use_middlewares`` /
+  ``@use_exception_handlers`` take (validated the same way, ``None`` entries
+  dropped) and apply to every route of those controllers, **outside** the
+  controller's and the route's own policies. They accumulate; a module
+  policy never replaces a controller's. Middlewares and exception handlers
+  apply to HTTP routes only.
+* ``tags`` are the OpenAPI tags of routes whose route and controller declare
+  none; ``metadata`` is a mapping of ``@set_metadata`` defaults (a
+  controller's or route's value wins).
+* ``on_disconnect`` / ``timeout`` are the module's defaults for what a client
+  disconnect does and how long its routes may run (a controller's or route's
+  own value wins, then the app's).
+
+The routing section is read from the module's own class: a subclass of a
+prefixed module is not a module until re-decorated and never inherits the
+prefix. ``@cache_control(...)``, ``@etag(...)`` and ``@require_if_match()``
+placed on the module class are the default caching policy of its routes.
+``is_global=True`` makes the module's **exports** (never its private
+providers) visible to every module without an import — for infrastructure
+such as configuration or logging. The module must still be reachable from
+the root graph (imported once, or added by a plugin); two global modules
+exporting one token raise the usual ambiguity error.
+``version`` (``"2"``, a list of versions or ``VERSION_NEUTRAL``) is the API
+version of the module's own routes that declare none, like ``@version(...)``
+on the module class; it needs ``versioning=`` on the factory.
+
 ### `controller`
 
 ```python
-def controller(prefix: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, deprecated: bool = False, include_in_schema: bool = True, security: list[dict[str, Any]] | None = None, consumes: Sequence[str] | str | None = None, produces: Sequence[str] | str | None = None, max_body_size: int | None = None, host: str | None = None, name: str | None = None) -> Callable[[C], C]
+def controller(prefix: str = '', tags: list[str] | None = None, summary: str | None = None, description: str | None = None, deprecated: bool = False, include_in_schema: bool = True, security: list[dict[str, Any]] | None = None, consumes: Sequence[str] | str | None = None, produces: Sequence[str] | str | None = None, max_body_size: int | None = None, on_disconnect: str | None = None, timeout: float | None = UNSET_TIMEOUT, host: str | None = None, name: str | None = None) -> Callable[[C], C]
 ```
 
 Declare a controller class.
@@ -56,6 +91,11 @@ because it would otherwise silently bind the class as the URL prefix.
 ``consumes`` / ``produces`` / ``max_body_size`` are defaults for the
 controller's routes (a route's own value wins); ``consumes`` applies to the
 routes that read a body. They are validated like the route options.
+
+``on_disconnect`` (``"continue"`` / ``"cancel"``) and ``timeout`` (seconds, or
+``None`` to opt out of an app default) are the controller's defaults for what
+happens when the client disconnects and how long a route may run; a route's
+own value wins. See :func:`get` and ``docs/guides/request-deadlines.md``.
 
 ``host`` (``"admin.example.com"``, ``"{tenant}.example.com"``) restricts
 the controller's routes to requests whose ``Host`` matches; ``{name}``

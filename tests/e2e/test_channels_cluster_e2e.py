@@ -94,7 +94,9 @@ async def test_a_broadcast_crosses_workers_exactly_once(cluster: Cluster) -> Non
         await bob.request("say", {"text": "b"})
         await cluster.hubs[0].broadcast("room:1", "end")
 
-        got = {name: [await ws.receive_event() for _ in range(2)] for name, ws in (("ann", ann), ("bob", bob))}
+        got = {
+            name: [await ws.receive_event() for _ in range(2)] for name, ws in (("ann", ann), ("bob", bob))
+        }
 
     assert got["bob"] == [{"event": "said", "data": "a"}, {"event": "message", "data": "end"}]
     assert got["ann"] == [{"event": "said", "data": "b"}, {"event": "message", "data": "end"}]
@@ -102,7 +104,10 @@ async def test_a_broadcast_crosses_workers_exactly_once(cluster: Cluster) -> Non
 
 async def test_send_to_user_reaches_tabs_on_every_worker(cluster: Cluster) -> None:
     one, two = cluster.clients
-    async with one.connect("/ws", query_string="ann") as here, two.connect("/ws", query_string="ann") as there:
+    async with (
+        one.connect("/ws", query_string="ann") as here,
+        two.connect("/ws", query_string="ann") as there,
+    ):
         assert await cluster.hubs[0].send_to_user("ann", 1) == 1  # counts this worker only
 
         for tab in (here, there):

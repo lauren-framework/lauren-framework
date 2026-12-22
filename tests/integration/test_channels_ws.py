@@ -85,7 +85,9 @@ class NotifyController:
         return {"sent": await self.channels.send_to_user(user, {"n": 1}, event="note")}
 
 
-def make_app(*, controllers: tuple[type, ...] = (ChatGateway, NotifyController), encoder: Any = None, **options: Any) -> Any:
+def make_app(
+    *, controllers: tuple[type, ...] = (ChatGateway, NotifyController), encoder: Any = None, **options: Any
+) -> Any:
     @module(imports=[ChannelsModule.for_root(**options)], controllers=list(controllers))
     class AppModule: ...
 
@@ -132,7 +134,10 @@ async def test_every_tab_of_a_user_gets_a_message_sent_from_http() -> None:
     app = make_app()
     ws = WsTestClient(app)
     async with AsyncTestClient(app) as http:
-        async with ws.connect("/chat/1", query_string="ann") as one, ws.connect("/chat/2", query_string="ann") as two:
+        async with (
+            ws.connect("/chat/1", query_string="ann") as one,
+            ws.connect("/chat/2", query_string="ann") as two,
+        ):
             async with ws.connect("/chat/1", query_string="bob") as other:
                 assert (await http.post("/notify/ann")).json() == {"sent": 2}
                 for tab in (one, two):
@@ -545,7 +550,9 @@ async def test_broadcasts_and_direct_sends_never_overlap_on_the_socket() -> None
     await peer.accepted.wait()
     peer.reading.clear()
     await hub.broadcast("room:1", 1)
-    peer.inbox.put_nowait({"type": "websocket.receive", "text": '{"event":"leave","data":{"topic":"x"},"ref":1}'})
+    peer.inbox.put_nowait(
+        {"type": "websocket.receive", "text": '{"event":"leave","data":{"topic":"x"},"ref":1}'}
+    )
     await asyncio.sleep(0.01)
     peer.reading.set()
     await asyncio.sleep(0.01)
@@ -596,7 +603,11 @@ async def test_broadcast_group_keeps_its_interface_and_frames() -> None:
     app = make_app(controllers=(Group,))
     rooms = await app.container.resolve(BroadcastGroup)
     async with WsTestClient(app).connect("/group") as a, WsTestClient(app).connect("/group") as b:
-        assert (rooms.groups(), rooms.member_count("my room"), len(rooms.members("my room"))) == (["my room"], 2, 2)
+        assert (rooms.groups(), rooms.member_count("my room"), len(rooms.members("my room"))) == (
+            ["my room"],
+            2,
+            2,
+        )
         await a.send_event("say")
 
         assert await b.receive_event() == {"event": "x", "text": "é"}
