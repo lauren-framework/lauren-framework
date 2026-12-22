@@ -2,9 +2,9 @@
 
 ## Install
 
-```bash
-pip install lauren-logging
-```
+> **Do not `pip install lauren-logging`.** The `lauren-logging` distribution on PyPI was not built from
+> this project's repository and has a different API. The package described here is not on PyPI yet;
+> its source is <https://github.com/lauren-framework/lauren-logging>.
 
 ## Three presets (cover 99% of cases)
 

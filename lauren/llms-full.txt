@@ -7687,9 +7687,9 @@ Production-grade middlewares, each as a factory function returning a
 * `body_size_limit(...)` — early 413 on oversize POSTs.
 * `timeout(...)` — `asyncio.wait_for` wrapper, 504 on expiry.
 
-```bash
-pip install lauren-middlewares
-```
+> **Do not `pip install lauren-middlewares`.** The `lauren-middlewares` distribution on PyPI was not built from
+> this project's repository and has a different API. The package described here is not on PyPI yet;
+> its source is <https://github.com/lauren-framework/lauren-middlewares>.
 
 ```python
 from lauren import LaurenFactory
@@ -7715,11 +7715,9 @@ Configurable logging module modelled after NestJS's
 `LoggerModule.forRoot`. Processor pipeline, contextvars binding,
 request-logging middleware, pluggable backends.
 
-```bash
-pip install lauren-logging                  # core
-pip install lauren-logging[structlog]       # structlog backend
-pip install lauren-logging[otel]            # OpenTelemetry processor
-```
+> **Do not `pip install lauren-logging`.** The `lauren-logging` distribution on PyPI was not built from
+> this project's repository and has a different API. The package described here is not on PyPI yet;
+> its source is <https://github.com/lauren-framework/lauren-logging>.
 
 ```python
 from lauren_logging import (

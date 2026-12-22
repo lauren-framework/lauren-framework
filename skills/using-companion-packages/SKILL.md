@@ -12,9 +12,9 @@ The framework core stays small on purpose; cross-cutting concerns live in three 
 
 | Package | Install | What it provides |
 |---|---|---|
-| `lauren-middlewares` | `pip install lauren-middlewares` | CORS, rate-limit, GZip, security headers, request-id, trusted hosts, HTTPS redirect, body-size limit, timeout |
+| `lauren-middlewares` | Not on PyPI yet (see [cors.md](cors.md)) | CORS, rate-limit, GZip, security headers, request-id, trusted hosts, HTTPS redirect, body-size limit, timeout |
 | `lauren-guards` | `pip install lauren-guards` | `jwt_bearer`, `api_key`, `bearer_token`, `basic_auth`, `oauth2_introspection`, `require_roles`, `require_scopes`, `csrf`, `ip_allowlist` |
-| `lauren-logging` | `pip install lauren-logging` | `LoggingModule`, `LoggingConfig` presets, processor pipeline, `InMemoryBackend` for tests |
+| `lauren-logging` | Not on PyPI yet (see [logging.md](logging.md)) | `LoggingModule`, `LoggingConfig` presets, processor pipeline, `InMemoryBackend` for tests |
 
 ## CORS
 
