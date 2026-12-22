@@ -7,6 +7,28 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- API versioning and deprecation (F09, `lauren.versioning`, `docs/guides/api-versioning.md`).
+  `LaurenFactory.create(versioning=...)` (and `Lauren(versioning=...)`) takes `Versioning.uri()`, `.header()`,
+  `.query()`, `.media_type()`, `.vendor_media_type()`, `.custom()` or `.any_of()`, with `default`, `supported`,
+  `report`, `deprecations` and `on_unsupported`. `@version("1")`, `@version("2", "3")` and
+  `@version(VERSION_NEUTRAL)` on a route, controller or module (`@module(version=)`) declare what it serves; the
+  closest declaration wins. Every version is its own route, chosen before guards. An unsupported version answers
+  404, 400 or 406 (per strategy) with `detail.reason = "unsupported_version"` and the supported versions, and
+  strategies that read headers set `Vary`. An app without `versioning=` routes as before.
+- `ApiVersion` handler parameter, `Request.api_version`, `ExecutionContext.api_version` and `WebSocket.api_version`.
+- `@deprecated(on=, sunset=, link=, successor=, after_sunset=)` on a route, controller or module, and `Deprecation`
+  for a whole version: `Deprecation` (RFC 9745), `Sunset` (RFC 8594) and `Link` response headers, a
+  `successor-version` link checked at startup, and 410 (`detail.reason = "sunset"`) after the sunset date with
+  `after_sunset="gone"`. Works without `versioning=`.
+- `{version}` in an OpenAPI document URL publishes one document per version, with matching docs pages. Operations
+  carry `x-api-version` and `x-sunset`.
+- `version=` on `url_for`, `url_path_for` and the `UrlBuilder` methods; `api_version=` on `ApiClient` and
+  `SyncApiClient`; `version` and `deprecation` on `ReflectedRoute`; `version=` on `get_route_metadata` and
+  `get_route_plan`; a `versioning` section in the application manifest. `@cache_response` and `@idempotent` keep
+  the versions of a path apart.
+
 ## [1.14.0] - 2026-11-30
 
 ### Added

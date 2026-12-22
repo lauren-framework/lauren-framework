@@ -130,6 +130,8 @@ nox -s ver_dec -- --patch
 | `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
 | `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
 | `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
+| `lauren/versioning.py`            | Public versioning surface: `@version`, `@deprecated`, `ApiVersion`, `Versioning`, `Deprecation`, `VERSION_NEUTRAL` |
+| `lauren/_versioning/`             | Version rules and dates (`_model.py`), strategies (`_strategies.py`), per-app resolution, selection, headers and per-version documents (`_runtime.py`) |
 | `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, global modules (`is_global`) |
 | `lauren/_modules/configurable.py` | `ConfigurableModule` (dynamic modules: `for_root`, `for_root_async`, `feature_module`, `module_parts`), configured-module identity, duplicate-configuration diagnostics |
 | `lauren/plugins.py`               | Public plugin surface (`LaurenPlugin`, `AppBuilder`, `AppOptions`, `ConfigurableModule`, `ModuleParts`) |
@@ -354,6 +356,7 @@ Welcome aboard.
 | Optional / lazy / keyed injection, `ModuleRef`, runtime resolution | `lauren/_di/_advanced.py` | `docs/guides/advanced-di.md` |
 | Add a guard, middleware, or interceptor | `lauren/decorators.py` | `skills/building-lauren-guards/` |
 | Prefix / guard a whole feature area, nest modules, serve the API under `/api` | `lauren/routing.py`, `lauren/_modules/_routing.py`, `lauren/_routing/_compose.py` | `docs/guides/module-routing.md`, `skills/building-lauren-apps/` §Module routing |
+| Version an API, deprecate a route or a version | `lauren/versioning.py`, `lauren/_versioning/` | `docs/guides/api-versioning.md`, `skills/api-versioning/` |
 | Define a custom route decorator | `compose`, `reject_bare_usage`, `MetadataKey` in `lauren/decorators.py` | `docs/guides/typed-metadata-and-state.md` |
 | Pass typed guard state to a handler | `StateKey`, `@provides_state`, `Annotated[T, Key]` | `docs/guides/typed-metadata-and-state.md` |
 | Add exception handlers | `lauren/decorators.py` | `skills/building-lauren-guards/` §Exception handlers |
@@ -424,6 +427,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Reflect module — full introspection API | `docs/reference/reflect.md` |
 | Copying decorator metadata between objects | `@propagate_metadata` in `lauren.decorators`; `docs/guides/propagate-metadata.md` |
 | Module prefixes, layered module policies, `RouterModule`, `global_prefix` | `docs/guides/module-routing.md` |
+| API versions, `@deprecated`, sunset headers, per-version OpenAPI | `docs/guides/api-versioning.md` |
 | Enumerating all HTTP routes / WS gateways at runtime | `get_all_routes`, `get_all_ws_gateways` in `lauren.reflect` |
 | SSE / streaming | `docs/guides/sse.md` |
 | Session management | `docs/guides/sessions.md` |
@@ -470,6 +474,10 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="controller_declared_twice"`) | One controller listed in two modules' `controllers=[...]` (its prefix, policies and DI visibility come from one module) — `detail["modules"]` names both | List the controller in exactly one module |
 | `StartupError` (`reason="module_routed_twice"`) | A module holds two positions in `RouterModule` trees (or `include_module` was given two prefixes) — `detail["paths"]` lists both | Route each module once; `imports=` does not route |
 | `StartupError` (`reason="unknown_prefix_exclusion"` / `"invalid_global_prefix"`) | A `global_prefix_exclude` entry names no module, controller or route path of the app, or `global_prefix` is not `""` / a path starting with `/` | List module / controller classes or exact pre-prefix path templates; write `"/api"` |
+| `StartupError` (`reason="versioning_disabled"`) | `@version("2")` in an app without `versioning=` | Pass `versioning=Versioning.uri()` (or another strategy), or use `VERSION_NEUTRAL` |
+| `StartupError` (`reason="unsupported_version_declared"` / `"invalid_versioning"`) | A declared version is not in `supported=`, or a bad `versioning=` value | Add the version to `supported=`; build the option with a `Versioning` constructor |
+| `StartupError` (`reason="unknown_successor"` / `"invalid_deprecation"`) | `@deprecated(successor=...)` matches no usable route (or needs a parameter the old route lacks), or its dates / link are inconsistent | Name an existing route; use a timezone-aware `datetime` or a `date`, with `sunset` after `on` |
+| `StartupError` (`reason="gateway_version_unsupported"` / `"gateway_deprecation_unsupported"`) | `@version` on a gateway without path versions, or `@deprecated` on a gateway | Version gateways with `Versioning.uri()`; announce a retirement in a message |
 | `RouterConflictError` (`reason="duplicate_route_name"`) | Two routes share an explicit `name=` | Rename one (names are namespaced by `@controller(name=)` / `@module(name=)`) |
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |
