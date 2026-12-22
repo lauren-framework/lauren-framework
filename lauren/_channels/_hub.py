@@ -30,9 +30,10 @@ from ..exceptions import ForbiddenError, LifecycleViolationError
 from ..serialization import get_active_encoder
 from ..sse import ServerSentEvent
 from ..websockets import BroadcastGroup, WebSocket, WebSocketError
+from ._connection import Connection
 from ._outbox import Frame, Outbox
 from ._policy import PolicyTable
-from ._presence import Presence, PresenceConfig, PresenceEntry, PresenceStore
+from ._presence import Presence, PresenceConfig, PresenceStore
 from ._pubsub import PubSub, Subscription
 from ._types import (
     CONNECTION_PREFIX,
@@ -71,25 +72,6 @@ class HubOptions:
     stream_buffer: int = 256
     send_timeout: float = 10.0
     max_topics_per_connection: int = 1000
-
-
-class Connection:
-    """What the hub knows about one WebSocket."""
-
-    __slots__ = ("ws", "id", "topics", "user_id", "outbox", "lock", "closed", "presence", "held")
-
-    def __init__(self, ws: WebSocket, outbox: Outbox) -> None:
-        self.ws = ws
-        self.id = ws.connection_id
-        self.outbox = outbox
-        self.topics: set[str] = set()
-        self.user_id: str | None = None
-        #: Serialises joins, leaves and presence changes of this connection.
-        self.lock = asyncio.Lock()
-        self.closed = False
-        self.presence: dict[str, PresenceEntry] = {}
-        #: Topics whose roster is being read: their diffs wait here.
-        self.held: dict[str, deque[Frame]] = {}
 
 
 class _Topic:

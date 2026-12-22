@@ -8,17 +8,22 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
 from .._scheduling._clock import Clock, SystemClock
-from ..websockets import WebSocketError
-from ._types import EVENT_PRESENCE_DIFF, EVENT_PRESENCE_STATE, config_error, require_positive
+from ..websockets import WebSocket, WebSocketError
+from ._connection import Connection
+from ._types import (
+    EVENT_PRESENCE_DIFF,
+    EVENT_PRESENCE_STATE,
+    PresenceEntry,
+    config_error,
+    require_positive,
+)
 
-if TYPE_CHECKING:
-    from ..websockets import WebSocket
-    from ._hub import Channels, Connection
+T = TypeVar("T")
 
 logger = logging.getLogger("lauren")
 
@@ -34,18 +39,6 @@ class PresenceDiff(TypedDict):
 
     joins: dict[str, PresenceMetas]
     leaves: dict[str, PresenceMetas]
-
-
-@dataclass(frozen=True, slots=True)
-class PresenceEntry:
-    """One tracked connection on one topic. ``(topic, node_id, connection_id)`` identifies it."""
-
-    topic: str
-    key: str
-    meta: Mapping[str, Any]
-    ref: str
-    node_id: str
-    connection_id: str
 
 
 @runtime_checkable
@@ -189,6 +182,23 @@ def _metas(entries: Iterable[PresenceEntry]) -> dict[str, PresenceMetas]:
     return out
 
 
+class _Hub(Protocol):
+    """What presence needs from :class:`~lauren.channels.Channels`, which owns it."""
+
+    _connections: dict[str, Connection]
+
+    @property
+    def node_id(self) -> str: ...
+    def _find(self, ws: Any) -> Connection | None: ...
+    def _member(self, ws: Any, topic: str) -> Connection: ...
+    def _encode(self, data: Any) -> bytes: ...
+    def _send_to(self, connection: Connection, event: str, data: Any) -> None: ...
+    async def _atomic(self, coro: Coroutine[Any, Any, T]) -> T: ...
+    async def _announce(
+        self, topic: str, event: str, payload: Any, *, exclude: frozenset[str] = ...
+    ) -> None: ...
+
+
 class Presence:
     """Tracks which users are on a topic, over all of their tabs and all nodes.
 
@@ -200,9 +210,7 @@ class Presence:
     A connection is untracked when it leaves the topic or disconnects.
     """
 
-    def __init__(
-        self, hub: Channels, config: PresenceConfig, store: PresenceStore, *, node_local: bool
-    ) -> None:
+    def __init__(self, hub: _Hub, config: PresenceConfig, store: PresenceStore, *, node_local: bool) -> None:
         self._hub = hub
         self._ttl = float(config.ttl)
         self._clock: Clock = config.clock or SystemClock()
@@ -269,7 +277,7 @@ class Presence:
                 raise WebSocketError(f"cannot track presence: the connection left {topic!r}")
             previous = connection.presence.get(topic)
             # Diffs that arrive while the roster is read must reach the client after it.
-            held = connection.held[topic] = deque(maxlen=self._hub._options.outbox_size)
+            held = connection.held[topic] = deque(maxlen=connection.outbox.size)
             self._pending.discard((topic, connection.id))
             try:
                 await self._store.track(entry, self._ttl)

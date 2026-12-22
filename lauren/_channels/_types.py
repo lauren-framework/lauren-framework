@@ -97,6 +97,18 @@ class ChannelMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class PresenceEntry:
+    """One tracked connection on one topic. ``(topic, node_id, connection_id)`` identifies it."""
+
+    topic: str
+    key: str
+    meta: Mapping[str, Any]
+    ref: str
+    node_id: str
+    connection_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryConfig:
     """How much of a topic is kept for resuming subscribers.
 

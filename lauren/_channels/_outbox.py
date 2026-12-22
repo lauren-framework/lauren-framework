@@ -42,7 +42,7 @@ class Outbox:
 
     __slots__ = (
         "_ws",
-        "_size",
+        "size",
         "_close_on_overflow",
         "_timeout",
         "_lagged",
@@ -63,7 +63,7 @@ class Outbox:
         lagged: Callable[[int], Frame],
     ) -> None:
         self._ws = ws
-        self._size = size
+        self.size = size
         self._close_on_overflow = policy == "close"
         self._timeout = send_timeout
         self._lagged = lagged
@@ -80,7 +80,7 @@ class Outbox:
         """Queue ``frame``; ``False`` when the connection takes no more frames."""
         if self._closed or self._ws.connection_state == WebSocket.STATE_CLOSED:
             return False
-        if len(self._frames) >= self._size:
+        if len(self._frames) >= self.size:
             if self._close_on_overflow:
                 self._fail()
                 return False
@@ -133,7 +133,7 @@ class Outbox:
         logger.warning(
             "channels: closing connection %s: slow consumer (%d messages behind)",
             self._ws.connection_id,
-            self._size,
+            self.size,
         )
         self._task = spawn_detached(self._shut(self._task))
 

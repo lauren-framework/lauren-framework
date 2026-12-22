@@ -35,12 +35,11 @@ from ._channels._presence import (
     Presence,
     PresenceConfig,
     PresenceDiff,
-    PresenceEntry,
     PresenceMetas,
     PresenceStore,
 )
 from ._channels._pubsub import HistoryPubSub, InMemoryPubSub, PubSub, Subscription
-from ._channels._types import ChannelMessage, HistoryConfig, HistoryReplay
+from ._channels._types import ChannelMessage, HistoryConfig, HistoryReplay, PresenceEntry
 
 __all__ = [
     "ChannelMessage",

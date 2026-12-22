@@ -185,7 +185,7 @@ How many WebSockets and streams of this node are subscribed to ``topic``.
 ### `Presence`
 
 ```python
-class Presence(hub: Channels, config: PresenceConfig, store: PresenceStore, node_local: bool)
+class Presence(hub: _Hub, config: PresenceConfig, store: PresenceStore, node_local: bool)
 ```
 
 Tracks which users are on a topic, over all of their tabs and all nodes.

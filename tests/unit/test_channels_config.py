@@ -262,5 +262,7 @@ def test_websocket_connection_ids_are_stable_and_unique() -> None:
         return WebSocket(scope={}, receive=None, send=None, path_template="/", path_params={})  # type: ignore[arg-type]
 
     one, two = socket(), socket()
+    first = one.connection_id
 
-    assert one.connection_id == one.connection_id != two.connection_id
+    assert one.connection_id == first
+    assert two.connection_id != first

@@ -53,6 +53,13 @@ async def _maybe(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+async def _call(store: Any, name: str) -> None:
+    """Run a lifecycle method the store may not have."""
+    method = getattr(store, name, None)
+    if method is not None:
+        await _maybe(method())
+
+
 @asynccontextmanager
 async def _nodes(make: MakeNodes, count: int) -> AsyncIterator[Sequence[Any]]:
     nodes = await _maybe(make(count))
@@ -484,11 +491,11 @@ async def run_presence_store_contract(
         names = [name for name in names if name != "expiry"]
     for name in names:
         store = await _maybe(make_store())
-        await _maybe(getattr(store, "start", lambda: None)())
+        await _call(store, "start")
         try:
             await _PRESENCE_CHECKS[name](store, advance)
         finally:
-            await _maybe(getattr(store, "close", lambda: None)())
+            await _call(store, "close")
     return names
 
 
