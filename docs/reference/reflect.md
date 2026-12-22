@@ -103,6 +103,10 @@ Require a started `LaurenApp` (return empty / `None` before startup).
 
 ::: lauren.get_route_metadata
 
+::: lauren.reflect.get_channels
+
+::: lauren.reflect.ReflectedChannels
+
 ---
 
 ## Compiled app manifest (before startup)

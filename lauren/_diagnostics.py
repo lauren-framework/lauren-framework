@@ -115,6 +115,10 @@ def _missing_provider(exc: MissingProviderError, graph: Any, container: Any) -> 
         return [
             f"{token_name} is declared in {owner.__name__}; import that module and export the token."
         ], target
+    if token_name in ("Channels", "Presence", "PubSub"):
+        return [
+            f"{token_name} comes with lauren.channels: add ChannelsModule.for_root() to a module's imports."
+        ], consumer
     names = sorted({_name(p.cls) for p in container.registered_providers()})
     close = difflib.get_close_matches(token_name, names, n=1, cutoff=0.6)
     hints = [

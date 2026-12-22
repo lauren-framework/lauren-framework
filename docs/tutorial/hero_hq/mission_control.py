@@ -36,7 +36,7 @@ class MissionLog:
 
 @injectable(scope=Scope.SINGLETON)
 class CommsRoom(BroadcastGroup):
-    """HQ's comms channel. BroadcastGroup isn't injectable itself — subclass it."""
+    """HQ's comms channel: its own room registry, separate from any other."""
 
 
 @controller("/missions")

@@ -281,9 +281,8 @@ class AppModule: pass
 ## Broadcasting with `BroadcastGroup`
 
 Socket.IO controllers share the `BroadcastGroup` provider with plain WebSocket
-gateways. Register one shared subclass with `@injectable(provides=[BroadcastGroup])`
-in the module's `providers=` (see [WebSockets → BroadcastGroup](websockets.md)), then
-inject it via the constructor:
+gateways (see [WebSockets → Broadcasting](websockets.md#broadcasting-and-rooms)).
+Inject it via the constructor; a connection leaves its rooms when it ends:
 
 ```python
 from lauren import BroadcastGroup
@@ -308,10 +307,6 @@ class ChatGateway:
     async def send_message(self, conn: SocketIOConnection, data: dict) -> None:
         room = data.get("room", "lobby")
         await self._rooms.broadcast(room, {"event": "message", "text": data.get("text", "")})
-
-    @on_socketio_event("disconnect")
-    async def on_disconnect(self, conn: SocketIOConnection) -> None:
-        await self._rooms.unsubscribe_all(conn.websocket)
 ```
 
 ---
@@ -349,7 +344,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
 | Binary attachments (`BINARY_EVENT` / `BINARY_ACK`) | Not supported |
 | Multiple Socket.IO namespaces per controller | Not supported — use multiple `@socketio_controller` classes at different paths |
-| Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` |
+| Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 
 ---
 

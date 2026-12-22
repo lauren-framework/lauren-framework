@@ -112,6 +112,7 @@ npx skills add lauren-framework/lauren-framework --local
 |---|---|
 | [`rest-crud-endpoints`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/rest-crud-endpoints) | Full CRUD with correct 201 / 204 / 404 status codes |
 | [`graphql-integration`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/graphql-integration) | GraphQL endpoint mounting (Strawberry / Ariadne) |
+| [`building-lauren-channels`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/building-lauren-channels) | Topics, `send_to_user`, presence, `TopicPolicy`, resumable SSE, multi-worker `PubSub` backends |
 | [`websocket-rooms`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/websocket-rooms) | WebSocket room management with `BroadcastGroup` |
 | [`api-rate-limiting`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-rate-limiting) | Token-bucket rate limiting, `RateLimitGuard` |
 | [`api-versioning`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/api-versioning) | URL prefix, Accept-Version header, content negotiation |

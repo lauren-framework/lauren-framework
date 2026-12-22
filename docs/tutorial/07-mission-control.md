@@ -113,7 +113,7 @@ A `BroadcastGroup` manages rooms — subscribe connections, then `broadcast` to 
 ```python title="hero_hq/mission_control.py (continued)"
 @injectable(scope=Scope.SINGLETON)
 class CommsRoom(BroadcastGroup):
-    """HQ's comms channel. BroadcastGroup isn't injectable itself — subclass it."""
+    """HQ's comms channel: its own room registry, separate from any other."""
 
 
 @ws_controller("/comms")
@@ -140,8 +140,8 @@ matching `@on_message("chat")` handler, and the broadcast fans out to everyone i
 room — including the sender.
 
 !!! tip "⚡ Hero Tip"
-    `BroadcastGroup` itself is not injectable — you **subclass** it and decorate the subclass
-    with `@injectable`. That's how you can run several independent channels (comms, alerts,
+    One shared `BroadcastGroup` is injectable as is. **Subclass** it and decorate the subclass
+    with `@injectable` when you want to run several independent channels (comms, alerts,
     telemetry) as distinct singletons.
 
 ---

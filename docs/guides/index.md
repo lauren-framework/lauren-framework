@@ -120,6 +120,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     First-class WebSocket gateways: `@ws_controller`, `@on_message`, typed frames, request/reply with `ref`, `@emits` events, limits and heartbeats, concurrency with `$cancel`, `BroadcastGroup` rooms, in-process testing.
 
+-   :material-forum: [__Real-Time Channels__](channels.md)
+
+    ---
+    Topics for WebSocket and SSE clients on every worker: `Channels.broadcast`, `send_to_user`, presence, `TopicPolicy` join authorization, resumable SSE history, slow-client limits, pluggable `PubSub` backends.
+
 -   :material-broadcast: [__Server-Sent Events__](server-sent-events.md)
 
     ---
