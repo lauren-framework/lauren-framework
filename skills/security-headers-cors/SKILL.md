@@ -136,7 +136,9 @@ app = LaurenFactory.create(
 )
 ```
 
-For full CORS support (preflight, credentials, max-age, vary), use the `CorsMiddleware` from the `lauren-middlewares` companion package.
+`SimpleCorsMiddleware` does not answer preflights or handle credentials, `Max-Age` or `Vary`, and core
+ships no CORS middleware. If you need them, add them here (see the
+[preflight-aware example](../migrating-from-fastapi/middleware.md#cors)) or configure the reverse proxy.
 
 ## Cache policy on authenticated routes
 
@@ -178,8 +180,9 @@ from lauren import ContentConfig, LaurenFactory
 app = LaurenFactory.create(AppModule, content=ContentConfig(strict_content_type=True))
 ```
 
-Start with `strict_content_type="warn"` to log offending clients first. Keep
-`lauren-guards`' `csrf()` for form-encoded routes that use cookie auth.
+Start with `strict_content_type="warn"` to log offending clients first. Form-encoded
+routes that use cookie auth still need a CSRF token; core does not provide one, so
+check it in a guard or middleware.
 
 ## HTTPS redirect behind a reverse proxy
 
@@ -187,10 +190,9 @@ Configure `proxy=ProxyConfig(trusted=["10.0.0.0/8"])` on `LaurenFactory.create`
 and have your proxy supply `X-Forwarded-Proto`. Middleware should read
 `request.scheme` (`"https"` for a client using TLS), **not** parse
 `X-Forwarded-Proto` itself or derive a scheme from `request.url` (which is
-`path?query` in 1.x). The `lauren-middlewares` HTTPS redirect needs to use
-`request.scheme` rather than its private forwarded-header parsing; until
-that companion is updated, use a redirect that reads `request.scheme` after
-`ProxyConfig` resolves the trusted peer. Only send HSTS over HTTPS; for
+`path?query` in 1.x). Core has no HTTPS redirect: do it in the reverse
+proxy, or in a middleware that reads `request.scheme` after `ProxyConfig`
+resolves the trusted peer. Only send HSTS over HTTPS; for
 signed URLs use `Referrer-Policy: no-referrer` to avoid leaking `sig`/`exp`
 through outbound links. See
 [URLs, Proxies & Signed Links](../../docs/guides/urls-and-proxies.md).

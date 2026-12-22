@@ -158,7 +158,7 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 -   :material-power-plug: [__Plugins & Application Options__](plugins.md)
 
     ---
-    Install a companion package with one line: `LaurenFactory.create(AppModule, plugins=[...])`. A `LaurenPlugin` adds global middlewares (ordered around the session engine), guards, providers, modules, mounts, lifecycle callbacks and OpenAPI / manifest sections through a validated `AppBuilder`; `AppOptions` is the one options model of `LaurenFactory.create` and `Lauren(...)`; mounted sub-apps start and stop with their parent.
+    Install an extension package with one line: `LaurenFactory.create(AppModule, plugins=[...])`. A `LaurenPlugin` adds global middlewares (ordered around the session engine), guards, providers, modules, mounts, lifecycle callbacks and OpenAPI / manifest sections through a validated `AppBuilder`; `AppOptions` is the one options model of `LaurenFactory.create` and `Lauren(...)`; mounted sub-apps start and stop with their parent.
 
 -   :material-view-module: [__Configurable & Global Modules__](configurable-modules.md)
 

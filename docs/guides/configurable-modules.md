@@ -7,7 +7,7 @@
 > every module without an import.
 
 Lauren's own `StaticFilesModule.for_root(...)` used to manufacture a fresh
-`@module` class per call, and every companion re-invented the pattern: a generated
+`@module` class per call, and every extension package re-invented the pattern: a generated
 module name that collides with itself when two feature modules import it, options
 wired through `use_value` (so services skip their lifecycle hooks) or through
 `__signature__` / `__globals__` tricks to get `for_root_async` working. A

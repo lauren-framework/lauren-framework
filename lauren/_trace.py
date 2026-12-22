@@ -7,8 +7,8 @@ header from a client must not be able to fail a request. :meth:`TraceContext.chi
 and :meth:`TraceContext.to_headers` give code that calls another service (or
 persists work for a job) the headers that continue the trace.
 
-Exporters that need baggage, B3 or span creation belong in a companion package
-(``lauren-otel``) built on the OpenTelemetry propagators; this module has no
+Exporters that need baggage, B3 or span creation belong in a separate package
+built on the OpenTelemetry propagators; this module has no
 dependencies.
 """
 

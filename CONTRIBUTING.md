@@ -159,25 +159,26 @@ never at request time.
 **Tests**: `tests/unit/test_implicit_params.py`,
 `tests/integration/test_implicit_params_integration.py`
 
-### 8.3 `IS_PUBLIC_KEY` and the `@public` Decorator
+### 8.3 Public-Route Metadata for Guards
 
-Guards that ship with `lauren` (and recommended third-party guards) all
-honour a shared metadata key:
+A guard applied to a whole controller usually needs a per-route opt-out.
+Declare one typed metadata key and read it in every guard:
 
 ```python
-from lauren_guards import IS_PUBLIC_KEY, public
+from lauren import MetadataKey, get
+
+IsPublic = MetadataKey[bool]("app.is_public", default=False)
 
 @get("/health")
-@public          # sets IS_PUBLIC_KEY = True on the route metadata
-async def health(self) -> Response: ...
+@IsPublic(True)          # stored in the route metadata
+async def health(self) -> dict: ...
 ```
 
-Any guard that calls `ctx.get_metadata(IS_PUBLIC_KEY)` at the top of
-`can_activate` will skip its check for public routes, enabling
-cooperation between unrelated guards without coupling their
-implementations.
+Any guard that returns `True` early when `ctx.get_metadata(IsPublic)` is set
+skips its check for public routes, so unrelated guards cooperate without
+coupling their implementations.
 
-**Reference**: `lauren_guards.IS_PUBLIC_KEY = "lauren-guards.authentication.is_public"`
+**Guide**: `docs/guides/typed-metadata-and-state.md`
 
 ### 8.4 OpenAPI Security from Guards
 

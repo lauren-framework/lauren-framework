@@ -4990,8 +4990,8 @@ class LaurenFactory:
                 message = (
                     f"cookie-authenticated JSON POST routes accept cross-site simple requests "
                     f"({len(exposed)} route(s), e.g. {', '.join(exposed[:3])}); set "
-                    "content=ContentConfig(strict_content_type=True) (or install "
-                    "lauren-guards csrf and set strict_content_type explicitly). "
+                    "content=ContentConfig(strict_content_type=True) (or add a CSRF-token "
+                    "guard or middleware and set strict_content_type explicitly). "
                     "Mismatched Content-Types are only logged until then."
                 )
                 # ``logger`` is this function's parameter here; use the

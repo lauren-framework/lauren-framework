@@ -71,25 +71,22 @@ in `llms-full.txt` and a short overview lives in `llms.txt` per the
 
 [llmstxt.org]: https://llmstxt.org
 
-### Companion packages
+### Extension packages
 
-The framework ships as part of a small ecosystem:
+The core stays small on purpose. Cross-cutting concerns (CORS, rate limiting,
+compression, authentication, log pipelines, telemetry exporters) belong in
+separate packages, not in core.
 
-| Package | Purpose |
-|---|---|
-| `lauren` | The framework itself (this repo). |
-| `lauren-middlewares` | Production-grade middleware: CORS, rate limit, GZip, security headers, request id, trusted hosts, request log, HTTPS redirect, body size limit, timeout. |
-| `lauren-logging` | Configurable logging module with processor pipeline, contextvars binding, request-logging middleware, and pluggable backends (stdlib, structlog, console, file, fan-out, queue, …). Three `@classmethod` presets on `LoggingConfig`: `for_development()`, `for_production(backend)`, `for_testing()` → `(config, InMemoryBackend)`. |
-| `lauren-guards` | Authentication and authorization guards: `bearer_token`, `jwt_bearer`, `api_key`, `basic_auth`, `oauth2_introspection`, `session_cookie`, `require_authenticated`, `require_roles`, `require_scopes`, `csrf`, `ip_allowlist`. All guards are `@injectable(scope=SINGLETON)`. Extend them via subclassing to add application-specific logic (e.g. a public-route bypass). |
+Extension packages install themselves through the core extension surface: each
+ships a `LaurenPlugin` (one entry in `plugins=[...]`) and/or a
+`ConfigurableModule` (`for_root` / `for_root_async`); see
+`docs/guides/plugins.md`, `docs/guides/configurable-modules.md` and
+`skills/building-extension-packages/`.
 
-When fixing a logging, middleware or auth concern, **first check whether
-the right home is the companion package**, not core. The framework stays
-small on purpose; cross-cutting concerns live next door.
-
-Companions install themselves through the core extension surface: each ships a
-`LaurenPlugin` (one entry in `plugins=[...]`) and/or a `ConfigurableModule`
-(`for_root` / `for_root_async`); see `docs/guides/plugins.md`,
-`docs/guides/configurable-modules.md` and `skills/building-companion-packages/`.
+**Never recommend an install command (`pip install`, `uv add`, …) for a package
+without first checking who owns that name on PyPI.** A familiar-looking name may
+be registered by someone else, or be free for anyone to register. That applies to
+docs, skills, docstrings and error messages.
 
 ## 2. Repository Layout
 
@@ -294,7 +291,7 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
 | Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
-| Install a companion package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
+| Install an extension package | `LaurenFactory.create(AppModule, plugins=[CorsPlugin(...), LoggingPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
 | Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |
 | Make a module's exports visible everywhere | `@module(..., exports=[X], is_global=True)` (infrastructure only) or `for_root(opts, is_global=True)` |
 | Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
@@ -394,7 +391,7 @@ See `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` for d
   decorator takes optional configuration — silent passing of the
   decorated function as the first arg is the leading source of
   silent-broken patches in the codebase. Use public `reject_bare_usage` from
-  `decorators.py` in configurable application / companion decorators.
+  `decorators.py` in configurable application / extension decorators.
 - Never combine decoration with execution — the decorated object must
   be the same object after decoration.
 - Build reusable bundles with `compose(a, b, name=...)` instead of a
@@ -596,7 +593,8 @@ exit).
   untyped segment matches and the extractor raises 422; declare `{id:int}`
   or opt in to `RoutingConfig(infer_converters=True)` to constrain matching.
 - ❌ Treating `@controller(host=...)` as an authorization boundary: a client
-  controls the Host header. Use `lauren-middlewares.trusted_hosts` and
+  controls the Host header. Core has no host allow-list:
+  enforce one in a global middleware or the reverse proxy, and
   validate the tenant against authentication; never trust forwarded host
   headers without a trusted proxy policy.
 - ❌ Persisting state on the `Request` object. `Request` instances are pooled
@@ -770,7 +768,8 @@ exit).
   `RevocationStore.revoke_user(user_id)` does "log out everywhere". Revocation
   needs a finite `max_age` (else `SessionConfigError` at startup).
 - ❌ Relying on cookie sessions for JSON routes without
-  `content=ContentConfig(strict_content_type=True)` or `lauren-guards.csrf`.
+  `content=ContentConfig(strict_content_type=True)` or a CSRF-token guard
+  (core ships none; form-encoded routes always need one).
   A `Json[T]` body is parsed whatever its `Content-Type`, and a cross-site
   form / `no-cors` fetch can send `text/plain` without a preflight while the
   browser attaches the cookie. Session apps default to `"warn"` (accept + log

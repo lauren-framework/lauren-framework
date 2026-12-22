@@ -15,6 +15,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   lauren-logging` or `pip install lauren-middlewares`. The distributions with those names on PyPI (0.1.0, uploaded
   2026-12-04) were not built from this project's repositories and have a different API; neither companion is on
   PyPI yet. If you installed them from PyPI, uninstall them. `lauren-guards` is not affected.
+- The docs, skills, docstrings and the JSON-over-cookie-session startup warning no longer reference companion packages; the
+  `using-companion-packages` skill is removed and `building-companion-packages` is now `building-extension-packages`.
 
 ## [1.14.0] - 2026-11-30
 

@@ -1,9 +1,8 @@
 # 06 — llms.txt, llms-full.txt, CLAUDE.md, AGENTS.md
 
 AI coding agents (Claude Code, Copilot, Cursor, etc.) need machine-readable
-documentation to work effectively in a codebase.  Companion packages must
-ship four files that mirror the pattern used in `lauren-framework` and
-`lauren-ai`.
+documentation to work effectively in a codebase.  Extension packages must
+ship four files that mirror the pattern used in `lauren-framework`.
 
 ## `llms.txt` — 2 KB overview
 
@@ -12,7 +11,7 @@ Placed at repo root.  Should be ≤ 2 KB.  Follows the [llmstxt.org](https://llm
 ```markdown
 # lauren-cache
 
-> Redis/in-process caching companion for the Lauren framework.
+> Redis/in-process caching extension for the Lauren framework.
 
 lauren-cache adds a `CacheModule` with in-process and Redis-backed caching
 to any Lauren application.  It integrates through Lauren's DI container —
@@ -20,7 +19,7 @@ inject `CacheService` anywhere `@injectable` is resolved.
 
 ## Quick start
 
-    pip install lauren-cache[redis]
+    pip install "<your-package>[redis]"   # a name you own on PyPI
 
     from lauren_cache import CacheModule, CacheConfig
 

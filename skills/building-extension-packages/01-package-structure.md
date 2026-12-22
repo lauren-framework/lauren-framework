@@ -2,7 +2,7 @@
 
 ## Directory layout
 
-Every Lauren companion package uses the **src layout**.  This prevents the
+Every Lauren extension package uses the **src layout**.  This prevents the
 package from being importable from the project root (which would shadow an
 editable install and cause subtle import-order bugs).
 
@@ -62,7 +62,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lauren-cache"                   # ← change
 dynamic = ["version"]
-description = "Redis/in-process caching companion for the Lauren framework"
+description = "Redis/in-process caching extension for the Lauren framework"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -8,9 +8,8 @@ persists it on the way out — but only when it is *dirty* (modified, new
 with content, regenerated, or invalidated), so a pure read costs nothing
 on the response path.
 
-This is intentionally distinct from ``lauren_guards.Session`` (a frozen
-auth store-row): this one is the request-scoped mutable mapping; that one
-is an authentication record.
+This is the request-scoped mutable mapping, not an authentication record:
+verifying who the user is belongs in a guard.
 """
 
 from __future__ import annotations
