@@ -67,6 +67,8 @@
 >   requirements and lock files, and rotate any secrets that environment could read.
 > - **Our packages on PyPI** are [`lauren`](https://pypi.org/project/lauren/),
 >   [`lauren-ai`](https://pypi.org/project/lauren-ai/),
+>   [`lauren-cli`](https://pypi.org/project/lauren-cli/),
+>   [`lauren-di`](https://pypi.org/project/lauren-di/),
 >   [`lauren-guards`](https://pypi.org/project/lauren-guards/),
 >   [`lauren-jobs`](https://pypi.org/project/lauren-jobs/) and
 >   [`lauren-mcp`](https://pypi.org/project/lauren-mcp/).
