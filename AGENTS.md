@@ -40,8 +40,11 @@ This is a repository rule, not a suggestion.
    your change, plus the static gates: `nox -s lint typecheck docs_contract
    llms_check docs`.
 2. **Merge the change to `dev`.** Pushing to `dev` runs the full suite in
-   GitHub Actions (`.github/workflows/tests.yml`: every OS, every Python
-   version, all optional-dependency sets, and coverage).
+   GitHub Actions (`.github/workflows/tests.yml`: Linux and Windows, every
+   Python version, all optional-dependency sets, and coverage). macOS runs in
+   `tests-macos.yml`, because GitHub often has no macOS runner to give. A
+   *cancelled* macOS job never started: rerun it, it does not block a merge.
+   A *failed* one is a real failure and does.
 3. **Wait for `dev` to be green** (`gh run list --branch dev`). If it is red,
    fix it on `dev` before merging anything else.
 4. **Only then merge `dev` into `main`.** Never merge a red or still-running

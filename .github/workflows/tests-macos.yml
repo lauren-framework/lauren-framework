@@ -1,0 +1,45 @@
+name: tests-macos
+
+# Separate from tests.yml because GitHub regularly has no macOS runner to give:
+# the job then ends as "cancelled: not acquired by Runner" without running a
+# single test, and used to turn the whole `tests` workflow (and its badge) red.
+#
+# A cancelled job here means "not tested on macOS yet": rerun it. A failed job
+# is a real failure and has to be fixed like any other.
+on:
+  push:
+    branches: [main, dev]
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: tests-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit · py${{ matrix.python }} · macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and newest version on a push, every version at night.
+        python: ${{ fromJSON(github.event_name == 'push' && '["3.11", "3.15"]' || '["3.11", "3.12", "3.13", "3.14", "3.15"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install nox
+        run: pip install nox
+      - name: Run unit tests
+        run: nox -s tests_unit -- -q
