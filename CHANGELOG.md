@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.15.2] - 2026-12-23
+
+### Changed
+
+- The list of our PyPI packages in the README, which is also the PyPI page, now includes the new `lauren-cli`
+  and `lauren-di`.
+
 ## [1.15.1] - 2026-12-23
 
 ### Fixed
@@ -1601,7 +1608,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...HEAD
+[1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0
 [1.14.1]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.1
