@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-23
+
+### Fixed
+
+- The security warning in the README, which is also the PyPI page, listed only three of our five packages:
+  `lauren-ai` and `lauren-mcp` are ours too. It now also says how to check any other `lauren-*` package.
+
 ## [1.15.0] - 2026-12-22
 
 ### Added
@@ -1594,7 +1601,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...HEAD
+[1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0
 [1.14.1]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.1
 [1.14.0]: https://github.com/lauren-framework/lauren-framework/releases/tag/v1.14.0
