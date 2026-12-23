@@ -66,8 +66,13 @@
 > - **Already installed one?** Run `pip uninstall lauren-logging lauren-middlewares`, remove both from your
 >   requirements and lock files, and rotate any secrets that environment could read.
 > - **Our packages on PyPI** are [`lauren`](https://pypi.org/project/lauren/),
->   [`lauren-guards`](https://pypi.org/project/lauren-guards/) and
->   [`lauren-jobs`](https://pypi.org/project/lauren-jobs/).
+>   [`lauren-ai`](https://pypi.org/project/lauren-ai/),
+>   [`lauren-guards`](https://pypi.org/project/lauren-guards/),
+>   [`lauren-jobs`](https://pypi.org/project/lauren-jobs/) and
+>   [`lauren-mcp`](https://pypi.org/project/lauren-mcp/).
+> - **To check any other `lauren-*` package**, open its PyPI page, then *Download files* and the details of a
+>   file. Ours have a *Provenance* section naming a `lauren-framework/…` repository. A description, author or
+>   project link proves nothing: anybody can write those.
 
 ---
 
