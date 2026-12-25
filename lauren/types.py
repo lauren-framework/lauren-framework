@@ -35,7 +35,7 @@ from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
 from ._http._disposition import content_disposition
-from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_field
+from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_cookie, check_field
 from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
@@ -1781,6 +1781,15 @@ class Response:
         http_only: bool = False,
         same_site: str | None = None,
     ) -> "Response":
+        """Return a copy that also sets the cookie ``key``.
+
+        ``value`` is sent as written. Raises ``ValueError`` for input that would
+        change the cookie's meaning: a ``;`` in the value, path or domain, a
+        ``=``, ``;`` or whitespace in the name, an empty name, a ``max_age`` that
+        is not a whole number, or an unknown ``same_site``. Percent-encode a
+        value that can contain ``;``.
+        """
+        check_cookie(key, value, max_age=max_age, path=path, domain=domain, same_site=same_site)
         parts = [f"{key}={value}"]
         if max_age is not None:
             parts.append(f"Max-Age={max_age}")

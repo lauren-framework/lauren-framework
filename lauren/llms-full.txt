@@ -613,7 +613,7 @@ Immutable value object. All `with_*` methods return new instances.
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
 - Every way to set a response header (`Headers` given to a `Response`, builders, cookies, `redirect`, `response.headers.set`, `WebSocket.accept`) raises `ValueError` for a name that is not a token and for a value with a control character (CR, LF, NUL, ...) or a character outside latin-1. Nothing is stripped: percent-encode user input, e.g. `Response.redirect(quote(target))`
-- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)`
+- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)` — the value is sent as written; `ValueError` for `;` in value, path or domain, for `=`, `;` or whitespace in the name (or an empty one), for a `max_age` that is not a whole number and for an unknown `same_site`. Percent-encode values that can contain `;`
 - `delete_cookie(key, *, path="/")`
 - `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
 
