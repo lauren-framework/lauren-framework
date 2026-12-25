@@ -339,7 +339,8 @@ def test_a_key_used_at_another_host_is_neither_replayed_nor_run(
     assert refused.status_code == 422
     assert refused.json()["error"]["code"] == "idempotency_caller_mismatch"
     assert runs(client) == 1
-    for spelling in ("acme.example.com", "ACME.example.com", "acme.example.com:80"):
+    # Workers of one service may listen on different ports.
+    for spelling in ("acme.example.com", "ACME.example.com", "acme.example.com:8001"):
         assert _send(client, path, sent | {"Host": spelling}).json() == {"run": 1}
 
 

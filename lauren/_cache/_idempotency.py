@@ -31,7 +31,7 @@ from ..exceptions import BadRequestError, ConflictError, HTTPError
 from .._stores._protocol import Store
 from ..types import CallHandler, ExecutionContext, Request, Response
 from ._policy import IdempotencyPolicy
-from ._response import decode_response, encode_response, public_origin
+from ._response import decode_response, encode_response
 from ._service import Cache
 
 #: Longest accepted key (the IETF draft and Stripe use 255 characters).
@@ -70,8 +70,8 @@ class Caller(NamedTuple):
     #: own (a bearer token or a session). Cookies may be a login or an analytics counter, so they
     #: are not part of the key: a retry with other cookies is refused, neither replayed nor run.
     cookies: str
-    #: ``host[:port]`` and root path. They may name a tenant or be a second name of one service, so
-    #: a retry at another host is refused as well.
+    #: Host and root path. They may name a tenant or be a second name of one service, so a retry at
+    #: another host is refused as well. Not the port: workers can be reached at ports of their own.
     host: str
 
 
@@ -87,7 +87,7 @@ def caller_of(request: Request) -> Caller:
     return Caller(
         _sha256(json.dumps(material)) if material else "",
         _sha256(cookies) if cookies else "",
-        public_origin(request).partition("://")[2],
+        request.host.lower() + request.root_path.rstrip("/"),
     )
 
 

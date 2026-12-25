@@ -7278,7 +7278,7 @@ keys; with neither a session nor a bearer token a retry must also carry the
 same `Cookie` header. Requests that show no credentials count as one caller,
 so pass `scope` for client certificates, custom headers or query tokens, and
 when tokens are renewed between retries. Without `scope` a retry must also
-reach the same host, port and `root_path`; the result of `scope(ctx)` is used
+reach the same host (any port) and `root_path`; the result of `scope(ctx)` is used
 as it is, so include `ctx.request.host` when ids are only unique per tenant. The key is claimed for `lock_ttl`
 (60 s) and the claim is renewed while the handler runs, so a crashed process
 frees it within `lock_ttl` and a retry then runs the handler again. A store

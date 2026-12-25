@@ -435,8 +435,8 @@ Consequences:
   avoids that.
 - Cookies may identify a user or just count visits. If they changed, the retry is refused rather than answered or run
   a second time.
-- The same goes for a retry at another host, port or `root_path`: the host may name another tenant, or be a second
-  name of the same service. With `scope`, the host does not matter.
+- The same goes for a retry at another host or `root_path`: the host may name another tenant, or be a second name of
+  the same service. The port does not matter. With `scope`, the host does not matter.
 - lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
   routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
 
