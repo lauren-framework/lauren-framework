@@ -2730,30 +2730,19 @@ class LaurenApp:
                             req.__dict__["__lauren_form_buffer_body__"] = True
                     handler_qualname = getattr(compiled.handler_fn, "__qualname__", None)
 
-                    # Build effective per-route middleware list: controller → route.
-                    # Global middlewares already wrap _route_and_run so they are
-                    # intentionally excluded here.
-                    mw_classes = list(compiled.middleware_chain)
-
                     # Effective guard chain: global guards run FIRST, then the
                     # route's compiled chain (which itself is class-then-method).
                     # Global guards see no controller-module restriction so they
                     # behave like cross-cutting middleware.
-                    effective_guards = list(self._global_guards) + list(compiled.guards)
+                    effective_guards: Sequence[type] = compiled.guards
+                    if self._global_guards:
+                        effective_guards = (*self._global_guards, *compiled.guards)
 
                     # Effective interceptor chain: global interceptors are outermost,
                     # then controller-level, then method-level.
-                    effective_interceptors = list(self._global_interceptors) + list(compiled.interceptors)
-
-                    # Effective exception-handler chain. Route handlers come
-                    # first (they are most specific), then controller, then
-                    # global. The compiled tuple already encodes route-then-
-                    # controller; appending globals here keeps the per-app
-                    # configuration mutable without having to recompile every
-                    # CompiledHandler when globals change in tests.
-                    effective_exception_handlers = list(compiled.exception_handlers) + list(
-                        self._global_exception_handlers
-                    )
+                    effective_interceptors: Sequence[type] = compiled.interceptors
+                    if self._global_interceptors:
+                        effective_interceptors = (*self._global_interceptors, *compiled.interceptors)
 
                     owning_module = compiled.owning_module
 
@@ -2964,9 +2953,12 @@ class LaurenApp:
                                 raw, encoder=_captured_effective_encoder, pagination=self._pagination
                             )
 
-                        call_handler: CallHandler = CallHandler(
+                        invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
+                        if not effective_interceptors:
+                            return _finalize_http(req2, await invoke(), compiled.http_policy)
+                        call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
                             inter_inst = await self._container.resolve(
@@ -3019,7 +3011,14 @@ class LaurenApp:
                             handled = await self._dispatch_exception_handlers(
                                 e,
                                 request=req,
-                                handlers=effective_exception_handlers,
+                                # Route handlers come first (they are most
+                                # specific), then controller, then global. The
+                                # compiled tuple already encodes route-then-
+                                # controller; appending globals here keeps the
+                                # per-app configuration mutable without having
+                                # to recompile every CompiledHandler when
+                                # globals change in tests.
+                                handlers=[*compiled.exception_handlers, *self._global_exception_handlers],
                                 request_cache=request_cache,
                                 framework_values=framework_values,
                                 owning_module=owning_module,
@@ -3066,14 +3065,13 @@ class LaurenApp:
                             # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
                             # runs under a cancel scope (routes without either skip this).
                             chain = functools.partial(_lifetime.run, run_handler)
-                        for mw_cls in reversed(mw_classes):
-                            # Middleware declared on the controller resolves
-                            # within that controller's module.
-                            mw_owning = owning_module if mw_cls in compiled.middleware_chain else None
+                        # Controller → route middlewares; the global ones already wrap
+                        # _route_and_run. They resolve within the controller's module.
+                        for mw_cls in reversed(compiled.middleware_chain):
                             mw_instance = await self._container.resolve(
                                 mw_cls,
                                 framework_values=framework_values,
-                                owning_module=mw_owning,
+                                owning_module=owning_module,
                             )
                             chain = _wrap_middleware(mw_instance, chain)
                         routed = await chain(req)
@@ -3142,7 +3140,8 @@ class LaurenApp:
                     # that is never closed.
                     if _ctx is not None:
                         _ctx._lease = None
-                    await self._finalize_request_scope(request_cache)
+                    if request_cache:
+                        await self._finalize_request_scope(request_cache)
                 if _ctx is not None and self._observability.stamps:
                     response = _observe.stamp_response(_ctx, response)
                 self._log_request(request, response, t0, handler=handler_qualname)
@@ -3195,7 +3194,12 @@ class LaurenApp:
             self._lifespan_seen = True
             await self._lifespan(scope, receive, send)
             return
-        if not self._started and self._lazy_startup and not self._lifespan_seen:
+        if (
+            self._lifecycle_state is not AppLifecycleState.READY  # the per-request case, decided first
+            and not self._started
+            and self._lazy_startup
+            and not self._lifespan_seen
+        ):
             if scope["type"] in ("http", "websocket") and not self._shutdown_running:
                 await self._start_lazily()
         # Check mounted sub-applications before lauren's own routing.  Only
@@ -3229,7 +3233,7 @@ class LaurenApp:
             return
         if scope["type"] != "http":
             return
-        headers = Headers([(k.decode("latin-1"), v.decode("latin-1")) for k, v in scope.get("headers", [])])
+        headers = Headers._from_asgi(scope.get("headers", []))
         client = scope.get("client") or (None, None)
         server = scope.get("server") or (None, None)
         effective_path, public_root = self._split_root(scope)
@@ -3657,6 +3661,9 @@ def _coerce_to_response(
     12. Anything else → JSON with a permissive default handler (subject to
         the app's ``json_fallback`` policy).
     """
+    if type(value) is dict:
+        # The most common return value; none of the rules above JSON apply to it.
+        return Response.json(value, encoder=encoder)
     # Status-override tuple form: (body, status) or (body, status, headers).
     # A plain tuple only: a NamedTuple is a value, not a status pair.
     if type(value) is tuple and len(value) in (2, 3):

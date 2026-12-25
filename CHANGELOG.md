@@ -29,8 +29,47 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
+- `lauren.metrics` (`docs/guides/metrics.md`): `MetricsModule.for_root()` records request count, duration, response size
+  and requests in flight, plus WebSocket connections, labelled by method, route template and status, and serves them at
+  `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
+  and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
+  imported.
 
 ### Changed
+
+- The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
+  (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
+
+  | Route | Before | After | Change |
+  |---|---|---|---|
+  | plain `GET` returning a dict | 26.2 | 16.9 | -36 % |
+  | path parameter and an injected singleton | 32.3 | 21.9 | -32 % |
+  | JSON body `POST` (Pydantic model) | 36.8 | 26.6 | -28 % |
+  | route guard and global middleware | 34.8 | 23.1 | -34 % |
+
+  Function calls per request, which do not depend on machine load, went from 201 to 151, 231 to 179, 255 to 203 and
+  256 to 185.
+
+  The DI container picks the provider of a token once per module instead of on every resolution, the stdlib JSON
+  encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
+  unchanged.
+
+- WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
+  message, median of 12 interleaved runs, Python 3.12):
+
+  | Message | Before | After | Throughput |
+  |---|---|---|---|
+  | JSON envelope, `dict` payload, reply | 9.6 us | 7.9 us | +20% |
+  | Pydantic payload, reply | 9.3 us | 7.5 us | +23% |
+  | msgspec payload, reply | 8.9 us | 7.3 us | +22% |
+  | `dict` payload, per-message guard, reply | 12.5 us | 9.2 us | +36% |
+  | `ws.emit` from a handler | 9.3 us | 7.3 us | +27% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 16.7 us | 14.8 us | +12% |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 4.7 us | 2.9 us | +62% |
+
+  Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
+  connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
+  `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
 
 - `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
   stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,

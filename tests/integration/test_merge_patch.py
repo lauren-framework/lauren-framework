@@ -173,6 +173,7 @@ def test_an_optional_patch_may_be_absent(client: TestClient) -> None:
 
 
 def test_malformed_body_status_and_other_codecs() -> None:
+    pytest.importorskip("msgspec")  # MsgpackCodec
     content = ContentConfig(malformed_body_status=400, codecs=[MsgpackCodec()])
     app = TestClient(_create(Users, content=content))
     assert _send(app, b"{").status_code == 400
@@ -209,6 +210,10 @@ def test_startup_refuses_what_cannot_be_patched() -> None:
     with pytest.raises(UnresolvableParameterError, match="MergePatch takes one model class") as info:
         _create(Bad)
     assert info.value.detail["reason"] == "unsupported_type" and info.value.detail["param"] == "changes"
+
+
+def test_startup_refuses_a_media_type_that_is_not_json() -> None:
+    pytest.importorskip("msgspec")  # MsgpackCodec
 
     @controller("/y")
     class NotJson:
@@ -258,7 +263,8 @@ def test_openapi_describes_the_patch(client: TestClient) -> None:
     assert "required" not in schemas["AddressPatch"] and schemas["Address"]["required"] == ["city"]
     # The model's own schema, which the GET route returns, is untouched.
     assert schemas["User"]["required"] == ["name"]
-    assert schemas["Doc"]["properties"]["size"]["type"] == "integer"
+    doc = schemas.get("Doc") or schemas["Doc-Output"]  # pydantic 2.0 tells the two directions apart
+    assert doc["properties"]["size"]["type"] == "integer"
     assert "default" not in json.dumps(schemas["DocPatch"])
 
 

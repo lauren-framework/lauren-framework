@@ -158,6 +158,7 @@ lauren/                      — framework package
 ├── events.py                — EventBus, EventPublisher, @on_event, EventContext, EmitResult (domain events)
 ├── scheduling.py            — @hosted_service, @interval/@cron/@run_once, ScheduleModule, SchedulerRegistry, ManualClock
 ├── http_caching.py          — public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions`
+├── metrics.py               — MetricsModule, MetricsRegistry (Prometheus; loaded only when imported; internals in _metrics/)
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
@@ -308,6 +309,7 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
 | Decouple modules with domain events | `EventBus` / `EventPublisher` + `@on_event` (`lauren.events`) |
+| Expose Prometheus metrics, count your own events | `MetricsModule.for_root()`, inject `MetricsRegistry` (`lauren.metrics`); label by route template, never the path |
 | Expose liveness / readiness / startup probes | `HealthModule.for_root()` + `@health_check("name")` on a singleton method (`lauren.health`) |
 | Fail readiness before the server stops accepting traffic | `app.begin_draining()` (or `install_signal_handlers(app, shutdown_delay=...)`); read `app.lifecycle_state` |
 | Let a global guard skip public routes | `ctx.get_metadata(PUBLIC_METADATA_KEY, False)` in the guard; mark routes with `@set_metadata(PUBLIC_METADATA_KEY, True)` |
@@ -1080,6 +1082,9 @@ exit).
   `HealthRuntime` (probe semantics, timeouts, single-flight, cache, details
   policy, `HealthChanged`). The lifecycle state machine itself lives on
   `LaurenApp` (`lifecycle_state`, `begin_draining()`, `_transition`).
+- `lauren/metrics.py` / `lauren/_metrics/` — `MetricsModule.for_root`,
+  `MetricsRegistry` and the text exposition. It only listens to
+  `RequestReceived` / `RequestFinished` / `WebSocketConnected` / `WebSocketClosed`.
 - `lauren/_ws_runtime.py` — `WsConnectionContext`, `WsUpgradeRequest`, `CompiledGateway`, `handle_websocket`.
 - `lauren/websockets.py` — gateway runtime + `BroadcastGroup`.
 - `lauren/reflect/` — full metadata introspection API: `reflect_routes`, `reflect_controller`, `get_all_routes`, `get_controller_metadata`, `propagate_metadata` targets this module's readers.
