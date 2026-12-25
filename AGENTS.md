@@ -102,6 +102,23 @@ This is a repository rule, not a suggestion.
   middleware snapshot taken before routing depends on the params appearing
   in that same object.
 
+## Decorator Rules (Mandatory)
+
+These rules apply to every decorator in the framework and to any decorator
+an agent writes. They take precedence over the general cheatsheet entry
+on decorators.
+
+1. **Decorator names must be `snake_case`.** Write `@use_guards`,
+   `@exception_handler`, `@ws_controller`. Never `PascalCase` or
+   `camelCase` names such as `@UseGuards` or `@useGuards`.
+2. **A decorator MUST NOT modify the decorated entity.** It must not wrap,
+   replace, rename or reassign the function or class, change its signature,
+   or change its behaviour.
+3. **A decorator can ONLY attach metadata.** Attaching metadata (for example
+   by setting a `__lauren_<thing>__` attribute) is the only effect a
+   decorator may have on the decorated entity. It then returns the decoratee
+   unchanged.
+
 ## File-by-File Ownership
 
 | Path                              | Contract                                     |
