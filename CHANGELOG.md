@@ -7,6 +7,26 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Security
+
+- `@cache_response` did not include the host in its key. A route with `host="{tenant}.example.com"` could send one
+  tenant the cached response of another, and on any cached route a request with a forged `Host` header could put links
+  to that host (`url_for`, `request.host`) into the response that others received. The key now has the scheme, host, port
+  and `root_path` of the request, also with `key=`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass
+  `key=lambda ctx: ctx.request.host`, combined with your own key. What apps notice:
+    - Responses cached before the upgrade are not used any more.
+    - Every host name of an app has its own entries. Clients can create entries with made-up `Host` headers; use
+      `trusted_hosts` against that (`docs/guides/caching.md`).
+- `@idempotent` without `scope=` sent the stored response of one host to a retry at another, for callers with the same
+  credentials (or none), key and payload. Such a retry now gets a `422` (`idempotency_caller_mismatch`) and the handler
+  does not run. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`.
+  What apps notice:
+    - 1.16.1 did not store the host. A retry of a request that it finished gets the same `422` until the stored response
+      expires (`ttl`, one day by default). While workers with both versions share a store, no retry runs the handler a
+      second time; a 1.16.1 worker still answers retries at any host.
+    - `scope=` works as before: its result alone decides who shares a key. If ids are only unique per tenant, add
+      `ctx.request.host` to it.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed

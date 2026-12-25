@@ -300,13 +300,23 @@ the route's **innermost** interceptor. Guards therefore run before every lookup
 (an unauthorised request never sees a cached response) and your own
 interceptors still observe hits. Routes without the decorator pay nothing.
 
-**The key** is the method, the route template, the path parameters, the query
+**The key** is the base URL of the request (scheme, host, port and
+`root_path`), the method, the route template, the path parameters, the query
 string (parameter order does not matter), the request headers named in `vary`,
 and whatever `key(ctx)` returns. A `HEAD` request reads the `GET` entry but
 never writes it (its response may have no body). Use `key=` for anything
 user-specific; returning `None` from it skips the cache for that request.
 `query=("page", "sort")` keys on those parameters only, so a client appending
 `?_=<random>` cannot fill the cache with copies.
+
+**Hosts.** Every host has its own entries, so a tenant never gets the response
+of another tenant, and nobody can put links to a host of their choice
+(`url_for`, `request.host`) into a response that others receive. The host is
+the one `request.host` shows, after [`ProxyConfig`](urls-and-proxies.md#trusted-reverse-proxies);
+upper and lower case do not matter. A client can send any `Host` header and so
+create entries, as with query parameters. [`trusted_hosts`](middlewares.md#trusted-hosts)
+refuses unknown hosts, but any port of a known one. `max_entries` bounds a
+`MemoryStore`; in Redis, only `ttl` and Redis's own memory limit do.
 
 **Credentialed requests.** A request that carries an `Authorization` header
 bypasses the cache — no lookup, no store — unless the entries are per caller
@@ -368,13 +378,16 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K`, same payload, finished | Stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
-| Same `K`, same payload, not clearly the same caller | `422`, `code="idempotency_caller_mismatch"` |
+| Same `K`, same payload, not clearly the same caller, or another host | `422`, `code="idempotency_caller_mismatch"` |
 | Same `K`, finished, but the response was streamed or the store rejected it | `409`, `code="idempotency_response_not_stored"` |
 | Handler raised, answered 5xx or ran out of time | Nothing stored — the retry runs the handler again |
 
 - The payload fingerprint covers the method, route template, path, query and
   body; the body is read (within `max_body_size`) before the handler runs.
 - `scope(ctx)` partitions keys per user or tenant; see below for routes without it.
+  lauren uses its result as it is and does not add the host. If user 7 of one tenant is
+  somebody else than user 7 of another, return both:
+  `scope=lambda ctx: f"{ctx.request.host}:{ctx.request.state.get('user_id')}"`.
 - `Set-Cookie` is dropped from stored responses, so a retry gets the body but no
   cookie.
 - The OpenAPI document lists the header and the `400`, `409` and `422` answers.
@@ -422,6 +435,8 @@ Consequences:
   avoids that.
 - Cookies may identify a user or just count visits. If they changed, the retry is refused rather than answered or run
   a second time.
+- The same goes for a retry at another host, port or `root_path`: the host may name another tenant, or be a second
+  name of the same service. With `scope`, the host does not matter.
 - lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
   routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
 

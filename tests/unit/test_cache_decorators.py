@@ -234,6 +234,7 @@ def test_stacking_idempotent_is_rejected() -> None:
 
 def key(**overrides: Any) -> str:
     args: dict[str, Any] = {
+        "origin": "http://shop.example",
         "method": "GET",
         "route_template": "/items/{id}",
         "path_params": {"id": "1"},
@@ -248,6 +249,10 @@ def key(**overrides: Any) -> str:
 
 def test_key_is_namespaced_by_route_template() -> None:
     assert key().startswith("resp:/items/{id}:")
+
+
+def test_key_differs_per_origin() -> None:
+    assert key(origin="http://other.example") != key()
 
 
 def test_key_ignores_the_order_of_distinct_query_parameters() -> None:

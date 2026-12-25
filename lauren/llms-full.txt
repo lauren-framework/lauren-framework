@@ -7207,7 +7207,8 @@ a framework interceptor that is the route's **innermost** interceptor — after
 guards (authorization always runs before a lookup) and inside user
 interceptors (they observe hits). Routes without a policy pay nothing.
 
-- **Key:** method (`HEAD` reads the `GET` entry, never writes it) + route
+- **Key:** base URL (scheme, host in lower case, port, `root_path`, as
+  `request.base_url` after `ProxyConfig`) + method (`HEAD` reads the `GET` entry, never writes it) + route
   template + path params + query (order-insensitive across names, repeated
   values keep their order; `query=("page", …)` keeps only those parameters, so
   `?_=<random>` cannot bust the cache) + the request headers named in `vary` +
@@ -7254,7 +7255,7 @@ Retries of an unsafe request with the same key run the handler once
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
-| Same `K`, same payload, not clearly the same caller | `422` (`code="idempotency_caller_mismatch"`) |
+| Same `K`, same payload, not clearly the same caller, or another host | `422` (`code="idempotency_caller_mismatch"`) |
 | Same `K`, completed, but the response was streamed or the store rejected it | `409` (`code="idempotency_response_not_stored"`), the handler does not run |
 | Handler raised, answered 5xx or timed out | nothing stored — the retry runs again |
 
@@ -7265,7 +7266,9 @@ it returns `None` or `""`) each value of `Authorization` / `X-API-Key` / `API-Ke
 keys; with neither a session nor a bearer token a retry must also carry the
 same `Cookie` header. Requests that show no credentials count as one caller,
 so pass `scope` for client certificates, custom headers or query tokens, and
-when tokens are renewed between retries. The key is claimed for `lock_ttl`
+when tokens are renewed between retries. Without `scope` a retry must also
+reach the same host, port and `root_path`; the result of `scope(ctx)` is used
+as it is, so include `ctx.request.host` when ids are only unique per tenant. The key is claimed for `lock_ttl`
 (60 s) and the claim is renewed while the handler runs, so a crashed process
 frees it within `lock_ttl` and a retry then runs the handler again. A store
 error before the handler fails the request; after it, the response is still
