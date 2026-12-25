@@ -6,8 +6,10 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Hashable
+from typing import Callable, Hashable
 
 from ._http._file import FileResponse
 
@@ -17,6 +19,10 @@ _ENTRY_OVERHEAD = 2048
 #: File systems round timestamps, some to two seconds. A file that changed this recently could
 #: change again without a visible difference, so it is not kept yet.
 _SETTLE_SECONDS = 3.0
+
+#: A compressed form is only used if it has at most this share of the size: the uncompressed
+#: file keeps its strong ``ETag`` and byte ranges.
+_WORTHWHILE = 0.95
 
 #: A path and :func:`identity`.
 Identity = tuple[str | int, ...]
@@ -32,7 +38,8 @@ class StaticFileCache:
     after ``check_interval`` seconds at most; ``0`` looks on every request.
     """
 
-    #: Memory for file contents and bookkeeping, per process and tree. The files used least recently go first.
+    #: Memory for file contents, their compressed forms and bookkeeping, per process and tree. What was used
+    #: least recently goes first.
     max_bytes: int = 16 * 1024 * 1024
     #: Larger files are not cached.
     max_file_size: int = 256 * 1024
@@ -89,20 +96,58 @@ class _Entry:
     checked_at: float
 
 
+@dataclass(slots=True)
+class _Compressed:
+    #: Empty when compressing the content is not worth it.
+    data: bytes
+    cost: int
+
+
+class StoredFile:
+    """The compressed forms of one cached file. Only ``lauren.middlewares.compression`` asks for them."""
+
+    __slots__ = ("_store", "_identity", "_content")
+
+    def __init__(self, store: FileStore, current: Identity, content: bytes) -> None:
+        self._store = store
+        self._identity = current
+        self._content = content
+
+    def compressed(self, coding: str, level: int) -> bytes | None:
+        """The content in ``coding``; ``b""`` if that is not worth it, ``None`` if it was not tried yet."""
+        return self._store.compressed((self._identity, coding, level))
+
+    def compress(self, coding: str, level: int, encode: Callable[[bytes], bytes]) -> bytes:
+        """Make and keep what :meth:`compressed` returns. Runs in a worker thread, once for concurrent requests."""
+        key = (self._identity, coding, level)
+        with self._store.making(key):
+            data = self._store.compressed(key)
+            if data is None:
+                data = encode(self._content)
+                if len(data) > len(self._content) * _WORTHWHILE:
+                    data = b""
+                self._store.put_compressed(key, data)
+            return data
+
+
 class FileStore:
     """The least-recently-used store behind one :class:`StaticFileCache`; safe to use from several threads."""
 
     def __init__(self, options: StaticFileCache) -> None:
         self.options = options
         self.used = 0
-        self._entries: OrderedDict[Hashable, _Entry] = OrderedDict()
+        self._entries: OrderedDict[Hashable, _Entry | _Compressed] = OrderedDict()
         self._lock = threading.Lock()
+        self._making: dict[Hashable, threading.Lock] = {}
 
     def fresh(self, key: Hashable) -> FileResponse | None:
         """The response for ``key`` if its file was looked at within ``check_interval``."""
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None or time.monotonic() - entry.checked_at >= self.options.check_interval:
+            if (
+                not isinstance(entry, _Entry)
+                or time.monotonic() - entry.checked_at >= self.options.check_interval
+            ):
                 return None
             self._entries.move_to_end(key)
             return entry.response
@@ -114,10 +159,12 @@ class FileStore:
         """
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None:
+            if not isinstance(entry, _Entry):
                 return None
             if entry.identity != current:
                 self._drop(key)
+                for other in [k for k in self._entries if isinstance(k, tuple) and k[0] == entry.identity]:
+                    self._drop(other)  # its compressed forms
                 return None
             entry.checked_at = max(entry.checked_at, looked_at)
             self._entries.move_to_end(key)
@@ -127,12 +174,38 @@ class FileStore:
         self, key: Hashable, response: FileResponse, current: Identity, looked_at: float, key_size: int
     ) -> None:
         cost = response.size + key_size + _ENTRY_OVERHEAD
+        self._keep(key, _Entry(response, current, cost, looked_at))
+
+    def compressed(self, key: Hashable) -> bytes | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if not isinstance(entry, _Compressed):
+                return None
+            self._entries.move_to_end(key)
+            return entry.data
+
+    def put_compressed(self, key: Hashable, data: bytes) -> None:
+        self._keep(key, _Compressed(data, len(data) + _ENTRY_OVERHEAD))
+
+    @contextmanager
+    def making(self, key: Hashable) -> Iterator[None]:
+        """Let one thread at a time work on ``key``."""
+        with self._lock:
+            lock = self._making.setdefault(key, threading.Lock())
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                self._making.pop(key, None)
+
+    def _keep(self, key: Hashable, entry: _Entry | _Compressed) -> None:
         with self._lock:
             self._drop(key)
-            if cost > self.options.max_bytes:
+            if entry.cost > self.options.max_bytes:
                 return
-            self._entries[key] = _Entry(response, current, cost, looked_at)
-            self.used += cost
+            self._entries[key] = entry
+            self.used += entry.cost
             while self.used > self.options.max_bytes:
                 self._drop(next(iter(self._entries)))
 

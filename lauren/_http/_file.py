@@ -84,6 +84,8 @@ class FileResponse(Response):
         self._mtime_ns: int | None = None
         #: The content, when it is in memory already.
         self._content: bytes | None = None
+        #: Where compressed forms of the content are kept (``StoredFile``), when it comes from a cache.
+        self._stored: Any = None
         self._stream = self._body_of([(0, size)])
         self._headers.set("content-length", str(size))
         if accept_ranges:
@@ -171,9 +173,10 @@ class FileResponse(Response):
             content=self._content,
         )
 
-    def _hold(self, content: bytes) -> None:
+    def _hold(self, content: bytes, stored: Any = None) -> None:
         """Send ``content``, which is that of the file the headers describe, instead of reading the file."""
         self._content = content
+        self._stored = stored
         self._stream = self._body_of([(0, self._size)])
 
     async def _open(self) -> Response:
@@ -190,9 +193,7 @@ class FileResponse(Response):
             return self
         content = body.from_memory()
         if content is not None:
-            response = self._sent(self._status, self._headers, None)
-            response._body = content
-            return response
+            return self._sent(self._status, self._headers, None, content)
         try:
             opened = await body.open()
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError):  # as ``Response.file`` sees it
@@ -220,8 +221,8 @@ class FileResponse(Response):
         return MutableHeaders._of([(k, v) for k, v in self._headers.raw() if k not in names])
 
     @staticmethod
-    def _sent(status: int, headers: MutableHeaders, stream: Any) -> Response:
-        response = Response(b"", status=status, stream=stream)
+    def _sent(status: int, headers: MutableHeaders, stream: Any, content: bytes = b"") -> Response:
+        response = Response(content, status=status, stream=stream)
         response._headers = headers
         return response
 
@@ -234,6 +235,7 @@ class FileResponse(Response):
         new._size = self._size
         new._mtime_ns = self._mtime_ns
         new._content = self._content
+        new._stored = self._stored
         new._chunk_size = self._chunk_size
         new._accept_ranges = self._accept_ranges
         return new

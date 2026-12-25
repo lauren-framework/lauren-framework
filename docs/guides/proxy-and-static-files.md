@@ -276,7 +276,7 @@ class CachedAssetsModule: ...
   file can still be served as it was. The first request after it looks at the
   file again, and reads it only if it changed. `0` looks on every request, which
   still saves the read.
-- **`max_bytes`** — memory for contents and bookkeeping, per process and per
+- **`max_bytes`** — memory for contents, compressed forms and bookkeeping, per process and per
   `for_root`. The files used least recently make room for others.
 - **`max_file_size`** — larger files are read from disk as usual.
 
@@ -285,6 +285,23 @@ Headers, `304` answers and ranges are the same with and without it. A file that
 changed within the last three seconds is not kept yet, because two quick changes
 can have the same timestamp. Measured under Uvicorn, a cached 1 KB file takes
 about a third of the CPU time.
+
+#### Compressing cached files
+
+With the [`compression`](middlewares.md#compression) middleware, cached files are also sent
+compressed, which static files otherwise are not:
+
+- Each file is compressed once per algorithm, in a worker thread, and the result is
+  kept in the cache. It counts against `max_bytes` and goes when the file changes.
+- Since it is sent often, the level is at least 9 for `zstd` and 8 for `br`. That takes
+  about 5 ms for 200 KB. A higher `zstd_level` or `br_level` of yours is used instead.
+- A file that shrinks by less than 5 % is remembered and sent as it is.
+- The compressed response has a weak `ETag` and no `Accept-Ranges`. A `Range` request
+  still gets a part of the uncompressed file.
+
+A file that is not in the cache (too large, or changed within the last three seconds) is
+sent uncompressed. Files with a [`precompressed`](#fingerprinted-assets-spa-fallback-and-precompressed-files)
+variant and those marked `Cache-Control: no-transform` are left alone.
 
 ### Startup checks
 
