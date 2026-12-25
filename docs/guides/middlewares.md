@@ -253,7 +253,8 @@ store = RedisRateLimitStore.from_url("redis://localhost:6379/0", socket_timeout=
 rate_limit(per_minute=60, store=store, fail_open=True)
 ```
 
-- Set a `socket_timeout`: every request waits for Redis.
+- Set a `socket_timeout`: every request waits for Redis. It also limits the wait for a free connection when
+  all `max_connections` (50 by default) are in use.
 - When Redis is down, requests fail with a `500`. With `fail_open=True` they go through
   without a limit, and a warning is logged.
 - Call `await store.aclose()` when the application stops. To use your own client, pass it to

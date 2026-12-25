@@ -55,18 +55,24 @@ class RedisRateLimitStore:
 
     @classmethod
     def from_url(cls, url: str, *, key_prefix: str = "rl:", **options: Any) -> RedisRateLimitStore:
-        """Create the client too; ``options`` go to ``redis.asyncio.Redis.from_url``.
+        """Create the client too; ``options`` go to its connection pool and the connections.
+
+        With all ``max_connections`` (default: 50) in use, a request waits for a free one, for as
+        long as the ``socket_timeout``, or 20 seconds without one.
 
         Raises :class:`ImportError` when the ``redis`` extra is not installed.
         """
         try:
-            from redis.asyncio import Redis
+            from redis.asyncio import BlockingConnectionPool, Redis
         except ImportError as exc:
             raise ImportError(
                 "RedisRateLimitStore needs the 'redis' package: install lauren with its [redis] "
                 "extra, or add redis>=5 to your dependencies"
             ) from exc
-        return cls(Redis.from_url(url, **options), key_prefix=key_prefix)
+        # Not ``Redis.from_url``: since redis-py 8 its pool raises an error from the 101st request at once.
+        options.setdefault("timeout", options.get("socket_timeout") or 20)
+        pool = BlockingConnectionPool.from_url(url, **options)
+        return cls(Redis.from_pool(pool), key_prefix=key_prefix)
 
     async def consume(self, key: str, capacity: int, refill_per_second: float) -> tuple[bool, float, float]:
         """See :meth:`lauren.middlewares.RateLimitStore.consume`."""

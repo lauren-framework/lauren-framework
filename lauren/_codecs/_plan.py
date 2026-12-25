@@ -27,7 +27,7 @@ from typing import Any, cast
 from .._forms._config import MultipartConfig, resolve_multipart
 from ..exceptions import NotAcceptableError, StartupError
 from ..types import ContentConfig, Headers, Response
-from ._accept import negotiate
+from ._accept import negotiate_repeated
 from ._codec import JsonCodec
 from ._media import (
     is_json_media,
@@ -414,7 +414,7 @@ class Negotiation:
         """The negotiated media type (``None`` only under ``strict_accept``)."""
         if not accept:
             return self.offers[0]
-        chosen = negotiate(accept, self.offers)
+        chosen = negotiate_repeated(accept, self.offers)
         if chosen is None and not self.strict:
             return self.offers[0]
         return chosen

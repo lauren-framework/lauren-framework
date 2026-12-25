@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from .._http._encoding import accepted_codings, choose_coding
+from .._http._encoding import negotiate_coding
 from .._http._file import FileResponse
 from .._http._file_body import FileBody
 from .._http._validators import EntityTag, parse_entity_tag, parse_entity_tags
@@ -292,7 +292,7 @@ def compression(
             return with_vary(response, "Accept-Encoding") if varies else response
         if not body.is_whole_file or not may_compress(response, types):
             return response
-        coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
+        coding = negotiate_coding(",".join(request.headers.getall("accept-encoding")), offers)
         if coding is None:
             return with_vary(response, "Accept-Encoding")
         stored, level = response._stored, cached_levels[coding]
@@ -314,7 +314,7 @@ def compression(
         if not is_candidate(response):
             return response
 
-        coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
+        coding = negotiate_coding(",".join(request.headers.getall("accept-encoding")), offers)
         if coding is None:
             # The uncompressed copy varies too: caches must keep the two apart.
             return with_vary(response, "Accept-Encoding")

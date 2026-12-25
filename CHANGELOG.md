@@ -7,6 +7,48 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-25
+
+### Changed
+
+- `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
+  `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
+  a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
+  characters.
+
+### Security
+
+- `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
+  `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
+  their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`
+  notice:
+    - A retry with a renewed token, or after a new login, runs the handler again. Pass `scope=` with the user's id to
+      avoid that.
+    - Without a session or bearer token, a retry with other cookies gets a `422` (`idempotency_caller_mismatch`).
+    - Responses stored before the upgrade do not say whose they are. A retry of such a request gets the same `422` until
+      the stored response expires (`ttl`, one day by default); the handler does not run a second time.
+    - `scope=` functions that return `None` or an empty string are treated the same way. Before, all their callers shared
+      one set of keys.
+    - While workers with 1.16.0 and 1.16.1 share a store, routes without `scope=` behave like this. A 1.16.0
+      worker never sees what the new version stored: a retry that reaches it runs the handler again, and nobody gets
+      another caller's response from there. The same goes for a rollback. A new worker answers a retry of a request that a
+      1.16.0 worker finished with the `422` above. If the first request is still running on a worker with the other
+      version, the retry runs the handler at the same time. 1.16.0 workers still mix up callers among themselves, until
+      the last one is gone. Routes whose `scope=` returns an id work across both versions.
+
+### Fixed
+
+- `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
+    - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
+      Before, the handler ran again.
+    - A handler that runs longer than `lock_ttl` keeps its key.
+    - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
+    - A time budget that runs out while the response is being stored no longer loses it.
+- OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added
@@ -1886,7 +1928,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
