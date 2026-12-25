@@ -10,6 +10,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ### Changed
 
 - Many handlers with the same operation ID no longer take quadratic time at startup.
+- Finding the mounted application for a request takes the same work for one mount and for a hundred. Before, every
+  request tried each mount in turn. The same mount is chosen as before.
 
 ## [1.16.1] - 2026-12-25
 
