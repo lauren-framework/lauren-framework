@@ -228,9 +228,35 @@ def test_forwarded_walk_uses_the_element_of_the_client_hop() -> None:
     assert result == Forwarded(("203.0.113.9", None), "https", "api.example.com")
 
 
-@pytest.mark.parametrize("header", ['for="unterminated', "for", "=x", "for=a;=b", "for=a b"])
-def test_malformed_forwarded_header_is_ignored(header: str) -> None:
-    assert _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded") is None
+UNREADABLE = ['for="unterminated', "for", "=x", "for=a;=b", "for=a b", 'x"', 'for="a"b', 'for="a\\"', '"']
+
+
+@pytest.mark.parametrize("mode", ["forwarded", "both"])
+@pytest.mark.parametrize("header", UNREADABLE)
+def test_an_unreadable_element_makes_the_client_unknown(header: str, mode: str) -> None:
+    """Never the address of the proxy, which allow-lists of internal addresses would let in."""
+    sent = {"forwarded": header, "x-forwarded-for": "6.6.6.6", "x-forwarded-host": "evil.example"}
+
+    assert _resolve("10.0.0.1", sent, headers=mode) == Forwarded(("unknown", None))
+
+
+@pytest.mark.parametrize("junk", [*UNREADABLE, "", ",", '"\\', "for=6.6.6.6", 'for="6.6.6.6, for=7.7.7.7'])
+@pytest.mark.parametrize("own", ["for=203.0.113.9;proto=https", 'for="203.0.113.9";proto="https"'])
+@pytest.mark.parametrize("lines", [1, 2])
+def test_what_a_client_wrote_cannot_hide_the_element_of_the_proxy(junk: str, own: str, lines: int) -> None:
+    sent = [("forwarded", f"{junk}, {own}")] if lines == 1 else [("forwarded", junk), ("forwarded", own)]
+
+    assert _resolve("10.0.0.1", sent, headers="forwarded") == Forwarded(("203.0.113.9", None), "https")
+
+
+def test_an_unreadable_element_behind_trusted_proxies_is_the_client() -> None:
+    sent = {"forwarded": 'for=6.6.6.6, for="junk, for=10.0.0.7'}
+    assert _resolve("10.0.0.1", sent, headers="forwarded", max_hops=3) == Forwarded(("unknown", None))
+    # Likewise an element that does not name who sent the request.
+    sent = {"forwarded": "proto=https, for=10.0.0.7"}
+    assert _resolve("10.0.0.1", sent, headers="forwarded", max_hops=2) == Forwarded(
+        ("unknown", None), "https"
+    )
 
 
 def test_both_mode_prefers_forwarded_and_falls_back_to_x_forwarded() -> None:
@@ -302,7 +328,7 @@ def test_a_malformed_forwarded_header_does_not_fall_back_to_other_headers() -> N
         headers="both",
     )
 
-    assert result is None
+    assert result == Forwarded(("unknown", None))
 
 
 def test_unix_peer_string_is_trusted_only_when_explicitly_configured() -> None:

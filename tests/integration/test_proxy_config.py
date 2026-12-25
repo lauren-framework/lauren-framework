@@ -7,7 +7,9 @@ import logging
 import pytest
 
 from lauren import LaurenFactory, controller, get, middleware, module
+from lauren._asgi._debug import is_loopback
 from lauren.exceptions import StartupError
+from lauren.middlewares import rate_limit
 from lauren.testing import TestClient
 from lauren.types import Request, Response
 from lauren.urls import ProxyConfig
@@ -126,6 +128,28 @@ def test_rfc7239_forwarded_header() -> None:
         ).json()
 
     assert (body["client"], body["scheme"], body["host"]) == ("2001:db8::7", "https", "v6.example")
+
+
+def test_an_unknown_client_is_nobody() -> None:
+    """Junk in ``Forwarded`` must not look like the proxy to guards, limits and debug pages."""
+    proxy = ProxyConfig(trusted=["10.0.0.0/8", "127.0.0.1"], headers="forwarded")
+    for peer in ("10.0.0.5", "127.0.0.1"):
+        with TestClient(_app(proxy=proxy), client=(peer, 4000)) as client:
+            response = client.get("/whoami/", headers={"forwarded": 'for="junk'})
+            assert response.json()["client"] == "unknown"
+            assert not is_loopback(response.json()["client"])
+
+
+def test_all_unknown_clients_share_one_rate_limit() -> None:
+    proxy = ProxyConfig(trusted=["10.0.0.0/8"], headers="forwarded")
+    app = LaurenFactory.create(AppModule, proxy=proxy, global_middlewares=[rate_limit(per_minute=2)])
+    with TestClient(app, client=("10.0.0.5", 4000)) as client:
+
+        def status(forwarded: str) -> int:
+            return client.get("/whoami/", headers={"forwarded": forwarded}).status_code
+
+        assert [status(junk) for junk in ('for="a', "for=unknown", "x")] == [200, 200, 429]
+        assert status("for=203.0.113.9") == 200
 
 
 def test_unix_socket_peer_can_be_trusted() -> None:

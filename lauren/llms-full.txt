@@ -3181,7 +3181,9 @@ from a trusted proxy:
   at most `max_hops` entries; the first untrusted entry is the client
   (`unknown` / `_obfuscated` are untrusted). Scheme, host, port and prefix
   come from that hop. `trust_prefix=True` prepends `X-Forwarded-Prefix` to
-  `root_path`. Invalid values are ignored (debug log), never a 500.
+  `root_path`. Invalid values are ignored (debug log), never a 500. An
+  unreadable `Forwarded` element makes `client.host` `"unknown"`, which is no
+  IP address (`ipaddress.ip_address` raises), so address checks must refuse it.
 - `server_applied=True`: the server (`uvicorn --proxy-headers`) already
   rewrote client and scheme; Lauren derives host and prefix only.
 - Resolved once per request before any middleware (HTTP and WebSocket);

@@ -280,7 +280,8 @@ host, port and prefix come from the same hop, so a value the client wrote
 into the header itself is never used. Invalid values (a scheme other than
 `http`/`https`, a malformed host, a prefix that does not start with a single
 `/`) are ignored and logged at debug level; a request never fails because of
-them. A bad `trusted` entry fails `create()` (`StartupError`,
+them. If an element of `Forwarded` cannot be read, `request.client.host` is
+`"unknown"`, never the address of the proxy. A bad `trusted` entry fails `create()` (`StartupError`,
 `reason="invalid_proxy_config"`).
 
 The answer is computed once per request, before any middleware, so guards,
@@ -289,6 +290,11 @@ client, scheme and host. Mounted sub-applications receive it in their scope
 (`client`, `scheme`, `root_path`, `Host`), so a mounted Starlette or Lauren
 app agrees too. WebSocket connections are resolved the same way (`wss` behind
 a TLS-terminating proxy).
+
+**Unknown clients.** `"unknown"` and obfuscated names like `_hidden` are not IP
+addresses. `ipaddress.ip_address()` raises `ValueError` for them, so a guard
+that allows addresses must refuse then, and a list of *blocked* addresses does not
+stop them. All clients called `"unknown"` share one rate limit.
 
 ### nginx
 

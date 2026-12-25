@@ -32,6 +32,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   match_raw_path=True)` answered `/\evil.example/` with `Location: /\evil.example` (1.12.0 to 1.16.1). Now `Location`
   starts with a single `/`, and a backslash is encoded. Until you can upgrade, pass `index=None` or use a prefix for the
   files, and leave out one of the two routing options.
+- With `ProxyConfig(headers="forwarded")` or `"both"`, a client could send a `Forwarded` header that cannot be parsed,
+  for example with an open quote, and `request.client` was then the address of the proxy, even if the proxy had added
+  the right one. Guards that let internal addresses in and rate limits per client took the client for the proxy. The
+  header is now read from the right, so nothing a client sends hides what the proxy adds. If the proxy's own element
+  cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let the proxy
+  replace `Forwarded` instead of adding to it, or use the default `headers="x-forwarded"` if it sets those headers.
 
 ## [1.16.1] - 2026-12-25
 

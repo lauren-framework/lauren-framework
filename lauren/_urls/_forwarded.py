@@ -9,13 +9,15 @@ addresses for at most ``max_hops`` entries; the first untrusted entry is the
 client. Scheme, host, port and prefix come from the same hop, so a value the
 client wrote into the header itself (the leftmost entries) is never used
 unless every proxy in between is trusted. Invalid values are ignored (logged
-at debug level) — a request never fails because of a forwarding header.
+at debug level) — a request never fails because of a forwarding header. An
+unreadable ``Forwarded`` element makes the client ``"unknown"``.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -27,6 +29,15 @@ logger = logging.getLogger("lauren.proxy")
 
 #: ``ProxyConfig.headers`` values.
 HEADER_MODES: tuple[str, ...] = ("x-forwarded", "forwarded", "both")
+
+#: ``client.host`` when a trusted proxy's header does not say who sent the request (the RFC 7239
+#: word for it). It is no IP address, so it is never part of a network.
+UNKNOWN_CLIENT = "unknown"
+
+#: ``name=token`` or ``name="quoted string"`` of a ``Forwarded`` element.
+_FORWARDED_PAIR = re.compile(
+    r'[ \t]*([^\s=;,"]+)=(?:"((?:[^"\\]|\\.)*)"|([^\s;,"]*))[ \t]*(?:;[ \t]*|$)', re.DOTALL
+)
 
 _HTTP_SCHEMES = {"http": "http", "https": "https"}
 _WS_SCHEMES = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}
@@ -207,53 +218,48 @@ def _node(value: str) -> tuple[str, int | None]:
     return value, None
 
 
-def _parse_forwarded(values: list[str]) -> list[dict[str, str]] | None:
-    """Parse RFC 7239 ``Forwarded`` elements; ``None`` when the header is malformed."""
-    text = ",".join(values)
-    elements: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    i, n = 0, len(text)
-    while i < n:
-        while i < n and text[i] in " \t":
-            i += 1
-        start = i
-        while i < n and text[i] not in "=;, \t":
-            i += 1
-        key = text[start:i].lower()
-        if not key or i >= n or text[i] != "=":
-            return None
-        i += 1
-        if i < n and text[i] == '"':
-            i += 1
-            chars: list[str] = []
-            while i < n and text[i] != '"':
-                if text[i] == "\\" and i + 1 < n:
-                    i += 1
-                chars.append(text[i])
-                i += 1
-            if i >= n:
-                return None
-            i += 1
-            value = "".join(chars)
-        else:
-            start = i
-            while i < n and text[i] not in ";, \t":
-                i += 1
-            value = text[start:i]
-        current.setdefault(key, value)
-        while i < n and text[i] in " \t":
-            i += 1
-        if i < n and text[i] == ";":
-            i += 1
-        elif i < n and text[i] == ",":
-            elements.append(current)
-            current = {}
-            i += 1
-        elif i < n:
-            return None
-    if current:
-        elements.append(current)
-    return elements
+def _split_elements(text: str) -> list[str]:
+    """Split a ``Forwarded`` value at its commas, looking for quoted strings from the right.
+
+    Each proxy appends its element, so whatever stands to the left of it, an open quote for
+    example, cannot change how it is read.
+    """
+    elements: list[str] = []
+    end = len(text)
+    quoted = False
+    index = end - 1
+    while index >= 0:
+        char = text[index]
+        if char == '"' and quoted:
+            first = index
+            while first > 0 and text[first - 1] == "\\":
+                first -= 1
+            quoted = (index - first) % 2 == 1  # an escaped quote does not open the string
+            index = first
+        elif char == '"':
+            quoted = True
+        elif char == "," and not quoted:
+            elements.append(text[index + 1 : end])
+            end = index
+        index -= 1
+    elements.append(text[:end])
+    elements.reverse()
+    return [element for element in elements if element.strip(" \t")]
+
+
+def _parse_element(text: str) -> dict[str, str]:
+    """The parameters of one RFC 7239 element; an unreadable one only says ``for=unknown``."""
+    params: dict[str, str] = {}
+    index = 0
+    while index < len(text):
+        match = _FORWARDED_PAIR.match(text, index)
+        if match is None:
+            logger.debug("ignored malformed Forwarded element %r", text)
+            return {"for": UNKNOWN_CLIENT}
+        name, quoted, token = match.groups()
+        params.setdefault(name.lower(), token if quoted is None else re.sub(r"\\(.)", r"\1", quoted))
+        index = match.end()
+    return params
 
 
 def _walk(proxy: CompiledProxy, hops: list[str]) -> int:
@@ -332,22 +338,18 @@ def resolve_forwarded(
     host_value: str | None = None
     port_value: str | None = None
     prefix_value: str | None = None
-    elements: list[dict[str, str]] | None = None
+    elements: list[dict[str, str]] = []
     if proxy.mode != "x-forwarded":
-        raw = headers.getall("forwarded")
-        if raw:
-            elements = _parse_forwarded(raw)
-            if elements is None:
-                logger.debug("ignored malformed Forwarded header %r", raw)
-                # ``both`` means prefer Forwarded *when present*. Falling
-                # back to X-Forwarded-* here could promote client-supplied
-                # headers from a peer that only appends RFC 7239 Forwarded.
-                return None
+        # An unreadable element stays in the list, as an unknown client. Skipping it would select
+        # what the client wrote, and falling back to the peer would show the proxy's own address.
+        elements = [_parse_element(part) for part in _split_elements(",".join(headers.getall("forwarded")))]
     if elements:
         index = _walk(proxy, [element.get("for", "") for element in elements])
         element = elements[index]
         if "for" in element:
             client = _node(element["for"])
+        elif index < len(elements) - 1:
+            client = (UNKNOWN_CLIENT, None)  # somebody in front of the proxies that were walked
         scheme_value = element.get("proto")
         host_value = element.get("host")
         offset = len(elements) - index
