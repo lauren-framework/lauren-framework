@@ -16,6 +16,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Security
 
+- Pydantic models and `msgspec.Struct` types inside another type (`Json[list[Model]]`, `Json[Model | None]`,
+  `dict[str, Model]`, a union, a tuple, a field of a dataclass or `TypedDict`) were not validated under the default
+  `ValidationPolicy(stdlib_models="warn")`: an invalid value was logged and still reached the handler. It is now refused
+  with a `422`, like a body that is the model itself. The same goes for WebSocket payloads and `Stream[T]` items with a
+  `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts. Not affected were
+  `Json[Model]`, implicit model bodies and `stdlib_models="enforce"`. `stdlib_models="legacy"` still checks nothing
+  inside such types.
+- Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
+  `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
+  logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
+  handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
+  `datetime`, `true` is not an `int`. The same goes for types that the installed Pydantic version cannot handle.
+  `stdlib_models="legacy"` keeps the old behaviour.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
   their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`
@@ -43,6 +56,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- Without Pydantic installed, a WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict`
+  accepts `null`.
 
 ## [1.16.0] - 2026-12-25
 

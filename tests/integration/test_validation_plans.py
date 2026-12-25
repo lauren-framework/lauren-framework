@@ -548,7 +548,7 @@ class ExplodingWsModule:
     pass
 
 
-def test_a_crashing_websocket_shadow_validation_is_ignored(block_pydantic: None) -> None:
+def test_a_crashing_validator_does_not_let_a_frame_through_without_pydantic(block_pydantic: None) -> None:
     app = LaurenFactory.create(ExplodingWsModule)
 
     async def run() -> dict[str, Any]:
@@ -556,7 +556,7 @@ def test_a_crashing_websocket_shadow_validation_is_ignored(block_pydantic: None)
             await ws.send_json({"event": "msg", "data": {"value": "1"}})
             return await ws.receive_json()
 
-    assert asyncio.run(run()) == {"value": "1"}
+    assert asyncio.run(run())["error"]["code"] == "websocket_error"
 
 
 def test_pydantic_query_models_read_optional_and_annotated_lists() -> None:
