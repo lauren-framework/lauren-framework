@@ -7,6 +7,7 @@
 |---|---|
 | [`cors`](#cors) | Allows origins by name or pattern, with or without credentials |
 | [`rate_limit`](#rate-limiting) | Token bucket per client or your own key, in memory or shared in Redis |
+| [`concurrency_limit`](#concurrency-limit) | Bounds how many requests run at once; queues a few, refuses the rest with a `503` |
 | [`compression`](#compression) | Compresses responses and streams with Zstandard, Brotli or gzip |
 | [`gzip`](#gzip) | Compresses responses with gzip only; leaves streams alone |
 | [`decompression`](#decompression) | Accepts compressed request bodies, safe against decompression bombs |
@@ -87,6 +88,7 @@ last. This order works for most applications:
 ```python
 from lauren.middlewares import (
     body_size_limit,
+    concurrency_limit,
     gzip,
     https_redirect,
     request_log,
@@ -102,6 +104,7 @@ global_middlewares = [
     https_redirect(),
     cors(allow_origins=["https://app.example.com"]),  # outside rate_limit: browsers can read a 429
     rate_limit(per_minute=100),
+    concurrency_limit(max_in_flight=200, exempt_paths=["/health"]),  # after the cheap refusals
     body_size_limit(max_bytes=1_000_000),
     gzip(),
     timeout(seconds=30),
@@ -149,8 +152,9 @@ need both.
 
 A middleware that refuses a request answers in the application's `error_format`: the
 `{"error": {...}}` envelope, or `application/problem+json` with `error_format="rfc9457"`. The
-codes are `rate_limited` (429), `untrusted_host` (400), `request_body_too_large` (413),
-`invalid_compressed_body` (400), `unsupported_content_encoding` (415) and `request_timeout` (504). Exception handlers do not see these responses.
+codes are `rate_limited` (429), `overloaded` (503), `untrusted_host` (400), `request_body_too_large` (413),
+`invalid_compressed_body` (400), `unsupported_content_encoding` (415) and `request_timeout` (504). Exception
+handlers do not see these responses.
 
 ## Limits of a middleware
 
@@ -267,6 +271,78 @@ The in-memory store drops buckets that have been full and unused for an hour, an
 more than 100,000. Both numbers are options of `InMemoryRateLimitStore`.
 
 All options: [`rate_limit`](../reference/middlewares.md#lauren.middlewares.rate_limit).
+
+## Concurrency limit
+
+Past its capacity, an application makes every request slower until none is answered in time.
+`concurrency_limit` runs a fixed number of requests at once, lets a few wait in line, and refuses
+the others immediately with a `503` and a `Retry-After` header.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import concurrency_limit
+
+concurrency_limit(
+    max_in_flight=100,
+    max_queue=50,  # waiting requests, first come first served
+    queue_timeout=0.5,  # seconds in line before the 503
+    exempt_paths=["/health"],  # a busy application is not a dead one
+)
+```
+
+A request holds its slot until its response is over: the last byte was sent, or the client left.
+Background tasks run after that and hold no slot.
+
+### Choose the numbers
+
+- `max_in_flight`: measure how many requests your application handles at once before latency
+  climbs. Handlers that wait for a database need no more slots than its pool has connections.
+- `max_queue` and `queue_timeout` absorb short bursts. A long queue only delays the refusal.
+  `max_queue` equals `max_in_flight` by default, and `queue_timeout` is one second.
+
+### Streams
+
+A stream or server-sent events response holds its slot for as long as it is open. Give such routes
+a limit of their own and exempt them from the general one:
+
+<!-- docs-contract: run -->
+```python
+general = concurrency_limit(max_in_flight=100, exempt_paths=["/health", "/events"])
+
+
+@use_middlewares(concurrency_limit(max_in_flight=1_000, max_queue=0))
+@controller("/events")
+class EventsController: ...
+```
+
+### Share it fairly
+
+With `key`, every key has slots and a queue of its own. Add a limit without `key` for the total:
+
+<!-- docs-contract: run -->
+```python
+global_middlewares = [
+    concurrency_limit(max_in_flight=20, key=lambda request: request.state.get("tenant")),
+    concurrency_limit(max_in_flight=100),
+]
+```
+
+**Good to know**
+
+- **The limit belongs to one process.** Four workers run up to four times `max_in_flight`. There
+  is no shared store: what a limit protects, such as the event loop, belongs to the process too.
+- One class is one limit in an application, wherever you use it. Call the factory again for a
+  separate limit. Do not put the same class twice around one route: each request would need two
+  slots.
+- A request whose client leaves while it waits gives up its place, once its body has arrived.
+- When the client leaves while the handler runs, the slot stays taken until the handler ends. Use
+  [`on_disconnect="cancel"`](request-deadlines.md) to end it sooner.
+- A `def` handler that passed its deadline still runs in its thread, but its slot is free as soon
+  as the `504` was sent.
+- Use [`rate_limit`](#rate-limiting) to limit one client over time; use both together if you need
+  both.
+
+All options: [`concurrency_limit`](../reference/middlewares.md#lauren.middlewares.concurrency_limit).
 
 ## Compression
 

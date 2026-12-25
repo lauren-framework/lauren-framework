@@ -31,6 +31,7 @@ from ..exceptions import MiddlewareOptionError
 from ._redis_rate_limit import RedisRateLimitStore
 from .body_size_limit import BodySizeLimitMiddleware, body_size_limit
 from .compression import compression
+from .concurrency_limit import ConcurrencyLimitMiddleware, concurrency_limit
 from .decompression import decompression
 from .cors import CorsMiddleware, cors
 from .gzip import GZipMiddleware, gzip
@@ -77,6 +78,7 @@ __all__ = [
     "LOOPBACK_PROXIES",
     "BodySizeLimitMiddleware",
     "CompressionMiddleware",
+    "ConcurrencyLimitMiddleware",
     "CorsMiddleware",
     "DecompressionMiddleware",
     "GZipMiddleware",
@@ -94,6 +96,7 @@ __all__ = [
     "body_size_limit",
     "client_ip_key",
     "compression",
+    "concurrency_limit",
     "cors",
     "decompression",
     "gzip",

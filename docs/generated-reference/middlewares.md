@@ -35,6 +35,23 @@ The client address is ``request.client``. Behind a reverse proxy, configure
 shares the proxy's bucket. Forwarding headers are never read here, because a client can
 write anything into them.
 
+### `concurrency_limit`
+
+Concurrency-limit middleware: bounded queueing and load shedding.
+
+At most ``max_in_flight`` requests run at the same time. The next ``max_queue`` wait in
+line, first come first served, for up to ``queue_timeout`` seconds. Every other request is
+answered at once with ``503 Service Unavailable`` and ``Retry-After``, so an overloaded
+application keeps serving what it can instead of making everybody wait.
+
+* **A slot is held until the request is over**: the last byte of the response was sent,
+  also for a stream or server-sent events, or the client left. Background tasks run after
+  that and hold no slot.
+* **Per process.** Every worker process has its own slots and queue, so ``N`` workers run
+  up to ``N`` times ``max_in_flight`` requests.
+* **A client that leaves while it waits** gives up its place, once its request body has
+  arrived.
+
 ### `compression`
 
 Response compression middleware with Zstandard, Brotli and gzip.
