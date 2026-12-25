@@ -65,6 +65,8 @@ class WebSocketTestSession:
 
     #: Seconds ``request`` / ``expect_event`` wait by default (``timeout=`` of the client).
     _timeout: float = 2.0
+    #: The connection was cut by the server (see ``_cut``); the app cannot send any more.
+    _server_gone: bool = False
     #: The task currently reading the next server message into the inbox (see ``_advance``).
     _puller: asyncio.Future[None] | None = None
 
@@ -136,6 +138,8 @@ class WebSocketTestSession:
             return await self._to_server.get()
 
         async def send(msg: dict[str, Any]) -> None:
+            if self._server_gone:
+                raise OSError("the server has closed this WebSocket")
             await self._to_client.put(msg)
 
         # Kick off the server-side coroutine immediately. ASGI
@@ -356,6 +360,13 @@ class WebSocketTestSession:
             return
         await self._to_server.put({"type": "websocket.disconnect", "code": code})
         await self._wait_server()
+
+    def _cut(self, code: int) -> None:
+        """Close the connection as a server does that does not ask the app."""
+        if not self._server_gone:
+            self._server_gone = True
+            self._to_client.put_nowait({"type": "websocket.close", "code": code, "reason": ""})
+            self._to_server.put_nowait({"type": "websocket.disconnect", "code": code})
 
     async def wait_closed(self, *, timeout: float | None = None) -> int | None:
         """Wait until the server closes the connection and return the close code.

@@ -205,6 +205,7 @@ class Exchange:
     headers: list[tuple[str, str]] = field(default_factory=list)
     chunks: list[bytes] = field(default_factory=list)
     early_hints: list[str] = field(default_factory=list)
+    #: The client got no complete body, whoever is to blame.
     aborted: bool = False
     task: asyncio.Task[None] | None = None
 
@@ -218,6 +219,8 @@ class Exchange:
         self._writable = asyncio.Event()
         self._writable.set()
         self._ended = False
+        #: Bytes of the body sent so far.
+        self._sent = 0
         self._body_done = False
         self._iterator: Any = None
         self._timer: asyncio.TimerHandle | None = None
@@ -251,6 +254,7 @@ class Exchange:
                 self.early_hints += [bytes(link).decode("latin-1") for link in message["links"]]
         elif kind == "http.response.body":
             chunk = bytes(message.get("body", b"") or b"")
+            self._sent += len(chunk)
             if chunk:
                 if self.streaming:
                     if self.stopping.is_set():
@@ -269,7 +273,7 @@ class Exchange:
                 else:
                     self.chunks.append(chunk)
             if not message.get("more_body", False):
-                self._complete()
+                self._complete(aborted=self._sent < self._announced())
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -371,12 +375,22 @@ class Exchange:
             if not self.stopping.is_set():
                 raise
             # The shutdown ran out of ``drain_timeout``: to a client, the connection dropped.
-            self.aborted = self.aborted or not self.response_complete.is_set()
+            self._complete(aborted=True)
         finally:
-            self._complete()
+            # A server answers for an app that sent nothing (a complete 500), and hangs up on
+            # one that stopped in the middle of the body.
+            self._complete(aborted=self.response_started.is_set())
 
-    def _complete(self) -> None:
+    def _announced(self) -> int:
+        """The bytes a ``Content-Length`` promises, 0 where a response has no body to send."""
+        if self.scope.get("method") == "HEAD" or self.status in (204, 304):
+            return 0
+        lengths = [value for name, value in self.headers if name.lower() == "content-length"]
+        return int(lengths[0]) if lengths and lengths[0].isdecimal() else 0
+
+    def _complete(self, *, aborted: bool) -> None:
         if not self.response_complete.is_set():
+            self.aborted = self.aborted or aborted
             self.response_complete.set()
             self._end_stream()
 

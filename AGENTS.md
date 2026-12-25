@@ -223,6 +223,7 @@ on decorators.
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
 | `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, compression, gzip, decompression, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
+| `lauren/servers.py`               | `serve_hypercorn`: run an app under hypercorn with a graceful, bounded shutdown (imports hypercorn when called) |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
 | `lauren/_client/`                 | Client internals: request binding + wire encoding (`_encode`), response / error / stream decoding (`_decode`), transports (`_transports`), contract (`_contract`), Python code generator (`_codegen`, `_codegen_runtime`), vendor extensions (`_extensions`) |

@@ -214,3 +214,36 @@ async def test_leaving_a_session_can_still_be_cancelled() -> None:
     await asyncio.wait({visitor}, timeout=5)
     assert visitor.cancelled()
     await app.shutdown()
+
+
+# -- As uvicorn does it (``tests/e2e/test_testclient_like_uvicorn_e2e.py`` compares the two) --
+
+
+def test_uvicorn_cuts_websockets_and_waits_for_streams() -> None:
+    app = LaurenFactory.create(AppModule, ws_shutdown=WsShutdown(code=1001, reason="deploy"))
+    with TestClient(app) as client:
+        with client.websocket_connect("/room") as ws, client.stream("GET", "/feed") as response:
+            next(response.iter_sse())
+            client.shutdown(server="uvicorn", drain_timeout=0.1)
+
+            assert (ws.wait_closed(), ws.close_reason) == (1012, "")
+            assert ws.receive_event()["event"] == "welcome"
+            assert response.read() == b"data: hello\n\n"
+            assert response.aborted is True  # its ``on_shutdown="end"`` came too late
+    assert log == [("left", 1012), "feed closed"]
+
+
+async def test_the_async_client_can_do_it_too() -> None:
+    async with AsyncTestClient(LaurenFactory.create(AppModule)) as client:
+        async with client.websocket_connect("/room") as ws, client.websocket_connect("/room") as left:
+            await left.close()
+            await client.shutdown(server="uvicorn")
+            assert await ws.wait_closed() == 1012
+    assert log == [("left", 1000), ("left", 1012)]
+
+
+def test_no_other_server_is_known() -> None:
+    with TestClient(LaurenFactory.create(AppModule)) as client:
+        with pytest.raises(ValueError, match="server must be None or 'uvicorn', got 'gunicorn'"):
+            client.shutdown(server="gunicorn")  # type: ignore[arg-type]
+        assert client.get("/missing").status_code == 404  # still running

@@ -61,9 +61,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
   chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
   follow that pace too (`docs/guides/server-sent-events.md`).
+- `lauren.servers.serve_hypercorn(app, config, shutdown_delay=0.0)` runs an app under hypercorn and stops it gracefully:
+  WebSockets and endless streams are ended first, other requests have `config.graceful_timeout` seconds, and a second
+  signal skips the waiting. On Python 3.12.1 and newer, hypercorn alone waits for open connections without a limit.
+  hypercorn stays an optional dependency (`docs/guides/websockets.md`).
 - `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
   streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
   `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `client.shutdown(server="uvicorn")` imitates uvicorn without `install_signal_handlers(hand_over=True)`: it closes every
+  WebSocket with `1012` and waits for open responses before the app hears of the shutdown.
 - `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
   wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
   `install_signal_handlers(app, hand_over=True)` calls it.
@@ -77,6 +83,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
+  midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
   three. `Response.file` reads 256 KiB at a time instead of 64 KiB, which is also what one response holds in memory;
   `chunk_size=` still sets it. Under Uvicorn, a 50 MB file costs about 70 % less CPU time and a 1 KB file about a third less.
@@ -178,6 +186,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
   because the server answered its `CONNECT` packet a second time.
+- User input in a cookie can no longer add attributes to it, such as `Domain`. `with_cookie` and `delete_cookie` raise
+  `ValueError` for a `;` in the value, path or domain, for `=`, `;` or whitespace in the name, for an empty name, a
+  `max_age` that is not a whole number and an unknown `same_site`. A `SessionConfig` with such a cookie name, path or
+  domain fails at startup (`docs/core-concepts/request-response.md`).
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
