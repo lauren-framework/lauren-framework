@@ -191,7 +191,12 @@ class Ints(RootModel[List[int]]):
 
 
 class RootExtra(RootModel[int]):
-    root: int = Field(json_schema_extra=lambda schema: schema.update({"x-extra": 1}))
+    # Before Pydantic 2.5 a field takes only a dict here.
+    root: int = Field(
+        json_schema_extra=(lambda schema: schema.update({"x-extra": 1}))
+        if VERSION >= (2, 5)
+        else {"x-extra": 1}
+    )
 
 
 CONFIGS: dict[str, dict[str, Any]] = {
@@ -242,10 +247,10 @@ FIELDS: list[tuple[Any, Any]] = [
     (pydantic.AnyUrl, ...),
     (pydantic.SecretStr, ...),
     (pydantic.Json[List[int]], ...),
-    (Annotated[int, pydantic.PlainSerializer(str, return_type=str)], 1),
+    (Annotated[int, pydantic.PlainSerializer(lambda v: str(v), return_type=str)], 1),
     (Annotated[int, pydantic.WrapSerializer(lambda v, h: str(h(v)), return_type=str)], ...),
-    (Annotated[int, pydantic.BeforeValidator(int)], ...),
-    (Annotated[int, pydantic.PlainValidator(int)], ...),
+    (Annotated[int, pydantic.BeforeValidator(lambda v: v)], ...),
+    (Annotated[int, pydantic.PlainValidator(lambda v: int(v))], ...),
     (Annotated[int, pydantic.WithJsonSchema({"type": "string"}, mode="serialization")], ...),
     (Annotated[int, pydantic.WithJsonSchema({"type": "string"})], ...),
     (ModeType, ...),
@@ -272,7 +277,7 @@ FIELDS: list[tuple[Any, Any]] = [
     (Ints, ...),
     (RootExtra, ...),
 ]
-if VERSION >= (2, 5):  # older ones take only a dict here
+if VERSION >= (2, 5):
     FIELDS.append((int, Field(3, json_schema_extra=lambda schema: schema.update({"x-a": 1}))))
 # Names that are also keys of a core schema: a field must not be taken for one.
 NAMES = ("a", "type", "cls", "ref", "default", "metadata", "schema_", "serialization", "computed_fields", "b")

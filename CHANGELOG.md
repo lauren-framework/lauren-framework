@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- `LaurenFactory.create` with OpenAPI is faster for Pydantic models: a model's schema is generated once when what it
+  accepts and what it is written as are certainly equal. The document is unchanged.
+- Many handlers with the same operation ID no longer take quadratic time at startup.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added
