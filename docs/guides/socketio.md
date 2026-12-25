@@ -522,7 +522,7 @@ class AppModule: pass
 
 Rooms are [`BroadcastGroup`](websockets.md#broadcasting-and-rooms) groups, shared with plain WebSocket gateways. Inject
 the group via the constructor, subscribe `conn`, and `emit` to the room. A connection leaves its rooms when it
-ends.
+ends. A client that does not take an event within `BroadcastGroup.send_timeout` (20 seconds) is disconnected.
 
 <!-- docs-contract: run -->
 ```python

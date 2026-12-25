@@ -66,7 +66,7 @@ class _Inbound:
     original_jti: str | None = None  # cookie token id (revocation)
     original_iat: float | None = None  # issued-at stamp (revocation)
     loaded_expiry: float | None = None  # the inbound cookie's expiry
-    user: str | None = None  # the user the session belonged to (revocation)
+    user: str | None = None  # the user the session belonged to
     own_cutoffs: dict[str, tuple[float | None, float]] | None = None  # set by this request
     valid: bool = False  # the request came with a session that still counts
 
@@ -173,6 +173,7 @@ class _SessionEngine:
             loaded = await self.store.load(unsigned)
             if loaded is not None:
                 inbound.original_id = unsigned
+                inbound.user = self._user(loaded)
                 return loaded, False
         return {}, True
 
@@ -205,9 +206,8 @@ class _SessionEngine:
             return {}, True
 
         # Per-user cutoff — "log out everywhere" / force-logout-on-change.
-        uid = candidate.get(self.user_id_key)
-        if uid not in (None, "") and iat is not None:  # 0 is an id too
-            inbound.user = user_key(uid)
+        inbound.user = self._user(candidate)  # 0 is an id too
+        if inbound.user is not None and iat is not None:
             cutoff = await self.revocation.user_cutoff(inbound.user)
             if cutoff is not None and iat < cutoff:
                 return {}, True
@@ -225,39 +225,129 @@ class _SessionEngine:
         return await self._persist_revocable(response, session, inbound)
 
     async def _persist_plain(self, response: Response, session: Session, inbound: _Inbound) -> Response:
-        if session.is_invalidated:
-            if not self.client_side and inbound.original_id:
-                await self.store.delete(inbound.original_id)
-            return self._expire_cookie(response)
         if self.client_side:
+            if session.is_invalidated:
+                return self._expire_cookie(response)
             if session.is_modified and not session:
                 return self._drop_emptied(response, inbound)
             return self._persist_cookie_store(response, session, inbound.loaded_expiry)
-        return await self._persist_server_store(response, session, inbound.original_id)
+        emit, sid = await self._persist_row(session, inbound)
+        if not emit:
+            return response
+        return (
+            self._expire_cookie(response)
+            if sid is None
+            else self._set_cookie(response, self.signer.sign(sid))
+        )
 
-    async def _persist_server_store(
-        self, response: Response, session: Session, original_id: str | None
-    ) -> Response:
-        has_content = bool(session) or session.is_modified
-        should_save = (session.is_modified or (self.rolling and not session.is_new)) and has_content
+    # -- a session can end while another request still works with it ----
+    #
+    # Whoever ends a session (a logout, ``regenerate_id()``) notes that before deleting its row, and
+    # whoever saves one looks for the note after saving. In every order of the two, either the row is
+    # deleted after it was saved, or the note is seen. ``regenerate_id()`` also notes the new id, so
+    # a logout that comes at the same time ends the new session too.
 
-        emit_cookie = False
-        sid = session.id or ""
-        if should_save:
-            if not sid:
-                sid = self.store.new_id()
-                session._id = sid
-            if original_id and original_id != sid:
-                await self.store.delete(original_id)
-            await self.store.save(sid, session.as_dict(), max_age=(self.idle_timeout or self.max_age))
-            if session.is_new or original_id != sid:
-                emit_cookie = True
-        if self.rolling and not session.is_new and sid and not emit_cookie:
-            emit_cookie = True
+    def _user(self, data: Any) -> str | None:
+        uid = data.get(self.user_id_key) if self.user_id_key else None
+        return None if uid is None or uid == "" else user_key(uid)
 
-        if emit_cookie and sid:
-            return self._set_cookie(response, self.signer.sign(sid))
-        return response
+    def _left(self, session: Session, inbound: _Inbound) -> bool:
+        """Whether this request logged the user out, although the session may go on without them."""
+        return session._cleared or (inbound.user is not None and self._user(session) != inbound.user)
+
+    def _signed_in(self, session: Session, inbound: _Inbound) -> bool:
+        """Whether this request logged a user in who was not in the session before."""
+        user = self._user(session)
+        return user is not None and user != inbound.user
+
+    async def _end_row(self, sid: str) -> None:
+        """Delete a session, and the one that a request at the same time moved its data to."""
+        end = getattr(self.store, "_end", None)
+        following: str | None = sid
+        while following:
+            sid = following
+            following = await end(sid, "") if end is not None else None
+            await self.store.delete(sid)
+
+    async def _persist_row(self, session: Session, inbound: _Inbound) -> tuple[bool, str | None]:
+        """Write a server-side session: whether to send a cookie, and its id (``None``: expire it)."""
+        original = inbound.original_id
+        left = original is not None and self._left(session, inbound)
+        if session.is_invalidated or (left and not session):
+            if original:
+                await self._end_row(original)
+            return True, None
+        if not (session.is_modified or (self.rolling and not session.is_new and bool(session))):
+            sid = session.id
+            return self.rolling and not session.is_new and bool(sid), sid
+
+        if not session.id or (left and session.id == original):
+            session._id = self.store.new_id()
+        if original is not None and not await self._replace_row(original, session, inbound, left):
+            return False, None  # it has ended meanwhile: neither save it nor touch the cookie
+        if original is None:
+            await self._save_row(session)
+        sid = session.id
+        return session.is_new or original != sid or self.rolling, sid
+
+    async def _save_row(self, session: Session) -> None:
+        await self.store.save(session.id, session.as_dict(), max_age=(self.idle_timeout or self.max_age))
+
+    async def _replace_row(self, original: str, session: Session, inbound: _Inbound, left: bool) -> bool:
+        """Save a session that was loaded as ``original``; ``False`` when that has ended meanwhile."""
+        # The data of a new login, or of a session without its user, is not that of the ended session.
+        separate = left or self._signed_in(session, inbound)
+        end = getattr(self.store, "_end", None)
+        if end is None:
+            # A store of the application: only ``load`` can tell, and only before saving.
+            if await self.store.load(original) is None:
+                if not separate:
+                    return False
+                if session.id == original:
+                    session._id = self.store.new_id()
+            await self._save_row(session)
+            if session.id != original:
+                await self.store.delete(original)
+            return True
+
+        await self._save_row(session)
+        sid = session.id
+        try:
+            if sid != original:
+                following = await end(original, "" if separate else sid)
+                await self.store.delete(original)
+                if following is None:
+                    return True
+                if left and following:
+                    await self._end_row(following)
+                if separate:
+                    return True
+            elif not await self.store._has_ended(original):  # type: ignore[attr-defined]
+                return True
+        except BaseException:
+            await self.store.delete(sid)  # nobody knows whether it may stay
+            raise
+        await self.store.delete(sid)
+        if not separate:
+            return False
+        session._id = self.store.new_id()
+        await self._save_row(session)
+        return True
+
+    async def _end_token(self, token: str, successor: str, inbound: _Inbound) -> str | None:
+        """Revoke a cookie's token; see ``InMemorySessionStore._end`` for the result."""
+        assert self.revocation is not None
+        ttl = self._revoke_ttl(inbound.loaded_expiry)
+        end = getattr(self.revocation, "_end_token", None)
+        if end is not None:
+            return await end(token, successor, ttl=ttl)  # type: ignore[no-any-return]
+        before = await self.revocation.is_token_revoked(token)
+        await self.revocation.revoke_token(token, ttl=ttl)
+        return "" if before else None
+
+    async def _end_lineage(self, token: str | None, inbound: _Inbound) -> None:
+        while token:
+            token = await self._end_token(token, "", inbound)
 
     def _persist_cookie_store(
         self, response: Response, session: Session, loaded_expiry: float | None
@@ -272,67 +362,54 @@ class _SessionEngine:
         return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=True))
 
     async def _persist_revocable(self, response: Response, session: Session, inbound: _Inbound) -> Response:
-        assert self.revocation is not None
-        remaining = self._revoke_ttl(inbound.loaded_expiry)
+        if not self.client_side:
+            # Data in the store, metadata (id/iat) in the cookie.
+            iat = await self._start_time(session, inbound)
+            emit, sid = await self._persist_row(session, inbound)
+            if not emit:
+                return response
+            if sid is None:
+                return self._expire_cookie(response)
+            return self._set_revocable_cookie(response, {"i": sid, "t": iat}, inbound)
 
+        original = inbound.original_jti
         if session.is_invalidated:
-            if not self.client_side and inbound.original_id:
-                await self.store.delete(inbound.original_id)
-            if inbound.original_jti:
-                await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
+            await self._end_lineage(original, inbound)
             return self._expire_cookie(response)
 
         # On id rotation, deny-list the prior cookie lineage so a replayed
         # pre-login cookie cannot be reused (cookie-store fixation defence).
-        # Emptying the session drops the cookie. That ends the lineage as well if it may be a logout,
-        # but not when an anonymous session loses its last key (a flash message that was shown): a
-        # login running at the same time goes on with that lineage.
-        emptied = self.client_side and session.is_modified and not session
-        logged_out = emptied and (inbound.user is not None or session._cleared)
-        if (session._regenerated or logged_out) and inbound.original_jti:
-            await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
+        # So does a logout that empties the session or takes the user out of it, but not an anonymous
+        # session that loses its last key (a flash message that was shown): a login running at the
+        # same time goes on with that lineage.
+        emptied = session.is_modified and not session
+        left = inbound.valid and self._left(session, inbound)
+        jti = original or _token()
+        if session._regenerated or left:
+            jti = _token()
+            if original is not None:
+                separate = left or self._signed_in(session, inbound)
+                following = await self._end_token(original, "" if separate else jti, inbound)
+                if left:
+                    await self._end_lineage(following, inbound)
+                if following is not None and not separate:
+                    return response  # it has ended meanwhile, and must not start anew
         if emptied:
             return self._drop_emptied(response, inbound)
 
         iat = await self._start_time(session, inbound)
-        jti = inbound.original_jti
-        if jti is None or session._regenerated:
-            jti = _token()
+        should_emit = session.is_modified or (self.rolling and not session.is_new)
+        if not (should_emit and (bool(session) or self.rolling)):
+            return response
+        return self._set_revocable_cookie(response, {"d": session.as_dict(), "t": iat, "j": jti}, inbound)
 
-        if self.client_side:
-            should_emit = session.is_modified or (self.rolling and not session.is_new)
-            if not (should_emit and (bool(session) or self.rolling)):
-                return response
-            envelope: dict[str, Any] = {"d": session.as_dict(), "t": iat, "j": jti}
-            expiry = self._compute_expiry(inbound.loaded_expiry)
-            if expiry is not None:
-                envelope["x"] = expiry
-            return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=True))
-
-        # Server-side store: data in the store, metadata (id/iat) in the cookie.
-        has_content = bool(session) or session.is_modified
-        should_save = (session.is_modified or (self.rolling and not session.is_new)) and has_content
-        emit_cookie = False
-        sid = session.id or ""
-        if should_save:
-            if not sid:
-                sid = self.store.new_id()
-                session._id = sid
-            if inbound.original_id and inbound.original_id != sid:
-                await self.store.delete(inbound.original_id)
-            await self.store.save(sid, session.as_dict(), max_age=(self.idle_timeout or self.max_age))
-            if session.is_new or inbound.original_id != sid:
-                emit_cookie = True
-        if self.rolling and not session.is_new and sid and not emit_cookie:
-            emit_cookie = True
-
-        if emit_cookie and sid:
-            envelope = {"i": sid, "t": iat}
-            expiry = self._compute_expiry(inbound.loaded_expiry)
-            if expiry is not None:
-                envelope["x"] = expiry
-            return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=False))
-        return response
+    def _set_revocable_cookie(
+        self, response: Response, envelope: dict[str, Any], inbound: _Inbound
+    ) -> Response:
+        expiry = self._compute_expiry(inbound.loaded_expiry)
+        if expiry is not None:
+            envelope["x"] = expiry
+        return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=self.client_side))
 
     def _drop_emptied(self, response: Response, inbound: _Inbound) -> Response:
         """The data was in the cookie: without a new header the browser would keep sending it."""
@@ -368,10 +445,11 @@ class _SessionEngine:
         return (_now() + self.max_age) if self.max_age else None
 
     def _revoke_ttl(self, loaded_expiry: float | None) -> int | None:
-        if loaded_expiry is not None:
-            return max(1, int(loaded_expiry - _now()))
-        # Config guarantees a finite window when revocation is enabled.
-        return self.idle_timeout or self.max_age
+        # Config guarantees a finite window when revocation is enabled. Another request may have
+        # renewed the cookie, so its own expiry is not the last one if cookies are renewed.
+        if loaded_expiry is None or self.rolling or self.idle_timeout:
+            return self.idle_timeout or self.max_age
+        return max(1, int(loaded_expiry - _now()))
 
     def _encode_and_sign(self, envelope: dict[str, Any], *, enforce_size: bool) -> str:
         signed = self.signer.sign(_b64encode(self.serializer.dumps(envelope)))

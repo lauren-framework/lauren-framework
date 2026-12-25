@@ -274,9 +274,20 @@ async def logout(self, session: Session) -> dict:
     The same holds when a handler empties the session, with `session.clear()` or by
     deleting the last key: the browser is told to drop the cookie, but a copy of it
     keeps working. Use `invalidate()` to log somebody out. With a `revocation_store`,
-    `clear()` refuses the copy too, but only if the session is still empty at the end of
-    the request: after `session.clear()` and a new flash message, a copy of the old
-    cookie keeps working.
+    `clear()` refuses the copy too.
+
+### A logout while other requests are running
+
+A session that has ended stays ended, also when a slower request of the same browser loaded it before the logout and
+saves it afterwards. What that request wrote to the session is dropped, and it sets no cookie. A session ends when a
+handler calls `invalidate()` or `clear()`, or takes the user (`user_id_key`) out of it. What the handler leaves in the
+session, such as a flash message, moves to a new id. A login is never dropped: if the session it started from has ended
+meanwhile, it gets one of its own.
+
+This holds for `InMemorySessionStore`, for every [`Store`](#any-store), and for the cookie store with a
+[`revocation_store`](#revocation). They remember for a day that a session has ended. With a `SessionStore` you wrote
+yourself, lauren can only call `load()` once more before it saves. That covers a logout that is over by then, not one
+that happens between the two calls. Put a `Store` behind `StoreSessionStore` if you need the guarantee.
 
 ---
 

@@ -47,6 +47,7 @@ structured error sent back to the client.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json as _jsonlib
 import logging
 import uuid
@@ -71,6 +72,7 @@ from .exceptions import (
 from ._http._fields import check_field
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
 from ._eager import start_task
+from ._stalled import drop_connection
 from ._wsproto import (
     DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
     EMPTY_EMITS,
@@ -557,6 +559,14 @@ def _is_method_target(fn: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+#: How long a close frame may take to go out before the connection is dropped, in seconds.
+_CLOSE_TIMEOUT = 1.0
+
+#: After so many messages a WebSocket lets the event loop go on. A handler that only sends would
+#: else never let it, nor learn that the client has left: some servers' ``send()`` never waits then.
+_TURN = 64
+
+
 class WebSocket(UrlAccess):
     """A live WebSocket connection.
 
@@ -627,6 +637,10 @@ class WebSocket(UrlAccess):
         self._busy = False
         #: Serialises sends when frames are handled concurrently (the runtime sets it).
         self._send_lock: asyncio.Lock | None = None
+        #: The task that ends the shared connection (:meth:`_drop`); kept so that it is not collected.
+        self._dropping: asyncio.Task[None] | None = None
+        #: Counts the messages sent, see ``_TURN``.
+        self._sends = 0
         self._connection_id: str | None = None
         #: Cleanups run once after ``@on_disconnect``, by owner; ``None`` once they ran.
         self._close_hooks: dict[Any, Callable[[], Awaitable[None]]] | None = {}
@@ -893,6 +907,9 @@ class WebSocket(UrlAccess):
         else:
             async with lock:
                 await self._send(message)
+        self._sends += 1
+        if not self._sends % _TURN:
+            await asyncio.sleep(0)
 
     def _encode_json(self, data: Any) -> str:
         """The app's JSON encoder as ``data -> str`` (what protocols encode frames with)."""
@@ -916,12 +933,15 @@ class WebSocket(UrlAccess):
             lock = wire._send_lock
             if lock is None:
                 await wire._send({"type": "websocket.send", "text": frame})
-                return
-            await lock.acquire()
-            try:
-                await wire._send({"type": "websocket.send", "text": frame})
-            finally:
-                lock.release()
+            else:
+                await lock.acquire()
+                try:
+                    await wire._send({"type": "websocket.send", "text": frame})
+                finally:
+                    lock.release()
+            wire._sends += 1
+            if not wire._sends % _TURN:
+                await asyncio.sleep(0)
         elif isinstance(frame, bytes):
             await self.send_bytes(frame)
         else:
@@ -1052,20 +1072,57 @@ class WebSocket(UrlAccess):
     async def _abort(self, code: int, reason: str) -> None:
         """Close a connection whose peer may not be reading, from outside its frame loop.
 
-        The close frame gets one second to go out; then the connection counts as
-        closed either way and the frame loop stops waiting for the peer.
+        See :meth:`_hang_up`. The frame loop stops waiting for the peer.
         """
         if self._state_code == self.STATE_CLOSED:
             return
         try:
-            async with asyncio.timeout(1.0):
-                await self.close(code, reason)
-        except Exception:
-            pass  # the transport is stuck or gone; the state below is what counts
+            await self._hang_up(code, reason)
         finally:
-            self._state_code = self.STATE_CLOSED
             if self._read_scope is not None and not self._busy:
                 self._read_scope.cancel()
+
+    async def _hang_up(self, code: int, reason: str = "") -> None:
+        """:meth:`close` for a peer that may not be reading.
+
+        The close frame gets one second to go out. Then the connection counts as closed and lost,
+        and is dropped (:meth:`_drop`).
+        """
+        if self._state_code == self.STATE_CLOSED:
+            return
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT):
+                await self.close(code, reason)
+        except TimeoutError:
+            self._drop()
+        except Exception:
+            pass  # the transport is gone; the state below is what counts
+        finally:
+            self._state_code = self.STATE_CLOSED
+
+    def _drop(self) -> None:
+        """End a connection that takes nothing, and whatever still waits for it to do so."""
+        loop = asyncio.get_running_loop()
+        # With a server whose connection cannot be ended, a handler that sends would wait on.
+        loop.call_later(_CLOSE_TIMEOUT, self._release_handler)
+        self._lost = True
+        wire = self._carrier
+        if wire is not None:  # the client gets a close frame, if it takes one
+            wire._lost = True
+            code = 1011 if self.close_code is None else self.close_code
+            self._dropping = loop.create_task(wire._abort(code, self.close_reason))
+            return
+        drop_connection(self._send)
+
+    @property
+    def _stuck(self) -> bool:
+        """The connection was dropped, and a send still waits for it."""
+        wire = self._carrier or self
+        return wire._lost and wire._send_lock is not None and wire._send_lock.locked()
+
+    def _release_handler(self) -> None:
+        if self._read_scope is not None and self._stuck:
+            self._read_scope.cancel()
 
     # -- Internal ---------------------------------------------------------
 
@@ -1181,6 +1238,11 @@ class BroadcastGroup:
     to the code using it; slow clients then no longer hold up a broadcast.
     """
 
+    #: Seconds a client may take for one message of :meth:`broadcast` or :meth:`emit`. One that has
+    #: not taken it by then is disconnected (1013); until then the caller waits for it. ``None``
+    #: waits without a limit: any client can then hold up those who write to its group.
+    send_timeout: float | None = 20.0
+
     def __init__(self) -> None:
         # ``_members[name]`` is a set of live WebSocket objects. We use
         # ``set`` (identity-hashed) rather than a list so unsubscribe is
@@ -1283,6 +1345,9 @@ class BroadcastGroup:
         raises) are detected and removed from the group automatically
         so broadcast storms don't repeat doomed sends.
 
+        All members are sent to at the same time. The call returns when each has taken the
+        message, or after :attr:`send_timeout` seconds: who has not is disconnected.
+
         A message that cannot be encoded raises before anybody gets it,
         and nobody leaves the group.
 
@@ -1312,33 +1377,105 @@ class BroadcastGroup:
                     known[key] = self._frame_for(ws, protocol, message, as_bytes, texts)
                 frame = known[key]
             frames.append(frame)
-        for ws, frame in zip(away, frames[len(targets) :]):
-            await ws._recovery.send_late(frame)
+        return await self._deliver(group, targets, away, frames, message)
+
+    @staticmethod
+    async def _send_to(ws: WebSocket, frame: Any, message: Any = None) -> bool | None:
+        """Send one member its frame: ``True`` when it went out, ``None`` when the member is dead."""
+        try:
+            if isinstance(frame, bytes):
+                await ws.send_bytes(frame)
+            elif frame is not None:
+                await ws.send_frame(frame)
+            elif isinstance(message, str):
+                await ws.send_text(message)
+            else:
+                await ws.send_json(message)
+            return True
+        except Exception:
+            if getattr(ws, "_state_code", None) == WebSocket.STATE_CONNECTING:
+                return False  # not accepted yet, so not dead either
+            recovery = getattr(ws, "_recovery", None)
+            if recovery is not None and await recovery.send_late(frame):
+                return False  # its client gets the message when it is back
+            return None  # likely a closed socket
+
+    @staticmethod
+    async def _keep_for(ws: WebSocket, frame: Any) -> bool | None:
+        await ws._recovery.send_late(frame)
+        return False
+
+    async def _deliver(
+        self,
+        group: str,
+        targets: list[WebSocket],
+        away: list[WebSocket],
+        frames: list[Any],
+        message: Any = None,
+    ) -> int:
+        """Send to all members at once; returns how many took the message in time.
+
+        ``frames`` are those of ``targets``, then those of ``away``. A member that takes nothing
+        holds up neither the others nor, beyond ``send_timeout``, the caller. The lock of each
+        connection keeps its messages in order.
+        """
         sent = 0
         dead: list[WebSocket] = []
-        for ws, frame in zip(targets, frames):
-            try:
-                if isinstance(frame, bytes):
-                    await ws.send_bytes(frame)
-                elif frame is not None:
-                    await ws.send_frame(frame)
-                elif isinstance(message, str):
-                    await ws.send_text(message)
-                else:
-                    await ws.send_json(message)
+        waiting: dict[asyncio.Task[bool | None], WebSocket] = {}
+        for index, (ws, frame) in enumerate(zip([*targets, *away], frames)):
+            late = index >= len(targets)
+            task = start_task(self._keep_for(ws, frame) if late else self._send_to(ws, frame, message))
+            if not task.done():
+                waiting[task] = ws
+            elif task.result():
                 sent += 1
-            except Exception:
-                if getattr(ws, "_state_code", None) == WebSocket.STATE_CONNECTING:
-                    continue  # not accepted yet, so not dead either
-                recovery = getattr(ws, "_recovery", None)
-                if recovery is not None and await recovery.send_late(frame):
-                    continue  # its client gets the message when it is back
-                # The sender errored — likely a closed socket. Collect
-                # for post-loop eviction (so we don't mutate the group
-                # while iterating) and continue.
+            elif task.result() is None:
                 dead.append(ws)
+        if waiting:
+            try:
+                done, stalled = await asyncio.wait(waiting, timeout=self.send_timeout)
+                for task in done:
+                    if task.result():
+                        sent += 1
+                    elif task.result() is None:
+                        dead.append(waiting[task])
+                if stalled:
+                    dead += await self._disconnect([waiting[task] for task in stalled])
+            finally:
+                for task in waiting:
+                    task.cancel()  # what the caller no longer waits for is not sent
         await self._evict(group, dead)
         return sent
+
+    async def _disconnect(self, stalled: list[WebSocket]) -> list[WebSocket]:
+        """Drop members that take nothing; returns those who cannot come back to their groups."""
+        logging.getLogger("lauren").warning(
+            "disconnecting %d WebSocket client(s): a broadcast was not taken within %ss",
+            len(stalled),
+            self.send_timeout,
+        )
+        wires: dict[int, Any] = {}
+        for ws in stalled:
+            recovery = getattr(ws, "_recovery", None)
+            wire = recovery.transport if recovery is not None else getattr(ws, "_carrier", None) or ws
+            if hasattr(wire, "_abort"):  # else a stand-in for a ``WebSocket``
+                wires[id(wire)] = wire
+        if wires:
+            # Tasks of their own: the caller may be cancelled, or be a handler of such a connection.
+            loop = asyncio.get_running_loop()
+            context = contextvars.Context
+            await asyncio.wait(
+                [
+                    loop.create_task(wire._abort(1013, "slow_consumer"), context=context())
+                    for wire in wires.values()
+                ]
+            )
+        gone = []
+        for ws in stalled:
+            recovery = getattr(ws, "_recovery", None)
+            if recovery is None or not recovery.away:
+                gone.append(ws)
+        return gone
 
     @staticmethod
     def _frame_for(ws: WebSocket, protocol: Any, message: Any, as_bytes: bool, texts: dict[int, str]) -> Any:
@@ -1385,22 +1522,7 @@ class BroadcastGroup:
         for ws in members:
             if id(ws._protocol) not in frames:
                 frames[id(ws._protocol)] = encode_group_event(ws._protocol, event, text, attachments, encode)
-        for ws in away:
-            await ws._recovery.send_late(frames[id(ws._protocol)])
-        sent = 0
-        dead: list[WebSocket] = []
-        for ws in targets:
-            frame = frames[id(ws._protocol)]
-            try:
-                await ws.send_frame(frame)
-                sent += 1
-            except Exception:
-                if ws._state_code == WebSocket.STATE_CONNECTING:
-                    continue
-                if ws._recovery is None or not await ws._recovery.send_late(frame):
-                    dead.append(ws)
-        await self._evict(group, dead)
-        return sent
+        return await self._deliver(group, targets, away, [frames[id(ws._protocol)] for ws in members])
 
     async def _receivers(
         self, group: str, exclude: AnyWebSocket | None

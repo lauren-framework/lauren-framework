@@ -7,6 +7,60 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.3] - 2026-12-25
+
+**What to do when you upgrade.** Look at this if you use `BroadcastGroup` without `ChannelsModule`: a client that does not
+take a message of `broadcast()` or `emit()` within 20 seconds is now disconnected (code `1013`). Until now everybody who
+wrote to the group waited for it. If your clients can need longer, for messages of several megabytes or on very slow
+networks, provide a subclass with a higher `send_timeout`; `send_timeout = None` brings the old waiting back
+(`docs/guides/websockets.md`). If you keep sessions in a `SessionStore` of your own, see the first entry below.
+
+### Security
+
+- **A logout could be undone.** You are affected if you keep sessions on the server (`InMemorySessionStore`, a `Store`
+  such as Redis, or a `SessionStore` of your own), or if you use the cookie store with a `revocation_store` and call
+  `session.regenerate_id()` outside the login. When a request of the same session was still running during the logout
+  and then saved the session, the user was logged in again: with the old cookie in the first case, with a new one in the
+  second. Somebody with a stolen cookie could provoke this with slow requests. A session that has ended now stays ended;
+  what the slower request wrote is dropped. Affected: 1.8.0 to 1.16.2 (cookie store: from 1.8.1). Until you can upgrade,
+  set a `revocation_store` and call `revoke_user()` at logout, which logs the user out everywhere. What apps notice:
+    - `session.clear()` ends the session even if something is put into it afterwards, and so does taking the user
+      (`user_id_key`) out of it. What is left moves to a new session id.
+    - A `Store` gets one small key per ended session (`ended:<id>`), which expires after a day, and one more request
+      each time a loaded session is saved.
+    - With a `SessionStore` of your own, `load()` is called once more before a loaded session is saved. That covers a
+      logout that is over by then, not one at the very same moment. For the full guarantee, use a `Store` with
+      `StoreSessionStore`.
+    - While workers with 1.16.2 and 1.16.3 share a store, the older ones can still bring a session back.
+- **One client could stop a whole WebSocket room.** You are affected if you use `BroadcastGroup` without
+  `ChannelsModule`. A client that stayed connected but stopped reading blocked `broadcast()` and `emit()` for good, and
+  with them every handler that wrote to the room. All members are now sent to at the same time, and one that has not
+  taken the message after `BroadcastGroup.send_timeout` (20 seconds) is disconnected. Such a client also outlived
+  `idle_timeout`, the heartbeat timeout of Socket.IO and the disconnection of slow `channels.stream()` readers, because
+  those waited for it as well. They now end the connection. Affected: all versions up to 1.16.2 (timeouts: from 1.14.0;
+  `channels.stream()`: from 1.15.0). Until you can upgrade, import `ChannelsModule`, or set `TCP_USER_TIMEOUT` to 30
+  seconds or more on the listening socket (Linux). What this does not change:
+    - `await ws.send_json(...)` in a handler, other event streams and downloads still wait for their own client without a
+      limit. The WebSocket guide shows how to set one.
+    - Only uvicorn lets lauren end the TCP connection itself. With other servers everything of the app is released, but
+      the socket stays open until the client reads or leaves.
+- **A client that left could freeze the worker.** You are affected if a stream (`EventStream`, `StreamingResponse[T]`,
+  `Response.stream`, `Response.sse`) or a WebSocket handler sends without ever waiting for anything else, such as a
+  generator over data in memory or a synchronous source. When its client left, uvicorn's `send()` returned at once every
+  time, nothing else ran in that worker any more, and nobody noticed that the client was gone: an endless producer froze
+  the worker for good, a finite one until it was done. Streams now let other work run every 20 ms, WebSockets after every
+  64 messages. Affected: all versions up to 1.16.2. Until you can upgrade, put `await asyncio.sleep(0)` into the loop.
+- **"Log out everywhere" could lose against an older one.** You are affected if you call `revoke_user()` with a shared
+  `Store` such as Redis. When two calls for one user overlapped, the earlier time could overwrite the later one. A
+  session that began between them, for example the one of somebody who knew the password, then stayed valid. The time
+  now never goes back. Affected: 1.11.0 to 1.16.2. There is no workaround. `revoke_user()` now takes a short lock
+  (`lock:user:<id>`); if it cannot get it within 5 seconds, it writes without.
+
+### Changed
+
+- A `broadcast()` to very many clients takes somewhat longer, because each send is a task of its own: for 1,000 clients
+  that all read, 1.0 instead of 0.4 ms on Python 3.12, 2.9 instead of 0.5 ms on 3.11.
+
 ## [1.16.2] - 2026-12-25
 
 **What to do when you upgrade.** The change most likely to break an app that works today: `ProxyConfig` no longer reads the
@@ -2104,7 +2158,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.2...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.3...HEAD
+[1.16.3]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.2...v1.16.3
 [1.16.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0

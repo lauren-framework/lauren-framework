@@ -123,8 +123,8 @@ class InMemoryRevocationStore:
         sweep_interval: float = 60.0,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        # token_id -> True (presence is the deny-list entry)
-        self._tokens: TTLMap[bool] = TTLMap(
+        # token_id -> the token that followed it, or "" (presence is the deny-list entry)
+        self._tokens: TTLMap[str] = TTLMap(
             max_entries=max_entries, sweep_interval=sweep_interval, clock=clock
         )
         # user_id -> cutoff epoch (wall-clock seconds)
@@ -134,7 +134,7 @@ class InMemoryRevocationStore:
         self._lock = threading.Lock()
         self._warned = False
 
-    def _put(self, entries: TTLMap[bool] | TTLMap[float], key: str, value: object, ttl: int | None) -> None:
+    def _put(self, entries: TTLMap[str] | TTLMap[float], key: str, value: object, ttl: int | None) -> None:
         now = entries.clock()
         entries.maybe_sweep(now)
         evicted = entries.put(key, value, (now + ttl) if ttl else None, now)  # type: ignore[arg-type]
@@ -149,7 +149,16 @@ class InMemoryRevocationStore:
 
     async def revoke_token(self, token_id: str, *, ttl: int | None = None) -> None:
         with self._lock:
-            self._put(self._tokens, token_id, True, ttl)
+            self._put(self._tokens, token_id, "", ttl)
+
+    async def _end_token(self, token_id: str, successor: str, *, ttl: int | None) -> str | None:
+        """Like ``revoke_token``; the result is that of ``InMemorySessionStore._end``."""
+        with self._lock:
+            entry = self._tokens.get(token_id, self._tokens.clock())
+            if entry is not None:
+                return entry[0]
+            self._put(self._tokens, token_id, successor, ttl)
+            return None
 
     async def is_token_revoked(self, token_id: str) -> bool:
         with self._lock:
