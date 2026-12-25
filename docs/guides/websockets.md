@@ -75,7 +75,7 @@ Three method-level decorators describe a connection's lifecycle:
 |---|---|---|
 | `@on_connect` | After the ASGI handshake completes | Call `await ws.accept()` to accept; return without accepting to reject. |
 | `@on_message("event")` | A frame with `{"event": "name", ...}` arrives | One method per event name. Multiple decorators stack. |
-| `@on_disconnect` | The connection closes (peer or server-initiated) | Best-effort. Exceptions here are logged but don't affect the response. |
+| `@on_disconnect` | The connection ends: the peer or the server closed it, or its task was cancelled | Once for every connection whose `@on_connect` completed. Exceptions are logged. |
 | `@on_error` | Any exception other than `WebSocketDisconnect` escapes a handler | Returning normally resumes the dispatch loop. |
 
 ```python

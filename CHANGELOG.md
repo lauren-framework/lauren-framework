@@ -88,6 +88,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
+  the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
+  and when an interceptor failed after `@on_connect`.
 - `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
   cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
   cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow

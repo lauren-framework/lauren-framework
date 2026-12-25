@@ -1446,6 +1446,26 @@ async def handle_websocket(
             owning_module=owning_module,
         )
 
+    # ``@on_connect`` completed (a gateway without one: the connection was accepted), so
+    # ``@on_disconnect`` is due, once, however the connection ends.
+    opened = False
+
+    async def _run_on_disconnect() -> None:
+        if gateway.on_disconnect is None:
+            return
+        try:
+            await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
+        except Exception:
+            _stdlib_logging.getLogger("lauren").exception("Error in @on_disconnect handler")
+
+    async def _abandon() -> None:
+        """End a connection that does not reach the message loop."""
+        try:
+            if opened:
+                await _run_on_disconnect()
+        finally:
+            await _release_connection(ws, container, request_cache)
+
     # ---- Guards + @on_connect (+ interceptors) ----
     #
     # Effective chains: global guards run FIRST (same as HTTP), then
@@ -1541,10 +1561,13 @@ async def handle_websocket(
         # --- @on_connect (optionally wrapped by interceptors) ---
         async def _run_connect() -> Any:
             """Run @on_connect + auto-accept; innermost of the interceptor chain."""
+            nonlocal opened
             if gateway.on_connect is not None:
                 await _run_hook(gateway.on_connect, gateway.on_connect_extractions)
+                opened = True
             if ws.connection_state == ws.STATE_CONNECTING:
                 await ws.accept()
+            opened = True
 
         if _effective_interceptors:
             await apply_interceptors(
@@ -1577,10 +1600,10 @@ async def handle_websocket(
             path=path,
             error=type(exc).__name__,
         )
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
     except asyncio.CancelledError:
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         raise
     except ForbiddenError as exc:
         # A topic policy (``lauren.channels``) refused a join in ``@on_connect``.
@@ -1588,14 +1611,14 @@ async def handle_websocket(
             await _reject_failed_connect(ws, send)
         else:
             await ws.close(code=1008, reason=exc.code)
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
     except Exception:
         # Any unexpected error during @on_connect → internal error
         # close. The hook machinery itself shouldn't leak exceptions to
         # the wire, so we log with traceback but send only the code.
         await _reject_failed_connect(ws, send)
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
 
     # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
@@ -1609,20 +1632,6 @@ async def handle_websocket(
         assert ws_ctx is not None
         duration = _time.perf_counter() - ws_ctx.started_at
         return WebSocketClosed(context=ws_ctx, close_code=close_code, duration_s=duration)
-
-    if accepted and signals is not None and signals.wants(WebSocketConnected):
-        try:
-            await signals._emit_to_all(
-                WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol)
-            )
-        except asyncio.CancelledError:  # the frame loop's cleanup is not armed yet
-            try:
-                await _release_connection(ws, container, request_cache)
-            finally:
-                event = _closed_event(ws.close_code or _CANCELLED_CLOSE_CODE)
-                if event is not None:
-                    signals.emit_sync(event)
-            raise
 
     # ---- Message dispatch loop ----
 
@@ -1704,12 +1713,16 @@ async def handle_websocket(
         if ws._send_lock is None:
             ws._send_lock = asyncio.Lock()
         runner = _FrameRunner(gateway, ws, _run_hook, _on_frame_error)
-    if heartbeat_interval:
-        ws._heartbeat_ack = asyncio.Event()
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
-        )
     try:
+        if accepted and signals is not None and signals.wants(WebSocketConnected):
+            await signals._emit_to_all(
+                WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol)
+            )
+        if heartbeat_interval:
+            ws._heartbeat_ack = asyncio.Event()
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
+            )
         with anyio.CancelScope() as ws._read_scope:  # ``ws._abort`` ends a loop waiting for its peer
             while ws.connected:
                 try:
@@ -1772,13 +1785,7 @@ async def handle_websocket(
                 if runner is not None:
                     await runner.close()
                 # ---- @on_disconnect + scope cleanup ----
-                try:
-                    if gateway.on_disconnect is not None:
-                        await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
-                except Exception:
-                    import logging as _logging
-
-                    _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
+                await _run_on_disconnect()
                 # If the loop exited without peer disconnect, ensure we emitted
                 # a close frame so the client doesn't hang.
                 if ws.connected:
