@@ -26,6 +26,7 @@ from .._di.custom import CustomProvider
 from .._commands._registry import CommandRegistry
 from .._discovery import DiscoveryIndex, build_discovery_index, registered_markers
 from .._events import EventBus, compile_events, install_events
+from .._http._early_hints import EXTENSION as _EARLY_HINTS, track_hints as _track_hints
 from .._http._file import FileResponse
 from .._http._policy import (
     compile_http_policies,
@@ -2786,8 +2787,11 @@ class LaurenApp:
                         # is read.
                         if compiled.content_gate is not None:
                             self._enforce_content_type(req2, compiled.content_gate, compiled.path_template)
-                        if compiled.http_policy is not None and compiled.http_policy.require_if_match:
-                            _require_if_match(req2)
+                        if compiled.http_policy is not None:
+                            if compiled.http_policy.require_if_match:
+                                _require_if_match(req2)
+                            if compiled.http_policy.early_hints:
+                                await req2.send_early_hints(*compiled.http_policy.early_hints)
                         # Response negotiation (``produces=``): chosen once, before
                         # interceptors, so a response cache can key on it.
                         _negotiation = compiled.negotiation
@@ -3296,6 +3300,8 @@ class LaurenApp:
         if _obs.signals is not None and _obs.signals.wants(RequestFinished):
             # Somebody listens: learn what reached the server (bytes, whether it started).
             send = _ctx._counter = _observe.CountingSend(send)
+        if _EARLY_HINTS in (scope.get("extensions") or ()):
+            send = _track_hints(request, scope, send)
         try:
             response = await self.handle(request)
             _life = request._life

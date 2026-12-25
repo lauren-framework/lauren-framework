@@ -99,6 +99,7 @@ lauren/                      — framework package
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
 ├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
 ├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
+├── _eager.py                — start_task: a task that runs up to its first suspension at once (3.12+), scheduled on 3.11
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
 ├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _context.py              — request context: `RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope` (private; public surface `lauren.observability`)
@@ -107,7 +108,7 @@ lauren/                      — framework package
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
-├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
+├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`), `103 Early Hints` (`_early_hints`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
 ├── _loaded.py               — `loaded("_channels._hub")`: an optional subsystem's module if something imported it (a leaf: no lauren imports)

@@ -177,6 +177,66 @@ async def test_a_message_guard_lives_as_long_as_its_scope(scope: Scope, expected
     assert len(built) == expected
 
 
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [(Scope.SINGLETON, 1), (Scope.REQUEST, 2), (Scope.TRANSIENT, 6)],
+)
+async def test_a_message_interceptor_lives_as_long_as_its_scope(scope: Scope, expected: int) -> None:
+    built: list[Any] = []
+
+    @injectable(scope=scope)
+    class Inner:
+        def __init__(self) -> None:
+            built.append(self)
+
+        async def intercept(self, ctx: Any, call_handler: Any) -> Any:
+            return f"inner({await call_handler.handle()})"
+
+    @injectable()
+    class Outer:
+        async def intercept(self, ctx: Any, call_handler: Any) -> Any:
+            return f"outer({await call_handler.handle()})"
+
+    @ws_controller("/wrapped")
+    class Gateway:
+        @on_message("x")
+        @use_interceptors(Outer, Inner)
+        async def x(self, body: Json[str]) -> str:
+            return body
+
+    app = _app(Gateway, providers=(Outer, Inner))
+    for _ in range(2):
+        async with WsTestClient(app).connect("/wrapped") as ws:
+            for body in ("a", "b", "c"):
+                assert await ws.request("x", body) == f"outer(inner({body}))"
+
+    assert len(built) == expected
+
+
+async def test_a_replaced_singleton_interceptor_takes_effect_on_an_open_connection() -> None:
+    @injectable()
+    class Tag:
+        name = "old"
+
+        async def intercept(self, ctx: Any, call_handler: Any) -> Any:
+            return f"{self.name}:{await call_handler.handle()}"
+
+    @ws_controller("/swap")
+    class Gateway:
+        @on_message("x")
+        @use_interceptors(Tag)
+        async def x(self) -> str:
+            return "ran"
+
+    app = _app(Gateway, providers=(Tag,))
+    async with WsTestClient(app).connect("/swap") as ws:
+        assert await ws.request("x") == "old:ran"
+        replacement = Tag()
+        replacement.name = "new"
+        app.container.set_singleton(Tag, replacement)
+        assert await ws.request("x") == "new:ran"
+
+
 async def test_a_replaced_singleton_guard_takes_effect_on_an_open_connection() -> None:
     @injectable()
     class Guard:

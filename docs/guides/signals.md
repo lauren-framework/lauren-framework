@@ -95,7 +95,7 @@ WebSocket connections emit three more ([WebSockets](websockets.md)):
 |---|---|---|
 | `WebSocketConnected` | The connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | After each inbound frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | After `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | Once per `WebSocketConnected`, after `@on_disconnect` and scope teardown, also when the connection's task is cancelled | `context`, `close_code`, `duration_s` |
 
 The [application event bus](events.md) adds one more:
 
