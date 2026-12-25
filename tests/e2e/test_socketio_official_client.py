@@ -339,6 +339,75 @@ RECOVERY_CLIENT = textwrap.dedent(
 )
 
 
+BROADCAST_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import BroadcastGroup, LaurenFactory, module
+    from lauren.channels import ChannelsModule
+    from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            def __init__(self, rooms: BroadcastGroup) -> None:
+                self.rooms = rooms
+
+            @on_socketio_event("connect")
+            async def joined(self, conn: SocketIOConnection) -> None:
+                await self.rooms.subscribe("room", conn.websocket)
+
+            @on_socketio_event("go")
+            async def go(self, conn: SocketIOConnection) -> int:
+                await self.rooms.emit("room", "news", 1, {"file": b"\\x01\\xff"}, None)
+                await self.rooms.emit("room", "others", exclude=conn.websocket)
+                await self.rooms.broadcast("room", {"event": "joined"})
+                await self.rooms.broadcast("room", "42 is the answer")
+                return await self.rooms.emit("room", "end")
+
+        return socketio_controller("/socket.io/", namespace=namespace)(Gateway)
+
+
+    port, *options = sys.argv[1:]
+
+
+    @module(
+        controllers=[gateway("/"), gateway("/admin")],
+        imports=[ChannelsModule.for_root()] if options else [],
+    )
+    class AppModule: ...
+
+
+    uvicorn.run(LaurenFactory.create(AppModule), host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Two namespaces in one room; prints what each received, and why it was disconnected if it was.
+BROADCAST_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const url = `http://127.0.0.1:${process.argv[2]}`;
+    const seen = { root: [], admin: [] };
+    const root = io(url, { transports: ["websocket"], reconnection: false });
+    const admin = io(url + "/admin", { transports: ["websocket"], reconnection: false });
+    const finish = () => { console.log(JSON.stringify(seen)); process.exit(0); };
+    let open = 2;
+    for (const [name, socket] of Object.entries({ root, admin })) {
+      socket.onAny((event, ...args) => {
+        seen[name].push([event, ...args.map((a) => (a && a.file ? Buffer.from(a.file).toString("hex") : a))]);
+        if (event === "end" && --open === 0) finish();
+      });
+      socket.on("disconnect", (reason) => { seen[name].push(["disconnect", reason]); finish(); });
+    }
+    const joined = (socket) => new Promise((resolve) => socket.on("connect", resolve));
+    Promise.all([joined(root), joined(admin)]).then(() => setTimeout(() => root.emit("go"), 200));
+    setTimeout(finish, 20000);
+    """
+)
+
+
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -413,10 +482,15 @@ def _server(
                 server.wait()
 
 
-def _outcome(node_modules: Path, tmp_path: Path, server_code: str, client_code: str) -> dict[str, Any]:
+def _outcome(
+    node_modules: Path, tmp_path: Path, server_code: str, client_code: str, *arguments: str
+) -> dict[str, Any]:
     """Run the client against the server for four seconds and return what it printed."""
     port = _free_port()
-    with _script(node_modules, client_code) as client_script, _server(tmp_path, server_code, port):
+    with (
+        _script(node_modules, client_code) as client_script,
+        _server(tmp_path, server_code, port, *arguments),
+    ):
         # 4 s is more than three times pingInterval + pingTimeout (1.2 s): without server PINGs the
         # client would have reported "ping timeout" long before.
         done = subprocess.run(
@@ -547,3 +621,17 @@ def test_the_official_client_recovers_after_a_lost_connection_but_not_after_a_re
         ],
         ["connect 3 recovered false same id false", "name amy", f"news live {namespace}", "news welcome"],
     ]
+
+
+@pytest.mark.parametrize("options", [[], ["channels"]], ids=["one-process", "channels"])
+def test_the_official_client_receives_what_is_sent_to_a_group(
+    node_modules: Path, tmp_path: Path, options: list[str]
+) -> None:
+    outcome = _outcome(node_modules, tmp_path, BROADCAST_SERVER, BROADCAST_CLIENT, *options)
+    everybody = [
+        ["news", 1, "01ff", None],
+        ["message", {"event": "joined"}],
+        ["message", "42 is the answer"],
+        ["end"],
+    ]
+    assert outcome == {"root": everybody, "admin": [everybody[0], ["others"], *everybody[1:]]}

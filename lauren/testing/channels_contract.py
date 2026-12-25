@@ -130,13 +130,16 @@ async def _round_trip(make: MakeNodes, settle: float) -> None:
         ),
         _message("room:été 1", "plain é".encode(), event=None, format="text"),
         _message("room:été 1", b"\x00\xff\x80", event=None, format="bytes"),
+        _message(
+            "room:été 1", b'[1,{"_placeholder":true,"num":0}]', format="args", attachments=(b"\x00\xff",)
+        ),
     ]
     async with _nodes(make, 2) as (a, b), b.subscribe("room:été 1") as subscription:
         ids = [await a.publish(message) for message in messages]
         received = await _take(subscription, len(messages), settle)
     _expect(all(isinstance(i, str) and i for i in ids), "publish() returns a nonempty id")
     for sent, got in zip(messages, received):
-        for name in ("topic", "event", "data", "origin_node", "exclude", "format"):
+        for name in ("topic", "event", "data", "origin_node", "exclude", "format", "attachments"):
             _expect(getattr(got, name) == getattr(sent, name), f"{name} survives the trip unchanged")
         _expect(dict(got.headers) == dict(sent.headers), "headers survive the trip unchanged")
 

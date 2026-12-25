@@ -517,34 +517,74 @@ class AppModule: pass
 
 ## Broadcasting with `BroadcastGroup`
 
-Socket.IO controllers share the `BroadcastGroup` provider with plain WebSocket
-gateways (see [WebSockets → Broadcasting](websockets.md#broadcasting-and-rooms)).
-Inject it via the constructor; a connection leaves its rooms when it ends:
+Rooms are [`BroadcastGroup`](websockets.md#broadcasting-and-rooms) groups, shared with plain WebSocket gateways. Inject
+the group via the constructor, subscribe `conn.websocket`, and `emit` to the room. A connection leaves its rooms when it
+ends.
 
+<!-- docs-contract: run -->
 ```python
-from lauren import BroadcastGroup
-from lauren.socketio import socketio_controller, on_socketio_event, SocketIOConnection
+import asyncio
+
+from lauren import BroadcastGroup, LaurenFactory, module
+from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+from lauren.testing import WsTestClient
 
 @socketio_controller("/socket.io/")
 class ChatGateway:
     def __init__(self, rooms: BroadcastGroup) -> None:
         self._rooms = rooms
 
-    @on_socketio_event("connect")
-    async def on_connect(self, conn: SocketIOConnection) -> None:
-        await conn.emit("welcome", {"sid": conn.sid})
-
     @on_socketio_event("join")
-    async def join_room(self, conn: SocketIOConnection, data: dict) -> None:
-        room = data.get("room", "lobby")
+    async def join_room(self, conn: SocketIOConnection, room: str) -> None:
         await self._rooms.subscribe(room, conn.websocket)
-        await self._rooms.broadcast(room, {"event": "joined", "sid": conn.sid}, exclude=conn.websocket)
+        await self._rooms.emit(room, "joined", {"sid": conn.sid}, exclude=conn.websocket)
 
-    @on_socketio_event("message")
-    async def send_message(self, conn: SocketIOConnection, data: dict) -> None:
-        room = data.get("room", "lobby")
-        await self._rooms.broadcast(room, {"event": "message", "text": data.get("text", "")})
+    @on_socketio_event("say")
+    async def say(self, conn: SocketIOConnection, room: str, text: str) -> None:
+        await self._rooms.emit(room, "said", text, {"by": conn.sid})
+
+@module(controllers=[ChatGateway])
+class ChatModule: ...
+
+async def main() -> None:
+    client = WsTestClient(LaurenFactory.create(ChatModule))
+    async with client.connect("/socket.io/") as ws:
+        await ws.receive_text()  # the Engine.IO handshake
+        await ws.receive_text()  # the CONNECT answer
+        await ws.send_text('42["join","lobby"]')
+        await ws.send_text('42["say","lobby","hello"]')
+        assert (await ws.receive_text()).startswith('42["said","hello",{"by":')
+
+asyncio.run(main())
 ```
+
+```javascript
+socket.emit("join", "lobby");
+socket.on("said", (text, { by }) => console.log(by, text));
+```
+
+`await rooms.emit(room, event, *args, exclude=None)` returns how many members got the event:
+
+* It takes any number of arguments, like `conn.emit`. `bytes`, `bytearray` and `memoryview` values, also inside lists and
+  dicts, arrive as binary data.
+* Each member gets it in the namespace it subscribed from. `exclude` is the `conn.websocket` of the one to skip.
+* The arguments are encoded once for the whole room.
+* With [`recovery=`](#connection-state-recovery), a client that is away gets the event when it is back.
+* With [`ChannelsModule`](channels.md), a room is a topic: the event reaches the members on every worker, and
+  `Channels.broadcast(room, data, event=...)` reaches the same clients with a single argument.
+
+**Rooms with plain WebSocket members** work too. Those receive what `ws.emit(event, data)` sends,
+`{"event": "said", "data": ...}` by default, and several arguments arrive as a list. JSON cannot carry binary data, so
+`emit` with a binary value raises `WebSocketError` before anybody gets it. With `ChannelsModule`, plain members on *other*
+workers are left out instead, and an error is logged there.
+
+**`rooms.broadcast(room, message)`** has no event name. Socket.IO clients receive it as a `"message"` event, plain
+WebSockets as before. Two things are sent unchanged:
+
+* Text that already is an encoded event, such as `'42["news",1]'`. So never `broadcast` text that a user wrote: they
+  could choose the event. `emit` always sends it as an argument.
+* `as_bytes=True`. It only makes sense for the attachments of a packet you encoded yourself: official clients disconnect
+  when any other binary frame arrives. Use `emit`.
 
 ---
 

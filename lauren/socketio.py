@@ -95,6 +95,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import json as _jsonlib
 import logging
 import math
 import re
@@ -115,7 +116,7 @@ from ._socketio_recovery import (
     restore_rooms,
     restore_state,
 )
-from ._wsproto import ControlFrame, Encode, ErrorObject, InboundFrame
+from ._wsproto import BinaryPacket, ControlFrame, Encode, ErrorObject, Frame, InboundFrame
 from .decorators import USE_GUARDS, USE_INTERCEPTORS, USE_MIDDLEWARES
 from .exceptions import (
     DecoratorUsageError,
@@ -549,8 +550,7 @@ class SocketIOConnection:
             return
         async with self._send_lock:
             if attachments:
-                wire = self._ws if self._member is None else self._member.session.ws
-                await _send_together(wire, text, attachments)
+                await self._ws._send_packet(text, tuple(attachments))
             else:
                 await self._ws.send_text(text)
 
@@ -766,39 +766,6 @@ class _Inbox:
         return True
 
 
-async def _send_together(ws: WebSocket, text: str, attachments: list[bytes]) -> None:
-    """Send a binary packet's header and attachments with no other frame in between.
-
-    The socket's own send lock is held throughout, so heartbeats, error events
-    and ``ws.send_*`` calls wait too. Once the header is on its way the packet is
-    finished even if the caller is cancelled: a client left waiting for an
-    attachment would reject every later packet.
-    """
-    lock = ws._send_lock
-    if lock is None:
-        lock = ws._send_lock = asyncio.Lock()
-    await lock.acquire()
-    try:
-        ws._ensure_open("emit")
-    except BaseException:
-        lock.release()
-        raise
-
-    async def send_all() -> None:
-        await ws._send({"type": "websocket.send", "text": text})
-        for attachment in attachments:
-            await ws._send({"type": "websocket.send", "bytes": attachment})
-
-    def finished(task: asyncio.Task[None]) -> None:
-        lock.release()
-        if not task.cancelled():
-            task.exception()  # retrieved here in case the caller was cancelled
-
-    sending = asyncio.create_task(send_all())
-    sending.add_done_callback(finished)
-    await asyncio.shield(sending)
-
-
 # ---------------------------------------------------------------------------
 # The wire protocol — Engine.IO v4 / Socket.IO v5 on the WsProtocol seam
 # ---------------------------------------------------------------------------
@@ -950,6 +917,26 @@ class SocketIOProtocol:
         args = [event] if data is None else [event, data]
         return _proto.EIO_MESSAGE + str(_proto.SIO_EVENT) + self._prefix + encode(args)
 
+    def encode_args_event(self, event: str, args_text: str, attachments: tuple[bytes, ...]) -> Frame:
+        """An event whose arguments are encoded already, for ``BroadcastGroup.emit``."""
+        rest = args_text[1:]
+        body = f"[{_jsonlib.dumps(event)}{'' if rest == ']' else ','}{rest}"
+        if not attachments:
+            return f"{_proto.EIO_MESSAGE}{_proto.SIO_EVENT}{self._prefix}{body}"
+        head = f"{_proto.EIO_MESSAGE}{_proto.SIO_BINARY_EVENT}{len(attachments)}-{self._prefix}"
+        return BinaryPacket(head + body, attachments)
+
+    def encode_unnamed(self, text: str, *, is_json: bool) -> str:
+        """A ``BroadcastGroup.broadcast`` message: the argument of a ``"message"`` event.
+
+        Any other frame than a packet would make official clients disconnect.
+        """
+        if not is_json:
+            if _proto.is_event_frame(text):
+                return text
+            text = _jsonlib.dumps(text)
+        return f'{_proto.EIO_MESSAGE}{_proto.SIO_EVENT}{self._prefix}["message",{text}]'
+
     def encode_reply(
         self,
         frame: InboundFrame,
@@ -1007,6 +994,7 @@ class _NamespaceProtocol(SocketIOProtocol):
     def bind(self, ws: WebSocket) -> None:
         member: _NamespaceMember = ws._scope[_MEMBER_KEY]
         member.ws = ws
+        ws._carrier = member.session.ws
         ws.state.set(SocketIOAuth.name, member.auth)
 
     async def on_open(self, ws: WebSocket) -> None:

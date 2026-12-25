@@ -25,7 +25,7 @@ EVENT_GAP = "channels.gap"
 EVENT_PRESENCE_STATE = "presence.state"
 EVENT_PRESENCE_DIFF = "presence.diff"
 
-PayloadFormat = Literal["json", "text", "bytes"]
+PayloadFormat = Literal["json", "text", "bytes", "args"]
 T = TypeVar("T")
 
 
@@ -34,7 +34,8 @@ class ChannelMessage:
     """One message on a topic, as it travels through a :class:`PubSub` backend.
 
     ``data`` was encoded once, by the publisher; ``format`` says how to read it
-    (``"json"`` text, plain ``"text"`` or raw ``"bytes"``). ``event`` is the name
+    (``"json"`` text, plain ``"text"``, raw ``"bytes"``, or ``"args"``: the JSON list of
+    an event's arguments, whose binary values are the ``attachments``). ``event`` is the name
     clients receive; ``None`` marks a raw frame sent without an envelope (what
     ``BroadcastGroup.broadcast`` publishes). ``origin_node`` is the publishing
     node, which already delivered the message to its own members; ``exclude``
@@ -50,6 +51,7 @@ class ChannelMessage:
     exclude: frozenset[str] = frozenset()
     headers: Mapping[str, str] = field(default_factory=dict)
     format: PayloadFormat = "json"
+    attachments: tuple[bytes, ...] = ()
 
     def to_wire(self) -> bytes:
         """Serialize for a network backend (compact JSON; :meth:`from_wire` reads it back)."""
@@ -63,6 +65,8 @@ class ChannelMessage:
                 body[key] = value
         if self.exclude:
             body["x"] = sorted(self.exclude)
+        if self.attachments:
+            body["a"] = [base64.b64encode(item).decode("ascii") for item in self.attachments]
         if self.headers:
             body["h"] = dict(self.headers)
         return json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -79,7 +83,7 @@ class ChannelMessage:
             if body["v"] != 1:
                 raise ValueError(f"unsupported version {body['v']!r}")
             format_: PayloadFormat = body["f"]
-            if format_ not in ("json", "text", "bytes"):
+            if format_ not in ("json", "text", "bytes", "args"):
                 raise ValueError(f"unknown format {format_!r}")
             data = base64.b64decode(body["b"]) if format_ == "bytes" else body["d"].encode("utf-8")
             return cls(
@@ -91,6 +95,7 @@ class ChannelMessage:
                 exclude=frozenset(body.get("x", ())),
                 headers=dict(body.get("h", {})),
                 format=format_,
+                attachments=tuple(base64.b64decode(item) for item in body.get("a", ())),
             )
         except (KeyError, TypeError, AttributeError, ValueError) as exc:
             raise ValueError(f"malformed channel message: {exc}") from exc

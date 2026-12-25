@@ -17,6 +17,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from .._eager import start_task
+from .._wsproto import Frame
 from ..websockets import WebSocket
 
 logger = logging.getLogger("lauren")
@@ -24,8 +25,6 @@ logger = logging.getLogger("lauren")
 #: WebSocket close code "try again later".
 CLOSE_SLOW_CONSUMER = 1013
 _SLOW = "slow consumer"
-
-Frame = str | bytes
 
 
 def spawn_detached(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:

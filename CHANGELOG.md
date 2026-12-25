@@ -41,6 +41,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `max_disconnection` seconds gets back its `sid`, state, rooms and the events it missed, and `conn.recovered` is
   `True`. What is kept is limited by `max_events`, `max_bytes` and `max_sessions`, in one process. Guards run again, and
   a client with other credentials, or one that would miss something, gets a plain new connection.
+- `await rooms.emit(group, event, *args, exclude=None)` on `BroadcastGroup` (`docs/guides/socketio.md`) sends a named
+  event to a group, encoded once, in each member's wire format. Socket.IO clients get all arguments, binary ones
+  included, in their namespace. With `ChannelsModule` it reaches every worker; all of them must run this version before
+  you emit several arguments or binary values, because older ones cannot read such messages. A custom `PubSub` that does
+  not use `ChannelMessage.to_wire()` must carry the new `attachments` field.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -150,6 +155,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `BroadcastGroup.broadcast(group, message)` disconnected every official Socket.IO client in the group, because it sent
+  them plain JSON or text, which is not a Socket.IO packet. They now receive a `"message"` event with `message` as its
+  argument, as from `Channels.broadcast`. Text that already is an encoded event (`'42["news",1]'`), `as_bytes=True` and
+  what plain WebSocket members get are unchanged.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
   because the server answered its `CONNECT` packet a second time.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
