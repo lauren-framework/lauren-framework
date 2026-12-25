@@ -145,7 +145,7 @@ npx skills add lauren-framework/lauren-framework --local
 | Skill | What it covers |
 |---|---|
 | [`structured-json-logging`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/structured-json-logging) | `LoggingModule`: JSON lines, request ids, redaction, log assertions |
-| [`prometheus-metrics`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/prometheus-metrics) | Counter, Histogram, `/metrics` endpoint |
+| [`prometheus-metrics`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/prometheus-metrics) | `MetricsModule.for_root()`: request metrics by route template, `/metrics`, your own counters and histograms |
 | [`opentelemetry-tracing`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/opentelemetry-tracing) | Distributed tracing, in-memory span exporter |
 | [`using-request-context`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/using-request-context) | `current_context()`, request id / route template / trace / baggage, `RequestFinished`, `ObservabilityConfig`, phase timings |
 | [`health-check-probes`](https://github.com/lauren-framework/lauren-framework/tree/main/skills/health-check-probes) | `HealthModule.for_root()`, `@health_check`, `/health/live` / `ready` / `startup`, draining |
