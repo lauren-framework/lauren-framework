@@ -408,7 +408,7 @@ def webhook_guard(*, secret: Any, scheme: HmacScheme | None = None) -> type[Webh
         scheme = chosen
 
         def __init__(self) -> None:
-            self._keys = Secret(keys)
+            super().__init__(keys)  # bytes: a scheme takes them as they are
 
     return ConfiguredWebhookGuard
 
