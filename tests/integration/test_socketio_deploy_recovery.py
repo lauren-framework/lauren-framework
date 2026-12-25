@@ -211,6 +211,34 @@ async def test_a_worker_that_still_drains_hands_it_over(cluster: Cluster) -> Non
         await leave(second)
 
 
+async def test_everybody_comes_back_at_once(cluster: Cluster) -> None:
+    """The time limits are for one client. A crowd waits for its turn instead of using them up."""
+    busy = most = 0
+
+    async def counted(name: str) -> None:
+        nonlocal busy, most
+        busy += 1
+        most = max(most, busy)
+        await asyncio.sleep(0.001)
+        busy -= 1
+
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store)) as (a, b):
+        peers = [Peer(a.app) for _ in range(120)]
+        await asyncio.gather(*(peer.join() for peer in peers))
+        await a.app.shutdown()
+        store.hook = counted
+        returns = [start(b, **peer.claim) for peer in peers]
+        await joined(*returns)
+        assert [p.hello["pid"] for p in returns] == [p.hello["pid"] for p in peers]
+        assert most <= 50
+        for peer in returns:
+            peer.disconnect()
+        await asyncio.wait({peer.task for peer in returns})
+        for recovery in tuple(b.store.known.values()):
+            recovery.end()
+
+
 async def test_other_credentials_leave_the_entry_alone(cluster: Cluster) -> None:
     store = SharedStore(at_once)
     async with cluster.running(**saving(store)) as (a, b):

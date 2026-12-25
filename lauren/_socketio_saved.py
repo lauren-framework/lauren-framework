@@ -31,6 +31,9 @@ logger = logging.getLogger("lauren")
 
 #: How many clients are saved, and markers published, at the same time.
 _AT_ONCE = 200
+#: How many clients are restored at the same time. After a deploy they come back together, and the
+#: time limit is for one of them, not for all that wait before it.
+_RESTORED_AT_ONCE = 50
 #: Seconds without the store after it failed, so that not every client waits for it.
 _PAUSE = 1.0
 
@@ -56,6 +59,7 @@ class SavedClients:
         #: The clients that are being written.
         self.writing: dict[str, asyncio.Future[None]] = {}
         self._markers: dict[str, asyncio.Task[str]] = {}
+        self._restoring = asyncio.Semaphore(_RESTORED_AT_ONCE)
         self._bound = asyncio.Semaphore(_AT_ONCE)
         self._echo: asyncio.Task[None] | None = None
         self._warned = False
@@ -168,6 +172,12 @@ class SavedClients:
         self, store: SharedRecoveryStore, pid: str, offset: str | None, identity: bytes, ws: Any
     ) -> tuple[Recovery, int] | None:
         """Take a client out of the store, with the number of the last event it got."""
+        async with self._restoring:
+            return await self._load(store, pid, offset, identity, ws)
+
+    async def _load(
+        self, store: SharedRecoveryStore, pid: str, offset: str | None, identity: bytes, ws: Any
+    ) -> tuple[Recovery, int] | None:
         now = asyncio.get_running_loop().time()
         if now < self._pause:
             return None

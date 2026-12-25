@@ -45,7 +45,11 @@ _PID = re.compile(rf"({_NAME.pattern})\.[A-Za-z0-9_-]{{32}}")
 #: The header with a message's key. The backend's own id is not known before it is published.
 _KEY = "lauren-key"
 #: How many clients of a worker may wait for others at once. Further ones connect as new.
-_MAX_WAITING = 1000
+_MAX_WAITING = 10_000
+#: How many questions are sent at the same time, so that a crowd does not use up its time limit there.
+_MAX_SENDING = 50
+#: Seconds a client waits at most when many come back together.
+_LONGEST = 15.0
 #: How many broadcasts a client has are remembered, to recognise one that arrives late.
 _MAX_SEEN = 1000
 #: Longer offsets are none of ours.
@@ -138,6 +142,7 @@ class Handover:
         self._unsent: set[asyncio.Future[None]] = set()
         #: Questions without an answer.
         self._open: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._sending = asyncio.Semaphore(_MAX_SENDING)
         #: The private ids of the clients that wait for another worker.
         self._fetching: set[str] = set()
         #: Sessions that were here and went to another worker, oldest first.
@@ -342,7 +347,7 @@ class Handover:
         question = secrets.token_urlsafe(12)
         answer = self._open[question] = asyncio.get_running_loop().create_future()
         try:
-            async with asyncio.timeout(within):
+            async with self._sending, asyncio.timeout(within):
                 await self._send(worker, op=op, id=question, to=self.name, **body)
             yield answer
         finally:
@@ -359,7 +364,8 @@ class Handover:
         found = None
         self._fetching.add(pid)
         try:
-            found = await self._find(store, pid, offset, identity, ws)
+            async with asyncio.timeout(_LONGEST):
+                found = await self._find(store, pid, offset, identity, ws)
             if found is not None and worker != self.name:
                 await self._listen_for(worker)
         except TimeoutError:

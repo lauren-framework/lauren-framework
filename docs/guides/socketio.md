@@ -310,7 +310,7 @@ must still be running. For a deploy, see [below](#recovery-after-a-deploy).
 | The state is not plain JSON, or larger than `max_bytes` | New connection, and a warning. A value must be the same after JSON, so no `tuple`, `bytes` or objects. What your guards set again on every connection does not count |
 | The client was in rooms of a plain `BroadcastGroup` (without `ChannelsModule`) | Recovered, but without these rooms, which exist in one process only. The old worker logs a warning once |
 | Two connections come back with the same id | One is recovered, the other is new |
-| More than 1000 clients of one worker wait for an answer | Further ones connect as new at once, so made-up ids cannot pile up |
+| More than 10,000 clients of one worker wait for an answer | Further ones connect as new at once, so made-up ids cannot pile up |
 
 The private id contains a random name for the worker that issued it, nothing about its host or process. As before, the id
 only counts together with the same credentials.
@@ -367,10 +367,14 @@ keeps, so choose `size` and `ttl` for the longest time a deploy takes a client.
 `save_timeout` seconds. `drain_timeout` (or the server's own time limit) plus `save_timeout` must fit into the time your
 process manager allows before it kills the process: `terminationGracePeriodSeconds` in Kubernetes (30 seconds by default),
 `TimeoutStopSec` in systemd. A worker needs one message for each topic that has a client, and one store call for each
-client, 200 at a time. 10,000 clients in 10,000 rooms took 2.6 to 4.7 seconds on a busy machine, one second of it CPU
-time, when the backend and the store needed 1 ms for each call. So 5,000 clients fit well into the default of 5 seconds,
-and 10,000 only just. Raise `save_timeout` for more clients, for a slower store, or when clients have much state or many
-kept events.
+client, 200 at a time. How long that takes depends mostly on the client library. On a busy machine, with `redis-py` and
+one command for each call, 2,000 clients in 2,000 rooms took 4 to 8 seconds, two of them CPU time. With a backend that
+answers every call after 1 ms and costs nothing else, 10,000 clients took 3 to 5 seconds. Measure it with your own, and
+raise `save_timeout` when a worker has more than about 1,000 clients.
+
+**Everybody comes back at once.** A worker restores 50 clients at a time; the others wait up to 15 seconds for their turn
+and then connect as new. In the same measurement, 2,000 clients that returned to one worker together were all restored
+within 7 seconds. `WsShutdown(spread=...)` tells the clients one after the other to leave, which spreads the load.
 
 | Case | Result |
 |---|---|
