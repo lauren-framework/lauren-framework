@@ -550,6 +550,9 @@ class Preconditions:
         return response
 
 
+_EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
+
+
 class Request(UrlAccess):
     """Incoming HTTP request.
 
@@ -570,9 +573,28 @@ class Request(UrlAccess):
     persist. Copy anything you need to keep.
     """
 
-    # Client-disconnect state (F32). Class-level defaults: ``reset()`` clears the
-    # instance ``__dict__``, so an unset attribute reads as "no" and neither
-    # ``__init__`` nor ``reset`` pays a store for a request that never needs them.
+    # Class-level defaults: ``reset()`` clears the instance ``__dict__``, so an attribute
+    # that nobody set reads as its default, and neither ``__init__`` nor ``reset`` pays a
+    # store for it.
+
+    #: ``{name}`` labels of a host-routed request (``HostParam``), set by the router.
+    _host_params: Mapping[str, str] = _EMPTY_HOST_PARAMS
+    #: Parsed on first use, like the cookies.
+    _query_params: dict[str, list[str]] | None = None
+    _cookies: dict[str, str] | None = None
+    _body: bytes | None = None
+    _body_consumed: bool = False
+    #: Made on first use (see ``state``).
+    _state: State | None = None
+    # Route metadata injected by the dispatcher.
+    _matched_route: Any | None = None
+    _handler_class: type | None = None
+    _handler_func: Callable[..., Any] | None = None
+    _route_template: str | None = None
+    #: A trusted proxy's ``host[:port]`` (``None``: the ``Host`` header).
+    _authority_value: str | None = None
+
+    # Client-disconnect state (F32).
     _disconnected: bool = False
     #: The version chosen from a header, query parameter, ... (set by version routing).
     _api_version: str | None = None
@@ -607,31 +629,17 @@ class Request(UrlAccess):
         self._raw_query_string = raw_query_string
         self._headers = headers or Headers()
         self._path_params: dict[str, str] = dict(path_params or {})
-        # ``{name}`` labels of a host-routed request (``HostParam``); set by
-        # the router, shared empty mapping otherwise.
-        self._host_params: Mapping[str, str] = _EMPTY_HOST_PARAMS
-        self._query_params: dict[str, list[str]] | None = None
         self._client = client or ClientInfo(None, None)
         self._server = server or ServerInfo(None, None)
         self._receive = receive or _empty_receive
-        self._body: bytes | None = None
-        self._body_consumed = False
-        self._state = State()
         self._app_state = app_state or AppState()
         self._max_body_size = max_body_size
-        # Route metadata injected by runtime:
-        self._matched_route: Any | None = None
-        self._handler_class: type | None = None
-        self._handler_func: Callable[..., Any] | None = None
-        self._route_template: str | None = None
-        # Cookies cache
-        self._cookies: dict[str, str] | None = None
-        # URL model: ASGI scheme, public root path, a trusted proxy's
-        # ``host[:port]`` (``None``: the Host header) and the app's UrlBuilder.
+        # URL model: ASGI scheme, public root path and the app's UrlBuilder.
         self._scheme = scheme
         self._root_path = root_path
-        self._authority_value = authority
         self._urls = urls
+        if authority is not None:
+            self._authority_value = authority
         # ASGI ``scope["extensions"]``: stored only when the server sent some,
         # so the common case adds no attribute (see the ``extensions`` property).
         if extensions:
@@ -665,11 +673,11 @@ class Request(UrlAccess):
         re-running ``__init__`` — the saving is small per-call but
         compounds measurably under load.
 
-        Every attribute set by ``__init__`` is re-set here; per-request
-        caches (``_query_params``, ``_cookies``, ``_body``) are cleared
-        so the previous request's data cannot leak across the pool.
-        The route-metadata slots (``_matched_route`` etc.) are wiped
-        too — the dispatcher re-populates them after routing.
+        Every attribute set by ``__init__`` is re-set here. Per-request
+        caches (``_query_params``, ``_cookies``, ``_body``), ``_state`` and
+        the route metadata (``_matched_route`` etc.) go back to their
+        class-level defaults, so the previous request's data cannot leak
+        across the pool.
 
         ``Request`` is deliberately **not** slotted, so *all* state —
         the canonical fields below and anything user code, middleware,
@@ -698,31 +706,19 @@ class Request(UrlAccess):
         # *fresh* dict rather than clearing the existing one: the previous
         # request's code may still hold a reference to the very dict
         # ``path_params`` returned, and clearing it in place would mutate
-        # what that code sees. (Same reasoning as the fresh ``State()``
-        # below.)
+        # what that code sees. (``state`` makes a fresh ``State`` for the
+        # same reason.)
         self._path_params = {}
-        self._host_params = _EMPTY_HOST_PARAMS
-        self._query_params = None
         self._client = client
         self._server = server
         self._receive = receive
-        self._body = None
-        self._body_consumed = False
-        # ``State`` and ``AppState`` are user-visible; we never reuse
-        # ``State`` because user code may hold references to the
-        # previous object. A fresh instance is the only correct choice.
-        self._state = State()
         self._app_state = app_state
         self._max_body_size = max_body_size
-        self._matched_route = None
-        self._handler_class = None
-        self._handler_func = None
-        self._route_template = None
-        self._cookies = None
         self._scheme = scheme
         self._root_path = root_path
-        self._authority_value = authority
         self._urls = urls
+        if authority is not None:
+            self._authority_value = authority
         if extensions:
             self._extensions = extensions
 
@@ -860,7 +856,11 @@ class Request(UrlAccess):
 
     @property
     def state(self) -> State:
-        return self._state
+        state = self._state
+        if state is None:
+            # ``setdefault`` because sync code in two threads may ask at the same time.
+            state = self.__dict__.setdefault("_state", State())
+        return state
 
     @property
     def app_state(self) -> AppState:
@@ -1148,7 +1148,6 @@ class Request(UrlAccess):
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
 #: Methods whose request carries no body unless a length header says otherwise.
 _METHODS_WITHOUT_BODY = frozenset({"GET", "HEAD", "OPTIONS", "DELETE", "TRACE"})
-_EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
 
 
 async def _empty_receive() -> dict[str, Any]:

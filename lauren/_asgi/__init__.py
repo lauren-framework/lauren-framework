@@ -3383,13 +3383,10 @@ class LaurenApp:
                 authority = _forwarded_authority(forwarded, headers)
                 if forwarded.prefix:
                     public_root = forwarded.prefix + public_root
-        # Acquire a Request through the arena so pooled instances are
-        # reused where possible. ``acquire_request`` dispatches to
-        # :meth:`Request.reset` for pooled instances and to the
-        # ``factory`` for fresh ones — the caller need not know which
-        # path was taken.
-        request = self._arena.acquire_request(
-            Request,
+        # Reuse a pooled Request where possible: ``reset`` takes the
+        # arguments of the constructor.
+        pooled: Request | None = self._arena._take_request()
+        fresh = (Request if pooled is None else pooled.reset)(
             method=scope["method"],
             path=effective_path,
             raw_query_string=scope.get("query_string", b"") or b"",
@@ -3405,6 +3402,7 @@ class LaurenApp:
             authority=authority,
             urls=self._urls,
         )
+        request: Request = fresh if pooled is None else pooled  # type: ignore[assignment]
         request.__dict__["__lauren_content__"] = self._content
         if self._match_raw_path:
             # ``RoutingConfig(match_raw_path=True)``: route on the raw path,
@@ -3440,7 +3438,10 @@ class LaurenApp:
                 # follow a *sent* response, so they are discarded, not run.
                 _cancel_background_tasks(request)
                 return
-            _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
+            # No ``state``, no background tasks: do not make one to find out.
+            _bg: _BackgroundTasks | None = (
+                None if request._state is None else request._state.get(_BG_TASKS_ATTR)
+            )
             pathsend = "http.response.pathsend" in (scope.get("extensions") or ())
             _file: OpenFile | None = None
             try:
