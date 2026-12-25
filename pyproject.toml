@@ -77,6 +77,14 @@ otel = [
 redis = [
     "redis>=5.0",
 ]
+# lauren.middlewares.compression: Brotli
+brotli = [
+    "brotli>=1.1",
+]
+# lauren.middlewares.compression: Zstandard (in the standard library from Python 3.14 on)
+zstd = [
+    "backports.zstd>=1.0; python_version < '3.14'",
+]
 full = [
     "pydantic>=2.0",
     "msgspec>=0.18",
@@ -97,6 +105,8 @@ dev = [
     "fakeredis[lua]>=2.26",
     "redis>=5.0",
     "structlog>=24.0",
+    "brotli>=1.1",
+    "backports.zstd>=1.0; python_version < '3.14'",
     "pillow>=10.0",
     "openpyxl>=3.0",
     "prometheus-client>=0.17",

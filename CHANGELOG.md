@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
+  `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
+  flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
+- Extras `brotli` and `zstd` install the libraries for it (Python 3.14 has Zstandard built in). There is no new
+  required dependency.
+
 ## [1.15.2] - 2026-12-23
 
 ### Changed

@@ -14,6 +14,7 @@ from lauren import Response
 
 from lauren.middlewares import (
     body_size_limit,
+    compression,
     cors,
     gzip,
     rate_limit,
@@ -38,6 +39,7 @@ MIDDLEWARES = {
     "baseline": None,
     "body_size_limit": body_size_limit(max_bytes=1000),
     "cors": cors(allow_origins=["https://example.com"]),
+    "compression_gzip_4kb": compression(algorithms="gzip"),
     "gzip_4kb": gzip(),
     "rate_limit": rate_limit(per_second=1_000_000),
     "request_id": request_id(),
