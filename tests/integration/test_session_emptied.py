@@ -108,6 +108,65 @@ def test_a_visitor_without_a_valid_session_gets_no_cookie(rolling: bool, revocat
             assert "set-cookie" not in response.headers, sent
 
 
+def flash_client(revocation: Any, slow_login: Callable[[], Any] | None = None) -> TestClient:
+    @controller("/s")
+    class Api:
+        @post("/flash")
+        async def flash(self, session: Session) -> dict[str, Any]:
+            session["flash"] = "hi"
+            return {}
+
+        @post("/show")
+        async def show_flash(self, session: Session) -> dict[str, Any]:
+            session.pop("flash")
+            return {}
+
+        @post("/clear")
+        async def clear(self, session: Session) -> dict[str, Any]:
+            session.clear()
+            return {}
+
+        @post("/login")
+        async def login(self, session: Session) -> dict[str, Any]:
+            if slow_login is not None:
+                await slow_login()
+            session["user_id"] = "u-42"
+            return {}
+
+        @get("/")
+        async def data(self, session: Session) -> dict[str, Any]:
+            return session.as_dict()
+
+    @module(controllers=[Api])
+    class AppModule: ...
+
+    config = SessionConfig(secret="s" * 32, store=SignedCookieSessionStore(), revocation_store=revocation)
+    return TestClient(LaurenFactory.create(AppModule, sessions=config), base_url="https://testserver")
+
+
+def test_a_login_during_a_request_that_shows_a_flash_message() -> None:
+    """Both requests carry the same anonymous session: showing the message must not end the login."""
+
+    async def show_flash() -> None:
+        response = await c.new_session().arequest("POST", "/s/show", headers={"cookie": sent[0]})
+        assert "Max-Age=0" in response.header("set-cookie")
+
+    sent: list[str] = []
+    c = flash_client(InMemoryRevocationStore(), show_flash)
+    sent.append(c.new_session().post("/s/flash").headers["set-cookie"].split(";")[0])
+    response = c.new_session().post("/s/login", headers={"cookie": sent[0]})
+    new = response.headers["set-cookie"].split(";")[0]
+    assert c.new_session().get("/s/", headers={"cookie": new}).json()["user_id"] == "u-42"
+
+
+def test_clear_revokes_an_anonymous_session_too() -> None:
+    """The user can be stored under another key than ``user_id_key``."""
+    c = flash_client(InMemoryRevocationStore())
+    old = c.new_session().post("/s/flash").headers["set-cookie"].split(";")[0]
+    c.new_session().post("/s/clear", headers={"cookie": old})
+    assert c.new_session().get("/s/", headers={"cookie": old}).json() == {}
+
+
 def _expired(c: TestClient) -> str:
     """A cookie with a correct signature whose time is over."""
     from lauren._sessions._engine import _SessionEngine

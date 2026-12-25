@@ -9,7 +9,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [1.16.2] - 2026-12-25
 
-**What to do when you upgrade.** Only one change can break an app that works today: `ProxyConfig` no longer reads the
+**What to do when you upgrade.** The change most likely to break an app that works today: `ProxyConfig` no longer reads the
 host and port that a proxy forwards. If your proxy replaces the `Host` header and sends the public name in
 `X-Forwarded-Host` (or as `host=` in `Forwarded`), check that it overwrites that header on every request, then pass
 `ProxyConfig(trusted=[...], trust_host=True)`. If the public port comes only in `X-Forwarded-Port`, pass
@@ -46,7 +46,7 @@ names. Nothing changes for proxies that pass `Host` on.
   attacker only needs to connect and drop the connection again and again, without logging in, if the gateway opens a
   resource or joins a group before it turns them away. All of it is now released however the connection ends. The log
   shows the error of the application, not the one from telling the client. Affected: all versions up to 1.16.1. Without
-  an upgrade, wrap the app you give to the server:
+  an upgrade, wrap the app you give to the server. This does not help if the gateway's constructor raises:
 
     ```python
     def ignore_failed_close(app):
@@ -83,13 +83,17 @@ names. Nothing changes for proxies that pass `Host` on.
   `rolling=True` and end sessions with `session.clear()` or by deleting the last key. The browser kept its cookie, and
   the next request had the old data again. The response now deletes the cookie, and with a `revocation_store` a copy of
   the old cookie is refused as well. Without one, a copy works until it expires, as it does after
-  `session.invalidate()`. Affected: 1.8.0 to 1.16.1. Not affected: `session.invalidate()` and server-side stores.
+  `session.invalidate()`. Use `session.invalidate()` for a logout: after `session.clear()` and a new flash message, a
+  copy of the old cookie works until it expires, also with a `revocation_store`. Affected: 1.8.0 to 1.16.1. Not
+  affected: `session.invalidate()` and server-side stores.
 - **"Log out everywhere" did nothing for some user ids.** You are affected if you call `revoke_user()` with ids that are
-  not strings, such as `42`, and use the default `InMemoryRevocationStore`; or if a user has the id `0`, with any
-  revocation store. The user's other sessions stayed logged in, without an error. Ids are now compared as text, and
+  not strings, such as `42`, and use the default `InMemoryRevocationStore`; with a member of a `class Id(str, Enum)` and
+  a `Store` such as Redis; or if a user has the id `0`, with any revocation store. The user's other sessions stayed
+  logged in, without an error. Ids are now compared as text, a member of an enum counts as its `value`, and
   `revoke_user(None)` raises a `TypeError`. If you wrote a revocation store of your own, convert the id with `str()` in
-  `revoke_user` and `user_cutoff`. Affected: 1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation
-  on a `Store` such as Redis.
+  `revoke_user` and `user_cutoff`, and pass it the `value` of an enum. Affected: 1.8.1 to 1.16.1. Not affected: plain
+  string ids. Cookies of the `SignedCookieSessionStore` from before you set a `revocation_store` still cannot be
+  revoked; they work until they expire.
 - **Models inside other types were not validated.** You are affected if you take JSON as `Json[list[Model]]`,
   `Json[Model | None]`, `dict[str, Model]`, a union, a tuple, or a dataclass or `TypedDict` with a model in a field,
   where the model is a Pydantic model or a `msgspec.Struct`. Under the default `ValidationPolicy(stdlib_models="warn")`
@@ -119,20 +123,26 @@ names. Nothing changes for proxies that pass `Host` on.
     Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under
     the default policy; `stdlib_models="enforce"` refuses them.
 - **Text could forge server-sent events.** You are affected if you send text from users to other clients in an event
-  stream and not as JSON, or take event names, ids or `kind` from users. Text with line breaks could add events with any
+  stream and not as JSON, take event names, ids or `kind` from users, or read streams with a Python client that lauren
+  generated. Text with line breaks could add events with any
   name, data, `id` and `retry`. Affected: all versions up to 1.16.1, in these places:
     - `EventStream`, `ServerSentEvent` and `format_sse_event` with `str` or `bytes` as data or comment did not treat a
       carriage return (`\r`) as a line end. `channels.stream()` did the same with text sent by
       `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was
-      safe.
+      safe for browsers.
     - `Response.sse(...)` wrote strings, and `event` and `id` of mappings, without looking for any line break.
     - `StreamingResponse[T]` wrote the item's `kind` into the `event:` line in the same way.
+    - Generated Python clients also split lines at U+2028, U+2029 and U+0085, which JSON leaves as they are. Text from
+      users could forge events for them inside JSON too, or make them raise an error. lauren now escapes the three
+      characters in the JSON of streams, which protects clients you generated before. **Generate your Python clients
+      again** if a stream sends text that is not JSON.
 
     Now `\r\n` and `\r` in data and comments count as line ends like `\n`, and the client reads each of them as `\n`. In
     event names and ids they are replaced or removed. Text that needs its `\r` must be sent as JSON. Without an upgrade,
     send text from users inside of JSON (`{"data": {"text": text}}`), or use `EventStream` and replace the line breaks
     first: `text.replace("\r\n", "\n").replace("\r", "\n")`. For `Response.sse(...)` replacing them does not help. Take
-    event names, ids and `kind` from a fixed set of values.
+    event names, ids and `kind` from a fixed set of values. For generated Python clients, send
+    `json.dumps(...)` as the text: it escapes the three characters by default.
 - **Two redirects could lead to another site.** You are affected if you use `StaticFilesModule` at the prefix `/`, or
   `RoutingConfig(trailing_slash="redirect", match_raw_path=True)`. `Location` now starts with a single `/`, and a
   backslash is encoded.
@@ -144,10 +154,14 @@ names. Nothing changes for proxies that pass `Host` on.
 
 ### Fixed
 
-- With a revocation store, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the guide for
-  "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
-  the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
-  revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
+- With `InMemoryRevocationStore`, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the
+  guide for "log out everywhere" says. Before, this device was logged out too. With a shared `Store` such as Redis, or a
+  revocation store class of your own, `revoke_user()` still logs out this device; the guide now says so and shows how to
+  send the user to the login (`docs/guides/sessions.md`).
+- With a revocation store, a login in a browser with an anonymous session from before the user's last `revoke_user()`
+  works if it calls `session.regenerate_id()`; it had no effect. Without that call it still has none.
+- `InMemoryRevocationStore`: a second `revoke_user()` for the same user never moves the cutoff back or ends it sooner.
+- `ProxyConfig`: a port such as `²` in a forwarded header is ignored. Before, the request failed with a `ValueError`.
 - One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
   lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
   with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
