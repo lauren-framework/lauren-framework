@@ -1,0 +1,8 @@
+{
+  "name": "lauren-socketio-js-e2e",
+  "private": true,
+  "description": "The official Socket.IO client that tests/e2e/test_socketio_official_client.py runs.",
+  "dependencies": {
+    "socket.io-client": "4.8.4"
+  }
+}
