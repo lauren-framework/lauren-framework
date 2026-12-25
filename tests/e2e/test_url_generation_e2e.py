@@ -70,7 +70,9 @@ def _client() -> tuple[TestClient, str]:
         url_signing=UrlSigningConfig(secret="e2e-secret"),
     )
     root = LaurenFactory.create(
-        RootModule, mounts={"/v2": blog}, proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_prefix=True)
+        RootModule,
+        mounts={"/v2": blog},
+        proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True, trust_prefix=True),
     )
     client = TestClient(
         root, client=("10.0.0.5", 4000), base_url="http://internal:8080", headers=PROXY_HEADERS

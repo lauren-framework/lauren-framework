@@ -206,7 +206,7 @@ from .._urls._module import (
     prepare_urls as _prepare_urls,
 )
 from .._urls._registry import UrlBuilder
-from .._urls._url import URL, parse_authority as _parse_authority
+from .._urls._url import PATH_SAFE, URL, parse_authority as _parse_authority, same_site_location
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
 from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
@@ -251,8 +251,6 @@ logger = logging.getLogger("lauren")
 #: Request attribute holding the raw routing path under
 #: ``RoutingConfig(match_raw_path=True)``; ``Request.reset`` clears it.
 _RAW_PATH_ATTR = "_lauren_raw_path"
-#: Characters kept verbatim in a redirect ``Location`` path.
-_LOCATION_PATH_SAFE = "/:@!$&'()*+,;="
 
 #: Last-resort 500 body when no encoder can render the error envelope.
 _STATIC_INTERNAL_ERROR_BODY = (
@@ -2572,12 +2570,11 @@ class LaurenApp:
     def _slash_redirect(self, request: Request, path: str) -> Response:
         """``308`` to the canonical spelling of the request path (query and root path kept)."""
         root: str = request.root_path
-        location = path if self._match_raw_path else quote(path, safe=_LOCATION_PATH_SAFE)
-        if root:
-            location = quote(root.rstrip("/"), safe=_LOCATION_PATH_SAFE) + location
-        query = request._raw_query_string
-        if query:
-            location += "?" + query.decode("latin-1")
+        # A raw path is encoded already, except for characters a client must not send, like a backslash.
+        encoded = quote(path, safe=PATH_SAFE + "%" if self._match_raw_path else PATH_SAFE)
+        location = same_site_location(
+            quote(root.rstrip("/"), safe=PATH_SAFE) + encoded, request._raw_query_string
+        )
         return Response(b"", status=308, headers=Headers([("location", location)]))
 
     async def _render_outer_error(
@@ -4503,8 +4500,9 @@ class LaurenFactory:
         exception handlers before the built-in envelope is rendered.
         ``proxy`` (a :class:`~lauren.urls.ProxyConfig`) names the trusted
         reverse proxies whose ``Forwarded`` / ``X-Forwarded-*`` headers set
-        ``request.client`` / ``scheme`` / ``host`` / ``root_path``; headers from
-        any other peer are ignored. ``public_base_url`` (``"https://api.example.com"``)
+        ``request.client`` / ``scheme`` and, with ``trust_host`` / ``trust_port`` /
+        ``trust_prefix``, the host, port and ``root_path``; headers from any other peer
+        are ignored. ``public_base_url`` (``"https://api.example.com"``)
         is the app's public URL, used by the injectable
         :class:`~lauren.urls.UrlBuilder` for absolute links outside a request
         and as the origin of pagination ``Link`` URLs. ``url_signing`` (a

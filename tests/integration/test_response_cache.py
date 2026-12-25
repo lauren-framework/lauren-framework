@@ -10,7 +10,9 @@ import pytest
 
 from lauren import (
     CallHandler,
+    Depends,
     ExecutionContext,
+    HostParam,
     LaurenFactory,
     NotFoundError,
     Request,
@@ -31,6 +33,7 @@ from lauren import (
 from lauren.cache import Cache, CacheModule, cache_response
 from lauren.stores import MemoryStore
 from lauren.testing import AsyncTestClient, TestClient
+from lauren.urls import ProxyConfig
 
 
 class ManualClock:
@@ -510,3 +513,112 @@ def test_session_routes_without_a_key_log_a_warning(caplog: pytest.LogCaptureFix
         r.getMessage() for r in caplog.records if "read the session but have no key=" in r.getMessage()
     ]
     assert len(messages) == 1 and "GET /acct" in messages[0] and "/acct/keyed" not in messages[0]
+
+
+# ---------------------------------------------------------------------------
+# The host belongs to the key
+# ---------------------------------------------------------------------------
+
+
+@controller("/report", host="{tenant}.example.com")
+class TenantReport:
+    @get("/")
+    @cache_response(ttl=60)
+    async def report(self, tenant: HostParam[str]) -> dict:
+        return {"tenant": tenant}
+
+
+@controller("/site", name="site")
+class Site:
+    def __init__(self, calls: Calls) -> None:
+        self.calls = calls
+
+    @get("/links", name="links")
+    @cache_response(ttl=60, tags=("links",))
+    async def links(self, request: Request) -> dict:
+        self.calls.bump("links")
+        return {"host": request.host, "url": request.url_for("site.links"), "base": request.base_url}
+
+    @get("/mine")
+    @cache_response(ttl=60, key=lambda ctx: ctx.request.headers.get("x-user"))
+    async def mine(self, request: Request) -> dict:
+        return {"host": request.host}
+
+    @get("/count")
+    async def count(self) -> dict:
+        return {"runs": self.calls.counts.get("links", 0)}
+
+    @post("/drop")
+    async def drop(self, cache: Depends[Cache]) -> dict:
+        await cache.invalidate_tags("links")
+        return {}
+
+
+def _site(**options: Any) -> Any:
+    @module(controllers=[Site, TenantReport], providers=[Calls], imports=[CacheModule.for_root()])
+    class SiteModule:
+        pass
+
+    return LaurenFactory.create(SiteModule, **options)
+
+
+def test_a_tenant_never_gets_the_response_of_another_tenant() -> None:
+    with TestClient(_site()) as client:
+        for tenant in ("acme", "globex", "acme"):
+            response = client.get("/report/", headers={"host": f"{tenant}.example.com"})
+            assert response.json() == {"tenant": tenant}
+
+
+@pytest.mark.parametrize("path", ["/site/links", "/site/mine"])
+def test_each_host_has_its_own_entry_without_host_routing(path: str) -> None:
+    with TestClient(_site()) as client:
+        for host in ("evil.example", "shop.example", "shop.example:8080"):
+            body = client.get(path, headers={"host": host, "x-user": "7"}).json()
+            assert body["host"] == host.partition(":")[0]
+            if "url" in body:
+                assert body["url"] == f"http://{host}/site/links"
+
+
+def test_spellings_of_one_host_share_an_entry() -> None:
+    with TestClient(_site()) as client:
+        for host in ("shop.example", "SHOP.example", "shop.example:80"):
+            client.get("/site/links", headers={"host": host})
+        assert client.get("/site/count").json() == {"runs": 1}
+
+
+def test_a_tag_drops_the_entries_of_every_host() -> None:
+    hosts = ("a.example", "b.example")
+    with TestClient(_site()) as client:
+        for _ in range(2):
+            for host in hosts:
+                client.get("/site/links", headers={"host": host})
+        assert client.get("/site/count").json() == {"runs": 2}
+        client.post("/site/drop")
+        for host in hosts:
+            client.get("/site/links", headers={"host": host})
+        assert client.get("/site/count").json() == {"runs": 4}
+
+
+def test_the_entry_belongs_to_the_url_a_trusted_proxy_forwards() -> None:
+    app = _site(proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_prefix=True))
+    with TestClient(app, client=("10.0.0.5", 4000)) as client:
+        for proto, prefix in (("http", ""), ("https", ""), ("https", "/shop")):
+            sent = {"host": "shop.example", "x-forwarded-proto": proto, "x-forwarded-prefix": prefix}
+            body = client.get("/site/links", headers=sent).json()
+            assert body["url"] == f"{proto}://shop.example{prefix}/site/links"
+
+
+def test_two_mounts_of_one_store_do_not_share_entries() -> None:
+    store = MemoryStore(max_entries=100)
+
+    def inner() -> Any:
+        @module(controllers=[Site], providers=[Calls], imports=[CacheModule.for_root(store=store)])
+        class Inner:
+            pass
+
+        return LaurenFactory.create(Inner)
+
+    app = _site(mounts={"/acme": inner(), "/globex": inner()})
+    with TestClient(app) as client:
+        for name in ("acme", "globex"):
+            assert client.get(f"/{name}/site/links").json()["url"].endswith(f"/{name}/site/links")

@@ -119,6 +119,8 @@ def test_scheme_host_port_and_prefix_come_from_the_trusted_hop() -> None:
             "x-forwarded-port": "8443",
             "x-forwarded-prefix": "/backend/",
         },
+        trust_host=True,
+        trust_port=True,
         trust_prefix=True,
     )
 
@@ -145,6 +147,31 @@ def test_a_shorter_value_list_does_not_accept_client_supplied_metadata() -> None
     assert result is not None and result.scheme is None
 
 
+X_FORWARDED = {"x-forwarded-host": "api.example.com:444", "x-forwarded-port": "8443"}
+RFC_7239 = {"forwarded": 'host="api.example.com:444"', "x-forwarded-port": "8443"}
+
+
+@pytest.mark.parametrize("server_applied", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "sent", "switches", "expected"),
+    [
+        ("x-forwarded", X_FORWARDED, {}, None),
+        ("x-forwarded", X_FORWARDED, {"trust_host": True}, Forwarded(host="api.example.com:444")),
+        ("x-forwarded", X_FORWARDED, {"trust_port": True}, Forwarded(port=8443)),
+        ("forwarded", RFC_7239, {}, None),
+        ("both", RFC_7239, {}, None),
+        ("forwarded", RFC_7239, {"trust_port": True}, None),
+        ("forwarded", RFC_7239, {"trust_host": True}, Forwarded(host="api.example.com:444")),
+    ],
+)
+def test_host_and_port_are_ignored_unless_trusted(
+    mode: str, sent: dict, switches: dict, expected: Forwarded | None, server_applied: bool
+) -> None:
+    options = {"headers": mode, "server_applied": server_applied, **switches}
+
+    assert _resolve("10.0.0.1", sent, **options) == expected
+
+
 def test_prefix_is_ignored_unless_trusted() -> None:
     result = _resolve("10.0.0.1", {"x-forwarded-prefix": "/api", "x-forwarded-proto": "https"})
 
@@ -167,7 +194,8 @@ def test_prefix_is_ignored_unless_trusted() -> None:
     ],
 )
 def test_invalid_values_are_ignored(header: str, value: str) -> None:
-    assert _resolve("10.0.0.1", {header: value}, trust_prefix=True) is None
+    sent = {header: value}
+    assert _resolve("10.0.0.1", sent, trust_host=True, trust_port=True, trust_prefix=True) is None
 
 
 @pytest.mark.parametrize(
@@ -188,6 +216,7 @@ def test_server_applied_keeps_client_and_scheme() -> None:
             "x-forwarded-host": "api.example.com",
         },
         server_applied=True,
+        trust_host=True,
     )
 
     assert result == Forwarded(host="api.example.com")
@@ -217,20 +246,46 @@ def test_server_applied_keeps_client_and_scheme() -> None:
     ],
 )
 def test_forwarded_header(header: str, expected: Forwarded) -> None:
-    assert _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded") == expected
+    assert _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded", trust_host=True) == expected
 
 
 def test_forwarded_walk_uses_the_element_of_the_client_hop() -> None:
     header = "for=203.0.113.9;proto=https;host=api.example.com, for=10.0.0.7;proto=http"
 
-    result = _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded", max_hops=2)
+    result = _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded", max_hops=2, trust_host=True)
 
     assert result == Forwarded(("203.0.113.9", None), "https", "api.example.com")
 
 
-@pytest.mark.parametrize("header", ['for="unterminated', "for", "=x", "for=a;=b", "for=a b"])
-def test_malformed_forwarded_header_is_ignored(header: str) -> None:
-    assert _resolve("10.0.0.1", {"forwarded": header}, headers="forwarded") is None
+UNREADABLE = ['for="unterminated', "for", "=x", "for=a;=b", "for=a b", 'x"', 'for="a"b', 'for="a\\"', '"']
+
+
+@pytest.mark.parametrize("mode", ["forwarded", "both"])
+@pytest.mark.parametrize("header", UNREADABLE)
+def test_an_unreadable_element_makes_the_client_unknown(header: str, mode: str) -> None:
+    """Never the address of the proxy, which allow-lists of internal addresses would let in."""
+    sent = {"forwarded": header, "x-forwarded-for": "6.6.6.6", "x-forwarded-host": "evil.example"}
+
+    assert _resolve("10.0.0.1", sent, headers=mode, trust_host=True) == Forwarded(("unknown", None))
+
+
+@pytest.mark.parametrize("junk", [*UNREADABLE, "", ",", '"\\', "for=6.6.6.6", 'for="6.6.6.6, for=7.7.7.7'])
+@pytest.mark.parametrize("own", ["for=203.0.113.9;proto=https", 'for="203.0.113.9";proto="https"'])
+@pytest.mark.parametrize("lines", [1, 2])
+def test_what_a_client_wrote_cannot_hide_the_element_of_the_proxy(junk: str, own: str, lines: int) -> None:
+    sent = [("forwarded", f"{junk}, {own}")] if lines == 1 else [("forwarded", junk), ("forwarded", own)]
+
+    assert _resolve("10.0.0.1", sent, headers="forwarded") == Forwarded(("203.0.113.9", None), "https")
+
+
+def test_an_unreadable_element_behind_trusted_proxies_is_the_client() -> None:
+    sent = {"forwarded": 'for=6.6.6.6, for="junk, for=10.0.0.7'}
+    assert _resolve("10.0.0.1", sent, headers="forwarded", max_hops=3) == Forwarded(("unknown", None))
+    # Likewise an element that does not name who sent the request.
+    sent = {"forwarded": "proto=https, for=10.0.0.7"}
+    assert _resolve("10.0.0.1", sent, headers="forwarded", max_hops=2) == Forwarded(
+        ("unknown", None), "https"
+    )
 
 
 def test_both_mode_prefers_forwarded_and_falls_back_to_x_forwarded() -> None:
@@ -269,6 +324,8 @@ def test_forwarded_mode_still_reads_a_trusted_prefix() -> None:
         (ProxyConfig(trusted=["10.0.0.1"], max_hops=0), "max_hops"),
         (ProxyConfig(trusted=["10.0.0.1"], max_hops=True), "max_hops"),
         (ProxyConfig(trusted=["10.0.0.1"], trust_prefix="yes"), "trust_prefix"),  # type: ignore[arg-type]
+        (ProxyConfig(trusted=["10.0.0.1"], trust_host=1), "trust_host"),  # type: ignore[arg-type]
+        (ProxyConfig(trusted=["10.0.0.1"], trust_port=None), "trust_port"),  # type: ignore[arg-type]
     ],
 )
 def test_invalid_proxy_config_is_a_startup_error(config: ProxyConfig, field: str) -> None:
@@ -300,9 +357,10 @@ def test_a_malformed_forwarded_header_does_not_fall_back_to_other_headers() -> N
             "x-forwarded-for": "203.0.113.9",
         },
         headers="both",
+        trust_host=True,
     )
 
-    assert result is None
+    assert result == Forwarded(("unknown", None))
 
 
 def test_unix_peer_string_is_trusted_only_when_explicitly_configured() -> None:

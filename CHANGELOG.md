@@ -44,6 +44,51 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   and the id `0` with every revocation store. Ids are now compared as text. `revoke_user(None)` raises a `TypeError`. If
   you wrote a revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`. Affected:
   1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on a `Store` such as Redis.
+- **`ProxyConfig` no longer reads the host and port that a proxy forwards. If your proxy replaces the `Host` header and
+  sends the public name in `X-Forwarded-Host` (or as `host=` in `Forwarded`), do this when you upgrade: check that it
+  overwrites that header on every request, then pass `ProxyConfig(trusted=[...], trust_host=True)`.** Without it,
+  `trusted_hosts` answers `400`, routes with `host=` answer `404`, and links and `https_redirect` show the internal
+  name. lauren logs one warning with both names. If the public port comes only in `X-Forwarded-Port`, pass
+  `trust_port=True` on the same condition; without it, links lack the port. Nothing changes for proxies that pass `Host`
+  on.
+    - Why: most proxies pass on headers they do not set, so clients could send `X-Forwarded-Host`, `X-Forwarded-Port` or
+      `host=` through them and choose the host in links, redirects and host routing. lauren cannot see who wrote a
+      header. The nginx example in the guide had this gap; it now removes these headers
+      (`docs/guides/urls-and-proxies.md`).
+    - Affected: 1.12.0 to 1.16.1 with `ProxyConfig`. Until you can upgrade, let the proxy overwrite or remove
+      `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`.
+    - `ProxyConfig(headers="both")` logs a warning at startup: a client can choose its own address with whichever header
+      the proxy does not set. Name the one it sets. `server_applied=True` without a `trust_` option logs one too, as it
+      now reads nothing.
+- `@cache_response` did not include the host in its key. A route with `host="{tenant}.example.com"` could send one
+  tenant the cached response of another, and on any cached route a request with a forged `Host` header could put links
+  to that host (`url_for`, `request.host`) into the response that others received. The key now has the scheme, host, port
+  and `root_path` of the request, also with `key=`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass
+  `key=lambda ctx: ctx.request.host`, combined with your own key. What apps notice:
+    - Responses cached before the upgrade are not used any more.
+    - Every host name of an app has its own entries. Clients can create entries with made-up `Host` headers; use
+      `trusted_hosts` against that (`docs/guides/caching.md`).
+- `@idempotent` without `scope=` sent the stored response of one host to a retry at another, for callers with the same
+  credentials (or none), key and payload. Such a retry now gets a `422` (`idempotency_caller_mismatch`) and the handler
+  does not run. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`.
+  What apps notice:
+    - 1.16.1 did not store the host. A retry of a request that it finished gets the same `422` until the stored response
+      expires (`ttl`, one day by default). While workers with both versions share a store, no retry runs the handler a
+      second time; a 1.16.1 worker still answers retries at any host.
+    - `scope=` works as before: its result alone decides who shares a key. If ids are only unique per tenant, add
+      `ctx.request.host` to it.
+- Two redirects could lead to another site. `StaticFilesModule` at the prefix `/` answered
+  `//evil.example/..%2fdocs` with `Location: //evil.example/../docs/` if `docs` was a directory with an index file
+  (1.14.0 to 1.16.1); a prefix such as `/static` is not affected. `RoutingConfig(trailing_slash="redirect",
+  match_raw_path=True)` answered `/\evil.example/` with `Location: /\evil.example` (1.12.0 to 1.16.1). Now `Location`
+  starts with a single `/`, and a backslash is encoded. Until you can upgrade, pass `index=None` or use a prefix for the
+  files, and leave out one of the two routing options.
+- With `ProxyConfig(headers="forwarded")` or `"both"`, a client could send a `Forwarded` header that cannot be parsed,
+  for example with an open quote, and `request.client` was then the address of the proxy, even if the proxy had added
+  the right one. Guards that let internal addresses in and rate limits per client took the client for the proxy. The
+  header is now read from the right, so nothing a client sends hides what the proxy adds. If the proxy's own element
+  cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let the proxy
+  replace `Forwarded` instead of adding to it, or use the default `headers="x-forwarded"` if it sets those headers.
 
 ### Fixed
 

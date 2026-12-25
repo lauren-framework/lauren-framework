@@ -554,7 +554,7 @@ with TestClient(routing_app) as routing_client:
 
 Properties: `method`, `path`, `url` (`path?query`; `path_with_query` is the same value), `api_version` (the version serving the request, `None` without one), `path_params`, `host_params` (read-only matched host labels), `query_params`, `headers`, `cookies`, `client`, `server`, `state`, `app_state`, `extensions` (the ASGI `scope["extensions"]`, read-only; empty when the server sent none), `preconditions` (the conditional headers, with `check(etag=..., last_modified=...)` — see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)).
 
-URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `host` (trusted forwarded host, else the `Host` header, else the server; IPv6 keeps brackets), `port` (the scheme's default when the host names none), `root_path` (mounts, `root_path=`, a trusted `X-Forwarded-Prefix`), `base_url` (`URL("https://api.example.com/backend/")`), `full_url` (`URL("https://api.example.com/backend/users/7?x=1")`). URL building: `request.url_path_for(target, **params)`, `request.url_for(target, **params)` (absolute), `request.ws_url_for(gateway, **params)` — see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
+URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `host` (the `Host` header, with `ProxyConfig(trust_host=True)` the forwarded host first, else the server; IPv6 keeps brackets), `port` (the scheme's default when the host names none), `root_path` (mounts, `root_path=`, a trusted `X-Forwarded-Prefix`), `base_url` (`URL("https://api.example.com/backend/")`), `full_url` (`URL("https://api.example.com/backend/users/7?x=1")`). URL building: `request.url_path_for(target, **params)`, `request.url_for(target, **params)` (absolute), `request.ws_url_for(gateway, **params)` — see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
 
 Body methods (async): `await request.body() -> bytes`, `await request.text()`,
 `await request.json()`, `await request.form() -> dict[str, list[str]]`
@@ -3168,22 +3168,33 @@ fragment=)` (positional arguments keep `str.replace`).
 `client` (also on `WebSocket`; `WsUpgradeRequest` has `scheme`, `host`,
 `port`, `root_path`, `base_url`, and its `client` tuple) come from the ASGI
 scope and the `Host` header — or, with
-`ProxyConfig(*, trusted, headers="x-forwarded", max_hops=1, trust_prefix=False, server_applied=False)`,
+`ProxyConfig(*, trusted, headers="x-forwarded", max_hops=1, trust_prefix=False, server_applied=False, trust_host=False, trust_port=False)`,
 from a trusted proxy:
 
 - Forwarding headers are read **only** when the immediate peer is in
   `trusted` (addresses, CIDR networks, `"unix"` for Unix-socket peers, `"*"`
   for everyone — logged as a warning).
 - `headers`: `"x-forwarded"` (`X-Forwarded-For` / `-Proto` / `-Host` /
-  `-Port` / `-Prefix`), `"forwarded"` (RFC 7239) or `"both"` (`Forwarded`
-  when present).
+  `-Port` / `-Prefix`) or `"forwarded"` (RFC 7239): the one the proxy sets.
+  `"both"` (`Forwarded` when present) lets a client use the one the proxy does
+  not set, to choose its own address; it warns at startup.
+- `trust_host` (`X-Forwarded-Host`, `host=` of `Forwarded`, each with its port),
+  `trust_port` (`X-Forwarded-Port`) and `trust_prefix` are off, because Lauren
+  cannot see whether the proxy or the client wrote these headers. Turn one on
+  only if the proxy **always overwrites** the header (nginx:
+  `proxy_set_header X-Forwarded-Host $host;`). Off, the host comes from
+  `Host`; one warning is logged when an ignored forwarded host differs from it.
+  The proxy must always set `X-Forwarded-Proto` / `proto=` too: there is no
+  switch for the scheme.
 - The forwarded-for list is walked right to left, past trusted addresses, for
   at most `max_hops` entries; the first untrusted entry is the client
   (`unknown` / `_obfuscated` are untrusted). Scheme, host, port and prefix
   come from that hop. `trust_prefix=True` prepends `X-Forwarded-Prefix` to
-  `root_path`. Invalid values are ignored (debug log), never a 500.
+  `root_path`. Invalid values are ignored (debug log), never a 500. An
+  unreadable `Forwarded` element makes `client.host` `"unknown"`, which is no
+  IP address (`ipaddress.ip_address` raises), so address checks must refuse it.
 - `server_applied=True`: the server (`uvicorn --proxy-headers`) already
-  rewrote client and scheme; Lauren derives host and prefix only.
+  rewrote client and scheme; Lauren derives only what the `trust_*` options allow.
 - Resolved once per request before any middleware (HTTP and WebSocket);
   mounted sub-apps receive the resolved `client`, `scheme`, `root_path` and
   `Host` in their scope. Bad config: `StartupError`, `reason="invalid_proxy_config"`.
@@ -7213,7 +7224,8 @@ a framework interceptor that is the route's **innermost** interceptor — after
 guards (authorization always runs before a lookup) and inside user
 interceptors (they observe hits). Routes without a policy pay nothing.
 
-- **Key:** method (`HEAD` reads the `GET` entry, never writes it) + route
+- **Key:** base URL (scheme, host in lower case, port, `root_path`, as
+  `request.base_url` after `ProxyConfig`) + method (`HEAD` reads the `GET` entry, never writes it) + route
   template + path params + query (order-insensitive across names, repeated
   values keep their order; `query=("page", …)` keeps only those parameters, so
   `?_=<random>` cannot bust the cache) + the request headers named in `vary` +
@@ -7260,7 +7272,7 @@ Retries of an unsafe request with the same key run the handler once
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
-| Same `K`, same payload, not clearly the same caller | `422` (`code="idempotency_caller_mismatch"`) |
+| Same `K`, same payload, not clearly the same caller, or another host | `422` (`code="idempotency_caller_mismatch"`) |
 | Same `K`, completed, but the response was streamed or the store rejected it | `409` (`code="idempotency_response_not_stored"`), the handler does not run |
 | Handler raised, answered 5xx or timed out | nothing stored — the retry runs again |
 
@@ -7271,7 +7283,9 @@ it returns `None` or `""`) each value of `Authorization` / `X-API-Key` / `API-Ke
 keys; with neither a session nor a bearer token a retry must also carry the
 same `Cookie` header. Requests that show no credentials count as one caller,
 so pass `scope` for client certificates, custom headers or query tokens, and
-when tokens are renewed between retries. The key is claimed for `lock_ttl`
+when tokens are renewed between retries. Without `scope` a retry must also
+reach the same host (any port) and `root_path`; the result of `scope(ctx)` is used
+as it is, so include `ctx.request.host` when ids are only unique per tenant. The key is claimed for `lock_ttl`
 (60 s) and the claim is renewed while the handler runs, so a crashed process
 frees it within `lock_ttl` and a retry then runs the handler again. A store
 error before the handler fails the request; after it, the response is still

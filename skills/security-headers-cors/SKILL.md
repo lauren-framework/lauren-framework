@@ -53,7 +53,8 @@ Leave out what the application does not need.
 ## Check these
 
 - **Is there a reverse proxy or load balancer?** Then `proxy=ProxyConfig(trusted=[...])` is
-  required. Without it `https_redirect` loops and all clients share one rate limit. Never read
+  required. Without it `https_redirect` loops and all clients share one rate limit. Does the proxy
+  replace `Host` and always overwrite `X-Forwarded-Host`? Then add `trust_host=True`. Never read
   `X-Forwarded-*` yourself: use `request.scheme`, `request.host` and `request.client`.
 - **Is there more than one worker?** Share rate limits with `RedisRateLimitStore`; see
   [`api-rate-limiting`](../api-rate-limiting/SKILL.md).
@@ -71,6 +72,7 @@ Leave out what the application does not need.
 | Symptom | Cause |
 |---|---|
 | Endless redirects, or everybody gets `429` together | The proxy is not in `ProxyConfig(trusted=...)` |
+| `400` `untrusted_host` behind a proxy, or its internal name in links | The proxy replaces `Host`: pass it on, or see `trust_host` above |
 | `MiddlewareOptionError` about credentials | `allow_credentials=True` needs explicit origins |
 | `Authorization` is refused in a preflight | Name it in `allow_headers`; `*` does not cover it |
 | A CORS error for a `4xx` / `5xx` in the browser | A middleware outside `cors` answered or raised |
