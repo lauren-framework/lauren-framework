@@ -1,6 +1,6 @@
-"""Deterministic cost limits: modules loaded by ``import lauren``, Python calls per request.
+"""Deterministic cost limits: modules loaded by ``import lauren``, Python calls per request and per route at startup.
 
-Neither number depends on how fast or busy the machine is, so unlike a time limit they can fail a build.
+None of these numbers depends on how fast or busy the machine is, so unlike a time limit they can fail a build.
 
 How the limits were set: Python 3.11 to 3.15 on Linux, each with the oldest and the newest anyio and with pydantic,
 msgspec and orjson installed, 15 environments. ``import lauren`` loaded 115 of its own modules in all of them. Calls
@@ -9,6 +9,9 @@ What the standard library and anyio do varies more and is not ours, so it gets a
 
 A change that exceeds a limit either does something on every request that could be done at startup, or is worth its
 cost: then raise the limit in the same pull request.
+
+``LaurenFactory.create`` is measured by building the same app with 20, 60 and 100 routes. What one more route costs
+has a limit, and it has to stay the same: a check that walks all providers or routes for every route makes it grow.
 """
 
 from __future__ import annotations
@@ -35,6 +38,10 @@ MAX_CALLS = {
     "guarded": (73, 22),  # 65, 11
     "stream": (130, None),  # 113
 }
+
+#: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,
+#: a module and two models and its part of the OpenAPI document included: 384 to 414 measured on 3.11 to 3.14.
+MAX_CALLS_PER_ROUTE = 455
 
 IMPORTS = """
 import json, sys
@@ -164,6 +171,93 @@ asyncio.run(main())
 '''
 
 
+#: Every five routes are a controller with its own guard, service, module and two models.
+CREATE = """
+import gc, json, os, sys
+from dataclasses import dataclass
+
+import lauren
+from lauren import LaurenFactory, controller, delete, get, injectable, module, post, put, use_guards
+
+PACKAGE = os.path.dirname(lauren.__file__) + os.sep
+
+@injectable()
+class Database: ...
+
+@module(providers=[Database], exports=[Database])
+class Shared: ...
+
+def feature(number):
+    @dataclass
+    class Item:
+        name: str
+        tags: list[str]
+
+    @dataclass
+    class Stored:
+        id: int
+        item: Item
+
+    @injectable()
+    class Service:
+        def __init__(self, database: Database) -> None: ...
+
+    @injectable()
+    class Guard:
+        async def can_activate(self, ctx) -> bool:
+            return True
+
+    @use_guards(Guard)
+    @controller(f"/items{number}", tags=[f"items{number}"])
+    class Items:
+        def __init__(self, service: Service) -> None: ...
+        @get("/")
+        async def index(self, limit: int = 10, search: str = "") -> list[Stored]: ...
+        @get("/{id}")
+        async def one(self, id: int) -> Stored: ...
+        @post("/")
+        async def create(self, item: Item) -> Stored: ...
+        @put("/{id}")
+        async def change(self, id: int, item: Item) -> Stored: ...
+        @delete("/{id}")
+        async def remove(self, id: int) -> None: ...
+
+    Item.__qualname__ = Item.__name__ = f"Item{number}"
+    Stored.__qualname__ = Stored.__name__ = f"Stored{number}"
+    Items.__qualname__ = Items.__name__ = f"Items{number}"
+
+    @module(controllers=[Items], providers=[Service, Guard], imports=[Shared])
+    class Feature: ...
+
+    return Feature
+
+def cost(routes):
+    'Calls and executed lines in lauren while an app with that many routes is created.'
+    @module(imports=[feature(number) for number in range(routes // 5)])
+    class App: ...
+
+    counts = {"call": 0, "line": 0}
+
+    def count(frame, event, arg):
+        if not frame.f_code.co_filename.startswith(PACKAGE):
+            return None
+        if event in counts:
+            counts[event] += 1
+        return count
+
+    sys.settrace(count)
+    try:
+        LaurenFactory.create(App, openapi_url="/openapi.json")
+    finally:
+        sys.settrace(None)
+    return counts
+
+gc.disable()
+cost(5)  # fills the caches of the process
+print(json.dumps([cost(routes) for routes in (20, 60, 100)]))
+"""
+
+
 def _run(code: str) -> str:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stderr
@@ -199,3 +293,21 @@ def test_a_request_makes_a_bounded_number_of_python_calls(route, calls_per_reque
     most_in_lauren, most_elsewhere = MAX_CALLS[route]
     assert in_lauren <= most_in_lauren, samples
     assert most_elsewhere is None or elsewhere <= most_elsewhere, samples
+
+
+@pytest.fixture(scope="module")
+def cost_of_40_routes() -> list[dict[str, int]]:
+    """What routes 21 to 60 and routes 61 to 100 cost ``LaurenFactory.create``: calls and lines."""
+    counts: list[dict[str, int]] = json.loads(_run(CREATE))
+    return [{event: more[event] - less[event] for event in less} for less, more in zip(counts, counts[1:])]
+
+
+def test_a_route_costs_a_bounded_number_of_python_calls_at_startup(cost_of_40_routes):
+    assert cost_of_40_routes[0]["call"] / 40 <= MAX_CALLS_PER_ROUTE
+
+
+@pytest.mark.parametrize("event", ["call", "line"])
+def test_a_route_costs_the_same_in_a_large_app(event, cost_of_40_routes):
+    first, second = (cost[event] for cost in cost_of_40_routes)
+    # Equal in every environment measured. Walking all providers once per controller already adds 0.4 % of the lines.
+    assert second <= first * 1.002, cost_of_40_routes

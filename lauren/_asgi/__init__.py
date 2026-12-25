@@ -428,6 +428,7 @@ def _compile_handler_signature(
     route: str = "",
     pagination: ResolvedPagination | None = None,
     path_converters: Mapping[str, Any] | None = None,
+    hints: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[Extraction, ...], list[str]]:
     """Introspect a handler and produce its extraction plan.
 
@@ -457,9 +458,12 @@ def _compile_handler_signature(
     ``python_type``, and an annotation that can never agree with the
     converter (``{id:uuid}`` with ``id: int``) raises
     :class:`~lauren.exceptions.UnresolvableParameterError`.
+
+    ``hints`` are the handler's resolved annotations, when the caller has them.
     """
     sig = inspect.signature(fn)
-    hints = _safe_type_hints(fn)
+    if hints is None:
+        hints = _safe_type_hints(fn)
     path_param_names = path_param_names or set()
     # Unannotated path parameters typed by a converter ({id:int} → int).
     converter_typed: set[str] = set()
@@ -4687,6 +4691,7 @@ class LaurenFactory:
                     container.register_custom(custom, owning_module=owning_module)
             else:
                 container.register(p, owning_module=owning_module)
+        provided = {provider.cls for provider in container.all_providers()}
         for ctrl_class in graph.iter_controllers():
             # Rebinding the loop variable to ``ctrl_class`` rather than
             # ``c`` avoids frame-walk collisions inside
@@ -4695,7 +4700,8 @@ class LaurenFactory:
             # stringified annotations, our frame fallback would
             # otherwise pick up *this* loop variable and resolve it
             # to whichever controller class was last iterated.
-            if ctrl_class not in {pp.cls for pp in container.all_providers()}:
+            if ctrl_class not in provided:
+                provided.add(ctrl_class)
                 container.register(
                     ctrl_class,
                     owning_module=graph.module_for_controller(ctrl_class),
@@ -4719,7 +4725,7 @@ class LaurenFactory:
         # Global middleware lives outside any module — it is registered
         # without an owning module so it is universally visible.
         for mw in effective_global_middlewares:
-            if mw not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(mw):
                 _ensure_injectable(mw)
                 container.register(mw)
         # Global guards — same treatment as global middleware.
@@ -4730,7 +4736,7 @@ class LaurenFactory:
                 raise GuardConfigError(
                     f"global guard {getattr(g, '__name__', repr(g))} must define 'can_activate(context)'",
                 )
-            if g not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(g):
                 _ensure_injectable(g)
                 container.register(g)
         # Global interceptors — same treatment as global middleware/guards.
@@ -4742,7 +4748,7 @@ class LaurenFactory:
                     f"global interceptor {getattr(inter, '__name__', repr(inter))} "
                     "must define 'intercept(context, call_handler)'",
                 )
-            if inter not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(inter):
                 _ensure_injectable(inter)
                 container.register(inter)
         # Global WebSocket guards / interceptors resolve through DI at
@@ -4756,7 +4762,7 @@ class LaurenFactory:
                     f"global WebSocket guard {getattr(g, '__name__', repr(g))} "
                     "must define 'can_activate(context)'",
                 )
-            if g not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(g):
                 _ensure_injectable(g)
                 container.register(g)
         for inter in effective_global_ws_interceptors:
@@ -4767,7 +4773,7 @@ class LaurenFactory:
                     f"global WebSocket interceptor {getattr(inter, '__name__', repr(inter))} "
                     "must define 'intercept(context, call_handler)'",
                 )
-            if inter not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(inter):
                 _ensure_injectable(inter)
                 container.register(inter)
         # Global exception handlers — must already be decorated with
@@ -4782,7 +4788,7 @@ class LaurenFactory:
             if not isinstance(ef, type):
                 # Function-form globals are invoked directly; no DI.
                 continue
-            if ef not in {pp.cls for pp in container.all_providers()}:
+            if not container.provides_class(ef):
                 _ensure_injectable(ef)
                 container.register(ef)
 
@@ -4799,7 +4805,7 @@ class LaurenFactory:
             if isinstance(gp, CustomProvider):
                 container.register_custom(gp, owning_module=None)
             else:
-                if gp not in {pp.cls for pp in container.all_providers()}:
+                if not container.provides_class(gp):
                     _ensure_injectable(gp)
                     container.register(gp, owning_module=None)
 
@@ -4893,7 +4899,7 @@ class LaurenFactory:
 
             # Register controller's guards/middleware/interceptors as providers
             for cls in ctrl_mw + ctrl_guards + ctrl_interceptors:
-                if cls not in {pp.cls for pp in container.all_providers()}:
+                if not container.provides_class(cls):
                     _ensure_injectable(cls)
                     container.register(cls)
             # Exception handlers — only class-form handlers go through
@@ -4904,7 +4910,7 @@ class LaurenFactory:
             for h in ctrl_exc_handlers:
                 if not isinstance(h, type):
                     continue
-                if h not in {pp.cls for pp in container.all_providers()}:
+                if not container.provides_class(h):
                     _ensure_injectable(h)
                     container.register(h)
 
@@ -4925,6 +4931,8 @@ class LaurenFactory:
             # binding tag, which makes custom ``__get__`` descriptors work.
             resolved_methods: dict[str, tuple[Callable[..., Any], str, Any]] = {}
             for klass in ctrl_cls.__mro__:
+                if klass is object:
+                    continue  # no routes there
                 for attr_name, raw in klass.__dict__.items():
                     if attr_name in resolved_methods:
                         continue
@@ -4962,7 +4970,7 @@ class LaurenFactory:
                 fn_encoder = getattr(fn, USE_ENCODER, None)
                 ctrl_encoder = ctrl_cls.__dict__.get(USE_ENCODER)
                 for cls in fn_mw + fn_guards + fn_interceptors:
-                    if cls not in {pp.cls for pp in container.all_providers()}:
+                    if not container.provides_class(cls):
                         _ensure_injectable(cls)
                         container.register(cls)
                 for h in fn_exc_handlers:
@@ -4970,7 +4978,7 @@ class LaurenFactory:
                         # Function-form: skip DI registration (see
                         # rationale at the controller-level loop above).
                         continue
-                    if h not in {pp.cls for pp in container.all_providers()}:
+                    if not container.provides_class(h):
                         _ensure_injectable(h)
                         container.register(h)
                 ctrl_owning_module = graph.module_for_controller(ctrl_cls)
@@ -5031,7 +5039,9 @@ class LaurenFactory:
                     # Compile handler extractions now that we know the path.
                     # The controller's owning module bounds which DI
                     # providers an endpoint parameter may resolve to.
+                    # Its annotations are resolved once, for the parameters and the response.
                     try:
+                        type_hints = _safe_type_hints(fn)
                         extractions, _ = _compile_handler_signature(
                             ctrl_cls,
                             fn,
@@ -5042,6 +5052,7 @@ class LaurenFactory:
                             route=f"{rmeta.method} {entry.path_template}",
                             pagination=pagination_config,
                             path_converters=entry.converters,
+                            hints=type_hints,
                         )
                         form_plan = build_form_plan(
                             extractions,
@@ -5057,9 +5068,9 @@ class LaurenFactory:
                         raise enrich_startup_error(
                             exc, graph=graph, container=container, handler=fn, controller=ctrl_cls
                         ) from None
-                    # Resolve the handler's return annotation once at
-                    # startup so the request path stays reflection-free.
-                    return_hint = _safe_type_hints(fn).get("return", inspect.Parameter.empty)
+                    # The return annotation is read once at startup so
+                    # the request path stays reflection-free.
+                    return_hint = type_hints.get("return", inspect.Parameter.empty)
                     streaming_item = extract_streaming_item_type(return_hint)
                     # The streamed-response serializer is built once here (no
                     # process-wide adapter cache).

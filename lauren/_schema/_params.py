@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .._codecs._media import is_json_media, media_type_of
+from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 from ..exceptions import BadRequestError, ExtractorError, ExtractorFieldError, HTTPError
 from ._backends import (
     MsgspecDecodeError,
@@ -945,10 +946,13 @@ def _json_flavor(runtime: ValidationRuntime) -> int:
     return STRICT if runtime.policy.json_mode == "strict" else LAX
 
 
-def _model_kind(tp: Any) -> str | None:
-    from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
+#: The types most parameters and fields have, answered without asking every backend. Not a set: a class
+#: need not be hashable.
+_NO_MODELS = (str, int, float, bool, bytes, type(None), list, dict)
 
-    if not isinstance(tp, type):
+
+def _model_kind(tp: Any) -> str | None:
+    if not isinstance(tp, type) or tp in _NO_MODELS:
         return None
     if is_pydantic_model(tp):
         return "pydantic"

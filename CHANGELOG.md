@@ -74,6 +74,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `LaurenFactory.create` takes 22-33 % less CPU time (100 routes with services, guards, Pydantic models and the OpenAPI
+  document: median 69 to 54 ms, fastest 52 to 35 ms, on a busy machine) and makes 30 % fewer Python calls. Nothing moved
+  to the first request, and the document is the same byte for byte. Handler annotations are resolved once instead of
+  twice, Pydantic no longer searches for shorter schema names that were never used, and providers and schemas are no
+  longer copied for every route. `python benches/startup.py` measures it.
 - JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
   them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
   built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
