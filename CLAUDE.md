@@ -107,7 +107,7 @@ lauren/                      — framework package
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
-├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
+├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`), `103 Early Hints` (`_early_hints`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)

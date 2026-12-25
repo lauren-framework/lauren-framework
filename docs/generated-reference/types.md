@@ -57,6 +57,20 @@ request survives onto this one. This is a correctness invariant,
 not hygiene: a leaked attribute would be observable on an
 unrelated request served by the same pooled instance.
 
+#### `Request.send_early_hints`
+
+```python
+def send_early_hints(self, links: Link = ()) -> None
+```
+
+Send a ``103 Early Hints`` response with these ``Link`` headers, before the final response.
+
+The browser can then load the resources while the response is still being
+prepared. May be called several times. Nothing happens when the server does not
+support it, once the response has started, or when the client is gone::
+
+    await request.send_early_hints(Link.preload("/static/app.css", as_="style"))
+
 #### `Request.is_disconnected`
 
 ```python
@@ -483,6 +497,69 @@ def delete(self, key: str) -> None
 ```python
 class ClientInfo(host: str | None, port: int | None)
 ```
+
+## Early hints
+
+### `Link`
+
+```python
+class Link(url: object, rel: str, as_: str | None = None, crossorigin: Crossorigin = None, type: str | None = None, fetchpriority: Literal['high', 'low', 'auto'] | None = None)
+```
+
+One value of a ``Link`` header: a resource the browser should fetch or connect to early.
+
+Use :meth:`preload` and :meth:`preconnect`; the constructor takes any other relation,
+such as ``Link("/app.js", rel="modulepreload")``. ``str(link)`` is the header value.
+Invalid arguments raise :class:`ValueError`, so no input can add a header or a second link.
+
+Parameters
+----------
+url:
+    A path or an absolute URL, also the result of ``request.url_for(...)``. Characters
+    that a URL may not contain are percent-encoded; control characters are an error.
+    It is not changed otherwise: a relative URL is resolved by the client.
+rel:
+    The link relation.
+as_:
+    What the resource is used as, such as ``"style"``, ``"script"``, ``"font"``,
+    ``"image"`` or ``"fetch"``.
+crossorigin:
+    ``True`` or ``"anonymous"`` fetches without credentials, ``"use-credentials"`` with
+    them. It must match how the page loads the resource, or the browser loads it twice.
+    Browsers always load fonts without credentials, so this is the default for
+    ``as_="font"``.
+type:
+    The media type. A browser that does not support it ignores the link.
+fetchpriority:
+    ``"high"``, ``"low"`` or ``"auto"``.
+
+#### `Link.preload`
+
+```python
+def preload(cls, url: object, as_: str, crossorigin: Crossorigin = None, type: str | None = None, fetchpriority: Literal['high', 'low', 'auto'] | None = None) -> Link
+```
+
+Fetch a resource the page will need.
+
+#### `Link.preconnect`
+
+```python
+def preconnect(cls, origin: object, crossorigin: Crossorigin = None) -> Link
+```
+
+Open a connection to another origin, such as ``https://cdn.example.com``.
+
+### `early_hints`
+
+```python
+def early_hints(links: Link = ()) -> Callable[[_T], _T]
+```
+
+Send these links as early hints for a route, or for every route of a controller or module.
+
+They are sent when the guards have allowed the request, before the body is read and the
+handler runs. A route sends the links of the closest module that has any, of its
+controller, then its own. Subclasses of a controller do not inherit them.
 
 ## State
 

@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
+- `103 Early Hints`: `await request.send_early_hints(Link.preload("/app.css", as_="style"))` tells the browser what to
+  load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
+  needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
+  `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
 
 ### Changed
 

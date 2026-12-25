@@ -32,6 +32,7 @@ from urllib.parse import parse_qsl, quote
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
     evaluate_conditions,
@@ -548,6 +549,8 @@ class Request(UrlAccess):
     _body_truncated: bool = False
     _body_waiter: Any = None
     _life: Any = None
+    #: Sends early hints; set by the dispatcher when the server supports them.
+    _early_hints: Any = None
 
     def __init__(
         self,
@@ -847,6 +850,20 @@ class Request(UrlAccess):
         if not ext:
             return _EMPTY_EXTENSIONS
         return MappingProxyType(ext)
+
+    async def send_early_hints(self, *links: Link) -> None:
+        """Send a ``103 Early Hints`` response with these ``Link`` headers, before the final response.
+
+        The browser can then load the resources while the response is still being
+        prepared. May be called several times. Nothing happens when the server does not
+        support it, once the response has started, or when the client is gone::
+
+            await request.send_early_hints(Link.preload("/static/app.css", as_="style"))
+        """
+        check_links(links)
+        sender = self._early_hints
+        if sender is not None and links:
+            await sender.hint(self, links)
 
     # -- Body consumption --------------------------------------------------
 

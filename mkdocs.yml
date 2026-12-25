@@ -182,6 +182,7 @@ nav:
     - Content Negotiation & Body Limits: guides/content-negotiation.md
     - File Responses & XML: guides/file-responses.md
     - Conditional Requests & Cache-Control: guides/conditional-requests.md
+    - 103 Early Hints: guides/early-hints.md
     - Custom Responses: guides/custom-responses.md
     - Response Contracts: guides/response-contracts.md
     - Custom Guards: guides/custom-guards.md

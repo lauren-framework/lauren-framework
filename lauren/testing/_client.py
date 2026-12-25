@@ -392,6 +392,7 @@ class _ClientBase:
             "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in sent],
             "client": self.client_address,
             "server": (target.host, target.port),
+            "extensions": {"http.response.early_hint": {}},
         }
         if driver.foreign is not None:
             scope["state"] = dict(driver.foreign.state)
@@ -457,6 +458,7 @@ class _ClientBase:
             url=spec.target.url,
             request=self._sent_request(spec, sent),
             elapsed=timedelta(seconds=time.perf_counter() - started),
+            early_hints=exchange.early_hints,
         )
         self._store_cookies(spec.target, response.headers)
         self._raise_recorded(slot)
@@ -482,6 +484,7 @@ class _ClientBase:
             status,
             exchange.headers,
             source=source,
+            early_hints=exchange.early_hints,
             url=spec.target.url,
             request=self._sent_request(spec, sent),
         )
@@ -491,7 +494,7 @@ class _ClientBase:
             return None
         driver.ensure_error_listener()
         slot: dict[str, Any] = {}
-        scope["extensions"] = {EXTENSION_KEY: slot}
+        scope["extensions"][EXTENSION_KEY] = slot
         return slot
 
     @staticmethod

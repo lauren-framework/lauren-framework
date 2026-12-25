@@ -131,6 +131,7 @@ on decorators.
 | `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
 | `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
 | `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
+| `lauren/_http/_early_hints.py`     | `103 Early Hints`: `Link`, `@early_hints` and the `send` behind `request.send_early_hints(...)` |
 | `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
 | `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |

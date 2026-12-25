@@ -102,6 +102,7 @@ CORS, rate limiting, compression, HTTPS redirects, a `Host` allow-list, security
 - [Custom extractors](llms-full.txt#custom-extractors-plugin-api): creating domain extractors like `CurrentUser`.
 - [Responses](llms-full.txt#types-request--response--state--headers): subclassing `Response`, file downloads, XML output.
 - [HTTP caching & file delivery](llms-full.txt#http-caching-conditional-requests--file-delivery): validators, automatic `304`, `@cache_control`, `IfMatch`, ranges.
+- [103 Early Hints](llms-full.txt#types-request--response--state--headers): `request.send_early_hints(Link.preload(...))`, `@early_hints`.
 - [Guards & middleware](llms-full.txt#guards--middleware): applying authorization at class or route level.
 - [Exception handlers](llms-full.txt#exception-handlers): typed error → response mapping.
 - [Interceptors](llms-full.txt#interceptors): timing, caching, response transforms via `CallHandler`.

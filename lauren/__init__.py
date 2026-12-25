@@ -346,6 +346,7 @@ from .reflect import (
 )
 from ._staticfiles import StaticFilesModule
 from .plugins import AppBuilder, AppOptions, ConfigurableModule, LaurenPlugin, ModuleParts
+from ._http._early_hints import Link, early_hints
 from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
 from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
@@ -552,6 +553,9 @@ __all__ = [
     "require_if_match",
     "IfMatch",
     "FileResponse",
+    # 103 Early Hints
+    "Link",
+    "early_hints",
     # pagination (lauren.pagination)
     "OffsetPagination",
     "PageNumberPagination",

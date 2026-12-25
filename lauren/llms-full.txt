@@ -556,6 +556,39 @@ Body methods (async): `await request.body() -> bytes`, `await request.text()`,
 multipart text/file cache), `request.stream()`. Parsed uploads remain open
 through response streaming and `BackgroundTasks`, then close automatically.
 
+Early hints (`103`, RFC 8297): `await request.send_early_hints(*links)` sends `Link` headers
+before the final response, from a handler, guard, interceptor or middleware.
+`@early_hints(*links)` on a route, controller or module sends fixed links after the guards
+(closest module, controller, route; not inherited by subclasses). `Link.preload(url, *, as_, crossorigin=None,
+type=None, fetchpriority=None)`, `Link.preconnect(origin, *, crossorigin=None)` and
+`Link(url, *, rel, ...)` build the values; strings are refused (`TypeError`), invalid
+arguments raise `ValueError`, and `as_="font"` implies `crossorigin`. `str(link)` is the
+header value. It needs a server with the ASGI extension `http.response.early_hint`
+(Hypercorn over HTTP/2 or HTTP/3; Uvicorn over HTTP/2 with `zttp`). Otherwise, for HTTP/1.0,
+after the response started or after a disconnect, nothing is sent and nothing fails. In
+tests: `response.early_hints` (`list[str]`).
+
+```python run
+from lauren import LaurenFactory, Link, Request, controller, early_hints, get, module
+from lauren.testing import TestClient
+
+@controller("/")
+class PageController:
+    @get("/")
+    @early_hints(Link.preload("/app.css", as_="style"))
+    async def index(self, request: Request) -> dict:
+        await request.send_early_hints(Link.preconnect("https://cdn.example.com"))
+        return {"ok": True}
+
+@module(controllers=[PageController])
+class HintsModule: ...
+
+assert TestClient(LaurenFactory.create(HintsModule)).get("/").early_hints == [
+    "</app.css>; rel=preload; as=style",
+    "<https://cdn.example.com>; rel=preconnect",
+]
+```
+
 Introspection: `get_handler_class()`, `get_route_handler_func()`, `get_route_template()`, `get_matched_route()`.
 
 ### `Response`
@@ -4177,7 +4210,7 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
 `headers_all(name)`, `cookies`, `is_success`/`is_redirect`/`is_client_error`/
 `is_server_error`, `raise_for_status()` (raises
 `HTTPStatusAssertionError(AssertionError)`), `aborted`, `url`, `request`,
-`elapsed`, `history`.
+`elapsed`, `history`, `early_hints`.
 
 `AsyncTestClient` has the same keywords and methods, awaited, on the caller's
 loop (`async with AsyncTestClient(app) as client`, `await client.get(...)`,
