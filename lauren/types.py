@@ -116,6 +116,13 @@ class Headers(Mapping[str, str]):
     def __init__(self, items: list[tuple[str, str]] | None = None) -> None:
         self._items: list[tuple[str, str]] = [(k.lower(), v) for k, v in (items or [])]
 
+    @classmethod
+    def _from_asgi(cls, raw: Iterable[tuple[bytes, bytes]]) -> "Headers":
+        """Decode an ASGI scope's header pairs in one pass."""
+        self = cls.__new__(cls)
+        self._items = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in raw]
+        return self
+
     def __getitem__(self, key: str) -> str:
         key = key.lower()
         for k, v in self._items:
@@ -1328,9 +1335,12 @@ class Response:
         self._body: bytes = body
         self._stream: AsyncIterable[bytes] | None = stream
         self._status = status
-        hdr = MutableHeaders(list((headers or Headers()).raw()))
-        if media_type and "content-type" not in hdr:
-            hdr.set("content-type", media_type)
+        if headers:
+            hdr = MutableHeaders(headers.raw())
+            if media_type and "content-type" not in hdr:
+                hdr.set("content-type", media_type)
+        else:
+            hdr = MutableHeaders([("content-type", media_type)] if media_type else None)
         self._headers = hdr
         self._media_type = media_type
 

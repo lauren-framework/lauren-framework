@@ -51,9 +51,8 @@ invariant, not just hygiene, and is verified by the test suite.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +93,27 @@ class RequestAllocation:
     #: middleware / guard dispatch (unused by default but claimed by
     #: the same lease so a middleware doesn't have to build its own).
     scratch: dict[str, Any] = field(default_factory=dict)
+
+
+class _Lease:
+    """The async context manager :meth:`RequestArena.lease` returns.
+
+    A plain class rather than ``@asynccontextmanager``: one is entered per
+    request, and driving an async generator costs several times more than
+    these two methods.
+    """
+
+    __slots__ = ("_arena", "_alloc")
+
+    def __init__(self, arena: RequestArena) -> None:
+        self._arena = arena
+
+    async def __aenter__(self) -> RequestAllocation:
+        self._alloc = self._arena._acquire()
+        return self._alloc
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self._arena._release(self._alloc)
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +191,7 @@ class RequestArena:
         """Number of bundles currently idle in the pool."""
         return len(self._pool)
 
-    @asynccontextmanager
-    async def lease(self) -> AsyncIterator[RequestAllocation]:
+    def lease(self) -> _Lease:
         """Acquire a :class:`RequestAllocation` for the current request.
 
         The bundle is guaranteed to have empty container fields. On
@@ -185,11 +204,7 @@ class RequestArena:
             async with arena.lease() as alloc:
                 ...  # use alloc.request_cache, alloc.kwargs, etc.
         """
-        alloc = self._acquire()
-        try:
-            yield alloc
-        finally:
-            self._release(alloc)
+        return _Lease(self)
 
     # ------------------------------------------------------------------
     # Internals
