@@ -1899,8 +1899,10 @@ class LaurenApp:
         5. Await running ``@on_event`` handler tasks with what is left of the
            budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
            after jobs and services, so events they emit while stopping run.
-        6. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
-        7. Run ``@pre_destruct`` hooks in reverse topological order.
+        6. Await async signal listeners started without waiting (``emit_sync``)
+           with what is left of the budget, then cancel them.
+        7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
+        8. Run ``@pre_destruct`` hooks in reverse topological order.
 
         The app ends ``STOPPED`` (a ``FAILED`` app stays ``FAILED``).
         Idempotent: concurrent or repeated calls return as soon as the first
@@ -1965,6 +1967,8 @@ class LaurenApp:
         # and ``@pre_destruct`` hooks (they started before the parent was ready).
         if self._mount_lifecycle.active:
             await self._mount_lifecycle.stop(drain_timeout=drain_timeout, logger=self._logger)
+        # Async listeners nobody awaited, while what they use is still alive.
+        await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         # 2. User callbacks (reverse registration order).
         if self._on_shutdown_callbacks:
             self._logger.log(
@@ -1993,6 +1997,8 @@ class LaurenApp:
             )
         if self._events is not None:
             await self._events._on_stopped()  # cancel stragglers; emit() raises from now on
+        # Those the steps above started (a cancelled handler's EventHandlerFailed).
+        await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
         for app in self._with_mounted():
@@ -2648,8 +2654,10 @@ class LaurenApp:
         # Fire RequestReceived as the very first thing so listeners
         # see the request before any routing decisions have been made.
         # ``wants`` keeps the no-listener case from even building the event.
+        # The request events are built with positional arguments, in field order
+        # and timestamp first: that takes about half the time of keywords.
         if _sig.wants(RequestReceived):
-            await _sig.emit(RequestReceived(request=request, context=_ctx))
+            await _sig.emit(RequestReceived(time.monotonic(), request, _ctx))
         try:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
@@ -2756,10 +2764,7 @@ class LaurenApp:
                         if _sig.wants(RequestRouted):
                             await _sig.emit(
                                 RequestRouted(
-                                    context=_ctx,
-                                    route=_ctx.route,
-                                    handler=_ctx.handler,
-                                    controller=_ctx.controller,
+                                    time.monotonic(), _ctx, _ctx.route, _ctx.handler, _ctx.controller
                                 )
                             )
                     if compiled.form_plan is not None:
@@ -3203,14 +3208,15 @@ class LaurenApp:
                     if _sig.wants(RequestComplete):
                         await _sig.emit(
                             RequestComplete(
-                                request=request,
-                                response=final_response,
-                                status=final_response.status,
-                                duration_s=time.perf_counter() - t0,
-                                error=captured_error,
-                                client_disconnected=request._disconnected,
-                                context=_ctx,
-                                route=_ctx.route if _ctx is not None else None,
+                                time.monotonic(),
+                                request,
+                                final_response,
+                                final_response.status,
+                                time.perf_counter() - t0,
+                                captured_error,
+                                request._disconnected,
+                                _ctx,
+                                _ctx.route if _ctx is not None else None,
                             )
                         )
                 except Exception as _sig_exc:

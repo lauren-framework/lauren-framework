@@ -70,6 +70,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import inspect as _inspect
+import logging as _stdlib_logging
 import signal
 import warnings
 import time
@@ -521,6 +522,10 @@ E = TypeVar("E", bound=LifecycleEvent)
 # ---------------------------------------------------------------------------
 
 
+#: Seconds a listener cancelled at shutdown gets to clean up before it is left behind.
+_CANCEL_GRACE_S = 1.0
+
+
 class SignalBus:
     """In-process pub/sub bus for :class:`LifecycleEvent` subclasses.
 
@@ -528,8 +533,8 @@ class SignalBus:
     application so multiple apps in the same process do not share
     listeners. The bus is thread-agnostic in that listener lookup
     is a plain dict read; concurrent emission from multiple
-    coroutines is safe because each :meth:`emit` iterates its own
-    listener list snapshot.
+    coroutines is safe because each :meth:`emit` iterates an
+    immutable snapshot of the listeners.
 
     Listener discipline
     -------------------
@@ -553,7 +558,7 @@ class SignalBus:
                 app.logger.warn(\"slow request\", path=event.request.path)
     """
 
-    __slots__ = ("_listeners", "_logger", "_wants")
+    __slots__ = ("_listeners", "_logger", "_resolved", "_tasks", "_wants")
 
     def __init__(self, logger: Logger | None = None) -> None:
         # Keyed on the exact event class registered. We emit by
@@ -562,8 +567,12 @@ class SignalBus:
         # up every subclass event.
         self._listeners: dict[type, list[Listener]] = {}
         self._logger = logger
-        #: ``wants()`` answers, dropped whenever the listener set changes.
+        #: Per event class: the listeners an event reaches, in calling order, and the
+        #: ``wants()`` answer. Both are replaced whenever the listener set changes.
+        self._resolved: dict[type, tuple[Listener, ...]] = {}
         self._wants: dict[type, bool] = {}
+        #: Async listeners :meth:`emit_sync` started and that are still running.
+        self._tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
     # Registration
@@ -587,7 +596,7 @@ class SignalBus:
             listeners = self._listeners.setdefault(event_type, [])
             if fn not in listeners:
                 listeners.append(fn)
-                self._wants.clear()
+                self._changed()
             return fn
 
         return decorator
@@ -607,7 +616,7 @@ class SignalBus:
             listeners.remove(fn)
         except ValueError:
             return False
-        self._wants.clear()
+        self._changed()
         return True
 
     def listener_count(self, event_type: type[LifecycleEvent]) -> int:
@@ -617,12 +626,7 @@ class SignalBus:
         on ``LifecycleEvent`` is counted once for every concrete
         subclass. Primarily useful for tests and diagnostics.
         """
-        total = 0
-        for base in event_type.__mro__:
-            total += len(self._listeners.get(base, ()))
-            if base is LifecycleEvent:
-                break
-        return total
+        return len(self._listeners_for(event_type))
 
     def wants(self, event_type: type[LifecycleEvent]) -> bool:
         """``True`` when emitting ``event_type`` would reach at least one listener.
@@ -635,7 +639,8 @@ class SignalBus:
         try:
             return self._wants[event_type]
         except KeyError:
-            wanted = self._wants[event_type] = self.listener_count(event_type) > 0
+            cache = self._wants
+            wanted = cache[event_type] = self.listener_count(event_type) > 0
             return wanted
 
     def clear(self) -> None:
@@ -645,7 +650,7 @@ class SignalBus:
         is reused across cases.
         """
         self._listeners.clear()
-        self._wants.clear()
+        self._changed()
 
     # ------------------------------------------------------------------
     # Emission
@@ -669,20 +674,16 @@ class SignalBus:
         # listeners registered.
         if not self._listeners:
             return
-        # Snapshot the listener list so a listener removing itself
-        # or registering a sibling during emission doesn't mutate
-        # the iteration we're performing.
-        listeners: list[Listener] = []
-        for base in type(event).__mro__:
-            registered = self._listeners.get(base)
-            if registered:
-                listeners.extend(registered)
-            if base is LifecycleEvent:
-                break
+        # A tuple nothing mutates: a listener removing itself or registering
+        # a sibling during emission affects the next event, not this one.
+        try:
+            listeners = self._resolved[type(event)]
+        except KeyError:
+            listeners = self._listeners_for(type(event))
         for fn in listeners:
             try:
                 result = fn(event)
-                if _inspect.isawaitable(result):
+                if result is not None and _inspect.isawaitable(result):
                     await result
             except Exception as exc:
                 # Keep observability failures out of the request path.
@@ -698,11 +699,11 @@ class SignalBus:
         When the task is cancelled while a listener runs, the later ones are
         called as :meth:`emit_sync` does, and the cancellation propagates.
         """
-        listeners = self._listeners_for(event)
+        listeners = self._listeners_for(type(event))
         for index, fn in enumerate(listeners):
             try:
                 result = fn(event)
-                if _inspect.isawaitable(result):
+                if result is not None and _inspect.isawaitable(result):
                     await result
             except asyncio.CancelledError:
                 self._call_now(listeners[index + 1 :], event)
@@ -716,46 +717,99 @@ class SignalBus:
         Used from framework code paths that are not themselves async
         (startup / shutdown construction). Async listeners are
         scheduled on the running loop when one is available and
-        otherwise skipped with a warning \u2014 we never create an event
+        otherwise skipped \u2014 we never create an event
         loop just to run a listener, because doing so would subtly
         break applications that rely on a specific loop policy.
+        The bus keeps those tasks until they finish and logs their
+        failures; ``LaurenApp.shutdown`` waits for them within its
+        ``drain_timeout`` and cancels the rest.
         """
         if self._listeners:
-            self._call_now(self._listeners_for(event), event)
+            self._call_now(self._listeners_for(type(event)), event)
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
 
-    def _listeners_for(self, event: LifecycleEvent) -> list[Listener]:
-        """A snapshot of the listeners ``event`` reaches, in the order :meth:`emit` calls them."""
-        listeners: list[Listener] = []
-        for base in type(event).__mro__:
-            registered = self._listeners.get(base)
-            if registered:
-                listeners.extend(registered)
-            if base is LifecycleEvent:
-                break
-        return listeners
+    def _changed(self) -> None:
+        """Forget what was resolved; call it *after* changing ``_listeners``.
 
-    def _call_now(self, listeners: list[Listener], event: LifecycleEvent) -> None:
+        New dicts rather than ``clear()``: a thread resolving at this moment stores
+        its outdated answer in the dict it started with, where nobody looks again.
+        """
+        self._resolved = {}
+        self._wants = {}
+
+    def _listeners_for(self, event_type: type[LifecycleEvent]) -> tuple[Listener, ...]:
+        """The listeners an ``event_type`` event reaches, in the order :meth:`emit` calls them."""
+        cache = self._resolved
+        found = cache.get(event_type)
+        if found is None:
+            listeners: list[Listener] = []
+            for base in event_type.__mro__:
+                listeners.extend(self._listeners.get(base, ()))
+                if base is LifecycleEvent:
+                    break
+            found = cache[event_type] = tuple(listeners)
+        return found
+
+    def _call_now(self, listeners: tuple[Listener, ...], event: LifecycleEvent) -> None:
         """Call sync listeners inline and start async ones as tasks; awaits nothing."""
         for fn in listeners:
             try:
                 result = fn(event)
-                if _inspect.isawaitable(result):
+                if result is not None and _inspect.isawaitable(result):
                     # Best-effort: schedule on the current loop if any.
                     try:
                         loop = asyncio.get_running_loop()
-                        loop.create_task(result)  # type: ignore[arg-type]
                     except RuntimeError:
                         # No loop \u2014 drop the coroutine to avoid a
                         # "never awaited" warning storm; a sync
                         # callsite cannot meaningfully await here.
                         if hasattr(result, "close"):
                             result.close()
+                    else:
+                        # The loop itself only keeps a weak reference to a task.
+                        task = loop.create_task(self._finish(fn, event, result))
+                        self._tasks.add(task)
+                        task.add_done_callback(self._tasks.discard)
             except Exception as exc:
                 self._log_listener_error(fn, event, exc)
+
+    async def _finish(self, fn: Listener, event: LifecycleEvent, result: Awaitable[Any]) -> None:
+        """Await what an async listener returned to :meth:`_call_now`."""
+        try:
+            await result
+        except Exception as exc:
+            self._log_listener_error(fn, event, exc)
+
+    async def _drain(self, timeout: float) -> None:
+        """Shutdown: await the listeners :meth:`emit_sync` started, then cancel the rest.
+
+        Takes ``timeout`` seconds at most, plus ``_CANCEL_GRACE_S`` for listeners that
+        resist their cancellation. Skips the calling task (a listener may be the one
+        shutting the app down) and tasks of other event loops (a bus can be shared).
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        this = asyncio.current_task()
+        while tasks := [t for t in tuple(self._tasks) if t is not this and t.get_loop() is loop]:
+            # Again after each round: a listener may have emitted something itself.
+            remaining = max(0.0, deadline - loop.time())
+            _, late = await asyncio.wait(tasks, timeout=remaining)
+            if late:
+                message = (
+                    f"Signal listener drain timeout after {timeout:.1f}s; cancelling {len(late)} task(s)"
+                )
+                if self._logger is not None:
+                    self._logger.warn(message, context="Shutdown", tasks=len(late))
+                else:
+                    _stdlib_logging.getLogger("lauren.signals").warning(message)
+                for task in late:
+                    task.cancel()
+                await asyncio.wait(late, timeout=_CANCEL_GRACE_S)
+            if late or not remaining:
+                return
 
     def _log_listener_error(self, fn: Listener, event: LifecycleEvent, exc: BaseException) -> None:
         """Record a listener failure without escalating it."""
@@ -770,9 +824,9 @@ class SignalBus:
                 error=type(exc).__name__,
             )
         else:  # pragma: no cover - fallback for tests without a logger
-            import logging as _stdlib
-
-            _stdlib.getLogger("lauren.signals").exception("signal listener %s failed on %s", name, event_name)
+            _stdlib_logging.getLogger("lauren.signals").exception(
+                "signal listener %s failed on %s", name, event_name
+            )
 
 
 # ---------------------------------------------------------------------------

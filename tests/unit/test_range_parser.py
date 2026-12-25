@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from lauren._http._ranges import ByteRange, if_range_allows, parse_byte_ranges
+from lauren._http._ranges import MAX_RANGES, ByteRange, if_range_allows, parse_byte_ranges
 from lauren._http._validators import format_http_date
 
 SIZE = 100
@@ -28,7 +28,9 @@ SIZE = 100
         # overlapping and adjacent ranges are merged
         ("bytes=0-4,3-8", [ByteRange(0, 8)]),
         ("bytes=0-4,5-8", [ByteRange(0, 8)]),
-        ("bytes=10-20,0-4", [ByteRange(0, 4), ByteRange(10, 20)]),
+        # the order of the header is kept; a merged range takes the place of its first member
+        ("bytes=10-20,0-4", [ByteRange(10, 20), ByteRange(0, 4)]),
+        ("bytes=50-59,0-4,60-69,3-8", [ByteRange(50, 69), ByteRange(0, 8)]),
         ("bytes=0-4,-5", [ByteRange(0, 4), ByteRange(95, 99)]),
         # an unsatisfiable member is dropped when another one is satisfiable
         ("bytes=0-4,500-600", [ByteRange(0, 4)]),
@@ -45,6 +47,13 @@ def test_satisfiable_ranges(header, expected):
 )
 def test_unsatisfiable_ranges_are_an_empty_list(header):
     assert parse_byte_ranges(header, SIZE) == []
+
+
+def test_a_header_with_too_many_ranges_is_ignored():
+    specs = [f"{n * 10}-{n * 10}" for n in range(MAX_RANGES + 1)]
+    assert len(parse_byte_ranges("bytes=" + ",".join(specs[:-1]), 1000) or []) == MAX_RANGES
+    assert parse_byte_ranges("bytes=" + ",".join(specs), 1000) is None
+    assert parse_byte_ranges("bytes=" + ",".join(["0-"] * (MAX_RANGES + 1)), 1000) is None
 
 
 def test_every_range_of_an_empty_file_is_unsatisfiable():

@@ -261,6 +261,10 @@ skipped (with their coroutines closed to prevent "never awaited" warnings) if no
 bus.emit_sync(StartupBegin(app=app))
 ```
 
+The bus keeps the listeners it starts this way until they finish and logs their failures
+like any other listener's. `app.shutdown()` waits for them with what is left of
+`drain_timeout`, before the `on_shutdown` callbacks, and cancels the rest.
+
 User code rarely calls `emit_sync` directly; the framework uses it internally.
 
 ---
