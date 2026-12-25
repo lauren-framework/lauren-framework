@@ -22,6 +22,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ._eager import start_task
+from ._wsproto import BinaryPacket
 from .exceptions import DecoratorUsageError
 
 #: Seconds a returning client waits for its old connection's ``disconnect`` handler and teardown.
@@ -92,6 +94,10 @@ def fingerprint(auth: Mapping[str, Any], headers: Any) -> bytes:
         headers.get("cookie") or "",
     ]
     return hashlib.sha256(json.dumps(credentials).encode()).digest()
+
+
+def _parts(frame: Any) -> tuple[Any, tuple[bytes, ...]]:
+    return (frame.text, frame.attachments) if isinstance(frame, BinaryPacket) else (frame, ())
 
 
 class Recovery:
@@ -189,8 +195,9 @@ class Recovery:
 
     def keep(self, frame: Any) -> None:
         """An event for a room of a client that is away."""
-        if self.is_event(frame):
-            self.record(frame)
+        text, attachments = _parts(frame)
+        if self.is_event(text, attachments):
+            self.record(text, attachments)
 
     async def send(self, text: str, attachments: tuple[bytes, ...] = ()) -> None:
         """Send an event, or only keep it while the client is away or catches up."""
@@ -205,32 +212,34 @@ class Recovery:
 
     async def send_late(self, frame: Any) -> bool:
         """A broadcast that found the client's connection closed; ``False`` when it is not kept."""
-        if self.ended or not self.is_event(frame):
+        text, attachments = _parts(frame)
+        if self.ended or not self.is_event(text, attachments):
             return False
-        await self.send(frame)
+        await self.send(text, attachments)
         return True
 
     async def _write(self, transport: Any, text: str, attachments: tuple[bytes, ...]) -> None:
         """Hand one event to the server, all of its frames even if the caller is cancelled."""
-
-        async def write() -> None:
-            try:
-                await transport._send({"type": "websocket.send", "text": text})
-                for attachment in attachments:
-                    await transport._send({"type": "websocket.send", "bytes": attachment})
-            except Exception:
-                # The transport is gone. Its own loop notices, and the event is kept.
-                logging.getLogger("lauren").debug("Socket.IO transport already gone", exc_info=True)
-
         if not attachments:
-            await write()
+            await self._write_frames(transport, text, attachments)
             return
-        writing = asyncio.create_task(write())
+        writing = start_task(self._write_frames(transport, text, attachments))
+        if writing.done():  # the server took everything at once
+            return
         try:
             await asyncio.shield(writing)
         except asyncio.CancelledError:
             await asyncio.wait({writing})  # the lock is held until the packet is complete
             raise
+
+    async def _write_frames(self, transport: Any, text: str, attachments: tuple[bytes, ...]) -> None:
+        try:
+            await transport._send({"type": "websocket.send", "text": text})
+            for attachment in attachments:
+                await transport._send({"type": "websocket.send", "bytes": attachment})
+        except Exception:
+            # The transport is gone. Its own loop notices, and the event is kept.
+            logging.getLogger("lauren").debug("Socket.IO transport already gone", exc_info=True)
 
     # -- Leaving and coming back --
 

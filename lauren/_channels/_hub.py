@@ -25,12 +25,12 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from .._context import _CURRENT
 from .._stream_shutdown import FINISHES
-from .._wsproto import JsonEnvelopeProtocol
+from .._wsproto import JsonEnvelopeProtocol, encode_args, encode_group_event, event_data
 from ..decorators import post_construct, pre_destruct
 from ..exceptions import ForbiddenError, LifecycleViolationError
 from ..serialization import get_active_encoder
 from ..sse import ServerSentEvent
-from ..websockets import BroadcastGroup, WebSocket, WebSocketError
+from ..websockets import BroadcastGroup, WebSocket, WebSocketError, check_event, refuse_binary
 from ._connection import Connection
 from ._outbox import Frame, Outbox
 from ._policy import PolicyTable
@@ -161,6 +161,11 @@ def _connection_ids(exclude: Any) -> frozenset[str]:
         return frozenset()
     items = [exclude] if isinstance(exclude, str) or not isinstance(exclude, Iterable) else exclude
     return frozenset(item if isinstance(item, str) else _unwrap(item).connection_id for item in items)
+
+
+def _is_text(message: ChannelMessage) -> bool:
+    """Whether an SSE stream can carry it."""
+    return message.format != "bytes" and not message.attachments
 
 
 def _unwrap(ws: Any) -> WebSocket:
@@ -312,8 +317,8 @@ class Channels:
         check_topic(topic)
         if event is None:
             event = DEFAULT_EVENT
-        elif not isinstance(event, str) or not event or event.startswith("$"):
-            raise ValueError(f"event must be a nonempty name not starting with '$', got {event!r}")
+        else:
+            check_event(event)
         if authorize:
             await self._authorize_publisher(topic)
         return await self._publish(
@@ -632,6 +637,30 @@ class Channels:
             )
         )
 
+    async def _publish_event(
+        self, topic: str, event: str, args: tuple[Any, ...], exclude: WebSocket | None
+    ) -> int:
+        """``BroadcastGroup.emit``: an event with any number of arguments, binary ones included."""
+        check_topic(topic)
+        check_event(event)
+        await self._authorize_publisher(topic)
+        text, attachments = encode_args(args, self._encode_text)
+        if attachments:
+            refuse_binary(topic, self.local_members(topic), exclude)
+        # The usual form of an event where it says the same: other nodes and history know it.
+        plain = not attachments and (not args or (len(args) == 1 and text != "[null]"))
+        return await self._publish(
+            ChannelMessage(
+                topic=topic,
+                event=event,
+                data=((text[1:-1] or "null") if plain else text).encode("utf-8"),
+                origin_node=self.node_id,
+                exclude=_connection_ids(exclude),
+                format="json" if plain else "args",
+                attachments=attachments,
+            )
+        )
+
     async def _announce(
         self, topic: str, event: str, payload: Any, *, exclude: frozenset[str] = frozenset()
     ) -> None:
@@ -692,10 +721,24 @@ class Channels:
             return message.data
         text = message.data.decode("utf-8")
         if message.event is None:
-            return text
-        if type(protocol) is JsonEnvelopeProtocol:  # splice the encoded payload into its envelope
+            wrap = getattr(protocol, "encode_unnamed", None)
+            return text if wrap is None else wrap(text, is_json=message.format == "json")  # type: ignore[no-any-return]
+        if (
+            type(protocol) is JsonEnvelopeProtocol and message.format != "args"
+        ):  # splice the encoded payload into its envelope
             return f'{{"event":{json.dumps(message.event)},"data":{text}}}'
         try:
+            if message.format == "args":
+                frame = encode_group_event(
+                    protocol, message.event, text, message.attachments, self._encode_text
+                )
+                if frame is None:
+                    logger.error(
+                        "channels: event %r on %r has binary data, which its plain WebSocket members cannot get",
+                        message.event,
+                        message.topic,
+                    )
+                return frame
             data = json.loads(text) if message.format == "json" else text
             return protocol.encode_event(message.event, data, encode=self._encode_text)  # type: ignore[no-any-return]
         except Exception:
@@ -736,7 +779,7 @@ class Channels:
                     return
                 if isinstance(received, int):
                     yield ServerSentEvent(event=EVENT_LAGGED, data={"dropped": received})
-                elif received.format != "bytes" and (received.topic, received.id) not in replayed:
+                elif _is_text(received) and (received.topic, received.id) not in replayed:
                     yield self._event(received, positions)
         finally:
             stream.end()
@@ -765,7 +808,7 @@ class Channels:
                 found.append(topic)
             else:
                 positions[topic] = position
-                found.extend(message for message in replay.messages if message.format != "bytes")
+                found.extend(message for message in replay.messages if _is_text(message))
         return found
 
     def _event(self, message: ChannelMessage, positions: dict[str, str]) -> ServerSentEvent:
@@ -774,8 +817,9 @@ class Channels:
             if message.event != EVENT_PRESENCE_DIFF:  # not retained: no position to resume from
                 positions[message.topic] = message.id
             event_id = _POSITION_SEPARATOR.join(positions.values()) or None
+        text = message.data.decode("utf-8")
         return ServerSentEvent(
-            data=message.data.decode("utf-8"),
+            data=text if message.format != "args" else self._encode_text(event_data(text)),
             event=message.event if message.event != DEFAULT_EVENT else None,
             id=event_id,
         )
@@ -964,6 +1008,9 @@ class ChannelBroadcastGroup(BroadcastGroup):
         if isinstance(message, str):
             return await self._hub._publish_raw(group, message.encode("utf-8"), "text", exclude)
         return await self._hub._publish_raw(group, self._hub._encode(message), "json", exclude)
+
+    async def emit(self, group: str, event: str, *args: Any, exclude: WebSocket | None = None) -> int:
+        return await self._hub._publish_event(group, event, args, exclude)
 
     def groups(self) -> list[str]:
         return self._hub.local_topics()

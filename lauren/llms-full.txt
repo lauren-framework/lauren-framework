@@ -5674,6 +5674,7 @@ injectable.
 | `await group.unsubscribe(name, ws)`        | Remove. Safe to call if not a member.           |
 | `await group.unsubscribe_all(ws)`          | Leave every group. Runs by itself after `@on_disconnect`. |
 | `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets. |
+| `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
 
 Groups live in one process. With `ChannelsModule` imported (see
@@ -6533,6 +6534,16 @@ app = LaurenFactory.create(AppModule)
   handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
+
+**Rooms.** `await rooms.subscribe(room, conn.websocket)` and
+`await rooms.emit(room, event, *args, exclude=conn.websocket)` on the injected
+`BroadcastGroup`: any number of arguments, `bytes` at any depth as binary, each member in
+its own namespace, kept for clients that `recovery=` may restore, and on every worker with
+`ChannelsModule`. Plain WebSocket members get `{"event", "data"}` (several arguments as a
+list); a binary value for a group with one raises `WebSocketError`.
+`rooms.broadcast(room, message)` reaches Socket.IO clients as a `"message"` event. Only text
+that is an encoded event (`'42["news",1]'`) goes out as it is, so do not `broadcast` user
+text; `as_bytes=True` makes official clients disconnect.
 
 **Connection state recovery.** `@socketio_controller(path, recovery=SocketIORecovery())`
 (from `lauren.socketio`; off by default; per namespace) restores a client that lost its
