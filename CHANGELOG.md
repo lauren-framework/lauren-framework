@@ -27,7 +27,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
   handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
-  `datetime`, `true` is not an `int`. The same goes for types that the installed Pydantic version cannot handle.
+  `datetime`, `true` is not an `int`. The same goes, with Pydantic installed too, for `Discriminated[A | B, "key"]`
+  payloads and items, where only the tag was checked, and for types that Pydantic cannot handle.
   `stdlib_models="legacy"` keeps the old behaviour.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by

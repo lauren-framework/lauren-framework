@@ -10,11 +10,11 @@ import json
 import logging
 import sys
 import uuid
-from typing import Any, Literal, NamedTuple, Optional, TypedDict
+from typing import Any, Literal, NamedTuple, Optional, TypedDict, Union
 
 import pytest
 
-from lauren import Json, LaurenFactory, Stream, controller, module, post
+from lauren import Discriminated, Json, LaurenFactory, Stream, controller, module, post
 from lauren.testing import TestClient, WsTestClient
 from lauren.validation import ValidationPolicy
 from lauren.websockets import WebSocket, on_message, ws_controller
@@ -187,3 +187,40 @@ def test_legacy_without_pydantic_keeps_the_shallow_behaviour(
         assert transport(Item | None, None, legacy) is None
         assert transport(Optional[Item], None, legacy) is None
     assert "would reject" not in caplog.text
+
+
+@dataclasses.dataclass
+class Cat:
+    kind: Literal["cat"]
+    lives: int = 9
+    item: Item | None = None
+    born: dt.date | None = None
+
+
+class Dog(TypedDict):
+    kind: Literal["dog"]
+    age: int
+
+
+@pytest.mark.usefixtures("library")
+@pytest.mark.parametrize("transport", [_frame, _item])
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {"kind": "cat", "lives": "x"},
+        {"kind": "cat", "item": {"text": "a", "n": "x"}},
+        {"kind": "cat", "born": "tomorrow"},
+        {"kind": "dog", "age": None},
+    ],
+)
+def test_the_fields_of_a_tagged_variant_are_checked(transport: Any, sent: Any) -> None:
+    assert transport(Discriminated[Union[Cat, Dog], "kind"], sent) == REFUSED
+
+
+@pytest.mark.usefixtures("library")
+@pytest.mark.parametrize("transport", [_frame, _item])
+def test_a_valid_tagged_variant_is_not_converted(transport: Any) -> None:
+    pet = Discriminated[Union[Cat, Dog], "kind"]
+    sent = {"kind": "cat", "lives": "3", "item": {"text": "a"}, "born": "2026-01-02"}
+    assert transport(pet, sent) == Cat("cat", "3", {"text": "a"}, "2026-01-02")  # type: ignore[arg-type]
+    assert transport(pet, {"kind": "dog", "age": "3"}) == {"kind": "dog", "age": "3"}

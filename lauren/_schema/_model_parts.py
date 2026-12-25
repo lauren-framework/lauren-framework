@@ -15,7 +15,7 @@ A wrong scalar beside a model, a missing or surplus field of a dataclass around 
 count: they belong to stdlib types.
 
 A WebSocket payload or stream item is different: Pydantic refuses invalid stdlib values there in warn mode too. Where it
-is not installed or cannot handle the type, :func:`whole_check` lets the native validator do the same.
+is not installed or does not handle the type, :func:`whole_check` lets the native validator do the same.
 """
 
 from __future__ import annotations
