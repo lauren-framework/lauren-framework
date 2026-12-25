@@ -15,6 +15,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   get what the client sent, as before. `Json[...]` had no effect there until now, so a handler that already uses it
   starts to validate.
 
+### Changed
+
+- `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
+  `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
+  a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
+  characters.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added
