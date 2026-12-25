@@ -4019,15 +4019,13 @@ async def _send_response(
     :class:`~lauren.http_caching.FileResponse` is handed to the server by path
     instead of being streamed through Python.
     """
-    stream = response.stream_body
-    # A buffered response gets its ``content-length`` from the body, below.
     raw_headers: list[tuple[bytes, bytes]] = [
-        (k.encode("latin-1"), v.encode("latin-1"))
-        for k, v in response.headers.raw()
-        if stream is not None or k != "content-length"
+        (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
     ]
+    stream = response.stream_body
     if stream is None:
         body = response.body
+        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
         if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
             raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
         await send(

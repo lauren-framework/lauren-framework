@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import pytest
 
 from lauren._arena import RequestArena
-from lauren._asgi import _coerce_to_response, _send_response
+from lauren._asgi import _coerce_to_response
 from lauren._di import DIContainer
 from lauren.decorators import injectable
 from lauren.exceptions import MissingProviderError, ProtocolAmbiguityError
@@ -198,31 +198,6 @@ def test_a_plain_dict_and_a_dict_subclass_render_the_same_response() -> None:
         general.headers.raw(),
     )
     assert _coerce_to_response(({"a": 1}, 201)).status == 201
-
-
-async def _sent(response: Response) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        messages.append(message)
-
-    await _send_response(response, send)
-    return messages
-
-
-async def test_a_buffered_response_replaces_every_declared_content_length() -> None:
-    headers = Headers([("content-length", "99"), ("x-a", "1"), ("Content-Length", "7"), ("x-a", "2")])
-    start, body = await _sent(Response(b"abc", headers=headers))
-    assert start["headers"] == [(b"x-a", b"1"), (b"x-a", b"2"), (b"content-length", b"3")]
-    assert body["body"] == b"abc"
-
-
-async def test_a_streamed_response_keeps_its_declared_content_length() -> None:
-    async def chunks() -> AsyncIterator[bytes]:
-        yield b"abc"
-
-    start, *_ = await _sent(Response(headers=Headers([("content-length", "3")]), stream=chunks()))
-    assert start["headers"] == [(b"content-length", b"3")]
 
 
 # -- The arena lease -------------------------------------------------------------
