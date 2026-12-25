@@ -1016,7 +1016,8 @@ class WebSocket(UrlAccess):
         """Initiate a server-side close.
 
         Idempotent: calling :meth:`close` after the connection has
-        already terminated is a no-op. The close code / reason are
+        already terminated is a no-op, also when the client left and the
+        server has yet to read that. The close code / reason are
         preserved on the instance for ``@on_disconnect`` hooks.
         """
         if self._state_code == self.STATE_CLOSED:
@@ -1033,6 +1034,8 @@ class WebSocket(UrlAccess):
                     "reason": reason,
                 }
             )
+        except OSError:  # what ASGI servers raise when the client is gone
+            logging.getLogger("lauren").debug("WebSocket already gone when closing it", exc_info=True)
         finally:
             self._state_code = self.STATE_CLOSED
 
@@ -1180,7 +1183,11 @@ class BroadcastGroup:
     # -- Membership -------------------------------------------------------
 
     async def subscribe(self, group: str, ws: WebSocket) -> None:
-        """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected."""
+        """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected.
+
+        Here and in the other methods, ``ws`` may be a ``SocketIOConnection``.
+        """
+        ws = socket_of(ws)
         async with self._lock:
             add_hook = getattr(ws, "_add_close_hook", None)
             if add_hook is not None and not add_hook(
@@ -1205,6 +1212,7 @@ class BroadcastGroup:
 
     async def unsubscribe(self, group: str, ws: WebSocket) -> None:
         """Remove ``ws`` from ``group``. Safe to call if not a member."""
+        ws = socket_of(ws)
         async with self._lock:
             self._discard(group, ws)
 
@@ -1215,6 +1223,7 @@ class BroadcastGroup:
         leave every group while staying connected, or to announce a departure to
         the remaining members from ``@on_disconnect``.
         """
+        ws = socket_of(ws)
         async with self._lock:
             for group in tuple(self._joined.get(ws, ())):
                 self._discard(group, ws)
@@ -1253,10 +1262,12 @@ class BroadcastGroup:
         """Deliver ``message`` to every subscriber of ``group``.
 
         Returns the count of frames actually sent — callers can use it
-        for basic observability. Dead connections (those whose
-        :meth:`WebSocket.send_json` raises) are detected and removed
-        from the group automatically so broadcast storms don't repeat
-        doomed sends.
+        for basic observability. Dead connections (those whose send
+        raises) are detected and removed from the group automatically
+        so broadcast storms don't repeat doomed sends.
+
+        A message that cannot be encoded raises before anybody gets it,
+        and nobody leaves the group.
 
         ``exclude`` lets a broadcaster skip echoing the message back to
         the original sender, the common pattern for chat UIs.
@@ -1265,33 +1276,35 @@ class BroadcastGroup:
         event; :meth:`emit` names the event. Text that already is a Socket.IO packet
         (``'42["news",1]'``) is sent as it is.
         """
-        frames: dict[int, Any] = {}  # one encoding per wire protocol that needs its own
-
-        def frame_of(ws: WebSocket) -> Any:
-            """The frame for a member whose protocol wraps the message; ``None``: send it as it is."""
-            protocol = getattr(ws, "_protocol", None)
-            wrap = None if as_bytes else getattr(protocol, "encode_unnamed", None)
-            if wrap is None:
-                return None
-            if id(protocol) not in frames:
-                is_json = not isinstance(message, str)
-                frames[id(protocol)] = wrap(ws._encode_json(message) if is_json else message, is_json=is_json)
-            return frames[id(protocol)]
-
+        if as_bytes and not isinstance(message, (bytes, bytearray)):
+            raise TypeError("as_bytes=True requires bytes or bytearray")
         targets, away = await self._receivers(group, exclude)
-        for ws in away:
-            await ws._recovery.send_late(frame_of(ws))
+        # Everything is encoded before anything is sent, so an error is the caller's and a
+        # failure to send is the socket's. One frame per wire protocol and encoder.
+        members = [*targets, *away]
+        frames: list[Any] = []
+        known: dict[tuple[int, int], Any] = {}
+        texts: dict[int, str] = {}
+        protocol = encoder = frame = None
+        for ws in members:
+            last = protocol, encoder
+            protocol, encoder = getattr(ws, "_protocol", None), getattr(ws, "_json_encoder", None)
+            if not frames or protocol is not last[0] or encoder is not last[1]:
+                key = id(protocol), id(encoder)
+                if key not in known:
+                    known[key] = self._frame_for(ws, protocol, message, as_bytes, texts)
+                frame = known[key]
+            frames.append(frame)
+        for ws, frame in zip(away, frames[len(targets) :]):
+            await ws._recovery.send_late(frame)
         sent = 0
         dead: list[WebSocket] = []
-        for ws in targets:
-            frame = frame_of(ws)
+        for ws, frame in zip(targets, frames):
             try:
-                if frame is not None:
+                if isinstance(frame, bytes):
+                    await ws.send_bytes(frame)
+                elif frame is not None:
                     await ws.send_frame(frame)
-                elif as_bytes:
-                    if not isinstance(message, (bytes, bytearray)):
-                        raise TypeError("as_bytes=True requires bytes or bytearray")
-                    await ws.send_bytes(bytes(message))
                 elif isinstance(message, str):
                     await ws.send_text(message)
                 else:
@@ -1307,6 +1320,26 @@ class BroadcastGroup:
                 dead.append(ws)
         await self._evict(group, dead)
         return sent
+
+    @staticmethod
+    def _frame_for(ws: WebSocket, protocol: Any, message: Any, as_bytes: bool, texts: dict[int, str]) -> Any:
+        """What ``broadcast`` sends to ``ws`` and those with the same protocol and encoder.
+
+        ``texts`` holds the JSON of ``message`` by encoder. ``None`` for a stand-in for a
+        ``WebSocket``, which encodes the message itself.
+        """
+        if as_bytes:
+            return bytes(message)
+        if protocol is None:
+            return None
+        text, is_json = message, not isinstance(message, str)
+        if is_json:
+            encoder = id(ws._json_encoder)
+            if encoder not in texts:
+                texts[encoder] = ws._encode_json(message)
+            text = texts[encoder]
+        wrap = getattr(protocol, "encode_unnamed", None)
+        return text if wrap is None else wrap(text, is_json=is_json)
 
     async def emit(self, group: str, event: str, *args: Any, exclude: WebSocket | None = None) -> int:
         """Send ``event`` with ``args`` to every subscriber of ``group``; returns how many got it.
@@ -1352,6 +1385,7 @@ class BroadcastGroup:
         self, group: str, exclude: WebSocket | None
     ) -> tuple[list[WebSocket], list[WebSocket]]:
         """The members, and those who are away but may come back."""
+        exclude = socket_of(exclude)
         async with self._lock:
             targets = [ws for ws in self._members.get(group, ()) if ws is not exclude]
             away = [ws for ws in self._away.get(group, ()) if ws is not exclude] if self._away else []
@@ -1373,6 +1407,11 @@ class BroadcastGroup:
 
     def member_count(self, group: str) -> int:
         return len(self._members.get(group, ()))
+
+
+def socket_of(ws: Any) -> Any:
+    """The ``WebSocket`` itself, or the one behind a ``SocketIOConnection``."""
+    return getattr(ws, "websocket", ws)
 
 
 def check_event(event: Any) -> None:

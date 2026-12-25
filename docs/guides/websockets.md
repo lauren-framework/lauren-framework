@@ -322,7 +322,7 @@ class AppModule:
 | `await group.subscribe(name, ws)` | Add `ws` to `name`. Idempotent. |
 | `await group.unsubscribe(name, ws)` | Remove. Safe even if not a member. |
 | `await group.unsubscribe_all(ws)` | Leave every group. Runs by itself after `@on_disconnect`. |
-| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber. Returns the count of frames actually sent. Detects and prunes dead sockets automatically. |
+| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber. Returns the count of frames actually sent. Detects and prunes dead sockets automatically. A message that cannot be encoded raises, and nobody gets it. |
 | `await group.emit(name, event, *args, exclude=None)` | Send a named event, in each subscriber's own wire format. Plain gateways get what `ws.emit(event, data)` sends; for Socket.IO see [its guide](socketio.md#broadcasting-with-broadcastgroup). |
 | `group.groups()` | List active group names. |
 | `group.member_count(name)` | Count subscribers in a group. |

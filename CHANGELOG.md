@@ -155,6 +155,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `conn.emit`, `conn.call`, `conn.send_ack` and returned Socket.IO acknowledgements accept what the app's JSON encoder
+  can encode: Pydantic models, dataclasses, datetimes and the types of your own `default=`. They raised `TypeError`.
+- `BroadcastGroup` methods accept a `SocketIOConnection` in place of its `websocket`, as `Channels` does. `subscribe`
+  took one before, and the client was dropped at the first message.
+- `BroadcastGroup.broadcast` with a message that cannot be encoded, or `as_bytes=True` without bytes, raises to the
+  caller before anybody gets it. It used to remove every plain WebSocket member from the group instead.
+- `ws.close()` is a no-op when the client is already gone. A Socket.IO client that left right after saying goodbye was
+  logged as an unhandled error.
 - `BroadcastGroup.broadcast(group, message)` disconnected every official Socket.IO client in the group, because it sent
   them plain JSON or text, which is not a Socket.IO packet. They now receive a `"message"` event with `message` as its
   argument, as from `Channels.broadcast`. Text that already is an encoded event (`'42["news",1]'`), `as_bytes=True` and

@@ -29,7 +29,7 @@ from ..decorators import post_construct, pre_destruct
 from ..exceptions import ForbiddenError, LifecycleViolationError
 from ..serialization import get_active_encoder
 from ..sse import ServerSentEvent
-from ..websockets import BroadcastGroup, WebSocket, WebSocketError, check_event, refuse_binary
+from ..websockets import BroadcastGroup, WebSocket, WebSocketError, check_event, refuse_binary, socket_of
 from ._connection import Connection
 from ._outbox import Frame, Outbox
 from ._policy import PolicyTable
@@ -624,7 +624,7 @@ class Channels:
         await self._authorize_publisher(topic)
         text, attachments = encode_args(args, self._encode_text)
         if attachments:
-            refuse_binary(topic, self.local_members(topic), exclude)
+            refuse_binary(topic, self.local_members(topic), socket_of(exclude))
         # The usual form of an event where it says the same: other nodes and history know it.
         plain = not attachments and (not args or (len(args) == 1 and text != "[null]"))
         return await self._publish(
