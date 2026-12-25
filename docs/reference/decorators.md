@@ -39,8 +39,8 @@ may run (504 `request_timeout`); a controller sets the defaults of its routes an
 [Request Deadlines & Client Disconnects](../guides/request-deadlines.md).
 
 `on_shutdown="end" | "finish"` on a verb decides whether a streaming response is ended
-or may finish when the app shuts down. Set `"finish"` for a generated answer streamed as
-SSE, which is truncated otherwise. See
+or may finish when the app shuts down. Set `"end"` for an endless feed; without it, only
+channel streams end and any other may finish. See
 [Server-Sent Events](../guides/server-sent-events.md#when-the-app-shuts-down).
 
 Every verb accepts `name=` for [named-route URL generation](../guides/urls-and-proxies.md#naming-routes).

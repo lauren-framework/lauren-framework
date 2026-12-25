@@ -1340,6 +1340,8 @@ class Response:
 
     #: ``on_shutdown=`` of a streaming response; ``None``: its media type decides.
     _on_shutdown: str | None = None
+    #: A stream known never to end by itself (``channels.stream()``).
+    _endless: bool = False
 
     def __init__(
         self,
@@ -1490,8 +1492,9 @@ class Response:
         ``on_shutdown`` says what happens when the app shuts down meanwhile:
         ``"finish"`` lets the stream run on (at most ``drain_timeout`` seconds),
         ``"end"`` closes the iterable and completes the body, for a stream that
-        never ends by itself. Default: ``"end"`` for ``text/event-stream``, else
-        ``"finish"``. A body with a ``Content-Length`` always finishes.
+        never ends by itself. Default: what ``StreamShutdown(event_streams=)`` says
+        for ``text/event-stream``, else ``"finish"``. A body with a
+        ``Content-Length`` always finishes.
         """
         response = cls(
             b"",
@@ -1688,6 +1691,8 @@ class Response:
         new._media_type = self._media_type
         if self._on_shutdown is not None:
             new._on_shutdown = self._on_shutdown
+        if self._endless:
+            new._endless = True
         return new
 
     def with_status(self, status: int) -> "Response":

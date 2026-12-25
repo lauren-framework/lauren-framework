@@ -2,7 +2,8 @@
 
 uvicorn waits for every response before it sends ``lifespan.shutdown``, without a limit unless
 ``--timeout-graceful-shutdown`` is set. An endless event stream therefore keeps it running until
-the app ends the stream, which ``install_signal_handlers(app, hand_over=True)`` does.
+the app ends the stream, which ``install_signal_handlers(app, hand_over=True)`` does for one with
+``on_shutdown="end"`` (or ``event_streams="end"``).
 """
 
 from __future__ import annotations
@@ -66,7 +67,7 @@ APP_SOURCE = textwrap.dedent(
         pass
 
 
-    app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(spread=0.3))
+    app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(event_streams="end", spread=0.3))
     app.signals.on(ShutdownBegin)(lambda event: log("lifespan.shutdown"))
 
 

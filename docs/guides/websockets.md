@@ -1094,7 +1094,7 @@ await serve(app, config, shutdown_trigger=stop_requested)
 
 This matters most on hypercorn with Python 3.12.1 or newer. There hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, and `lifespan.shutdown` never arrives. The `hypercorn` command has no `shutdown_trigger`, so start the server from Python as above. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
 
-`close_connections()` ends the WebSocket connections and the open [event streams](server-sent-events.md#when-the-app-shuts-down), which keep a server running just as long. `close_websockets()` does only the first.
+`close_connections()` ends the WebSocket connections and the [event streams that are to end](server-sent-events.md#when-the-app-shuts-down) (`on_shutdown="end"`, and those of channels), which keep a server running just as long. It does not wait for other responses; the server does. `close_websockets()` does only the first.
 
 Either call puts the app in `DRAINING`, refuses new upgrades and returns when the connections are gone, after `spread + grace` seconds at most (plus a second for handlers that ignore their cancellation). HTTP requests are still served meanwhile. Allow for this time in `terminationGracePeriodSeconds` or the equivalent of your platform.
 

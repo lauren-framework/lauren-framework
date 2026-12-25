@@ -42,22 +42,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   how WebSocket connections end when the app shuts down. `app.close_websockets()` and
   `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
   (`docs/guides/websockets.md`).
-- `app.close_connections()` ends WebSocket connections and event streams before the server stops. uvicorn and hypercorn
-  wait for open responses before they send `lifespan.shutdown`, so one open event stream kept them running.
-  `install_signal_handlers(app, hand_over=True)` calls it. `stream_shutdown=StreamShutdown(grace=5.0, spread=0.0)` sets
-  the pace. `on_shutdown="finish"` or `"end"` on a route, `EventStream` or `Response.stream` decides for one stream, and
-  `StreamShutdown(event_streams="finish")` for all event streams (`docs/guides/server-sent-events.md`).
+- `on_shutdown="end"` on a route, `EventStream` or `Response.stream` ends an endless stream cleanly when the app shuts
+  down: the producer is closed and the response completed, so `EventSource` clients reconnect. Without it a stream may
+  finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
+  chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
+  follow that pace too (`docs/guides/server-sent-events.md`).
+- `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
+  wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
+  `install_signal_handlers(app, hand_over=True)` calls it.
 - Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
   instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
   would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
 
 ### Changed
 
-- `app.shutdown()` ends `text/event-stream` responses right away: the producer is closed and the response completed, so
-  `EventSource` clients reconnect. They used to run on until `drain_timeout` and were then cut off. **This can truncate
-  finite event streams:** a generated answer streamed as SSE, also from `StreamingResponse[T]`, stops in the middle, and
-  the client sees a normal end. Set `on_shutdown="finish"` on such routes, or `StreamShutdown(event_streams="finish")`
-  for the app, to keep the old behaviour. Other streaming responses may still finish.
 - `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
   used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request

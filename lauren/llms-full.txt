@@ -284,7 +284,7 @@ Attributes & methods:
 - `await app.shutdown(drain_timeout=10.0)` — stops the scheduler firing, awaits in-flight requests and job runs, stops hosted services (reverse start order), awaits running `@on_event` handler tasks, runs `on_shutdown` callbacks, then `@pre_destruct` hooks.
 - `app.lifecycle_state: AppLifecycleState` — `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED` when `startup()` raised (until it is retried; see [Lifecycle state](#lifecycle-state)).
 - `app.begin_draining(*, reason="") -> bool` — `READY → DRAINING`: readiness fails while requests are still served. Synchronous, idempotent; `True` only when it changed the state.
-- `await app.close_connections(*, timeout=None)` — `close_websockets()` plus every open event stream; await it before the server stops (see [Event streams at shutdown](#event-streams-at-shutdown)).
+- `await app.close_connections(*, timeout=None)` — `close_websockets()` plus the streams that are to end (`on_shutdown="end"`, channels); await it before the server stops (see [Event streams at shutdown](#event-streams-at-shutdown)).
 - `await app.close_websockets(*, timeout=None)` — end every WebSocket connection as `ws_shutdown=` says and refuse new upgrades; `shutdown()` does it itself (see [WebSocket connections at shutdown](#websocket-connections-at-shutdown)).
 - `await app(scope, receive, send)` — standard ASGI callable (HTTP + lifespan).
 - `app.mount(path, app, *, lifespan=True)` — mount a sub-ASGI application at a path prefix; a mounted `LaurenApp` / `Lauren` is started and stopped with this app and a foreign ASGI app receives the lifespan protocol (see [Mounting Sub-Applications](#mounting-sub-applications)).
@@ -431,7 +431,7 @@ Each decorator attaches a `RouteMeta` to the method. Multiple route decorators o
 - `max_body_size` — this route's body limit in bytes (positive `int`; larger or smaller than the app's).
 - `on_disconnect` — `"continue"` or `"cancel"`: what a client disconnect does to this route's request stage (route, else controller, else the app's `on_disconnect=`). See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
 - `timeout` — the route's time budget in seconds (positive, finite); `None` opts out of the controller's / app's budget. Exhausting it answers 504 `request_timeout`. `@controller(...)` takes both options as defaults for its routes.
-- `on_shutdown` — `"end"` or `"finish"`: what happens to this route's streaming response when the app shuts down; `None`: event streams end, others may finish (see [Event streams at shutdown](#event-streams-at-shutdown)).
+- `on_shutdown` — `"end"` or `"finish"`: what happens to this route's streaming response when the app shuts down; `None`: as `StreamShutdown(event_streams=)` says for event streams, others may finish (see [Event streams at shutdown](#event-streams-at-shutdown)).
 - `name` — the route name for URL building (dot-separated identifiers); without it a route is named `ControllerClass.method` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
 
 Invalid option values fail at decoration time with `DecoratorUsageError`
@@ -4964,33 +4964,38 @@ await feed_app.shutdown()
 
 ### Event streams at shutdown
 
-At shutdown a `text/event-stream` response (`EventStream`, `StreamingResponse[T]`
-as SSE) ends between two events: the producer gets `CancelledError` where it
-waits, its `finally` runs, the final chunk is sent, and `EventSource` clients
-reconnect. Any other streaming response, and any body with a `Content-Length`,
-may finish within `drain_timeout`.
+At shutdown a streaming response may finish within `drain_timeout`, then it is cut
+off. One with `on_shutdown="end"` ends between two events instead: the producer gets
+`CancelledError` where it waits, its `finally` runs, the final chunk is sent, and
+`EventSource` clients reconnect. Use it for every endless feed.
+`EventStream(channels.stream(...))` ends by default.
 
-* **Truncation risk:** a finite event stream, such as an answer generated token by
-  token, is cut short too, and the client sees a normal end. Give it
-  `on_shutdown="finish"`, and a `drain_timeout` longer than the longest answer.
-* `on_shutdown="finish" | "end"` — on the response (`EventStream`,
+* **Truncation risk:** never `"end"` a finite stream, such as an answer generated
+  token by token: it is cut short and the client sees a normal end. Give the app a
+  `drain_timeout` longer than the longest answer instead.
+* `on_shutdown="end" | "finish"` — on the response (`EventStream`,
   `Response.stream`), else on the route (`@get(..., on_shutdown=)`; the way to
   choose for `StreamingResponse[T]`), else app-wide
-  `StreamShutdown(event_streams=)` for event streams. `"end"` also ends an endless
-  stream of another type. A bad value raises `ValueError` / `DecoratorUsageError`.
-* `LaurenFactory.create(..., stream_shutdown=StreamShutdown(grace=5.0, spread=0.0, event_streams="end"))`
+  `StreamShutdown(event_streams=)` for `text/event-stream` responses (not for
+  channel streams, which end). A body with a `Content-Length` always may finish. A
+  bad value raises `ValueError` / `DecoratorUsageError`.
+* `LaurenFactory.create(..., stream_shutdown=StreamShutdown(grace=5.0, spread=0.0, event_streams="finish"))`
   — `grace`: seconds per stream for its cleanup, then its request is cancelled;
   `spread`: end the streams one after the other over this many seconds.
-* A stream that starts during the shutdown, or a `StreamingResponse[T]` without its
-  first item yet, ends at once with an empty `200`:
+* A stream that is to end and starts during the shutdown, or a
+  `StreamingResponse[T]` without its first item yet, answers with an empty `200`:
   `EventSource` retries after that, but not after an error status.
 * uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
   event stream keeps them running. Use `install_signal_handlers(app,
   hand_over=True)`, or await `app.close_connections()` before the server stops; both
-  end WebSockets too.
+  end WebSockets too. Neither waits for streams that may finish: uvicorn does, up to
+  its `timeout_graceful_shutdown`.
+* With `debug=` the log names each route whose event stream was cut off without a setting.
 
 ```python run
-from lauren import LaurenFactory, StreamingResponse, StreamShutdown, controller, get, module
+import asyncio
+
+from lauren import EventStream, LaurenFactory, StreamingResponse, StreamShutdown, controller, get, module
 
 @controller("/answers")
 class AnswerController:
@@ -5001,6 +5006,15 @@ class AnswerController:
                 yield token
 
         return tokens()
+
+    @get("/news", on_shutdown="end")
+    async def news(self) -> EventStream:
+        async def feed():
+            while True:
+                yield "tick"
+                await asyncio.sleep(1)
+
+        return EventStream(feed())
 
 @module(controllers=[AnswerController])
 class AnswerModule: ...

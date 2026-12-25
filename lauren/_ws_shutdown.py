@@ -122,16 +122,19 @@ class OpenConnections:
         if task is not None:
             self._sockets.pop(task, None)
 
-    async def close_all(self, *, timeout: float | None = None) -> None:
+    async def close_all(
+        self, *, timeout: float | None = None, caller: asyncio.Task[Any] | None = None
+    ) -> None:
         """Tell every connection to close and wait for them, at most ``timeout`` seconds in all.
 
         A ``timeout`` too short for the policy shortens the spread first, then the grace.
+        The connection whose handler runs in the task ``caller`` is left out: it would
+        have to wait for itself.
         """
         self.closing = True
         policy = self.policy
         grace, spread = fit(policy.grace, policy.spread, timeout)
-        me = asyncio.current_task()
-        targets = [(task, ws) for task, ws in self._sockets.items() if task is not me]
+        targets = [(task, ws) for task, ws in self._sockets.items() if task is not caller]
         waits = []
         async for task, ws in paced(targets, spread):
             if not task.done():

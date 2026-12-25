@@ -54,7 +54,7 @@ RUNNER_SOURCE = textwrap.dedent(
 
     @controller("/")
     class Events:
-        @get("/events")
+        @get("/events", on_shutdown="end")
         async def events(self) -> EventStream:
             async def feed():
                 yield "hello"

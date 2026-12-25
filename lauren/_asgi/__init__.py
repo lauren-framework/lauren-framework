@@ -203,7 +203,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
-from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown
+from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
@@ -1345,6 +1345,8 @@ class LaurenApp:
         self._problem_type_base: str | None = problem_type_base
         #: Development error pages; ``None`` when debug is off (the default).
         self._debug: DebugConfig | None = debug
+        if debug is not None:
+            self._streams_open.hinted = set()
         #: Guard class → its compiled denial (an ``HTTPError`` subclass or a
         #: zero-argument factory), read from ``deny_error`` at startup.
         self._guard_denials: dict[type, Any] = dict(guard_denials or {})
@@ -1559,29 +1561,36 @@ class LaurenApp:
     async def close_connections(self, *, timeout: float | None = None) -> None:
         """End what would keep a server from stopping: WebSocket connections and event streams.
 
-        WebSockets end as in :meth:`close_websockets`. An event stream ends between
-        two events as ``stream_shutdown=`` says: its producer is closed and the
-        response completed, so that ``EventSource`` clients reconnect. Downloads
-        (any other response) are left alone. Returns when all are gone; ``timeout``
-        bounds the whole. The app is ``DRAINING``; a stream that starts from now on
-        ends at once.
+        WebSockets end as in :meth:`close_websockets`. The streams that
+        ``on_shutdown="end"`` or ``StreamShutdown(event_streams="end")`` covers, and
+        those of :mod:`lauren.channels`, end between two events: the producer is
+        closed and the response completed, so that ``EventSource`` clients
+        reconnect. Returns when these are gone; ``timeout`` bounds the whole. The
+        app is ``DRAINING``; such a stream ends at once if it starts from now on.
+
+        Streams that may finish are neither ended nor waited for. A server such as
+        uvicorn then waits for them itself, without a limit unless its
+        ``timeout_graceful_shutdown`` is set.
 
         :meth:`shutdown` does this itself. Call it earlier when the server waits
         for its connections before it sends ``lifespan.shutdown``, as uvicorn and
-        hypercorn do. Lauren apps mounted in this one are included.
+        hypercorn do. A WebSocket handler or stream producer that awaits this is
+        left out: it would wait for itself. Lauren apps mounted in this one are
+        included.
         """
         self.begin_draining(reason="closing connections")
+        caller = asyncio.current_task()  # ``gather`` runs each of these in a task of its own
         await asyncio.gather(
-            self.close_websockets(timeout=timeout),
-            *(app._close_streams(timeout) for app in self._with_mounted()),
+            self._close_websockets(timeout, caller),
+            *(app._close_streams(timeout, caller) for app in self._with_mounted()),
         )
 
-    async def _close_streams(self, timeout: float | None) -> None:
+    async def _close_streams(self, timeout: float | None, caller: asyncio.Task[Any] | None) -> None:
         def told() -> None:
             if self._channels is not None:
-                self._channels._end_streams()  # those read outside an event stream
+                self._channels._end_streams()  # those read by a producer of the app's own
 
-        await self._streams_open.close_all(timeout=timeout, told=told)
+        await self._streams_open.close_all(timeout=timeout, caller=caller, told=told)
 
     async def close_websockets(self, *, timeout: float | None = None) -> None:
         """End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
@@ -1597,7 +1606,12 @@ class LaurenApp:
         apps mounted in this one are included, each with its own settings.
         """
         self.begin_draining(reason="closing WebSocket connections")
-        await asyncio.gather(*(app._ws_open.close_all(timeout=timeout) for app in self._with_mounted()))
+        await self._close_websockets(timeout, asyncio.current_task())
+
+    async def _close_websockets(self, timeout: float | None, caller: asyncio.Task[Any] | None) -> None:
+        await asyncio.gather(
+            *(app._ws_open.close_all(timeout=timeout, caller=caller) for app in self._with_mounted())
+        )
 
     def _with_mounted(self) -> list[LaurenApp]:
         """This app and the Lauren apps mounted in it, at any depth."""
@@ -3935,11 +3949,14 @@ async def _coerce_streaming_response(
     # --- Priming step: pull the first item eagerly so any validation
     # error surfaces *before* response headers are committed. If the
     # stream is empty we still return a 200 with an empty body.
-    if streams is not None and streams.ends(on_shutdown, fmt == "sse"):
+    if streams is not None and streams.ends(
+        on_shutdown, event_stream=fmt == "sse", endless=getattr(iterable, "_endless", False)
+    ):
         first = await streams.first(iterator)  # the app may shut down before there is an item
     else:
         try:
-            first = await iterator.__anext__()
+            with finishing(on_shutdown):
+                first = await iterator.__anext__()
         except StopAsyncIteration:
             first = NO_ITEM
     has_first = first is not NO_ITEM
@@ -3982,7 +3999,9 @@ async def _coerce_streaming_response(
     headers = Headers([("cache-control", "no-cache")]) if fmt == "sse" else None
     status = plan.default_status if plan is not None else 200
     body = _TypedBody(_produce(), iterator)
-    return Response.stream(body, status=status, media_type=media_type, headers=headers)
+    response = Response.stream(body, status=status, media_type=media_type, headers=headers)
+    response._endless = getattr(iterable, "_endless", False)
+    return response
 
 
 async def _close_iterator(iterator: Any) -> None:
@@ -4219,7 +4238,13 @@ async def _send_response(
         #   chunk, which is the correct signal for an interrupted stream.
         if request is not None:
             endable = streams if streams is not None and streams.ends_response(response) else None
-            await _send_stream(request, stream, send, endable)
+            try:
+                with finishing(response._on_shutdown):
+                    await _send_stream(request, stream, send, endable)
+            except asyncio.CancelledError:
+                if streams is not None and endable is None:
+                    streams.hint(f"{request.method} {request.get_route_template() or request.path}", response)
+                raise
             return
         try:
             async for chunk in stream:

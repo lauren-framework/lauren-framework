@@ -899,9 +899,9 @@ def install_signal_handlers(
     ``hand_over=True`` is for a server that handles the signals itself, such as
     uvicorn; call this function while the app starts, when the server's handlers
     are in place. After ``shutdown_delay`` the app's WebSocket connections and
-    event streams are ended (``app.close_connections()``), then the server's own
-    handler is called, which stops the server and with it the app. A second
-    signal reaches the server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
+    endless streams (``on_shutdown="end"``) are ended (``app.close_connections()``),
+    then the server's own handler is called, which stops the server and with it
+    the app. A second signal reaches the server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
     handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
     is left alone, with a ``RuntimeWarning``.
 
