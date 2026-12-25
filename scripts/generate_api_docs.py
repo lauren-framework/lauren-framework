@@ -13,7 +13,14 @@ Usage::
 
     python scripts/generate_api_docs.py
 
-Run this script whenever docstrings change, then commit the output.
+Run this script whenever docstrings or signatures change, then commit the output.
+The rendering of signatures depends on griffe's version, which ``docs-requirements.txt``
+pins; ``nox -s reference`` installs that one and runs this script.
+
+``--check`` writes nothing and fails when a committed file is out of date.  With
+``--base REF`` it fails only for the files that the changes since ``REF`` make
+different: CI passes the target branch of a pull request, so nobody has to repair
+what someone else left behind.  A push to ``dev`` or ``main`` is checked in full.
 
 The generated files are committed, so generating them must leave the working
 tree clean: the sections assembled below each end in a blank line, which used
@@ -24,11 +31,17 @@ single newline so the hook is a no-op and ``prek run --all-files`` stays green
 straight after a ``nox -s docs`` build.
 
 Requirements:
-    griffe>=1.0   (available via ``pip install griffe`` or the docs extras)
+    griffe, in the version pinned in ``docs-requirements.txt``
 """
 
 from __future__ import annotations
 
+import argparse
+import io
+import subprocess
+import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -37,7 +50,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT / "docs" / "generated-reference"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+#: A change of these can change any page.
+GENERATOR_FILES = ("scripts/generate_api_docs.py", "docs-requirements.txt")
+COMMAND = "nox -s reference"
 
 # ---------------------------------------------------------------------------
 # Page definitions: output filename → list of "module.SymbolName" identifiers
@@ -68,6 +83,13 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.ProxyConfig",
         "lauren.UrlSigningConfig",
         "lauren.ValidSignature",
+    ],
+    "webhooks.md": [
+        ("# Webhooks\n\nCheck the signature of incoming webhooks and sign outgoing ones.", ""),
+        "lauren.webhooks.webhook_guard",
+        "lauren.webhooks.WebhookGuard",
+        "lauren.webhooks.StandardWebhooks",
+        "lauren.webhooks.HmacScheme",
     ],
     "codecs.md": [
         ("# Body Codecs\n\nRequest codecs, response negotiation and content policy.", ""),
@@ -578,9 +600,9 @@ except ImportError:
     )
 
 
-def _load_package() -> griffe.Package:
+def _load_package(root: Path) -> griffe.Package:
     loader = griffe.GriffeLoader(docstring_parser=griffe.Parser.google)
-    return loader.load(ROOT / "lauren")
+    return loader.load(root / "lauren")
 
 
 # ---------------------------------------------------------------------------
@@ -749,32 +771,84 @@ def _finalise(content: str) -> str:
     return stripped + "\n" if stripped else ""
 
 
-def generate() -> None:
-    print(f"Loading lauren package from {ROOT / 'lauren'} …")
-    pkg = _load_package()
-    print("Package loaded.  Generating reference pages …\n")
-
+def render(root: Path) -> dict[str, str]:
+    """Return every page for the ``lauren`` package below ``root``, by file name."""
+    pkg = _load_package(root)
+    pages: dict[str, str] = {}
     for filename, entries in PAGES.items():
-        out_path = OUTPUT_DIR / filename
-        sections: list[str] = []
+        # A tuple is a raw Markdown heading with its introduction, a string a dotted name.
+        sections = [
+            entry[0] + "\n\n" if isinstance(entry, tuple) else _render_object(pkg, entry, heading_level=3)
+            for entry in entries
+        ]
+        pages[filename] = _finalise("".join(sections))
+    return pages
 
-        for entry in entries:
-            if isinstance(entry, tuple):
-                # Raw Markdown heading / intro paragraph
-                heading_text, _ = entry
-                sections.append(heading_text + "\n\n")
-            else:
-                # dotted symbol name
-                print(f"  {entry}")
-                rendered = _render_object(pkg, entry, heading_level=3)
-                sections.append(rendered)
 
-        content = _finalise("".join(sections))
-        out_path.write_text(content, encoding="utf-8")
-        print(f"  → {out_path.relative_to(ROOT)}\n")
+def generate() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    pages = render(ROOT)
+    for filename, content in pages.items():
+        (OUTPUT_DIR / filename).write_text(content, encoding="utf-8")
+    print(f"Generated {len(pages)} files in {OUTPUT_DIR.relative_to(ROOT)}")
 
-    print(f"\nDone.  Generated {len(PAGES)} files in {OUTPUT_DIR.relative_to(ROOT)}")
+
+def _git(*args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=False)
+    if result.returncode:
+        raise SystemExit(f"git {' '.join(args)} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _touched_since(base: str, pages: dict[str, str]) -> set[str]:
+    """The pages that differ since ``base``: in what the source says, or as committed."""
+    output = OUTPUT_DIR.relative_to(ROOT).as_posix()
+    changed = _git("diff", "--name-only", base, "--", output, *GENERATOR_FILES).decode().splitlines()
+    if any(name in changed for name in GENERATOR_FILES):
+        return set(pages)
+    with tempfile.TemporaryDirectory() as directory:
+        with tarfile.open(fileobj=io.BytesIO(_git("archive", base, "lauren"))) as archive:
+            archive.extractall(directory, filter="data")
+        before = render(Path(directory))
+    return {name for name in pages if before[name] != pages[name] or f"{output}/{name}" in changed}
+
+
+def check(base: str | None = None) -> int:
+    """Compare the committed pages with the source; the exit status."""
+    pages = render(ROOT)
+    outdated = []
+    for name, content in pages.items():
+        path = OUTPUT_DIR / name
+        if not path.is_file() or path.read_text(encoding="utf-8") != content:
+            outdated.append(name)
+    tolerated: list[str] = []
+    if base is not None and outdated:
+        touched = _touched_since(base, pages)
+        tolerated = [name for name in outdated if name not in touched]
+        outdated = [name for name in outdated if name in touched]
+    directory = OUTPUT_DIR.relative_to(ROOT).as_posix()
+    if tolerated:
+        print(f"note: already out of date in {base}: {', '.join(tolerated)}")
+    if outdated:
+        print(f"{directory} is out of date: {', '.join(outdated)}", file=sys.stderr)
+        print(f"Run `{COMMAND}` and commit the result.", file=sys.stderr)
+        return 1
+    print(f"OK: {len(pages) - len(tolerated)} files in {directory} are up to date")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate docs/generated-reference from the docstrings.")
+    parser.add_argument("--check", action="store_true", help="write nothing; fail when a file is out of date")
+    parser.add_argument("--base", metavar="REF", help="with --check: only files changed since this commit")
+    options = parser.parse_args(argv)
+    if options.base and not options.check:
+        parser.error("--base needs --check")
+    if options.check:
+        return check(options.base)
+    generate()
+    return 0
 
 
 if __name__ == "__main__":
-    generate()
+    raise SystemExit(main())

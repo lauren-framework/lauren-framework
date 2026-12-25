@@ -100,3 +100,23 @@ jobs:
       # lints llms-full.txt and verifies the generated fact regions.
       - name: Docs-as-tests
         run: nox -s docs_contract
+
+  generated-reference:
+    name: docs/generated-reference is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out as its merge commit: HEAD^1 is the target branch.
+          fetch-depth: 2
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install nox
+      # On a pull request, only for the pages it changes. Fix with `nox -s reference`.
+      - name: Compare with the docstrings
+        run: nox -s reference -- --check ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}

@@ -40,7 +40,8 @@ class RevocationStore(Protocol):
     Implementations must be safe under concurrent access and should prune
     expired entries so the index stays bounded. The default
     :class:`InMemoryRevocationStore` does both; production multi-worker
-    deployments implement the same surface over Redis or a database.
+    deployments implement the same surface over Redis or a database, and check
+    it with :func:`lauren.testing.sessions_contract.run_revocation_store_contract`.
     """
 
     async def revoke_token(self, token_id: str, *, ttl: int | None = None) -> None: ...

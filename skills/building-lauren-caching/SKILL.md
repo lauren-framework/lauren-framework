@@ -81,6 +81,7 @@ with TestClient(LaurenFactory.create(SkillShopModule)) as client:
 | Make a POST safe to retry | `@idempotent(ttl=86400, scope=lambda ctx: ...)` |
 | Counter / quota / rate window | `await store.incr(key, ttl=window)` (TTL applies on creation only) |
 | One worker at a time | `async with Lock(store, "job", ttl=60, wait=5): ...` |
+| Work that may outlast the lock | `async with Lock(store, "job", ttl=30, renew=True) as lock: ...`, check `lock.lost` before the final step |
 | Sessions in the shared backend | `SessionConfig(store=store, revocation_store=store)` (adapted automatically) |
 
 ## Rules that bite

@@ -224,6 +224,19 @@ class MemoryStore:
             self._map.set_expiry(key, self._expiry(now, seconds))
             return True
 
+    async def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool:
+        """Set a new TTL only when the key holds ``expected`` (atomic)."""
+        check_key(key)
+        wanted = check_value(expected)
+        seconds = check_ttl(ttl, allow_none=False)
+        with self._lock:
+            now = self._map.clock()
+            entry = self._map.get(key, now)
+            if entry is None or entry[0] != wanted:
+                return False
+            self._map.set_expiry(key, self._expiry(now, seconds))
+            return True
+
     async def ttl(self, key: str) -> float | None:
         check_key(key)
         with self._lock:

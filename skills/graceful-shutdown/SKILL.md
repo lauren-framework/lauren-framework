@@ -150,24 +150,37 @@ def test_pre_destruct_fires():
 
 ## Production POSIX signal handling
 
-Lauren integrates with `SIGTERM` and `SIGINT` via `signals.py`:
+The server handles `SIGTERM` and `SIGINT`, and sends `lifespan.shutdown` **last**. That event runs `app.shutdown()`,
+and with it every `@pre_destruct` hook. How much has to be wired depends on what the app serves:
+
+| App serves | Under uvicorn |
+|---|---|
+| Only short requests | Nothing to do. uvicorn finishes them, then sends `lifespan.shutdown`. |
+| Event streams or other long responses | uvicorn waits for them, without a limit unless `--timeout-graceful-shutdown` is set. Hooks do not run until they end. |
+| WebSockets | uvicorn closes them itself (`1012`, all at once), so `ws_shutdown=` has no effect. |
+
+For the last two, act before the server does. Register this before the app starts:
 
 ```python
 from lauren import LaurenFactory
-from lauren.signals import SignalBus
+from lauren.signals import StartupComplete, install_signal_handlers
 
 app = LaurenFactory.create(AppModule)
-# uvicorn / hypercorn call app.shutdown() on SIGTERM automatically
-# via the ASGI lifespan protocol's "lifespan.shutdown" event.
+
+@app.signals.on(StartupComplete)
+async def handle_signals(event: StartupComplete) -> None:
+    install_signal_handlers(app, hand_over=True, shutdown_delay=10)
 ```
 
-No additional wiring is needed — as long as you use a lifespan-aware ASGI server (uvicorn `--lifespan on`), `@pre_destruct` hooks fire automatically on `SIGTERM`.
+On the signal, readiness fails and requests are still served for `shutdown_delay` seconds. Then WebSockets and event
+streams end, and uvicorn's own handler runs. Mistakes to avoid:
 
-Uvicorn only sends `lifespan.shutdown` after it has stopped listening, so a
-readiness flip inside `shutdown()` comes too late for load balancers. Fail
-readiness earlier with `app.begin_draining()` (`READY → DRAINING`, requests are
-still served) — from a Kubernetes `preStop` window, or with
-`install_signal_handlers(app, shutdown_delay=10)` in a custom runner. Under hypercorn use
-`lauren.servers.serve_hypercorn(app, config, shutdown_delay=10)`: its own command never stops
-while a WebSocket or stream stays open. See the
-`health-check-probes` skill.
+- `hand_over=True` is required under uvicorn. Without it, the handlers replace uvicorn's and the server never stops.
+- Install them from `StartupComplete`, not at import: uvicorn's handlers have to be in place first.
+- Other long responses (downloads, handlers that wait) are not ended. Let them watch `ctx.stopping`, and set
+  `--timeout-graceful-shutdown` as the limit.
+- Do not fail readiness in a `@pre_destruct` hook: by then the server has stopped listening. Without signal handlers,
+  call `app.begin_draining()` from a Kubernetes `preStop` window (`READY → DRAINING`, requests are still served).
+
+Under hypercorn use `lauren.servers.serve_hypercorn(app, config, shutdown_delay=10)`: its own command never stops
+while a WebSocket or stream stays open. See the `health-check-probes` skill.

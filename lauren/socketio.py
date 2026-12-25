@@ -104,10 +104,11 @@ from collections import deque
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Callable, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
 from ._metadata import StateKey
+from ._socketio_handover import SharedRecoveryStore
 from ._socketio_recovery import (
     Recovery,
     RecoveryStore,
@@ -131,12 +132,16 @@ from .websockets import (
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
+    WebSocketValidationError,
     on_connect,
     on_disconnect,
     on_message,
     ws_controller,
 )
 
+
+if TYPE_CHECKING:
+    from ._socketio_args import EventArguments
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -974,6 +979,11 @@ _MEMBER_KEY = "lauren.socketio.member"
 _CONNECT_TIMEOUT = 45.0
 
 
+def _is_internal_state(key: str) -> bool:
+    """Whether a name in ``ws.state`` belongs to one connection and is not restored."""
+    return key == SocketIOAuth.name or key.startswith("__sio_")
+
+
 class _NamespaceProtocol(SocketIOProtocol):
     """What one namespace's gateway speaks on its virtual connection.
 
@@ -990,7 +1000,11 @@ class _NamespaceProtocol(SocketIOProtocol):
             namespace=protocol.namespace,
             recovery=protocol.recovery,
         )
-        self.store = RecoveryStore(self.recovery, self._prefix) if self.recovery is not None else None
+        self.store: RecoveryStore | None = None
+        if self.recovery is not None and self.recovery.shared:
+            self.store = SharedRecoveryStore(self.recovery, self._prefix, _is_internal_state)
+        elif self.recovery is not None:
+            self.store = RecoveryStore(self.recovery, self._prefix)
         self.heartbeat_interval = self.heartbeat_timeout = None
 
     def bind(self, ws: WebSocket) -> None:
@@ -1324,9 +1338,11 @@ class _NamespaceMember:
         """Take up the client's previous session, or start one that can be recovered."""
         transport = self.session.ws
         identity = fingerprint(self.auth, transport.headers)
-        claimed = await store.claim(pid, offset, identity)
+        claimed = await store.claim(pid, offset, identity, self.ws)
         if claimed is None:
             self.recovery = Recovery(store, self.sid, identity, transport)
+            if store.handover is not None:
+                store.handover.add(store, self.recovery)
             self.recovery.attach(transport, self)
             self._claim = None
             return
@@ -1339,7 +1355,7 @@ class _NamespaceMember:
     async def restore(self, recovery: Recovery, ws: WebSocket) -> None:
         """After the CONNECT answer and before the ``connect`` handler."""
         ws._recovery = recovery
-        restore_state(recovery, ws, lambda key: key == SocketIOAuth.name or key.startswith("__sio_"))
+        restore_state(recovery, ws, _is_internal_state)
         if self._claim is not None:
             await restore_rooms(recovery, ws)
             await recovery.replay(self._claim[1])
@@ -1479,7 +1495,9 @@ def on_socketio_event(
     * ``conn: SocketIOConnection`` -- the per-connection facade.
     * **Positional payload args** -- the JSON args the client sent,
       in order, with binary values as ``bytes``. ``async def chat(self, conn, payload)`` matches a
-      ``socket.emit("chat", {...})`` call from JS.
+      ``socket.emit("chat", {...})`` call from JS. A parameter annotated ``Json[ChatIn]`` is
+      validated first, as in a plain gateway: a refused event does not reach the handler. Any
+      other annotation is documentation only.
     * **Return value** -- if the client supplied an ack callback, the
       handler's return value is forwarded as the ack args. Returning
       a tuple sends multiple ack args; returning a single value sends
@@ -1539,6 +1557,38 @@ class _SocketIODispatch:
     def hooks(self) -> dict[str, Callable[..., Any]]:
         """The WebSocket hooks that dispatch to :attr:`events`, built once on first use."""
         return _dispatch_hooks(self.events)
+
+    def compile_arguments(
+        self, cls: type, *, route: str, validation: Any
+    ) -> dict[str, EventArguments] | None:
+        """The events with ``Json[...]`` parameters (``None``: there are none). Belongs to one app."""
+        from ._socketio_args import EventArguments, compile_event_arguments  # noqa: PLC0415 - import cycle
+
+        # Not the policy's "warn" / "legacy": they keep what older apps accept, and depend on whether
+        # Pydantic is installed.
+        validation = validation.enforcing()
+        found: dict[str, EventArguments] = {}
+        for event, handler in self.events.items():
+            arguments = compile_event_arguments(
+                handler.fn,
+                event=event,
+                owner=cls.__name__,
+                route=f"{route} #{event}",
+                runtime=validation,
+                reserved=event in RESERVED_EVENT_NAMES,
+            )
+            if arguments is not None:
+                summary = getattr(handler.fn, SOCKETIO_EVENT_META).summary
+                found[event] = EventArguments(event, arguments, validation, summary)
+        return found or None
+
+
+def _refusal(exc: Exception) -> dict[str, Any]:
+    """The acknowledgement of an event whose arguments were refused, or whose validator broke."""
+    if not isinstance(exc, WebSocketValidationError):
+        return {"error": "internal error"}
+    error = exc.to_payload()["error"]
+    return {"error": error["message"], "code": error["code"], "detail": error["detail"]}
 
 
 def _client_left(exc: Exception, conn: SocketIOConnection) -> bool:
@@ -1649,6 +1699,14 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
                 # frame would surprise the JS client which treats
                 # unknown events as no-ops by design.
                 return
+            marked = ws._event_arguments
+            if marked is not None and event_name in marked:
+                try:
+                    args = marked[event_name].validate(args)
+                except Exception as exc:
+                    if pkt.ack_id is not None:
+                        await conn.send_ack(pkt.ack_id, _refusal(exc))
+                    raise
             try:
                 result = await _invoke_user_event_hook(self, handler, conn, args)
             except Exception as exc:
@@ -1726,7 +1784,8 @@ def socketio_controller(
 
     ``recovery=SocketIORecovery()`` restores a client that lost its connection for a short
     time: its ``sid``, ``ws.state``, rooms, and the events it missed (Socket.IO's connection
-    state recovery). ``conn.recovered`` tells the ``"connect"`` handler.
+    state recovery). ``conn.recovered`` tells the ``"connect"`` handler. With ``shared=True``
+    it may come back to another worker.
 
     The class gains metadata only, no methods. At startup the framework reads the
     event table and supplies the ``@on_connect`` / ``@on_message("*")`` /

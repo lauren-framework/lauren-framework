@@ -3236,6 +3236,43 @@ sleeping.
 
 ---
 
+### Signed webhooks
+
+`lauren.webhooks` (not exported from `lauren`): `webhook_guard`, `WebhookGuard`, `StandardWebhooks`, `HmacScheme`.
+
+```python fragment
+from lauren.webhooks import HmacScheme, StandardWebhooks, webhook_guard
+
+@post("/billing")
+@use_guards(webhook_guard(secret=[NEW, OLD]))             # str / bytes / Secret, one or several; all verify
+@idempotent(header="webhook-id", scope=lambda ctx: "billing")   # optional: each message once (needs CacheModule)
+async def billing(self, event: Json[BillingEvent]) -> None: ...
+
+GITHUB = HmacScheme(header="X-Hub-Signature-256", prefix="sha256=")
+STRIPE = HmacScheme(header="Stripe-Signature", separator=",", prefix="v1=", timestamp_prefix="t=",
+                    signed="{timestamp}.{body}")
+webhook_guard(secret=GITHUB_SECRET, scheme=GITHUB)
+
+headers = StandardWebhooks().sign(body, secret=SECRET, id=message_id)   # outgoing webhooks and tests
+client.post("/hooks/billing", content=body, headers=headers)            # content=, not json=
+```
+
+- `HmacScheme(*, header, signed="{body}", prefix="", encoding="hex"|"base64", algorithm="sha256"|"sha512",
+  separator=None, timestamp_header=None, timestamp_prefix=None, id_header=None, tolerance=300, clock=time.time)`
+  holds no secret. `{timestamp}` / `{id}` in `signed` need their source, and a source needs its field;
+  `{id}` needs text between it and the body. Timestamps have ten digits.
+  `StandardWebhooks(*, tolerance=300, clock=time.time)`: text secrets are base64 (`whsec_` optional), `bytes`
+  are the key; `v1` only, other versions are skipped.
+- Every refusal is one `UnauthorizedError` 401, `code="invalid_webhook_signature"`; the reason is only in the DEBUG
+  log of `lauren.webhooks`. Bad secret or scheme: `GuardConfigError`, `detail["reason"] == "invalid_webhook_config"`.
+- Secret from DI: subclass `WebhookGuard`, set `scheme = ...` on the class, and call
+  `super().__init__(settings.secret)`; `deny_error` changes the answer.
+- The guard checks what `request.body()` returns: decompressed bytes with `decompression()`. `max_body_size` applies.
+  WebSocket connections are refused.
+- Store down with `@idempotent`: 500 and the handler does not run; if the store fails after the handler, a retry
+  runs it again.
+- OpenAPI: the route gets `security` and the scheme is added to `components.securitySchemes` by header name.
+
 ## Sync vs Async Handlers
 
 Handler methods may be `async def` **or** plain `def`:
@@ -3465,7 +3502,10 @@ dependencies: `async with ctx.scope() as scope: db = await scope.resolve(DbSessi
 ### `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)`, `@cron(expression, *, tz=None, ...)`, `@run_once(delay=0, ...)`
 
 - `@interval`: `"fixed_rate"` fires on a grid anchored at `READY + initial_delay`
-  (the first run is `initial_delay` seconds after startup); `"fixed_delay"`
+  (the first run is `initial_delay` seconds after startup), but with
+  `exclusive=True` on a shared lock (any but `InMemorySchedulerLock`) at the
+  multiples of `seconds` since 1970-01-01 UTC, the first one `initial_delay` or
+  more after startup, so workers share every fire and starts cause no run; `"fixed_delay"`
   waits `seconds` after each run completes. `@cron`: next fire computed in `tz`
   (default: the `ScheduleModule` timezone). `@run_once`: once, `delay` seconds
   after `READY`.
@@ -3555,16 +3595,29 @@ friday_noon = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 assert [d.day for d in islice(nightly.iter_from(friday_noon), 3)] == [26, 27, 28]
 ```
 
-### `SchedulerLock` (Protocol), `InMemorySchedulerLock(*, clock=None)`
+### `SchedulerLock` (Protocol), `StoreSchedulerLock(store)`, `InMemorySchedulerLock(*, clock=None)`
 
 `async acquire(key, *, ttl) -> bool` / `async release(key)`. For each fire of
 an `exclusive=True` job the scheduler acquires
-`"lauren:job:{name}:{fire_time_iso}"` with `ttl` = the job's `timeout`, else
-`min(period, 3600)`; a lost race emits `JobSkipped(reason="locked")`. The claim
+`"lauren:job:{name}:{fire_time_iso}"` with a `ttl` that ends after the
+next fire (at least an hour, plus 5 minutes for clocks that differ; `@run_once`:
+a week; intervals under 2 s: 1000 fires, on the in-memory lock `timeout`, else
+the period); a lost race emits `JobSkipped(reason="locked")`. The claim
 is held until the TTL expires (not released after the run), so a late worker
 cannot re-run the fire. The in-memory default is per process (one INFO log at
-startup says so); share a Redis / database lock across workers, or run
-scheduled work in one process.
+startup says so); share a `StoreSchedulerLock(store)` over a common `Store`
+across workers (give the same store to `StoresModule`, which starts and closes
+it), or run scheduled work in one process.
+
+Both shipped locks also have the optional `async hold_running(key, *, ttl)`:
+while a job with `max_instances=1` runs, `"lauren:job:{name}:running"` is held
+(renewed in the store, free within `ttl` after a crash), so no other worker
+starts its next fire. `overlap="skip"` then skips it with reason `"overlap"`,
+`"queue"` leaves it to the busy worker. A lost lock is logged and the job runs
+on. A custom lock with only `acquire` / `release` claims single fires: the next
+one may start elsewhere while a long run is still going. `hold_running` returns
+`None` when the key is held, else an object with `async release()` and `lost`
+(for example a `Lock(..., renew=True)`).
 
 ### Clocks: `Clock` (Protocol), `SystemClock`, `ManualClock(start=None)`
 
@@ -3604,7 +3657,7 @@ block exits.
 - Scheduled jobs require `ScheduleModule.for_root()` (or
   `ScheduleModule.for_root(enabled=False)` to disable them explicitly).
 - With several workers every job runs in each one: use `exclusive=True` with a
-  shared `SchedulerLock`, or a dedicated scheduler process.
+  shared `StoreSchedulerLock`, or a dedicated scheduler process.
 - Durable, retried jobs are out of scope: runs missed while the process was
   down are not replayed (beyond `misfire_grace`).
 
@@ -6524,6 +6577,16 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
 
+Event arguments are validated only where the parameter is marked: `body: Json[ChatIn]`
+(also `Json[T] | None`, defaults, several arguments, `Json[bytes]`). Any other annotation
+checks nothing: the handler gets what the client sent. Marked ones are always enforced,
+whatever `ValidationPolicy(stdlib_models=...)` says. A refused event does not reach the
+handler; the ack gets `{"error": "validation error", "code": "websocket_validation_error",
+"detail": {"event", "issues", "errors"}}` with `loc` `["args", index, ...]`, and an `error`
+event follows, with or without an ack. Missing arguments are refused unless they have a
+default or allow `None`; surplus ones are dropped. `Json[...]` on `"connect"` /
+`"disconnect"` handlers fails startup.
+
 `await conn.call(event, *args, timeout=10.0)` emits and returns what the client passes
 to the event's callback: `None` for nothing, the value for one argument, a `tuple` for
 several. It works in any handler (the ack is read past the running handler; the
@@ -6612,6 +6675,11 @@ in the `connect` handler, which runs either way, like the client's `socket.recov
 * A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
   credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
   handle `conn.recovered == False`.
+* `SocketIORecovery(shared=True, ask_timeout=1.0)`: a client may come back to another worker.
+  Needs `ChannelsModule` with a `PubSub` that connects the workers and passes
+  `ORDER_CONTRACT_CHECKS` (one order over all topics). The old worker must still run: a deploy
+  or crash means a new connection. State must be plain JSON, and rooms of a plain
+  `BroadcastGroup` stay behind.
 * Guards run again. Presence is not restored: track it in `connect`.
 * Events without an acknowledgement carry an offset as an extra last argument. `pid` and
   `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
@@ -6696,6 +6764,9 @@ class AccountController:
 - **Dirty-tracked persistence:** the session is written back and the cookie
   re-sent only when new-with-content, modified, regenerated, invalidated, or
   (under `rolling`) refreshed — a pure read touches neither store nor cookie.
+  Changing a value in place (`session["cart"].append(x)`) is not a modification: the
+  change is lost and a warning is logged. Assign the value afterwards:
+  `session["cart"] = session["cart"]`.
 - `regenerate_id()` rotates the id (deletes the old server row, re-issues the
   cookie); `invalidate()` clears the session and expires the cookie.
 
@@ -6729,6 +6800,16 @@ class SessionStore(Protocol):
   lifecycle-managed singleton: its `@post_construct` / `@pre_destruct` (or
   `startup()` / `aclose()`) hooks run at `app.startup()` / `app.shutdown()`,
   so a store may open its connection pool in `@post_construct`.
+
+- Test a store of your own with `lauren.testing.sessions_contract`:
+  `run_session_store_contract(make_store, *, advance=None, checks=None,
+  concurrency=1000)` and `run_revocation_store_contract(...)` with the same
+  parameters; `SESSION_STORE_CONTRACT_CHECKS` and `REVOCATION_STORE_CONTRACT_CHECKS`
+  list the check names. `advance` as in [`run_store_contract`](#testing-stores).
+  A store must return JSON values with their types (integers of up to 64 bits, any
+  string as key), hand out independent copies, treat `max_age=0` and `None` as no
+  limit, set the limit anew on every `save()` but not on `load()`, ignore `delete()`
+  of an unknown id, and return ids with at least 120 random bits.
 
 ### `SessionSerializer` (Protocol)
 
@@ -6928,7 +7009,7 @@ comes from an extension package or your own implementation of the protocol.
 
 `lauren.testing.channels_contract` is the suite every backend must pass:
 `run_pubsub_contract(make_nodes, *, checks=None, settle=5.0)` with
-`PUBSUB_CONTRACT_CHECKS` and `HISTORY_CONTRACT_CHECKS`, and
+`PUBSUB_CONTRACT_CHECKS`, `HISTORY_CONTRACT_CHECKS` and `ORDER_CONTRACT_CHECKS`, and
 `run_presence_store_contract(make_store, *, advance=None, checks=None)` with
 `PRESENCE_CONTRACT_CHECKS`.
 
@@ -7099,7 +7180,7 @@ with the same reason), `duplicate_store_name` (two `default=`, a name
 registered twice, or a `Store` provider already registered).
 `StoreRegistry.get(name="default")` raises `LookupError` for unknown names.
 
-### `Lock(store, name, *, ttl, wait=None, poll_interval=0.05)`
+### `Lock(store, name, *, ttl, wait=None, poll_interval=0.05, renew=False)`
 
 Async context manager over the key `"lock:<name>"`: acquired with
 `set_if_absent(token, ttl=ttl)` (random token), released with
@@ -7107,8 +7188,16 @@ Async context manager over the key `"lock:<name>"`: acquired with
 holder's lock. `await lock.acquire(wait=...)` returns a bool (`wait=None` / `0`
 tries once, otherwise retries with capped backoff); `async with` raises
 `TimeoutError` when it cannot acquire; `locked`, `key`, `release()`. The TTL
-is the lease — choose one longer than the critical section (no automatic
-extension).
+is the lease: without `renew` choose one longer than the critical section.
+`renew=True` extends it every `ttl / 3` until `release()` / the end of the
+block (no extra store call for shorter blocks), so a hung holder keeps the
+lock: limit its work with `asyncio.timeout()`. `lock.lost` (no store call)
+turns `True` when the lease ended early (store unreachable or event loop
+blocked for `ttl`, key dropped); the holder is not stopped, a warning is
+logged. Check it before a step that must not run twice. After the block it
+tells whether the lock was held to the end. A store may define the optional
+`async def expire_if_equal(key, expected, ttl) -> bool` (atomic; `MemoryStore`
+does) to renew in one step; other stores are renewed with `get` then `expire`.
 
 A distributed lock for another feature (for example a scheduler's
 single-runner lock with `acquire(key, *, ttl) -> bool` / `release(key)`) is
@@ -7279,7 +7368,8 @@ check as `@cache_response`).
 `lauren.testing.store_contract.run_store_contract(make_store, *, advance=None,
 checks=None, concurrency=1000)` runs the normative contract (round-trip, TTL
 semantics and validation, `incr` atomicity under concurrency, `set_if_absent`
-exclusivity, `delete_if_equal`, namespaces, expiry) against fresh stores and
+exclusivity, `delete_if_equal`, `expire_if_equal`, namespaces, expiry, lock
+renewal) against fresh stores and
 raises `AssertionError` on the first violation. `advance(seconds)` moves the
 store's clock (sync or async; a networked backend may pass `asyncio.sleep`
 with short TTLs); without it the expiry check is skipped.

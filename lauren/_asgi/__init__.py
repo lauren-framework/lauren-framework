@@ -19,7 +19,7 @@ import anyio.to_thread
 from .._typing import resolve_type_hints
 
 from .._arena import RequestArena
-from .._di import INJECTABLE_META, DIContainer, InjectableMeta
+from .._di import INJECTABLE_META, MISS, DIContainer, InjectableMeta
 from .._di._scope import finalize_scope
 from .._di._overrides import active_override_plan
 from .._di.custom import CustomProvider
@@ -1365,6 +1365,9 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # What a request reads: the application of each prefix, the length of the shortest prefix
+        # and the one after the longest.
+        self._mount_index: tuple[dict[str, Any], int, int] = ({}, 0, 1)
         # The same mounts in registration order (with their lifespan flag) and
         # the sub-applications this app started — see ``_mounts.py``.
         self._mount_log: list[tuple[str, Any, bool]] = []
@@ -1742,6 +1745,9 @@ class LaurenApp:
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
         self._mounts.sort(key=lambda t: len(t[0]), reverse=True)
+        table = self._mount_index[0]
+        table.setdefault(path, app)  # of two mounts at one prefix, the first gets the requests
+        self._mount_index = (table, len(self._mounts[-1][0]), len(self._mounts[0][0]) + 1)
 
     @property
     def mounts(self) -> list[tuple[str, Any]]:
@@ -2875,12 +2881,14 @@ class LaurenApp:
                             # the controller's owning module just like
                             # before.
                             guard_owning = owning_module if guard_cls in compiled.guards else None
-                            guard = await self._container.resolve(
-                                guard_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=guard_owning,
-                            )
+                            guard = self._container._built(guard_cls, framework_values, guard_owning)
+                            if guard is MISS:
+                                guard = await self._container.resolve(
+                                    guard_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=guard_owning,
+                                )
                             ok = await guard.can_activate(ctx)
                             if not ok:
                                 # ``ForbiddenError`` unless the guard declares
@@ -2923,12 +2931,16 @@ class LaurenApp:
                             if compiled.form_buffer_body:
                                 await req2.body()
                             # Instantiate controller + extract args
-                            controller = await self._container.resolve(
-                                compiled.controller_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=owning_module,
+                            controller = self._container._built(
+                                compiled.controller_cls, framework_values, owning_module
                             )
+                            if controller is MISS:
+                                controller = await self._container.resolve(
+                                    compiled.controller_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=owning_module,
+                                )
                             # Build kwargs directly into the pooled dict.
                             # ``kwargs_dict`` starts empty (``alloc.kwargs`` was
                             # cleared on lease acquisition); we clear any prior
@@ -3082,13 +3094,17 @@ class LaurenApp:
                         call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
-                            inter_inst = await self._container.resolve(
-                                inter_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=inter_owning,
+                            inter_inst = self._container._built(inter_cls, framework_values, inter_owning)
+                            if inter_inst is MISS:
+                                inter_inst = await self._container.resolve(
+                                    inter_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=inter_owning,
+                                )
+                            call_handler = CallHandler(
+                                functools.partial(inter_inst.intercept, ctx, call_handler)
                             )
-                            call_handler = _wrap_interceptor(inter_inst, ctx, call_handler)
 
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
@@ -3191,11 +3207,13 @@ class LaurenApp:
                         # Controller → route middlewares; the global ones already wrap
                         # _route_and_run. They resolve within the controller's module.
                         for mw_cls in reversed(compiled.middleware_chain):
-                            mw_instance = await self._container.resolve(
-                                mw_cls,
-                                framework_values=framework_values,
-                                owning_module=owning_module,
-                            )
+                            mw_instance = self._container._built(mw_cls, framework_values, owning_module)
+                            if mw_instance is MISS:
+                                mw_instance = await self._container.resolve(
+                                    mw_cls,
+                                    framework_values=framework_values,
+                                    owning_module=owning_module,
+                                )
                             chain = _wrap_middleware(mw_instance, chain)
                         routed = await chain(req)
                     except Exception as e:
@@ -3228,22 +3246,19 @@ class LaurenApp:
                         if self._global_middlewares:
                             global_chain = _wrap_attributed(_route_and_run, "request pipeline", _attribute)
                         for mw_cls in reversed(self._global_middlewares):
-                            mw_name = getattr(mw_cls, "__qualname__", None) or getattr(
-                                mw_cls, "__name__", repr(mw_cls)
-                            )
                             try:
-                                mw_instance = await self._container.resolve(
-                                    mw_cls,
-                                    framework_values=framework_values,
-                                    owning_module=None,
-                                )
+                                mw_instance = self._container._built(mw_cls, framework_values, None)
+                                if mw_instance is MISS:
+                                    mw_instance = await self._container.resolve(
+                                        mw_cls,
+                                        framework_values=framework_values,
+                                        owning_module=None,
+                                    )
                             except Exception as resolve_err:
-                                _attribute(resolve_err, f"global middleware {mw_name} (resolution)")
+                                _attribute(resolve_err, f"{_global_middleware_origin(mw_cls)} (resolution)")
                                 raise
-                            global_chain = _wrap_attributed(
-                                _wrap_middleware(mw_instance, global_chain),
-                                f"global middleware {mw_name}",
-                                _attribute,
+                            global_chain = _wrap_global_middleware(
+                                mw_cls, mw_instance, global_chain, _attribute
                             )
                         response = await global_chain(request)
                     except Exception as err:  # noqa: BLE001 — the request-wide error boundary
@@ -3333,13 +3348,18 @@ class LaurenApp:
             # Match mounts against the app-relative path, not an unstripped
             # ``root_path=``. The public root is inherited by the child.
             raw, mount_root = self._split_root(scope)
-            original_root = scope.get("root_path") or ""
-            own_prefix = (
-                mount_root[len(original_root) :] if mount_root.startswith(original_root) else mount_root
-            )
-            for prefix, sub in self._mounts:
-                if raw == prefix or raw.startswith(prefix + "/"):
-                    stripped = raw[len(prefix) :] or "/"
+            # A mount serves its prefix and what follows it after a slash. Look up the path itself,
+            # then the path up to each slash, from the longest prefix any mount has to the shortest.
+            table, shortest, limit = self._mount_index
+            end = len(raw)
+            if end >= limit:
+                end = raw.rfind("/", 0, limit)
+            while end >= shortest:
+                prefix = raw[:end]
+                sub = table.get(prefix)
+                if sub is not None:
+                    own_prefix = mount_root.removeprefix(scope.get("root_path") or "")
+                    stripped = raw[end:] or "/"
                     # A trusted proxy's view travels to the sub-app in its scope.
                     child_scope = dict(self._forwarded_scope(scope, self._proxy) if self._proxy else scope)
                     child_scope["path"] = stripped
@@ -3352,6 +3372,7 @@ class LaurenApp:
                     finally:
                         _observe.exit_mount(_mount_token)
                     return
+                end = raw.rfind("/", 0, end)
         if scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
             return
@@ -3790,11 +3811,41 @@ def _wrap_middleware(instance: Any, next_call: CallNext) -> CallNext:
     async def wrapped(request: Request) -> Response:
         response = await instance.dispatch(request, next_call)
         if not isinstance(response, Response):
-            raise TypeError(
-                f"middleware {type(instance).__qualname__}.dispatch returned "
-                f"{type(response).__name__}; it must return a Response"
-            )
+            raise _not_a_response(instance, response)
         return response
+
+    return wrapped
+
+
+def _not_a_response(instance: Any, response: Any) -> TypeError:
+    return TypeError(
+        f"middleware {type(instance).__qualname__}.dispatch returned "
+        f"{type(response).__name__}; it must return a Response"
+    )
+
+
+def _global_middleware_origin(cls: Any) -> str:
+    name = getattr(cls, "__qualname__", None) or getattr(cls, "__name__", repr(cls))
+    return f"global middleware {name}"
+
+
+def _wrap_global_middleware(
+    cls: Any,
+    instance: Any,
+    next_call: CallNext,
+    attribute: Callable[[BaseException, str], None],
+) -> CallNext:
+    """:func:`_wrap_middleware` and :func:`_wrap_attributed` in one coroutine per request."""
+
+    async def wrapped(request: Request) -> Response:
+        try:
+            response = await instance.dispatch(request, next_call)
+            if not isinstance(response, Response):
+                raise _not_a_response(instance, response)
+            return response
+        except Exception as exc:
+            attribute(exc, _global_middleware_origin(cls))
+            raise
 
     return wrapped
 
@@ -3806,9 +3857,9 @@ def _wrap_attributed(
 ) -> CallNext:
     """Report exceptions escaping ``call`` to the request's error attribution.
 
-    Wrapped around each global middleware (and around the route boundary when
-    global middleware exists) so the request-wide error boundary can name the
-    component that raised. Attribution is first-wins per exception object: the
+    Wrapped around the route boundary when global middleware exists (each of
+    those reports its own, see :func:`_wrap_global_middleware`) so the
+    request-wide error boundary can name the component that raised. Attribution is first-wins per exception object: the
     innermost wrapper an exception passes through claims it, so an outer
     middleware that merely lets the error propagate does not steal it.
     """
@@ -3821,15 +3872,6 @@ def _wrap_attributed(
             raise
 
     return wrapped
-
-
-def _wrap_interceptor(instance: Any, ctx: ExecutionContext, next_handler: CallHandler) -> CallHandler:
-    """Wrap *next_handler* with *instance*'s ``intercept`` method."""
-
-    async def fn() -> Any:
-        return await instance.intercept(ctx, next_handler)
-
-    return CallHandler(fn)
 
 
 def _coerce_to_response(
@@ -5608,6 +5650,15 @@ class LaurenFactory:
         if channels is not None:
             channels._bind(container=container, encoder=app._json_encoder)
             app._channels = channels
+        shared_stores = {
+            key: gw.protocol.store
+            for key, gw in ws_gateways.items()
+            if gw.shared is not None and getattr(getattr(gw.protocol, "recovery", None), "shared", False)
+        }
+        if shared_stores:
+            from .._socketio_handover import connect_workers
+
+            connect_workers(channels, shared_stores)
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]

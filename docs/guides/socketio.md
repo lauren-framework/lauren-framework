@@ -259,13 +259,13 @@ plain new connection (`conn.recovered` is `False`) when:
 | Too many clients are away | `max_sessions` (10 000) per namespace; the one that has been away longest goes first |
 | One side ended the connection | `socket.disconnect()`, `conn.disconnect()`, `conn.websocket.close()`, a limit or a slow consumer |
 | Its credentials changed | The `auth` payload or the `Authorization` or `Cookie` header differs from last time |
-| The server does not know it | The process was restarted, or another one answers |
+| The server does not know it | The process was restarted, or another one answers (see [several workers](#recovery-with-several-workers)) |
 | The server has not noticed the loss yet | The old connection still counts as open, until the heartbeat times out |
 
 Things to know before you turn it on:
 
-* **One process.** The state is in memory. With several workers, a client is only recovered if the load balancer leads
-  it back to the same worker. A shutdown forgets everybody.
+* **In memory.** A shutdown forgets everybody. With several workers, a client is only recovered if the load balancer
+  leads it back to the same worker, unless you turn on [`shared=True`](#recovery-with-several-workers).
 * **Memory.** The latest events are kept for connected clients too, because the server cannot know what a lost connection
   still delivered. Plan with up to `max_bytes` for every client, connected or away.
 * **An extra argument.** As with the official server, every event without an acknowledgement carries its offset as an
@@ -279,6 +279,57 @@ Things to know before you turn it on:
 * `conn.call`, acknowledgements and frames other than Socket.IO events are not kept.
 * An endpoint that serves only `/` waits for the client's `CONNECT`, like one with several
   [namespaces](#namespaces), because the client sends its private id there. `recovery=` is set per namespace.
+
+#### Recovery with several workers
+
+With `shared=True` a client may come back to any worker. The worker it was connected to hands over its `sid`, state,
+Channels topics and missed events, in order and once, and then forgets them:
+
+<!-- docs-contract: fragment -->
+```python
+@socketio_controller("/socket.io/", recovery=SocketIORecovery(shared=True, ask_timeout=1.0))
+class NewsGateway: ...
+
+
+@module(controllers=[NewsGateway], imports=[ChannelsModule.for_root(pubsub=lambda: MyPubSub(url))])
+class AppModule: ...
+```
+
+It needs `ChannelsModule` with a `PubSub` backend that [connects the workers](channels.md#several-workers); without one,
+startup fails. All workers must run with this setting. Nothing is stored in between: a room's broadcast gets a short key,
+`conn.emit` costs nothing extra, and a client that returns to another worker costs a few messages.
+
+**A deploy or a crash still gives clients a new connection.** The state is in the memory of the old worker, so that worker
+must still be running. This also applies to the worker that first served a client: it knows where the client went.
+
+| Case | Result |
+|---|---|
+| The old worker still counts the client as connected | It closes the old connection, waits up to 5 seconds for its `"disconnect"` handler, and hands over |
+| The old worker is gone, or does not answer within `ask_timeout` seconds | New connection. The client waits for that long |
+| The backend is down or slow | New connection, after the same time limits |
+| The state is not plain JSON, or larger than `max_bytes` | New connection, and a warning. A value must be the same after JSON, so no `tuple`, `bytes` or objects. What your guards set again on every connection does not count |
+| The client was in rooms of a plain `BroadcastGroup` (without `ChannelsModule`) | Recovered, but without these rooms, which exist in one process only. The old worker logs a warning once |
+| Two connections come back with the same id | One is recovered, the other is new |
+| More than 1000 clients of one worker wait for an answer | Further ones connect as new at once, so made-up ids cannot pile up |
+
+The private id contains a random name for the worker that issued it, nothing about its host or process. As before, the id
+only counts together with the same credentials.
+
+**The backend must deliver in one order.** A subscription has to receive the messages of all its topics in the order in
+which the backend accepted them, or a client can miss a message while it changes workers. This is more than Channels asks
+of a backend otherwise. According to its documentation, Redis delivers this way:
+[subscribers receive the messages in the order that the messages are published](https://redis.io/docs/latest/develop/pubsub/).
+What breaks it: sharded Pub/Sub or a cluster in which topics live on different nodes, more than one connection for a
+subscription, or publishing over several brokers. Check your backend with `ORDER_CONTRACT_CHECKS`:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren.testing.channels_contract import ORDER_CONTRACT_CHECKS, run_pubsub_contract
+
+
+async def test_my_backend_keeps_one_order() -> None:
+    await run_pubsub_contract(make_nodes, checks=ORDER_CONTRACT_CHECKS)
+```
 
 ### Strict inheritance
 
@@ -326,6 +377,91 @@ Two names map to lifecycle hooks rather than inbound events:
    Binary values arrive as `bytes` (see [Binary data](#binary-data)).
 
 Excess inbound args are silently dropped. Missing declared args are padded with `None`.
+
+**Annotations alone check nothing.** With `payload: dict` or `payload: ChatIn` the handler gets whatever the client sent.
+Mark a parameter with `Json[...]` to have it validated.
+
+### Validated arguments
+
+`Json[...]` takes the same types as in a [plain gateway](websockets.md): the argument is validated and converted before the
+handler runs.
+
+<!-- docs-contract: run -->
+```python
+import asyncio
+from dataclasses import dataclass
+
+from lauren import Json, LaurenFactory, module
+from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+from lauren.testing import WsTestClient
+
+@dataclass
+class ChatIn:
+    room: str
+    text: str
+
+@socketio_controller("/socket.io/")
+class ChatGateway:
+    @on_socketio_event("chat")
+    async def chat(self, conn: SocketIOConnection, body: Json[ChatIn], reply_to: Json[int] | None) -> str:
+        return f"{body.room}: {body.text}"
+
+@module(controllers=[ChatGateway])
+class ChatModule: ...
+
+async def main() -> None:
+    async with WsTestClient(LaurenFactory.create(ChatModule)).connect("/socket.io/") as ws:
+        await ws.receive_text()  # the Engine.IO handshake
+        await ws.receive_text()  # the CONNECT answer
+        await ws.send_text('421["chat",{"room":"lobby","text":"hi"}]')
+        assert await ws.receive_text() == '431["lobby: hi"]'
+        await ws.send_text('422["chat",{"room":"lobby"}]')
+        assert (await ws.receive_text()).startswith('432[{"error":"validation error",')
+
+asyncio.run(main())
+```
+
+Any type that works in `Json[...]` elsewhere does here: Pydantic models, `msgspec.Struct`, dataclasses, `TypedDict`,
+unions, `Discriminated[...]`, lists, `bytes`. Each parameter is marked on its own, and the others keep getting what the
+client sent.
+
+| The client sends | The handler |
+|---|---|
+| A value that is not valid | Does not run |
+| Fewer arguments | Gets the parameter's default, or `None` for `Json[T] \| None`. Otherwise it does not run (issue type `missing`) |
+| More arguments | Runs; the surplus is dropped |
+| `null` or `undefined` (they arrive the same) | Runs only if the type allows `None`; a default is not used |
+
+**A refused event** is reported like a handler that raises, and the connection stays open:
+
+* With an acknowledgement callback, the callback gets
+  `{"error": "validation error", "code": "websocket_validation_error", "detail": {"event", "issues", "errors"}}`.
+* With or without one, the client gets an `error` event with `{"code", "message", "detail"}`.
+
+`detail.issues` lists the issues of all arguments. Each `loc` starts with the argument's position:
+`["args", 0, "text"]`. As for HTTP, the refused values themselves are only included in debug mode. If a validator breaks,
+the callback gets `{"error": "internal error"}` and the reason is only logged.
+
+```javascript
+socket.emit("chat", { room: "lobby" }, (answer) => {
+    if (answer?.error) console.log(answer.detail.issues);  // [{ loc: ["args", 0, "text"], type: "missing", ... }]
+});
+```
+
+Things to know:
+
+* Marked arguments are always enforced, with or without Pydantic installed. `ValidationPolicy(stdlib_models=...)`, by
+  which a plain gateway may only log an invalid dataclass, `TypedDict` or scalar and accept it, has no effect here. Its
+  other options apply.
+* Strict Pydantic models take the JSON form of dates, UUIDs, ... An argument that contains binary data is not JSON, so there
+  a strict model needs native types: send the binary data as an argument of its own, or give the other fields
+  `Field(strict=False)`.
+* `"connect"` and `"disconnect"` carry no arguments, so `Json[...]` there fails startup. The client's `auth` payload is
+  `conn.auth`, which is not validated.
+* `Json[...]` on `*args` or a keyword-only parameter, with a name that cannot be resolved, or combined with a pipe or
+  `QueryField(...)`-style constraints also fails startup. Put constraints into the type.
+* The [AsyncAPI document](asyncapi.md) lists every event with a marked argument as the array
+  `[event, *arguments]`. Other events are not listed one by one.
 
 ### ACKs (automatic)
 
@@ -611,7 +747,8 @@ async def on_connect(self, conn: SocketIOConnection) -> None:
 ### Event handler errors
 
 Exceptions from event handlers (other than `"connect"`) are caught by the adapter. If
-the event had an ACK callback, the error is forwarded as `{"error": str(exc)}`. The
+the event had an ACK callback, the error is forwarded as `{"error": str(exc)}`. (For refused arguments see
+[Validated arguments](#validated-arguments).) The
 framework's `@on_error` hook on the underlying `@ws_controller` is not automatically
 fired — the Socket.IO adapter manages its own error lifecycle.
 
@@ -622,7 +759,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Recovery in another process or after a restart | Not supported — [recovery](#connection-state-recovery) keeps its state in one process |
+| Recovery after a restart, a deploy or a crash | Not supported — [recovery](#connection-state-recovery) keeps its state in the memory of the worker |
 | Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 

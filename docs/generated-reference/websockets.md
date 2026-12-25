@@ -415,7 +415,8 @@ startup with :class:`~lauren.exceptions.RouterConflictError`.
 
 ``recovery=SocketIORecovery()`` restores a client that lost its connection for a short
 time: its ``sid``, ``ws.state``, rooms, and the events it missed (Socket.IO's connection
-state recovery). ``conn.recovered`` tells the ``"connect"`` handler.
+state recovery). ``conn.recovered`` tells the ``"connect"`` handler. With ``shared=True``
+it may come back to another worker.
 
 The class gains metadata only, no methods. At startup the framework reads the
 event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -450,7 +451,9 @@ The handler signature determines what's injected:
 * ``conn: SocketIOConnection`` -- the per-connection facade.
 * **Positional payload args** -- the JSON args the client sent,
   in order, with binary values as ``bytes``. ``async def chat(self, conn, payload)`` matches a
-  ``socket.emit("chat", {...})`` call from JS.
+  ``socket.emit("chat", {...})`` call from JS. A parameter annotated ``Json[ChatIn]`` is
+  validated first, as in a plain gateway: a refused event does not reach the handler. Any
+  other annotation is documentation only.
 * **Return value** -- if the client supplied an ack callback, the
   handler's return value is forwarded as the ack args. Returning
   a tuple sends multiple ack args; returning a single value sends

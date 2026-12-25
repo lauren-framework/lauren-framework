@@ -7,6 +7,89 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Signed webhooks (`lauren.webhooks`): `@use_guards(webhook_guard(secret=...))` checks the signature of a request
+  before its body is parsed and before the handler runs. It supports the Standard Webhooks format (`v1`) and, with
+  `HmacScheme`, the HMAC headers of GitHub, Shopify, Slack, Stripe and others. Several secrets can be valid at once,
+  signed timestamps have a tolerance, and every refusal is the same `401`. `scheme.sign(...)` signs outgoing webhooks
+  and test requests. See the
+  [Signed Webhooks guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/signed-webhooks.md).
+- Socket.IO event handlers can have their arguments validated: mark a parameter with `Json[...]`, as in a plain gateway
+  (`docs/guides/socketio.md`). A refused event does not reach the handler. The client gets the issues in its
+  acknowledgement and in an `error` event, and AsyncAPI lists the event with its types. Marked arguments are always
+  enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
+  as before. `Json[...]` had no effect there until now, so a handler that already uses it
+  starts to validate.
+- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
+  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
+  backend that connects the workers. The old worker must still be running: after a deploy or a crash, clients get a new
+  connection (`docs/guides/socketio.md`).
+- `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
+  messages of all topics in one order, which `shared=True` needs.
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+- `StoreSchedulerLock(store)` makes `exclusive=True` jobs run on one worker when all workers share a store. While a job
+  runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
+  (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
+  method to get the same.
+- `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
+  `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
+  deletion, ids and parallel use.
+
+### Changed
+
+- Many handlers with the same operation ID no longer take quadratic time at startup.
+- Finding the mounted application for a request takes the same work for one mount and for a hundred. Before, every
+  request tried each mount in turn. The same mount is chosen as before.
+- Creating an instance of an injectable class no longer resolves its string annotations again. With
+  `from __future__ import annotations`, resolving a request-scoped class with one dependency takes about half the time.
+- `LaurenFactory.create` looks up string annotations by name instead of copying the variables of every calling
+  function. They resolve to the same types.
+- The signature of an injectable class is read once instead of for each instance. Building a request-scoped instance
+  takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
+  Changing `__signature__` or `__wrapped__` on the `__init__` function itself, or the code of a metaclass's `__call__`,
+  no longer does once the signature was read.
+- Building a request-scoped instance makes no `asyncio` future unless a second task asks for the same instance
+  meanwhile, which saves about another quarter of the time.
+- Middleware, guards and interceptors that are singletons, the default, cost less per request. With five global ones of
+  each kind a small request takes about a fifth less time. Order, short-circuits and error handling are unchanged.
+- With `versioning=` by header, query parameter, media type or a custom function, a refused request (404, 405, an
+  unsupported version, a CORS preflight) no longer tries every API version. Its cost used to grow with the number of
+  versions, up to about three times for 20 of them, and now stays the same. Responses are unchanged.
+- `@interval` jobs with `exclusive=True` ran once per worker, because each worker counted from its own start. With a lock
+  that workers share, they now fire at the multiples of the interval since 1970-01-01 UTC, so each fire runs once
+  (`docs/guides/scheduling.md`). Jobs on the default in-memory lock, jobs without `exclusive` and `mode="fixed_delay"`
+  still count from the start. What apps with a shared lock notice, also with a single worker:
+    - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
+    - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
+      at 00:00 UTC.
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Assign the value afterwards to save it: `session["cart"] = session["cart"]`. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
+
+### Fixed
+
+- Schedulers that share one `InMemorySchedulerLock` in a process no longer run an exclusive job twice at the same time
+  when it takes longer than its interval.
+- During shutdown, a worker no longer deletes another worker's claim on an exclusive job when its own had run out.
+- One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
+  lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
+  with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
+  few seconds behind. The claim now lasts until after the next fire. What apps notice:
+    - `SchedulerLock.acquire` gets a longer `ttl`. Custom locks need no change.
+    - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
+    - Until every worker has this version, a fire that an older worker claimed can still run twice.
+    - The scheduling guide lists what `exclusive` guarantees and what it does not.
+- The Redis session store and the Redis scheduler lock in the guides and skills had the connection problem that 1.16.1
+  fixed in `RedisRateLimitStore`. If you copied one, replace `redis.from_url(url)` with
+  `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed

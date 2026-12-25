@@ -1,4 +1,4 @@
-"""The ``RedisStore`` people copy from ``skills/redis-caching/SKILL.md``."""
+"""The Redis code people copy from the guides and skills."""
 
 from __future__ import annotations
 
@@ -6,12 +6,25 @@ import re
 from pathlib import Path
 from typing import Any
 
-SKILL = Path(__file__).parents[2] / "skills" / "redis-caching" / "SKILL.md"
+ROOT = Path(__file__).parents[2]
+
+
+def documented(
+    page: str, name: str, *, url: str = "redis://localhost:6379/0", **given: Any
+) -> dict[str, Any]:
+    """Run the Python block of ``page`` that defines the class ``name``; return everything it defines.
+
+    The block connects to ``url`` instead of localhost. ``given`` are names the page takes for granted.
+    """
+    blocks = re.findall(
+        r"^```python[^\n]*\n(.*?)\n```", (ROOT / page).read_text("utf-8"), re.DOTALL | re.MULTILINE
+    )
+    (block,) = [b for b in blocks if f"\nclass {name}:" in f"\n{b}"]
+    names: dict[str, Any] = {"__name__": "documented", **given}
+    source = re.sub(r"redis://localhost:6379(/0)?", url, block)
+    exec(compile(source, f"{name} of {page}", "exec"), names)
+    return names
 
 
 def redis_store_class() -> Any:
-    block = re.search(r"## RedisStore\n\n```python\n(.*?)\n```", SKILL.read_text("utf-8"), re.DOTALL)
-    assert block is not None, "the skill has no RedisStore"
-    names: dict[str, Any] = {"__name__": "redis_store"}
-    exec(compile(block[1], "RedisStore of the skill", "exec"), names)
-    return names["RedisStore"]
+    return documented("skills/redis-caching/SKILL.md", "RedisStore")["RedisStore"]
