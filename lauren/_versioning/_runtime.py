@@ -83,7 +83,7 @@ class VersionPolicy:
         from .._http._cache_control import merge_vary
         from ..types import MutableHeaders
 
-        headers = MutableHeaders(list(response.headers.raw()))
+        headers = MutableHeaders._of(response.headers.raw())
         for name, value in self.headers:
             if name not in headers:
                 headers.set(name, value)

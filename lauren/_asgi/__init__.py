@@ -1829,6 +1829,9 @@ class LaurenApp:
         t0 = time.perf_counter()
         await self._transition(AppLifecycleState.STARTING)
         try:
+            # anyio imports its backend for the running event loop on first use, which
+            # would otherwise be the first streamed response.
+            anyio.current_time()
             if self._config_pending is not None:
                 await self._config_pending.resolve(self._container)
                 self._config_pending = None
