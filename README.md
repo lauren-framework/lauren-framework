@@ -339,7 +339,8 @@ core ideas:
   `immutable=` fingerprinted assets, `spa_fallback=`, `precompressed=`
   `.br` / `.gz` siblings, path-traversal protection, and dotfiles
   (`.env`, `.git/`) hidden by default (`/.well-known/` still served).
-* **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter via `@socketio_controller`.
+* **Socket.IO** — Engine.IO v4 / Socket.IO v5 adapter via `@socketio_controller`,
+  with binary data and namespaces.
 * **Stable error contract** — A closed error catalog with stable `code`s and
   the everyday HTTP errors built in (`NotFoundError`, `ConflictError`,
   `TooManyRequestsError`, `ServiceUnavailableError`, …). Errors carry headers

@@ -257,7 +257,7 @@ def test_what_an_app_uses_is_loaded_by_the_end_of_startup():
             versioning=Versioning.header("X-API-Version", default="2"),
             url_signing=UrlSigningConfig(secret="u" * 32),
         )
-        print(*[m for m in asyncio.run(serve(app, requests)) if m.startswith("lauren")])
+        print(*asyncio.run(serve(app, requests)))
         """
     )
     assert late == ""
@@ -405,9 +405,7 @@ def test_an_app_with_pydantic_models_has_pydantic_loaded_by_the_end_of_startup(e
             await websocket(app, "/ws", '{{"event": "ping", "name": "x"}}')
 
         app = LaurenFactory.create(App, json_encoder={encoder})
-        # anyio loads its own event-loop backend with the first streamed response.
-        anyio_backend = ("anyio", "array", "queue", "_queue")
-        print(*[m for m in asyncio.run(serve(app, requests)) if m.split(".")[0] not in anyio_backend])
+        print(*asyncio.run(serve(app, requests)))
         """
     )
     assert late == ""
@@ -540,13 +538,18 @@ def test_type_checkers_see_exactly_the_lazy_names():
 # -- import order and threads --------------------------------------------------------
 
 
-def test_any_public_module_can_be_the_first_one_imported():
-    names = sorted(p.stem for p in PACKAGE.glob("*.py") if not p.stem.startswith("__"))
+PUBLIC_MODULES = sorted(p.stem for p in PACKAGE.glob("*.py") if not p.stem.startswith("__"))
+#: Processes to spread them over: each module makes its process import most of the package again.
+SHARES = 8
+
+
+@pytest.mark.parametrize("share", range(SHARES))
+def test_any_public_module_can_be_the_first_one_imported(share):
     failures = _run(
         f"""
         import importlib, json, sys
         failures = {{}}
-        for name in {names!r}:
+        for name in {PUBLIC_MODULES[share::SHARES]!r}:
             for loaded in [m for m in sys.modules if m.split(".")[0] == "lauren"]:
                 del sys.modules[loaded]
             try:

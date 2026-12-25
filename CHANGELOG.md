@@ -25,6 +25,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
+  the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
+  payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`
+  events. A refused namespace gets a `CONNECT_ERROR` and the others stay up. The same path and namespace twice fails
+  startup.
+  At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
+  their namespaces.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -91,6 +98,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
   `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+- A Socket.IO endpoint that serves only `/` answers a client that joins another namespace with `CONNECT_ERROR`
+  (`Invalid namespace`), and ignores the other packets of that namespace. It used to repeat the root namespace's
+  `CONNECT`, which left official clients waiting, and to pass such events to the root controller.
 
 - Concurrent WebSocket frames, message interceptors and channel fan-out cost less CPU. Median of 12 interleaved runs of
   `benches/ws_throughput.py` (in process, no network, CPU time), on top of the change above:
@@ -121,6 +131,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
   without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
   now loads the form parser at startup instead of on its first request.
+- anyio's backend for the running event loop is loaded at startup instead of by the first streamed response: 24
+  modules, about 20 ms of CPU time.
 
 - WebSocket connections with `WsLimits(idle_timeout=...)`, or whose protocol waits for heartbeat acknowledgements
   (Socket.IO), cost less CPU per message: one timer and one future replace an `asyncio.wait` per frame. Median of 12
@@ -133,6 +145,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
+  `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
+  the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
+  got a dropped connection or a bare `500`; other servers may be less strict. Errors raised with such headers follow the
+  same rules. `Headers`, as used for requests, accepts what it did before.
 - Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
   handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
   keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then

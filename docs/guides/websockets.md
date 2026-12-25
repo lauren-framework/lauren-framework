@@ -948,7 +948,7 @@ class RawGateway:
 ```
 
 Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
-`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`
+`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`
 (what `@socketio_controller` uses — see [Socket.IO](socketio.md)). Write your own
 for MessagePack or another framing: a protocol is shared by every connection, so
 keep per-connection state on `ws.state`. An object that is not a valid protocol
@@ -1061,7 +1061,7 @@ app = LaurenFactory.create(
 * With `WsConcurrency`, the frames that were already read finish too.
 * New upgrades are refused with a `503`, or a rejected handshake (`403`) on servers without the ASGI extension `websocket.http.response`.
 * `app.begin_draining()` alone only fails readiness: connections stay open and upgrades are accepted.
-* Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
+* Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. A connection with several [namespaces](socketio.md#namespaces) is one connection here: it closes once, after the handlers of every namespace finished. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
 
 ### Servers that close the connections first
 

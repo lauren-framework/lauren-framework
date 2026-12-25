@@ -1569,7 +1569,10 @@ class LaurenApp:
         does. Lauren apps mounted in this one are included, each with its own settings.
         """
         self.begin_draining(reason="closing WebSocket connections")
-        await asyncio.gather(*(app._ws_open.close_all(timeout=timeout) for app in self._with_mounted()))
+        caller = asyncio.current_task()
+        await asyncio.gather(
+            *(app._ws_open.close_all(timeout=timeout, caller=caller) for app in self._with_mounted())
+        )
 
     def _with_mounted(self) -> list[LaurenApp]:
         """This app and the Lauren apps mounted in it, at any depth."""
@@ -1829,6 +1832,9 @@ class LaurenApp:
         t0 = time.perf_counter()
         await self._transition(AppLifecycleState.STARTING)
         try:
+            # anyio imports its backend for the running event loop on first use, which
+            # would otherwise be the first streamed response.
+            anyio.current_time()
             if self._config_pending is not None:
                 await self._config_pending.resolve(self._container)
                 self._config_pending = None
