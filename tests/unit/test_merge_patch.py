@@ -7,7 +7,7 @@ import dataclasses
 import datetime
 import enum
 import uuid
-from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NamedTuple, NewType, NotRequired, TypedDict
 
 import pydantic
 import pytest
@@ -536,3 +536,86 @@ def test_depth_is_bounded() -> None:
 
     assert not exceeds_depth(nested(MAX_PATCH_DEPTH), MAX_PATCH_DEPTH)
     assert exceeds_depth(nested(MAX_PATCH_DEPTH + 1), MAX_PATCH_DEPTH)
+
+
+# -- plain classes that pydantic validates, and less common annotations -------
+
+
+@dataclasses.dataclass
+class PlainSpot:
+    city: str
+    zip_code: Annotated[str, pydantic.Field(alias="zip")] = "0"
+
+
+class PlainPrefs(TypedDict):
+    theme: str
+    font_size: NotRequired[Annotated[int, pydantic.Field(alias="fontSize")]]
+
+
+class PdHolder(pydantic.BaseModel):
+    spot: PlainSpot
+    prefs: PlainPrefs
+    spots: list[PlainSpot] = []
+
+
+def test_plain_classes_inside_a_pydantic_model_merge_by_the_names_pydantic_reads() -> None:
+    # Pydantic 2.0 ignores the alias of a stdlib dataclass field (not of a TypedDict one).
+    zip_code = "zip_code" if pydantic.VERSION.startswith("2.0.") else "zip"
+    current = PdHolder.model_validate(
+        {
+            "spot": {"city": "Turin", zip_code: "1"},
+            "prefs": {"theme": "dark", "fontSize": 12},
+            "spots": [{"city": "Rome", zip_code: "2"}],
+        }
+    )
+    new = _patch(PdHolder, {"spot": {"city": "Pisa"}, "prefs": {"theme": "light"}}).apply(current)
+    assert (new.spot.city, new.spot.zip_code) == ("Pisa", "1")  # the untouched member survives
+    assert new.prefs == {"theme": "light", "font_size": 12}
+    assert [(spot.city, spot.zip_code) for spot in new.spots] == [("Rome", "2")]
+    assert _patch(PdHolder, {"spot": {zip_code: "9"}}).apply(current).spot.zip_code == "9"
+    assert _patch(PdHolder, {"spot": {zip_code: None}}).apply(current).spot.zip_code == "0"
+
+
+@dataclasses.dataclass
+class Circle:
+    kind = "circle"  # a class attribute, not a field
+    radius: int
+
+
+@dataclasses.dataclass
+class Square:
+    kind = "square"
+    side: int
+
+
+@dataclasses.dataclass
+class Drawing:
+    main: Discriminated[Circle | Square, "kind"]  # noqa: F821
+    note: str = ""
+
+
+def test_a_tag_that_is_not_a_field_is_kept_or_replaced() -> None:
+    current = Drawing(Square(2))
+    assert _patch(Drawing, {"note": "x"}).apply(current) == Drawing(Square(2), "x")
+    assert _patch(Drawing, {"main": {"side": 3}}).apply(current) == Drawing(Square(3))
+    switched = _patch(Drawing, {"main": {"kind": "circle", "side": None, "radius": 1}}).apply(current)
+    assert switched == Drawing(Circle(1))
+
+
+UserId = NewType("UserId", int)
+
+
+@dataclasses.dataclass
+class Mixed:
+    owner: UserId
+    pair: tuple[DcAddress, int]
+    either: DcAddress | dict[str, DcAddress] | None = None
+    scratch: dataclasses.InitVar[int] = 0
+
+
+def test_new_types_fixed_tuples_and_mixed_unions() -> None:
+    current = Mixed(UserId(1), (DcAddress("Turin", "1"), 2), {"home": DcAddress("Rome", "2")})
+    new = _patch(Mixed, {"owner": 7}).apply(current)
+    assert (new.owner, new.pair, new.either) == (7, current.pair, current.either)
+    new = _patch(Mixed, {"either": {"home": {"zip": "3"}}}).apply(current)
+    assert new.either == {"home": DcAddress("Rome", "3")}

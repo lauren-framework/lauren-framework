@@ -514,11 +514,13 @@ class PatchCompiler:
         hints = _safe_class_hints(cls, include_extras=True)
         required: Any = getattr(cls, "__required_keys__", hints.keys())
         names: Any = hints
+        aliased = owner == _PYDANTIC
         if dataclasses.is_dataclass(cls):
             names = [f.name for f in dataclasses.fields(cls) if f.init]
+            aliased = aliased and _reads_dataclass_aliases()
         out = []
         for name in names:
-            wire = _pydantic_alias(hints[name]) or name if owner == _PYDANTIC else name
+            wire = (_pydantic_alias(hints[name]) if aliased else None) or name
             out.append(_Field(name, wire, (wire,), _Slot(self.view(hints[name], owner)), name in required))
         return out
 
@@ -553,6 +555,13 @@ class PatchCompiler:
 
 def _is_named_tuple(cls: type) -> bool:
     return issubclass(cls, tuple) and hasattr(cls, "_fields")
+
+
+def _reads_dataclass_aliases() -> bool:
+    """Pydantic 2.0 ignores ``Field(alias=...)`` on a stdlib dataclass and reads the Python name."""
+    import pydantic
+
+    return not pydantic.VERSION.startswith("2.0.")
 
 
 def _pydantic_alias(annotation: Any) -> str | None:
