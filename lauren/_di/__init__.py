@@ -293,6 +293,9 @@ class Provider:
     #: Every ``@pre_destruct`` hook in run order: subclasses first,
     #: definition order within a class.
     pre_destruct_hooks: tuple[Callable[..., Any], ...] = ()
+    #: What the signature of the callable says, see :func:`_call_shape`. Kept here, and not in a
+    #: table of the container or on the user's class, so that it lives as long as the provider.
+    _shape: _CallShape | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def post_construct_chain(self) -> tuple[Callable[..., Any], ...]:
@@ -1914,8 +1917,11 @@ class DIContainer:
             # the consumer-facing token may be a string while the
             # implementation is a real Python class. Pick the right
             # one to pass to the constructor.
-            target = provider.factory if provider.provider_kind == "class" else provider.cls
-            instance = await _construct_class(target, kwargs, field_values, absent)  # type: ignore[arg-type]
+            target: Any = provider.factory if provider.provider_kind == "class" else provider.cls
+            accepted = _call_shape(provider, target).accepted
+            if accepted is not None and not accepted.issuperset(kwargs):
+                kwargs = {name: value for name, value in kwargs.items() if name in accepted}
+            instance = await _construct_class(target, kwargs, field_values, absent)
         else:
             # Function provider: call the factory; the return value IS
             # the dependency. ``await`` if it returns a coroutine.
@@ -3039,16 +3045,70 @@ def _callable_default_map(provider: Provider) -> dict[str, bool]:
         # so the same ``__signature__`` / metaclass-``__call__``
         # priority applies as in :func:`_inspect_class_deps`.
         target = provider.cls
-    try:
-        sig = inspect.signature(target)
-    except (TypeError, ValueError):
-        return {}
-    return {n: (p.default is not inspect.Parameter.empty) for n, p in sig.parameters.items()}
+    return _call_shape(provider, target).defaults
+
+
+class _CallShape:
+    """What building an instance needs to know of a signature."""
+
+    __slots__ = ("key", "accepted", "defaults")
+
+    def __init__(self, target: Any, key: tuple[Any, ...]) -> None:
+        self.key = key
+        #: The names that can be passed by keyword; ``None`` when every name can, or when the
+        #: signature cannot be read (some C types), and the call itself has to complain.
+        self.accepted: frozenset[str] | None = None
+        #: Parameter name -> whether it has a default.
+        self.defaults: dict[str, bool] = {}
+        try:
+            parameters = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return
+        accepted, takes_any = [], False
+        for name, parameter in parameters.items():
+            self.defaults[name] = parameter.default is not inspect.Parameter.empty
+            kind = parameter.kind
+            if kind is inspect.Parameter.VAR_KEYWORD:
+                takes_any = True
+            elif kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                accepted.append(name)
+        if not takes_any:
+            self.accepted = frozenset(accepted)
+
+
+def _call_shape(provider: Provider, target: Any) -> _CallShape:
+    """The shape of ``target``, which ``provider`` calls; read again only after it was replaced.
+
+    ``inspect.signature`` takes longer than the rest of building an instance. The key holds
+    what it looks at, so an ``__init__`` that is replaced later (a test, a code reloader, also
+    on a base class) still counts for the next instance.
+    """
+    key: tuple[Any, ...]
+    if isinstance(target, type):
+        try:
+            new, init = target.__new__, target.__init__  # type: ignore[misc]
+            key = (
+                target,
+                getattr(target, "__signature__", None),
+                type(target).__call__,
+                new,
+                init,
+                getattr(new, "__code__", None),
+                getattr(init, "__code__", None),
+            )
+        except (TypeError, ValueError):  # from a property of the metaclass: ask every time
+            return _CallShape(target, ())
+    else:
+        key = (target, getattr(target, "__code__", None))
+    shape = provider._shape
+    if shape is None or shape.key != key:
+        shape = provider._shape = _CallShape(target, key)
+    return shape
 
 
 async def _construct_class(
     cls: type,
-    init_kwargs: dict[str, Any],
+    kwargs: dict[str, Any],
     field_values: dict[str, Any],
     absent_fields: list[str] | None = None,
 ) -> Any:
@@ -3056,12 +3116,13 @@ async def _construct_class(
 
     Strategy:
 
-    1. Filter ``init_kwargs`` down to the parameters
+    1. The caller has filtered ``kwargs`` down to the parameters
        :func:`inspect.signature` advertises for ``cls`` — that's the
        authoritative shape, regardless of whether the eventual call
        reaches ``__init__`` / ``__new__`` / a metaclass ``__call__``
-       / a ``__signature__``-published surface.
-    2. Invoke ``cls(**filtered_kwargs)``. Whatever construction path
+       / a ``__signature__``-published surface. A kwarg that doesn't
+       match it is silently dropped (see :func:`_call_shape`).
+    2. Invoke ``cls(**kwargs)``. Whatever construction path
        Python chooses (metaclass ``__call__`` first, then
        ``__new__`` + ``__init__`` by default) runs verbatim.
     3. Inject any class-body-annotated DI fields as plain attributes
@@ -3082,25 +3143,7 @@ async def _construct_class(
         ``__init__`` needs the value, they should declare it as an
         ``__init__`` parameter (the standard, framework-agnostic
         contract) rather than as a class-body annotation.
-
-    Any kwarg that doesn't match the class's signature is silently
-    dropped — useful when the same dep dict is shared with sibling
-    callables (function providers, etc.) that consume different
-    subsets.
     """
-    try:
-        sig = inspect.signature(cls)  # only for the names: the annotations are not resolved again
-    except (TypeError, ValueError):
-        sig = None
-
-    if sig is not None:
-        kwargs = _filter_kwargs_for_signature(init_kwargs, sig, skip=())
-    else:
-        # No usable signature — best effort: pass everything and let
-        # the class itself complain. This branch is reached only for
-        # the rare C-extension class that refuses introspection.
-        kwargs = init_kwargs
-
     result = cls(**kwargs)
     if inspect.isawaitable(result):
         # ``cls(**kwargs)`` returning a coroutine is unusual but
@@ -3129,34 +3172,6 @@ async def _construct_class(
             except (AttributeError, TypeError):
                 pass
     return result
-
-
-def _filter_kwargs_for_signature(
-    kwargs: dict[str, Any],
-    sig: inspect.Signature,
-    *,
-    skip: tuple[str, ...] = (),
-) -> dict[str, Any]:
-    """Return the subset of ``kwargs`` accepted by ``sig``.
-
-    Respects ``**kwargs`` (everything goes through) and filters out any
-    names the signature doesn't declare explicitly when no var-keyword
-    parameter is present.
-    """
-    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    if has_var_kw:
-        return {k: v for k, v in kwargs.items() if k not in skip}
-    accepted = {
-        n
-        for n, p in sig.parameters.items()
-        if p.kind
-        in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-        and n not in skip
-    }
-    return {k: v for k, v in kwargs.items() if k in accepted}
 
 
 __all__ = [

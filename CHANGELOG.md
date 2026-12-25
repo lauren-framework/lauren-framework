@@ -17,6 +17,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `from __future__ import annotations`, resolving a request-scoped class with one dependency takes about half the time.
 - `LaurenFactory.create` looks up string annotations by name instead of copying the variables of every calling
   function. They resolve to the same types.
+- The signature of an injectable class is read once instead of for each instance. Building a request-scoped instance
+  takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
 
 ## [1.16.0] - 2026-12-25
 
