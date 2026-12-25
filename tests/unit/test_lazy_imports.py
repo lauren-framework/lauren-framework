@@ -406,7 +406,8 @@ def test_an_app_with_pydantic_models_has_pydantic_loaded_by_the_end_of_startup(e
 
         app = LaurenFactory.create(App, json_encoder={encoder})
         # anyio loads its own event-loop backend with the first streamed response.
-        print(*[m for m in asyncio.run(serve(app, requests)) if m.split(".")[0] not in ("anyio", "queue", "_queue")])
+        anyio_backend = ("anyio", "array", "queue", "_queue")
+        print(*[m for m in asyncio.run(serve(app, requests)) if m.split(".")[0] not in anyio_backend])
         """
     )
     assert late == ""
@@ -659,4 +660,15 @@ def test_first_access_from_many_threads(seed):
 
 
 def test_an_import_hook_without_find_spec_does_not_break_the_import():
-    _run("import sys\nsys.meta_path.insert(0, object())\nimport lauren")
+    _run(
+        """
+        import sys
+
+        class Hook:
+            def find_module(self, name, path=None):  # all that Python 3.11 asks of a hook
+                return None
+
+        sys.meta_path.insert(0, Hook())
+        import lauren
+        """
+    )
