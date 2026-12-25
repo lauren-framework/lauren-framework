@@ -387,6 +387,17 @@ def decode_socketio(payload: str) -> SocketIOPacket:
     )
 
 
+def is_event_frame(frame: str) -> bool:
+    """Whether ``frame`` is an encoded event, such as ``42["news",1]``."""
+    if not frame.startswith((f"{EIO_MESSAGE}{SIO_EVENT}", f"{EIO_MESSAGE}{SIO_BINARY_EVENT}")):
+        return False
+    try:
+        data = decode_socketio(frame[1:]).data
+    except SocketIOProtocolError:
+        return False
+    return isinstance(data, list) and bool(data) and isinstance(data[0], str)
+
+
 #: Nesting allowed around a placeholder (``socket.io-parser``'s ``maxBinaryDepth``).
 _MAX_BINARY_DEPTH = 100
 

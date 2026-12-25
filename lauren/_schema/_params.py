@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .._codecs._media import is_json_media, media_type_of
+from .._json_rules import from_json
 from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 from ..exceptions import BadRequestError, ExtractorError, ExtractorFieldError, HTTPError
 from ._backends import (
@@ -37,6 +38,7 @@ from ._backends import (
     MsgspecStructNode,
     PydanticAdapterNode,
     PydanticModelNode,
+    has_strict_model,
     translate_pydantic,
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
@@ -420,10 +422,15 @@ class ScalarPlan(ParamPlan):
         return self.run(raw, lambda value: self._legacy(value, ext))
 
 
+def _reads_plain_json(codec: Any) -> bool:
+    """Whether a codec that is not lauren's ``JsonCodec`` lets Pydantic read the body (``fast = True``)."""
+    return not hasattr(codec, "_one_pass") and bool(getattr(codec, "fast", False))
+
+
 class JsonPlan(ParamPlan):
     """``Json[T]`` and implicit model bodies."""
 
-    __slots__ = ("inner", "single_decode", "typed_json", "decoding", "_validator")
+    __slots__ = ("inner", "single_decode", "typed_json", "has_strict_model", "decoding", "_validator")
 
     def __init__(self, *args: Any, inner: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -434,7 +441,9 @@ class JsonPlan(ParamPlan):
         self._validator = json_validator(inner)
         #: msgspec ``Struct`` bodies decode and validate in one ``msgspec.json.decode``.
         self.single_decode = isinstance(self.node, MsgspecStructNode) and self.strategy == NATIVE
-        #: pydantic bodies may validate in one ``model_validate_json`` (fast JSON codecs only).
+        #: Decoded JSON has to be validated by the rules of JSON (:mod:`lauren._json_rules`).
+        self.has_strict_model = self.node is not None and has_strict_model(self.node)
+        #: pydantic bodies validate in one ``model_validate_json``, unless the app's own codec decodes them.
         self.typed_json = isinstance(self.node, (PydanticModelNode, PydanticAdapterNode)) and (
             self.strategy == NATIVE
         )
@@ -518,7 +527,9 @@ class JsonPlan(ParamPlan):
                 # validation plan decide so accepted values, 400 locations and
                 # 422 issues stay independent of the fast path.
                 pass
-        if self.typed_json and codec is not None and getattr(codec, "fast", False):
+        if self.typed_json and (
+            codec is None or getattr(codec, "_one_pass", None) or _reads_plain_json(codec)
+        ):
             try:
                 return self.node.validate_json(body)  # type: ignore[union-attr]
             except _Invalid:
@@ -530,7 +541,13 @@ class JsonPlan(ParamPlan):
         except (ValueError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
             raise self._malformed(ext, exc) from exc
 
-        return self.run(data, self._legacy)
+        if not self.has_strict_model:
+            return self.run(data, self._legacy)
+        token = from_json.set(True)
+        try:
+            return self.run(data, self._legacy)
+        finally:
+            from_json.reset(token)
 
     def validate_codec_body(self, body: bytes, ext: Any, codec: Any, request: Any) -> Any:
         """Decode a non-JSON body (``consumes=``) with its codec, then validate it."""
@@ -677,7 +694,7 @@ def _legacy_errors(exc: BaseException) -> list[Any]:
 class ItemPlan:
     """Validates WebSocket payloads and inbound ``Stream[T]`` items (same strategies as HTTP)."""
 
-    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type")
+    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type", "has_strict_model")
 
     def __init__(
         self,
@@ -694,6 +711,8 @@ class ItemPlan:
         self.legacy_adapter = legacy_adapter
         self.route = route
         self.type = tp
+        #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
+        self.has_strict_model = node is not None and has_strict_model(node)
 
     def _legacy(self, data: Any) -> Any:
         adapter = self.legacy_adapter

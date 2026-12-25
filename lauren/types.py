@@ -35,7 +35,7 @@ from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
 from ._http._disposition import content_disposition
-from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_field
+from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_cookie, check_field
 from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
@@ -1552,7 +1552,7 @@ class Response:
         media_type: str | None = None,
         filename: str | None = None,
         inline: bool = False,
-        chunk_size: int = 65536,
+        chunk_size: int = 262144,
         headers: "Headers | None" = None,
         etag: Any = True,
         last_modified: bool = True,
@@ -1561,7 +1561,7 @@ class Response:
     ) -> "Response":
         """Stream a file from the filesystem asynchronously.
 
-        Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+        Reads in worker threads and takes one non-blocking
         ``stat`` so the event loop is never blocked, even for large files.
         MIME type is auto-detected from the file extension when
         ``media_type`` is omitted. The response carries ``Content-Length``, a
@@ -1581,7 +1581,7 @@ class Response:
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
             (``Content-Disposition: attachment``).
-        :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
+        :param chunk_size: Bytes read at a time, and so held in memory per response.  Default is 256 KB.
         :param headers: Extra response headers merged before the
             Content-Type and Content-Disposition headers are applied.
         :param etag: ``True`` (default) for a strong stat-based ``ETag``
@@ -1807,6 +1807,15 @@ class Response:
         http_only: bool = False,
         same_site: str | None = None,
     ) -> "Response":
+        """Return a copy that also sets the cookie ``key``.
+
+        ``value`` is sent as written. Raises ``ValueError`` for input that would
+        change the cookie's meaning: a ``;`` in the value, path or domain, a
+        ``=``, ``;`` or whitespace in the name, an empty name, a ``max_age`` that
+        is not a whole number, or an unknown ``same_site``. Percent-encode a
+        value that can contain ``;``.
+        """
+        check_cookie(key, value, max_age=max_age, path=path, domain=domain, same_site=same_site)
         parts = [f"{key}={value}"]
         if max_age is not None:
             parts.append(f"Max-Age={max_age}")

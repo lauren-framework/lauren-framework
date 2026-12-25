@@ -21,6 +21,7 @@ import sys
 import types
 from typing import Annotated, Any, Union, get_args, get_origin
 
+from ._json_rules import from_json, is_strict_model, validate_decoded
 from .serialization import dataclass_field_names
 
 __all__ = [
@@ -129,6 +130,8 @@ def is_json_body_type(tp: Any) -> bool:
 
 def _validate_pydantic(tp: Any, data: dict[str, Any], field: str) -> Any:
     try:
+        if from_json.get() and is_strict_model(tp):
+            return validate_decoded(data, tp.model_validate, tp.model_validate_json)
         return tp.model_validate(data)
     except Exception as exc:
         try:

@@ -153,6 +153,12 @@ holds for every way to set a response header, cookies and redirects included, so
 user input cannot add headers of its own. Percent-encode it first:
 `Response.redirect(quote(target))`.
 
+`with_cookie` also raises `ValueError` for input that would add an attribute or
+name another cookie: a `;` in the value, path or domain, and a `=`, `;` or
+whitespace in the name. Other values are sent as written, so percent-encode
+those that can contain a `;`: `.with_cookie("q", quote(text))`, then
+`unquote(request.cookies["q"])`.
+
 `without_header(name)`, `delete_cookie(name)`, and `with_body(bytes_or_str)` round out the toolkit.
 
 Every `with_*` builder preserves the concrete response type. That means a custom
