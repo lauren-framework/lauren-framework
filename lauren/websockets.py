@@ -59,12 +59,14 @@ from typing import (
     TypeVar,
 )
 
+from .decorators import WS_CONTROLLER_META
 from .exceptions import (
     DecoratorUsageError,
     LaurenError,
     MetadataInheritanceError,
     StartupError,
 )
+from ._http._fields import check_field
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
 from ._wsproto import (
     DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
@@ -83,7 +85,8 @@ from ._wsproto import (
     WsReply,
     emits,
 )
-from .types import ClientInfo, Headers, State
+from ._ws_shutdown import WsShutdown
+from .types import ClientInfo, Headers, MutableHeaders, State
 
 from ._validation import is_pydantic_model as _is_pydantic_model  # noqa: F401
 
@@ -102,12 +105,14 @@ _NO_DATA: Any = object()
 # ---------------------------------------------------------------------------
 
 
-WS_CONTROLLER_META = "__lauren_ws_controller__"
 WS_ROUTE_META = "__lauren_ws_route__"
 WS_ON_CONNECT = "__lauren_ws_on_connect__"
 WS_ON_DISCONNECT = "__lauren_ws_on_disconnect__"
 WS_ON_MESSAGE = "__lauren_ws_on_message__"
 WS_ON_ERROR = "__lauren_ws_on_error__"
+#: Class metadata whose ``hooks`` mapping (name to hook function) the framework adds to the
+#: gateway's own hooks, so a decorator can supply dispatch without adding methods to the class.
+WS_HOOK_PROVIDER = "__lauren_ws_hook_provider__"
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +627,10 @@ class WebSocket(UrlAccess):
         self._outbox: Any = None
         #: Cancels the runtime's frame loop while it waits for a frame (see :meth:`_abort`).
         self._read_scope: Any = None
+        #: ``(code, reason)`` once the app asked the frame loop to end (see :meth:`_end`).
+        self._ending: tuple[int, str] | None = None
+        #: Called when the server starts to end the connection (:meth:`_end`, :meth:`close`).
+        self._on_ending: Callable[[], None] | None = None
         #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
         self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
@@ -763,11 +772,13 @@ class WebSocket(UrlAccess):
         msg: dict[str, Any] = {"type": "websocket.accept"}
         if subprotocol is None:
             subprotocol = self._negotiated_subprotocol
+        accept_headers = MutableHeaders(headers).raw() if headers else []
         if subprotocol is not None:
+            check_field("sec-websocket-protocol", subprotocol)
             msg["subprotocol"] = subprotocol
             self._selected_subprotocol = subprotocol
         if headers:
-            msg["headers"] = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+            msg["headers"] = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in accept_headers]
         await self._send(msg)
         # The first message from the peer after accept is the
         # ``websocket.connect`` frame, which our runtime has already
@@ -934,6 +945,8 @@ class WebSocket(UrlAccess):
             return
         self.close_code = code
         self.close_reason = reason
+        if self._on_ending is not None:
+            self._on_ending()
         try:
             await self._send_message(
                 {
@@ -944,6 +957,15 @@ class WebSocket(UrlAccess):
             )
         finally:
             self._state_code = self.STATE_CLOSED
+
+    def _end(self, code: int, reason: str) -> None:
+        """Ask the frame loop to close the connection: now, or after the frame it is handling."""
+        if self._ending is None:
+            self._ending = (code, reason)
+        if self._on_ending is not None:
+            self._on_ending()
+        if self._read_scope is not None and not self._busy:
+            self._read_scope.cancel()
 
     async def _abort(self, code: int, reason: str) -> None:
         """Close a connection whose peer may not be reading, from outside its frame loop.
@@ -1024,10 +1046,12 @@ def _encode_json(data: Any, encoder: Any = None) -> str:
 
     Falls back to the process-wide active encoder when *encoder* is ``None``.
     """
-    from .serialization import get_active_encoder  # noqa: PLC0415
+    if encoder is None:
+        from .serialization import get_active_encoder  # noqa: PLC0415
 
-    _enc = encoder or get_active_encoder()
-    return _enc.encode_compact(data).decode("utf-8")
+        encoder = get_active_encoder()
+    text: str = encoder.encode_compact(data).decode("utf-8")
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1244,18 @@ def own_ws_controller_meta(cls: type) -> WsControllerMeta:
     )
 
 
+def own_gateway_members(cls: type) -> dict[str, Any]:
+    """Return ``cls``'s own attributes plus the hooks its :data:`WS_HOOK_PROVIDER` supplies.
+
+    Startup and introspection only; the class itself is not modified.
+    """
+    members = dict(cls.__dict__)
+    provider = members.get(WS_HOOK_PROVIDER)
+    if provider is not None:
+        members.update(provider.hooks)
+    return members
+
+
 def discover_ws_hooks(cls: type) -> dict[str, Any]:
     """Walk a gateway class and collect its connect/message/disconnect hooks.
 
@@ -1248,7 +1284,7 @@ def discover_ws_hooks(cls: type) -> dict[str, Any]:
     # Values: (unwrapped_fn, binding_tag, raw_descriptor)
     resolved: dict[str, tuple[Any, str, Any]] = {}
     for klass in cls.__mro__:
-        for attr_name, raw in klass.__dict__.items():
+        for attr_name, raw in own_gateway_members(klass).items():
             if attr_name in resolved:
                 continue
             fn, binding = _unwrap_handler_descriptor(raw)
@@ -1321,6 +1357,7 @@ __all__ = [
     "WsConcurrency",
     "WsEmitMeta",
     "WsLimits",
+    "WsShutdown",
     "WsProtocol",
     "WsReply",
     # Errors

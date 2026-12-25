@@ -14,8 +14,8 @@ The bus is owned by a :class:`LaurenApp` — there is one bus per
 application so multiple apps in the same process do not share
 listeners. The bus is thread-agnostic in that listener lookup
 is a plain dict read; concurrent emission from multiple
-coroutines is safe because each :meth:`emit` iterates its own
-listener list snapshot.
+coroutines is safe because each :meth:`emit` iterates an
+immutable snapshot of the listeners.
 
 Listener discipline
 -------------------
@@ -41,7 +41,7 @@ Basic usage::
 #### `SignalBus.on`
 
 ```python
-def on(self, event_type: type[E]) -> Callable[[Listener], Listener]
+def on(self, event_type: type[E], background: bool = False, timeout: float | None = None, max_running: int | None = None) -> Callable[[Listener], Listener]
 ```
 
 Register ``fn`` as a listener for ``event_type``.
@@ -54,7 +54,21 @@ perspective.
 A listener is registered at most once per ``(event_type, fn)``
 pair — re-registration is silently idempotent so module
 reloads during development do not create duplicate
-subscriptions.
+subscriptions. Registering it again with other options
+replaces the options.
+
+``background=True`` runs each call in a task of its own: :meth:`emit`
+does not wait for it, so it cannot hold up a response. A ``def`` function
+then runs in a worker thread. Calls start in the order of the events but may
+overlap and finish in any order. ``app.shutdown()`` waits for them within its
+``drain_timeout`` and cancels the rest. While a listener has ``max_running``
+unfinished calls (default 1000), further events are dropped for it, with a
+logged warning.
+
+``timeout`` cancels a call after that many seconds and logs it as a
+failure of the listener. It works with and without ``background``, but a
+``def`` function cannot be interrupted: without ``background`` it has no
+limit, and with it the thread is left to finish.
 
 #### `SignalBus.off`
 
@@ -133,9 +147,12 @@ Synchronous variant of :meth:`emit`.
 Used from framework code paths that are not themselves async
 (startup / shutdown construction). Async listeners are
 scheduled on the running loop when one is available and
-otherwise skipped with a warning — we never create an event
+otherwise skipped — we never create an event
 loop just to run a listener, because doing so would subtly
 break applications that rely on a specific loop policy.
+The bus keeps those tasks until they finish and logs their
+failures; ``LaurenApp.shutdown`` waits for them within its
+``drain_timeout`` and cancels the rest.
 
 ## Lifecycle events
 

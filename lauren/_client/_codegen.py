@@ -393,11 +393,19 @@ def _guess_controller(operation: Mapping[str, Any]) -> str | None:
     return head if "_" in op_id and head[:1].isupper() else None
 
 
+#: RFC 7396's media type.
+_MERGE_PATCH = "application/merge-patch+json"
+
+
 def _request_body(op: _Op, body: Mapping[str, Any] | None, types: _Types, taken: set[str]) -> None:
     if not body:
         return
     content = body.get("content", {})
     op.body_required = bool(body.get("required", False))
+    if _MERGE_PATCH in content:
+        # Not the generated model: it leaves out ``None``, and in a merge patch null removes a member.
+        op.body_kind, op.body_type, op.body_media = "json", _Prim("dict[str, Any]"), _MERGE_PATCH
+        return
     json_media = next((m for m in content if m == "application/json" or m.endswith("+json")), None)
     if json_media is not None:
         op.body_kind, op.body_type = "json", types.of(content[json_media].get("schema"))
@@ -833,6 +841,8 @@ class _Render:
                 extra = f"            json=_rt.wire({op.body_name}),\n"
             else:
                 extra = f"            json=None if {op.body_name} is None else _rt.wire({op.body_name}),\n"
+            if op.body_media == _MERGE_PATCH:
+                extra += f"            media={op.body_media!r},\n"
         elif op.body_kind == "bytes":
             extra = f"            content={op.body_name},\n            media={op.body_media!r},\n"
         elif op.body_kind == "text":

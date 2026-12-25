@@ -202,6 +202,7 @@ class Exchange:
     status: int | None = None
     headers: list[tuple[str, str]] = field(default_factory=list)
     chunks: list[bytes] = field(default_factory=list)
+    early_hints: list[str] = field(default_factory=list)
     aborted: bool = False
     task: asyncio.Task[None] | None = None
 
@@ -243,6 +244,9 @@ class Exchange:
             self.status = int(message["status"])
             self.headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
             self.response_started.set()
+        elif kind == "http.response.early_hint":
+            if not self.response_started.is_set():
+                self.early_hints += [bytes(link).decode("latin-1") for link in message["links"]]
         elif kind == "http.response.body":
             chunk = bytes(message.get("body", b"") or b"")
             if chunk:

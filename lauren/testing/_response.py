@@ -167,6 +167,7 @@ class TestResponse:
         "request",
         "elapsed",
         "history",
+        "early_hints",
         "__dict__",
     )
 
@@ -181,6 +182,7 @@ class TestResponse:
         request: SentRequest | None = None,
         elapsed: timedelta | None = None,
         history: list["TestResponse"] | None = None,
+        early_hints: Iterable[str] = (),
     ) -> None:
         self.status_code = status_code
         self.headers = headers if isinstance(headers, ResponseHeaders) else ResponseHeaders(headers)
@@ -193,6 +195,8 @@ class TestResponse:
         self.elapsed = elapsed if elapsed is not None else timedelta(0)
         #: Earlier responses of a followed redirect chain, oldest first.
         self.history: list[TestResponse] = list(history or [])
+        #: The ``Link`` values of the ``103 Early Hints`` sent before this response, in order.
+        self.early_hints: list[str] = list(early_hints)
 
     # -- body ----------------------------------------------------------------
 

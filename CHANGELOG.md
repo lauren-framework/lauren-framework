@@ -7,6 +7,184 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
+  `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
+  from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
+  `application/merge-patch+json` and `application/json`, and OpenAPI describes a `<Model>Patch` body.
+- `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
+  `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
+  flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
+- `lauren.middlewares.decompression` accepts request bodies compressed with gzip, Brotli or Zstandard. They are decoded
+  while they are read, and never beyond `max_body_size` or its own `max_bytes`, which count decompressed bytes. Other
+  codings get a `415` that lists the supported ones.
+- Extras `brotli` and `zstd` install the libraries for both (Python 3.14 has Zstandard built in). There is no new
+  required dependency.
+- Socket.IO binary events and acks (`docs/guides/socketio.md`). Buffers from the client reach `@on_socketio_event`
+  handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
+  ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
+  inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- `await conn.call(event, *args, timeout=10.0)` on `SocketIOConnection` (`docs/guides/socketio.md`) emits a Socket.IO
+  event and returns the client's acknowledgement, binary values included. It works inside a handler, whose
+  connection otherwise handles one event at a time. `SocketIOCallTimeout` (a `TimeoutError`) is raised after
+  `timeout`, and `SocketIOCallError` at once when the client leaves, the app shuts down or too much is pending.
+- Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
+  the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
+  payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`
+  events. A refused namespace gets a `CONNECT_ERROR` and the others stay up. The same path and namespace twice fails
+  startup.
+  At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
+  their namespaces.
+- `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
+  once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
+  `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
+  key a limit of its own.
+- `lauren.metrics` (`docs/guides/metrics.md`): `MetricsModule.for_root()` records request count, duration, response size
+  and requests in flight, plus WebSocket connections, labelled by method, route template and status, and serves them at
+  `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
+  and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
+  imported.
+- `103 Early Hints`: `await request.send_early_hints(Link.preload("/app.css", as_="style"))` tells the browser what to
+  load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
+  needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
+  `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
+- `ws_shutdown=WsShutdown(code=1001, reason=..., grace=5.0, spread=0.0)` on `LaurenFactory.create` and `Lauren(...)`:
+  how WebSocket connections end when the app shuts down. `app.close_websockets()` and
+  `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
+  (`docs/guides/websockets.md`).
+- Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
+  instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
+  would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
+- Signal listeners that do not hold up the response: `signals.on(event, background=True)` runs each call in a task of
+  its own. `app.shutdown()` waits for running calls within its `drain_timeout`; beyond `max_running` unfinished calls
+  (default 1000) further events are dropped for that listener, with a warning. `timeout=` limits a listener, in the
+  background or not. Listeners without these options work and cost what they did.
+
+### Changed
+
+- `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
+  used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
+- The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
+  (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
+
+  | Route | Before | After | Change |
+  |---|---|---|---|
+  | plain `GET` returning a dict | 26.2 | 16.9 | -36 % |
+  | path parameter and an injected singleton | 32.3 | 21.9 | -32 % |
+  | JSON body `POST` (Pydantic model) | 36.8 | 26.6 | -28 % |
+  | route guard and global middleware | 34.8 | 23.1 | -34 % |
+
+  Function calls per request, which do not depend on machine load, went from 201 to 151, 231 to 179, 255 to 203 and
+  256 to 185.
+
+  The DI container picks the provider of a token once per module instead of on every resolution, the stdlib JSON
+  encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
+  unchanged.
+
+- Signal listeners cost less. The bus works out who listens to an event class once instead of on every event, and
+  request events are cheaper to build. A request with one listener each on `RequestReceived` and `RequestFinished`
+  runs 290 more bytecode instructions than one without listeners instead of 440 (four listeners each: 362 instead of
+  734), and 2.5 instead of 4.9 microseconds of CPU time (2.7 instead of 6.2). Without listeners nothing changes.
+- WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
+  message, median of 12 interleaved runs on a busy machine, Python 3.12):
+
+  | Message | Before | After | Throughput |
+  |---|---|---|---|
+  | JSON envelope, `dict` payload, reply | 11.0 us | 9.5 us | +16% |
+  | Pydantic payload, reply | 10.3 us | 8.6 us | +20% |
+  | msgspec payload, reply | 10.0 us | 8.3 us | +20% |
+  | `dict` payload, per-message guard, reply | 13.9 us | 11.0 us | +26% |
+  | `ws.emit` from a handler | 10.1 us | 8.8 us | +15% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 19.8 us | 18.8 us | +5%, within noise |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 6.1 us | 4.3 us | +44% |
+
+  Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
+  connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
+  `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+- A Socket.IO endpoint that serves only `/` answers a client that joins another namespace with `CONNECT_ERROR`
+  (`Invalid namespace`), and ignores the other packets of that namespace. It used to repeat the root namespace's
+  `CONNECT`, which left official clients waiting, and to pass such events to the root controller.
+
+- Concurrent WebSocket frames, message interceptors and channel fan-out cost less CPU. Median of 12 interleaved runs of
+  `benches/ws_throughput.py` (in process, no network, CPU time), on top of the change above:
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 15.7 us | 9.4 us | -40% | 16.5 us | 15.4 us | -7% |
+  | `WsConcurrency(max_in_flight=8)`, no lane | 14.9 us | 8.9 us | -41% | 15.4 us | 14.4 us | -7% |
+  | `Channels.broadcast` to 100 connections, per frame | 2.76 us | 2.06 us | -25% | 3.5 us | 3.5 us | none |
+  | one message interceptor | 10.6 us | 9.8 us | -8% | 12.1 us | 11.2 us | -7% |
+
+  On Python 3.12+ a concurrent frame's handler, and the task that writes a broadcast to a connection, run at once up to
+  their first wait instead of on the event loop's next turn. A handler that never waits has therefore answered before
+  the next frame is read, so a `$cancel` sent right behind such a frame finds nothing to cancel. Order, limits,
+  `send_timeout`, slow-consumer handling and shutdown are unchanged, and an idle connection still holds no writer task.
+- `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
+  stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
+  static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
+  an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
+  modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
+  the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
+  once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
+  the option types passed as `localns`.
+- `import lauren` no longer loads an installed pydantic. It loads when the app first needs it (its own models, a
+  streamed response or `PydanticEncoder()`), and by the end of startup. With pydantic installed, `import lauren` goes
+  from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
+  without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
+  now loads the form parser at startup instead of on its first request.
+- anyio's backend for the running event loop is loaded at startup instead of by the first streamed response: 24
+  modules, about 20 ms of CPU time.
+
+- WebSocket connections with `WsLimits(idle_timeout=...)`, or whose protocol waits for heartbeat acknowledgements
+  (Socket.IO), cost less CPU per message: one timer and one future replace an `asyncio.wait` per frame. Median of 12
+  interleaved runs of `benches/ws_throughput.py` with an idle timeout, Python 3.13 (8 runs on 3.11):
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | the frame arrives while the server waits for it | 26.7 us | 17.4 us | -35% | 29.4 us | 18.7 us | -36% |
+  | the frame is already there | 23.0 us | 9.0 us | -61% | 24.7 us | 16.2 us | -34% |
+
+### Fixed
+
+- A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
+  `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
+  the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
+  got a dropped connection or a bare `500`; other servers may be less strict. Errors raised with such headers follow the
+  same rules. `Headers`, as used for requests, accepts what it did before.
+- Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
+  handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
+  keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then
+  cancels them.
+- A gateway with `WsConcurrency(ordering_key=...)` kept a lock for every key a client had used until the connection
+  closed, so a client sending ever new keys grew the server's memory. A lane now ends with its last frame.
+- With `WsConcurrency`, `$cancel` for a `ref` that the client had reused while its first frame was still running could
+  cancel the second frame too and leave the first one unanswered. It now cancels the older frame only.
+- `install_signal_handlers(app)` warns (`RuntimeWarning`) when it replaces a server's signal handlers, as under uvicorn:
+  the app stops on SIGTERM and the server keeps running. The warning names the fix, `hand_over=True`. With
+  `hand_over=True`, the Ctrl-C handler of `asyncio.run()` is no longer taken for a server's.
+- `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
+  the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
+  and when an interceptor failed after `@on_connect`.
+- A WebSocket frame that arrived at the very moment `idle_timeout` ran out was dropped and the connection closed. It
+  is now handled, and the connection stays open.
+- `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
+  `asyncio.eager_task_factory`.
+- `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
+  cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
+  cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
+  `WebSocketClosed` listener no longer holds up the cancellation: async listeners then run as tasks of their own.
+- `@app.get` and the other route decorators of `Lauren` no longer modify a function whose first parameter is `self`. It
+  was renamed and given the route's metadata, and registering it on two routes failed at startup with
+  `RouterConflictError`.
+- Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
+  `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
+- `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and
+  `_sio_on_disconnect` methods to the decorated class; the framework now supplies that dispatch when it compiles the
+  gateway at startup. Socket.IO behaviour is unchanged.
+
 ## [1.15.2] - 2026-12-23
 
 ### Changed

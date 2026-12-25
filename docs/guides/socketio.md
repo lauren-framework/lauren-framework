@@ -85,7 +85,9 @@ Mounts a class as a Socket.IO endpoint.
     "/socket.io/",
     ping_interval_ms=25_000,   # Engine.IO ping interval (default 25 s)
     ping_timeout_ms=20_000,    # Engine.IO ping timeout (default 20 s)
-    max_payload_bytes=1_000_000,  # Max incoming frame size (default 1 MB)
+    max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
+    max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
+    namespace="/",             # Socket.IO namespace the class serves (default: the root)
 )
 class MyGateway:
     ...
@@ -96,8 +98,7 @@ Under the hood, `@socketio_controller` is
 
 1. It discovers all `@on_socketio_event`-marked methods (reading each handler's
    signature once, at decoration — nothing is inspected per event).
-2. It attaches `@on_connect` / `@on_message("*")` / `@on_disconnect` hooks that turn the
-   protocol's lifecycle and Socket.IO packets into calls of those handlers.
+2. It attaches the resulting event table to the class as metadata.
 3. It applies `@ws_controller(path, protocol=SocketIOProtocol(...))`, so the existing
    WebSocket runtime (DI, lifecycle, limits, heartbeat) mounts the route.
 
@@ -106,8 +107,10 @@ the runtime has no Socket.IO special case and patches nothing at import time. Yo
 use the protocol directly with a plain `@ws_controller("/x", protocol=SocketIOProtocol())`
 and an `@on_message("*")` handler that takes an `InboundFrame`.
 
-The synthesized hooks live on the class's own `__dict__`, never a parent class, so
-Lauren's **strict inheritance rule** is preserved.
+The decorator adds metadata only, never methods, and returns the same class. At startup the
+framework reads the event table and supplies the `@on_connect` / `@on_message("*")` /
+`@on_disconnect` hooks that turn the protocol's lifecycle and Socket.IO packets into calls of
+your handlers. Lauren's **strict inheritance rule** applies: a subclass must be decorated itself.
 
 ### Heartbeat
 
@@ -123,6 +126,83 @@ Transport-level pings (`uvicorn --ws-ping-interval`) are a separate, server-side
 
 A handler that raises is reported to the client as a Socket.IO `error` event
 (`["error", {"code", "message", "detail"}]`) after its ack, so the client keeps parsing the stream.
+
+### Namespaces
+
+Controllers that share a path form one endpoint. Each serves one
+[namespace](https://socket.io/docs/v4/namespaces/), and a client joins any of them over a single
+connection:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, module, use_guards
+from lauren.socketio import SocketIOAuth, SocketIOConnection, on_socketio_event, socketio_controller
+
+class AdminOnly:
+    async def can_activate(self, ctx) -> bool:
+        return ctx.request.state[SocketIOAuth].get("token") == "s3cret"
+
+@socketio_controller("/socket.io/")
+class ChatGateway:
+    @on_socketio_event("chat:message")
+    async def on_message(self, conn: SocketIOConnection, payload: dict) -> dict:
+        return {"echo": payload}
+
+@use_guards(AdminOnly)
+@socketio_controller("/socket.io/", namespace="/admin")
+class AdminGateway:
+    @on_socketio_event("connect")
+    async def on_connect(self, conn: SocketIOConnection) -> None:
+        await conn.emit("hello", {"namespace": conn.namespace, "sid": conn.sid})
+
+@module(controllers=[ChatGateway, AdminGateway])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+```
+
+```javascript
+const chat = io("http://localhost:8000", { transports: ["websocket"] });
+const admin = io("http://localhost:8000/admin", { transports: ["websocket"], auth: { token: "s3cret" } });
+admin.on("connect_error", (err) => console.log(err.message, err.data));  // "forbidden", { code: 1008 }
+```
+
+To its controller, each namespace a client joins is a connection of its own. It has its own `sid`,
+`auth` payload, guards, interceptors, controller instance, DI scope and `"connect"` /
+`"disconnect"` events, and namespaces do not wait for each other's handlers.
+
+| Event | What happens |
+|---|---|
+| The client joins a declared namespace | Global and class guards run, then the client gets its `sid`, then the `"connect"` handler runs |
+| A guard refuses, or the namespace is not declared | `CONNECT_ERROR` for that namespace only. `err.data.code` is the close code a guard chose (`1008` by default) |
+| The `"connect"` handler raises | `CONNECT_ERROR` with the exception's message, after the `sid` was sent, as on the root namespace |
+| The client joins a namespace again | It keeps the connection it has; if it is just leaving, it joins anew afterwards |
+| An event arrives before the client was accepted | Dropped |
+| `conn.disconnect()`, or the client's `socket.disconnect()` | Ends that namespace; the others stay connected |
+| The transport closes | The `"disconnect"` handler of every joined namespace runs once |
+
+`conn.websocket` also belongs to the namespace: its `state`, `BroadcastGroup` and Channels
+memberships, `emit` and `close()` concern only that one.
+
+A few things to know:
+
+* The ping, payload and attachment options and `WsLimits` apply to the connection, so controllers
+  that share a path must declare the same values. Otherwise startup fails.
+* Two controllers with the same path and namespace fail startup with `RouterConflictError`.
+* An endpoint that serves only `/` sends the `CONNECT` answer as soon as the socket opens, and its
+  guards run during the WebSocket handshake. Once a path has another namespace, the server waits for the
+  client's `CONNECT`, as the protocol specifies, and guards run then, also for `/`. Official clients
+  work with both.
+* A client that is in no namespace for 45 seconds is disconnected (`1008`).
+* Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
+  from the client until it catches up (up to 64 while a [`call`](#callevent-args-timeout100) is pending).
+* When the app [shuts down](websockets.md#when-the-app-shuts-down), the connection is told to end once. Events that
+  were already read are handled, then the WebSocket closes with the code of `ws_shutdown=`, and every namespace's
+  `"disconnect"` handler runs. No `disconnect` packet is sent, so official clients reconnect to all their namespaces.
+  A client that a guard is still deciding on is not let in.
+* The `WebSocketConnected` and `WebSocketClosed` signals, and the connection counts of
+  [`lauren.metrics`](metrics.md), count every joined namespace: a client in two namespaces is two connections, and
+  one that has joined none is not counted.
 
 ### Strict inheritance
 
@@ -160,13 +240,14 @@ Two names map to lifecycle hooks rather than inbound events:
 | Name | Runs when | Notes |
 |---|---|---|
 | `"connect"` | After the Socket.IO handshake completes | Raise an exception to reject the connection with `CONNECT_ERROR` |
-| `"disconnect"` | When the transport closes (peer or server) | Cleanup subscriptions, broadcast "user left", etc. |
+| `"disconnect"` | When the client leaves the namespace or the transport closes (peer or server) | Cleanup subscriptions, broadcast "user left", etc. |
 
 ### Handler signature
 
 1. `self` — the controller instance (DI-built, request-scoped).
 2. `conn: SocketIOConnection` — the per-connection facade.
 3. **Positional payload args** — the JSON arguments the client sent with `socket.emit(event, ...args)`.
+   Binary values arrive as `bytes` (see [Binary data](#binary-data)).
 
 Excess inbound args are silently dropped. Missing declared args are padded with `None`.
 
@@ -191,6 +272,36 @@ async def echo(self, conn: SocketIOConnection, value: str) -> tuple:
 
 Returning `None` sends a single `null` arg to the ACK callback.
 
+### Binary data
+
+A `Buffer`, `ArrayBuffer`, typed array or `Blob` that the client emits, at any depth of the
+payload, reaches the handler as `bytes`. In the other direction, `bytes`, `bytearray` and
+`memoryview` values in an ACK or an `emit` are sent as Socket.IO binary attachments:
+
+```python
+@on_socketio_event("upload")
+async def upload(self, conn: SocketIOConnection, file: dict) -> dict:
+    data: bytes = file["data"]
+    await conn.emit("preview", {"name": file["name"], "head": data[:16]})
+    return {"size": len(data), "sha256": hashlib.sha256(data).digest()}
+```
+
+One inbound packet may carry up to `max_attachments` attachments and `max_payload_bytes` of
+them in total. Lauren closes the connection when a packet exceeds a limit or breaks the
+protocol, as the reference server does:
+
+| Client sends | Close code |
+|---|---|
+| More than `max_payload_bytes` of attachments in one packet | `1009` |
+| Too many attachments, a malformed binary packet or an invalid placeholder | `1003` |
+| Another packet before the last attachment, or a binary frame that belongs to no packet | `1003` |
+
+`WsLimits` also applies to each frame. Every attachment counts towards `messages_per_second`,
+and dropping one breaks its packet, so leave room for them in `burst`.
+
+The official JS client refuses packets with more than 10 attachments by default. `ws.emit(...)`
+and [Channels](channels.md) carry JSON only: use `conn.emit` for binary data.
+
 ---
 
 ## `SocketIOConnection`
@@ -202,9 +313,10 @@ The per-connection facade passed to every event handler.
 | Property | Type | Description |
 |---|---|---|
 | `conn.sid` | `str` | Stable session identifier, generated at handshake time. |
-| `conn.namespace` | `str` | Socket.IO namespace (`"/"` always). |
-| `conn.connected` | `bool` | `True` while the underlying transport is open. |
-| `conn.websocket` | `WebSocket` | Escape hatch to the raw Lauren `WebSocket`. |
+| `conn.namespace` | `str` | Socket.IO namespace: the controller's `namespace=` (`"/"` by default). |
+| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called. |
+| `conn.connected` | `bool` | `True` while the client is in the namespace and the transport is open. |
+| `conn.websocket` | `WebSocket` | Escape hatch to the Lauren `WebSocket` (one per [namespace](#namespaces)). |
 | `conn.app_state` | `State` | App-level state (sealed after startup). |
 
 ### `emit(event, *args)`
@@ -217,7 +329,54 @@ await conn.emit("batch", item1, item2, item3)   # multiple args
 ```
 
 Outbound emits go through a per-connection `asyncio.Lock` so concurrent calls from
-different coroutines never interleave frames.
+different coroutines never interleave frames. A binary packet and its attachments are
+always sent together, with no other frame in between.
+
+### `call(event, *args, timeout=10.0)`
+
+Emit an event and wait for the client's acknowledgement, like `socket.emitWithAck` in the other
+direction:
+
+```python
+from lauren.socketio import SocketIOCallError, SocketIOCallTimeout
+
+@on_socketio_event("delete")
+async def delete(self, conn: SocketIOConnection, item: str) -> str:
+    try:
+        sure = await conn.call("confirm", f"Delete {item}?", timeout=30)
+    except SocketIOCallTimeout:        # also a TimeoutError
+        return "no answer"
+    except SocketIOCallError as exc:   # exc.reason: "disconnected", "shutdown", ...
+        return exc.reason
+    return "deleted" if sure else "kept"
+```
+
+```javascript
+socket.on("confirm", (question, callback) => callback(window.confirm(question)));
+```
+
+The result is what the client passed to the callback: `None` for no argument, the value for one,
+a `tuple` for several. Binary values are `bytes`. Every [namespace](#namespaces) has its own calls.
+
+You can call from any handler, `"connect"` included, and from a background task. A connection runs one
+handler at a time, and acknowledgements are read past it, so a waiting handler gets its answer. The
+client's other events are kept until the handler is done. This has two consequences:
+
+* The client must be able to answer without the server handling another of its events first. A client
+  that emits with an acknowledgement of its own, and waits for that before it calls back, waits for
+  the handler that waits for it, until `timeout`. Call from a background task in such a case.
+* If 64 other events pile up in front of the acknowledgement, the call fails at once with the reason
+  `"too_many_events"`.
+
+| Raised | When |
+|---|---|
+| `SocketIOCallTimeout` | No acknowledgement within `timeout` seconds (sending included). A late one is ignored. |
+| `SocketIOCallError`, `"disconnected"` | The client left, the server disconnected it, or it was gone already. |
+| `SocketIOCallError`, `"shutdown"` | The app is [shutting down](websockets.md#when-the-app-shuts-down). The call fails at once, so the handler can still finish within the grace. |
+| `SocketIOCallError`, `"too_many_calls"` | The client has 100 calls to acknowledge already. |
+| `SocketIOCallError`, `"too_many_events"` | See above. |
+
+A handler may let the error pass. When its own client left, nothing is logged.
 
 ### `send_ack(ack_id, *args)`
 
@@ -244,7 +403,8 @@ await conn.disconnect()
 ```
 
 Sends the Socket.IO `DISCONNECT` packet, the Engine.IO `CLOSE` packet, and closes the
-underlying WebSocket in sequence. Idempotent.
+underlying WebSocket in sequence. Idempotent. When the path has
+[several namespaces](#namespaces), only this one is left and the WebSocket stays open.
 
 ---
 
@@ -342,8 +502,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Binary attachments (`BINARY_EVENT` / `BINARY_ACK`) | Not supported |
-| Multiple Socket.IO namespaces per controller | Not supported — use multiple `@socketio_controller` classes at different paths |
+| Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 
 ---

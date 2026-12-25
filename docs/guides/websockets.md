@@ -75,7 +75,7 @@ Three method-level decorators describe a connection's lifecycle:
 |---|---|---|
 | `@on_connect` | After the ASGI handshake completes | Call `await ws.accept()` to accept; return without accepting to reject. |
 | `@on_message("event")` | A frame with `{"event": "name", ...}` arrives | One method per event name. Multiple decorators stack. |
-| `@on_disconnect` | The connection closes (peer or server-initiated) | Best-effort. Exceptions here are logged but don't affect the response. |
+| `@on_disconnect` | The connection ends: the peer or the server closed it, or its task was cancelled | Once for every connection whose `@on_connect` completed. Exceptions are logged. |
 | `@on_error` | Any exception other than `WebSocketDisconnect` escapes a handler | Returning normally resumes the dispatch loop. |
 
 ```python
@@ -948,7 +948,7 @@ class RawGateway:
 ```
 
 Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
-`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`
+`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`
 (what `@socketio_controller` uses — see [Socket.IO](socketio.md)). Write your own
 for MessagePack or another framing: a protocol is shared by every connection, so
 keep per-connection state on `ws.state`. An object that is not a valid protocol
@@ -1019,6 +1019,8 @@ server → {"event": "generate", "ref": "17", "ok": false, "error": {"code": "ca
 * Up to `max_in_flight` frames run at once. When the limit is reached the
   reader stops reading (it looks ahead by at most `max_in_flight` frames), so a
   slow server pushes back on the transport instead of buffering without bound.
+* On Python 3.12+ a handler starts as its frame is read and runs up to its first
+  `await` that has to wait; one that never waits has answered before the next frame is read.
 * `$cancel` cancels the frame with that `ref`, running or still queued: the
   handler sees `asyncio.CancelledError`, the client gets a `cancelled` error reply
   (nothing for a `reply="never"` handler). An unknown `ref` is ignored.
@@ -1032,6 +1034,67 @@ server → {"event": "generate", "ref": "17", "ok": false, "error": {"code": "ca
   them — keep them safe to share (or use singletons with their own locks). Sends
   on one connection are serialised while concurrency is on.
 * `max_in_flight=1` (the default) is today's sequential loop, with no extra cost.
+
+## When the app shuts down
+
+`app.shutdown()` tells every WebSocket connection to end: the frame being handled is finished, the client gets a close frame, then `@on_disconnect` and the scope teardown run as usual. `ws_shutdown=` says how:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren import LaurenFactory, WsShutdown
+
+app = LaurenFactory.create(
+    AppModule,
+    ws_shutdown=WsShutdown(code=1012, reason="deploy", grace=5, spread=3),
+)
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `code` | `1001` | `1001` (going away), `1012` (service restart), `1013` (try again later), `1000`, or a code of your own in `3000`-`4999` |
+| `reason` | `"server shutting down"` | at most 123 bytes in UTF-8 |
+| `grace` | `5.0` | seconds each connection has, once told to close, for its running handler, `@on_disconnect` and teardown; then its task is cancelled |
+| `spread` | `0.0` | tell the connections one after the other over this many seconds, so that the clients do not all reconnect at once |
+
+* `drain_timeout` of `shutdown()` bounds the whole: if `spread + grace` is longer, the spread is shortened first. A connection cut short may miss part of its cleanup.
+* With `WsConcurrency`, the frames that were already read finish too.
+* New upgrades are refused with a `503`, or a rejected handshake (`403`) on servers without the ASGI extension `websocket.http.response`.
+* `app.begin_draining()` alone only fails readiness: connections stay open and upgrades are accepted.
+* Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. A connection with several [namespaces](socketio.md#namespaces) is one connection here: it closes once, after the handlers of every namespace finished. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
+
+### Servers that close the connections first
+
+On SIGTERM, uvicorn closes every WebSocket itself (`1012`, no reason, all at once) and sends `lifespan.shutdown` only when the connections are gone. `app.shutdown()` then finds nothing to close, and `ws_shutdown=` has no effect. Hypercorn also sends `lifespan.shutdown` last. The app has to act **before** the server does.
+
+**uvicorn:** `hand_over=True` closes the connections on the signal and then calls uvicorn's own handler:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren.signals import StartupComplete, install_signal_handlers
+
+@app.signals.on(StartupComplete)
+async def handle_signals(event: StartupComplete) -> None:
+    install_signal_handlers(app, hand_over=True, shutdown_delay=5)
+```
+
+Install it while the app starts, as here: uvicorn's handlers are in place then. During `shutdown_delay` readiness fails and everything is still served. A second signal goes straight to uvicorn. Without `hand_over=True`, the handlers replace uvicorn's, and the server keeps running after the app has stopped; a `RuntimeWarning` says so.
+
+**Your own runner, or hypercorn:** await `app.close_websockets()` before the server stops:
+
+<!-- docs-contract: fragment -->
+```python
+from hypercorn.asyncio import serve
+
+async def stop_requested() -> None:
+    await sigterm.wait()  # an asyncio.Event that your signal handler sets
+    await app.close_websockets()
+
+await serve(app, config, shutdown_trigger=stop_requested)
+```
+
+This matters most on hypercorn with Python 3.12.1 or newer. There hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, and `lifespan.shutdown` never arrives. The `hypercorn` command has no `shutdown_trigger`, so start the server from Python as above. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
+
+`close_websockets()` puts the app in `DRAINING`, refuses new upgrades and returns when the connections are gone, after `spread + grace` seconds at most (plus a second for handlers that ignore their cancellation). HTTP requests are still served meanwhile. Allow for this time in `terminationGracePeriodSeconds` or the equivalent of your platform.
 
 ## AsyncAPI
 

@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - "docs/**"
       - "mkdocs.yml"

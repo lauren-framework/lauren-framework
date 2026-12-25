@@ -191,12 +191,13 @@ async def events(self, paging: CursorPagination[EventKey]) -> CursorPage[EventOu
 ## Content types, codecs and body limits
 
 ```python fragment
-from lauren import Bytes, ContentConfig, Json, LaurenFactory, MsgpackCodec, controller, get, patch, post
+from lauren import Bytes, ContentConfig, LaurenFactory, MergePatch, MsgpackCodec, controller, get, patch, post
 
 @controller("/items", max_body_size=256 * 1024)          # default for the controller's routes
 class ItemController:
-    @patch("/{id}", consumes=["application/merge-patch+json"])
-    async def merge(self, id: int, body: Json[ItemPatch]) -> ItemOut: ...
+    @patch("/{id}")                                      # JSON Merge Patch (RFC 7396)
+    async def merge(self, id: int, changes: MergePatch[Item]) -> Item:
+        return await self.repo.save(changes.apply(await self.repo.get(id)))
 
     @post("/import", consumes="text/csv", max_body_size=20 * 1024 * 1024)
     async def import_csv(self, body: Bytes) -> dict: ...
@@ -210,6 +211,8 @@ app = LaurenFactory.create(
 )
 ```
 
+- `MergePatch[T]`: `changes.apply(current)` returns a new validated `T`; `changes.fields_set` /
+  `changes.fields_removed` tell absent members from `null`. Prefer it to an all-optional model.
 - `consumes=` is always enforced (415 with `Accept-Post` / `Accept-Patch`); without it a
   `Json[T]` route accepts `application/json` / `+json` and is checked only under
   `strict_content_type`. `Bytes` / `ByteStream` accept anything unless `consumes=` is set.

@@ -75,6 +75,7 @@ from pathlib import Path as _FSPath
 from typing import Any, Literal
 from urllib.parse import quote
 
+from ._http._encoding import accepted_codings
 from ._http._file import FileResponse
 from ._modules.configurable import ConfigurableModule, ModuleParts
 from .decorators import controller, get, module
@@ -151,26 +152,14 @@ class _Redirect:
 
 
 def _accepted_encodings(header: str | None) -> frozenset[str]:
-    """The content-codings a client accepts (``q=0`` excluded); ``*`` accepts every one we serve."""
+    """The content-codings a client accepts; ``*`` stands for every one we serve that it does not name."""
     if not header:
         return frozenset()
-    accepted: set[str] = set()
-    for part in header.split(","):
-        token, _, params = part.partition(";")
-        token = token.strip().lower()
-        quality = 1.0
-        for param in params.split(";"):
-            name, _, value = param.partition("=")
-            if name.strip().lower() == "q":
-                try:
-                    quality = float(value)
-                except ValueError:
-                    quality = 0.0
-        if token and quality > 0:
-            accepted.add("gzip" if token == "x-gzip" else token)
+    weights = accepted_codings((header,))
+    accepted = {coding for coding, weight in weights.items() if coding and weight > 0}
     if "*" in accepted:
-        accepted.update(_ENCODING_SUFFIX)
-    return frozenset(accepted)
+        accepted.update(coding for coding in _ENCODING_SUFFIX if weights.get(coding, 1.0) > 0)
+    return frozenset(accepted - {"x-gzip"})
 
 
 def _wants_html(header: str | None) -> bool:

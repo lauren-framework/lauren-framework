@@ -112,14 +112,29 @@ A `GET` with a `Range` header is answered from the file:
 | Request | Response |
 |---|---|
 | `Range: bytes=0-499`, `bytes=500-`, `bytes=-500` | `206` with `Content-Range: bytes 0-499/1234` and the matching `Content-Length` |
+| several ranges, `bytes=0-99,200-299` | `206` with `Content-Type: multipart/byteranges; boundary=...` |
 | a range past the end | `416` with `Content-Range: bytes */1234` |
 | `If-Range: <etag or date>` that no longer matches | the full `200` (the file changed; a weak tag never matches) |
-| several ranges, another unit, malformed syntax | the full `200` (RFC 9110 §14.2 allows it) |
+| another unit, malformed syntax | the full `200` |
 
 That is what video and audio seeking, resumable downloads and PDF.js partial
-loads need. Overlapping ranges are merged; `accept_ranges=False` turns the
-feature off. Conditional headers are evaluated first, so a matching
-`If-None-Match` beats `Range`.
+loads need. `accept_ranges=False` turns the feature off. Conditional headers
+are evaluated first, so a matching `If-None-Match` beats `Range`.
+
+With several ranges, each part of the body has its own `Content-Range` and the
+file's `Content-Type`, in the order of the request. Ranges past the end are
+dropped, and ranges that overlap or touch are merged; if one is left, it is sent
+as an ordinary `206`. The file is opened once and read in chunks.
+
+RFC 9110 lets a server ignore `Range`, and Lauren sends the full `200` instead of
+several parts when:
+
+- the parts and their headers would be at least as large as the file, so a range
+  request never costs more than a plain download;
+- the header lists more than 50 ranges, whether or not they overlap;
+- the file has a `Content-Encoding`, such as a precompressed static file. The
+  header would apply to the multipart body too, and clients would try to
+  decompress it as a whole. A single range of such a file is still a `206`.
 
 When the ASGI server advertises the `http.response.pathsend` extension, a full
 `200` is handed to it by path instead of being streamed through Python (a

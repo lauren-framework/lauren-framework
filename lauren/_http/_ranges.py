@@ -11,6 +11,9 @@ from ._validators import parse_entity_tag, parse_http_date
 #: One ``byte-range-spec`` (``first-last``, ``first-``) or ``suffix-byte-range-spec`` (``-n``).
 _SPEC = re.compile(r"(\d{1,18})-(\d{0,18})|-(\d{1,18})")
 
+#: A ``Range`` with more ranges than this is ignored, which bounds the work and the parts of one request.
+MAX_RANGES = 50
+
 
 class ByteRange(NamedTuple):
     """A satisfiable, inclusive byte range of a representation."""
@@ -26,13 +29,17 @@ class ByteRange(NamedTuple):
 def parse_byte_ranges(header: str, size: int) -> list[ByteRange] | None:
     """Resolve a ``Range`` field against a representation of ``size`` bytes.
 
-    Returns ``None`` when the header must be ignored (another range unit, or
-    invalid syntax — RFC 9110 §14.2 says serve the full representation), the
-    satisfiable ranges clipped to ``size`` and merged when they overlap or
-    touch, or ``[]`` when none is satisfiable (the caller answers ``416``).
+    Returns ``None`` when the header must be ignored (another range unit,
+    invalid syntax, or more than :data:`MAX_RANGES` ranges — RFC 9110 §14.2 says
+    serve the full representation), the satisfiable ranges clipped to ``size``
+    and merged when they overlap or touch, or ``[]`` when none is satisfiable
+    (the caller answers ``416``). They keep the order of the header; a merged
+    range takes the place of its first member (§15.3.7.2).
     """
     unit, sep, spec_list = header.strip().partition("=")
     if not sep or unit.strip().lower() != "bytes":
+        return None
+    if "," in spec_list and spec_list.count(",") >= MAX_RANGES:
         return None
     ranges: list[ByteRange] = []
     seen = False
@@ -60,14 +67,19 @@ def parse_byte_ranges(header: str, size: int) -> list[ByteRange] | None:
         ranges.append(ByteRange(start, min(end, size - 1)))
     if not seen:
         return None
-    ranges.sort()
-    merged: list[ByteRange] = []
-    for current in ranges:
-        if merged and current.start <= merged[-1].end + 1:
-            merged[-1] = ByteRange(merged[-1].start, max(merged[-1].end, current.end))
+    return _coalesce(ranges) if len(ranges) > 1 else ranges
+
+
+def _coalesce(ranges: list[ByteRange]) -> list[ByteRange]:
+    """Merge ranges that overlap or touch, ordered by the first member of each."""
+    merged: list[tuple[int, ByteRange]] = []
+    for current, position in sorted((current, position) for position, current in enumerate(ranges)):
+        if merged and current.start <= merged[-1][1].end + 1:
+            first, last = merged[-1]
+            merged[-1] = min(first, position), ByteRange(last.start, max(last.end, current.end))
         else:
-            merged.append(current)
-    return merged
+            merged.append((position, current))
+    return [selected for _, selected in sorted(merged)]
 
 
 def if_range_allows(value: str, etag: str | None, last_modified: datetime | None) -> bool:

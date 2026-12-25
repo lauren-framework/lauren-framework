@@ -12,15 +12,16 @@ repository, an ORM hook, an HTTP-client wrapper, a log formatter — reads it wi
 | Know which request / route / trace you are serving, anywhere | `current_context()` |
 | Pass the tenant or user to library code without a parameter | `ctx.baggage["tenant_id"] = ...` |
 | Correlate logs and responses by one id | `ObservabilityConfig(echo_request_id=True)`, `ctx.request_id` |
+| Expose Prometheus metrics | [`MetricsModule.for_root()`](metrics.md) |
 | Label metrics and spans without high-cardinality paths | `ctx.route`, `RequestFinished.context.route` |
 | Know when a request is really over (streams, disconnects, 504) | the `RequestFinished` event |
 | Continue the caller's trace in outgoing calls and jobs | `ctx.trace.child().to_headers()` |
 | See where a slow request spent its time | `phase_timings=True`, `Server-Timing` |
 | Watch WebSocket connections and messages | `WebSocketConnected` / `WebSocketMessageHandled` / `WebSocketClosed` |
 
-Core only carries the context and emits events. Exporters (OpenTelemetry spans,
-Prometheus metrics) are separate code that subscribes to the events below;
-see [What is not in core](#what-is-not-in-core).
+The request path only carries the context and emits events. [`lauren.metrics`](metrics.md) turns
+them into Prometheus metrics when you import it; an exporter for OpenTelemetry spans is separate code
+that subscribes to the events below. See [What is not in core](#what-is-not-in-core).
 
 ---
 
@@ -220,7 +221,7 @@ service, and persist it with a job (`app.context_scope(..., traceparent=...)` co
 | `BackgroundTaskStarted/Complete/Failed` | around each background task | `task_id`, `func`, `context` (the child) |
 | `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | after each frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | after `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | once per `WebSocketConnected`, after `@on_disconnect` and scope teardown; `close_code` is `1001` when the connection's task was cancelled | `context`, `close_code`, `duration_s` |
 
 !!! warning "`RequestComplete` is not 'sent'"
     `RequestComplete` fires when the pipeline has *produced* the response, before anything is
@@ -419,16 +420,16 @@ recorded by the time the block ends.
 
 ## What is not in core
 
-Core ships the context, ids, trace propagation, events and timings. It has no exporters: build
-OpenTelemetry spans (named `{method} {http.route}`) and HTTP-semantic-convention metrics from
-`RequestRouted` / `RequestFinished`. Log lines get the ids from the
+Core ships the context, ids, trace propagation, events, timings and
+[Prometheus metrics](metrics.md). It has no OpenTelemetry exporter: build spans (named
+`{method} {http.route}`) and HTTP-semantic-convention metrics from `RequestRouted` / `RequestFinished`. Log lines get the ids from the
 [logging pipeline](logging-pipeline.md), whose `OpenTelemetryProcessor` adds the active span's.
-The events above are the integration point; the `skills/opentelemetry-tracing`
-and `skills/prometheus-metrics` recipes use `request.path`, which is high-cardinality: label by
-`event.context.route` instead.
+The events above are the integration point. Label by `event.context.route`, never by the request
+path, which creates a time series or span name per id.
 
 ## See also
 
+- [Prometheus Metrics](metrics.md): request metrics, an endpoint and a registry for your own
 - [Signals & Lifecycle Events](signals.md): the event bus
 - [Request Deadlines & Client Disconnects](request-deadlines.md): the `499` / `504` outcomes
 - [Logging](logging.md): the framework logger, and the [Logging Pipeline](logging-pipeline.md)

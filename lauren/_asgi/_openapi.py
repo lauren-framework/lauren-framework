@@ -7,14 +7,13 @@ import re
 from collections.abc import Mapping
 from typing import Any, ForwardRef, get_origin
 
-from .._cache._policy import CACHE_RESPONSE_META
 from .._openapi._schema import _SchemaRegistry
 from .._pagination._openapi import contribute_openapi as _contribute_pagination
 from .._routing import ANY_METHOD
 from .._routing._converters import is_builtin_converter
 from .._schema._compiler import TypeCompiler, split_annotated, type_name
 from .._schema._params import ModelPlan
-from ..decorators import OPENAPI_SECURITY_META
+from ..decorators import CACHE_RESPONSE_META, OPENAPI_SECURITY_META
 from ..exceptions import OpenAPISchemaError
 from ..openapi import OpenAPIConfig, OpenAPIContext, OpenAPIDocument, OpenAPIIssue, RouteInfo
 from ..sse import EventStream
@@ -440,7 +439,7 @@ class _OpenAPIBuilder:
                 },
             }
         for ext in compiled.extractions:
-            if ext.source not in ("json", "bytes", "byte_stream", "stream"):
+            if ext.source not in ("json", "merge_patch", "bytes", "byte_stream", "stream"):
                 continue
             streaming = ext.source == "stream"
             if ext.source in ("bytes", "byte_stream"):
@@ -453,7 +452,11 @@ class _OpenAPIBuilder:
                 media = (
                     tuple(FORMAT_TO_MEDIA_TYPE.values())
                     if streaming
-                    else (compiled.consumes if compiled.consumes_declared else ("application/json",))
+                    else (
+                        compiled.consumes
+                        if compiled.consumes_declared or ext.source == "merge_patch"
+                        else ("application/json",)
+                    )
                 )
             body: dict[str, Any] = {
                 "required": not ext.has_default,
@@ -557,7 +560,7 @@ class _OpenAPIBuilder:
             return
         statuses = set()
         if any(
-            ext.source in (*_PARAM_LOCATIONS, "json", "form", "upload_file", "state", "stream")
+            ext.source in (*_PARAM_LOCATIONS, "json", "merge_patch", "form", "upload_file", "state", "stream")
             for ext in compiled.extractions
         ):
             statuses.add(422)

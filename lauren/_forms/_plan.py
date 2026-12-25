@@ -193,7 +193,17 @@ def _contains_upload_descriptor(tp: Any, seen: set[type] | None = None) -> bool:
 
 def validate_form_placement(ext: Any, where: Mapping[str, Any]) -> None:
     """Reject file bodies in JSON and upload descriptors on non-form sources before fallback."""
-    if ext.source not in ("json", "path", "query", "header", "cookie", "host_param", "form", "upload_file"):
+    if ext.source not in (
+        "json",
+        "merge_patch",
+        "path",
+        "query",
+        "header",
+        "cookie",
+        "host_param",
+        "form",
+        "upload_file",
+    ):
         if isinstance(ext.field_descriptor, UploadField):
             _fail(where, "upload_field_placement", "UploadField requires a file form parameter")
         return
@@ -631,6 +641,9 @@ def build_form_plan(
             rules[field.wire] = rule
     if not bindings:
         return None
+    # The parser is only needed by apps with forms: load it now rather than on the first request.
+    from . import _runtime  # noqa: F401
+
     plan = RouteFormPlan(
         MappingProxyType(rules),
         takes_all,

@@ -22,6 +22,8 @@ First-class WebSocket support via `@ws_controller` gateways.
 
 ::: lauren.WsLimits
 
+::: lauren.WsShutdown
+
 ::: lauren.WsConcurrency
 
 ## Wire protocols

@@ -50,6 +50,7 @@
 ]
 "lauren.WebSocket" = ["connection_id", "emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
 "lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
+"lauren.WsShutdown" = ["code", "reason", "grace", "spread"]
 "lauren.WsConcurrency" = ["max_in_flight", "ordered", "ordering_key", "drain_timeout", "lane"]
 "lauren.InboundFrame" = ["event", "data", "ref", "has_data", "raw"]
 "lauren.AsyncAPIConfig" = [
@@ -180,6 +181,11 @@
 "lauren.health.HealthModule" = ["for_root"]
 "lauren.health.HealthResult" = ["status", "details", "up", "degraded", "down"]
 "lauren.health.HealthStatus" = ["UP", "DEGRADED", "DOWN"]
+"lauren.metrics.MetricsModule" = ["for_root"]
+"lauren.metrics.MetricsRegistry" = ["counter", "gauge", "histogram", "render"]
+"lauren.metrics.Counter" = ["labels", "inc"]
+"lauren.metrics.Gauge" = ["labels", "set", "inc", "dec"]
+"lauren.metrics.Histogram" = ["labels", "observe"]
 "lauren.AppLifecycleState" = ["CREATED", "STARTING", "READY", "DRAINING", "STOPPED", "FAILED"]
 "lauren.signals.LifecycleStateChanged" = ["app", "previous", "current", "reason", "timestamp"]
 "lauren.signals.HealthChanged" = ["app", "name", "previous", "current", "details", "timestamp"]
@@ -251,6 +257,7 @@
 ]
 "lauren.PathConverter" = ["name", "python_type", "matches", "to_python", "to_url", "openapi_schema", "spec"]
 "lauren.extractors.HostParam" = ["source"]
+"lauren.MergePatch" = ["apply", "fields_set", "fields_removed"]
 "lauren.websockets.WsControllerMeta" = ["host"]
 "lauren.PaginationConfig" = [
     "default_limit", "max_limit", "max_offset", "limit_param", "offset_param", "page_param",

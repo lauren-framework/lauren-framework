@@ -13,7 +13,7 @@ Produces :class:`LaurenApp` instances via the 7-phase pipeline.
 #### `LaurenFactory.create`
 
 ```python
-def create(root_module: type, strict_lifecycle: bool = True, global_middlewares: Iterable[type] | None = None, global_guards: Iterable[type] | None = None, global_interceptors: Iterable[type] | None = None, global_exception_handlers: Iterable[Any] | None = None, global_providers: Iterable[Any] | None = None, global_ws_guards: Iterable[type] | None = None, global_ws_interceptors: Iterable[type] | None = None, max_body_size: int = 1048576, app_state: AppState | None = None, logger: Logger | None = None, openapi_info: Any = _OPENAPI_UNSET, openapi_servers: Any = _OPENAPI_UNSET, openapi_security_schemes: Any = _OPENAPI_UNSET, openapi_url: Any = _OPENAPI_UNSET, docs_url: Any = _OPENAPI_UNSET, redoc_url: Any = _OPENAPI_UNSET, openapi: OpenAPIConfig | None = None, asyncapi: AsyncAPIConfig | None = None, asyncapi_url: str | None = None, asyncapi_docs_url: str | None = None, arena: RequestArena | None = None, arena_capacity: int | None = None, json_encoder: JSONEncoder | None = None, signals: SignalBus | None = None, error_format: str = 'default', root_path: str = '', mounts: dict[str, Any] | None = None, sessions: SessionConfig | None = None, content: ContentConfig | None = None, problem_type_base: str | None = None, debug: bool | DebugConfig = False, lazy_startup: bool = True, hosted_services: bool = True, scheduler: bool = True, validation: ValidationPolicy | None = None, strict_request_scope: bool = False, response_validation: str = 'off', json_fallback: str = 'warn', pagination: PaginationConfig | None = None, routing: RoutingConfig | None = None, proxy: ProxyConfig | None = None, public_base_url: str | None = None, url_signing: UrlSigningConfig | None = None, on_disconnect: str = 'continue', default_timeout: float | None = None, trust_deadline_header: bool = False, default_cache_control: Mapping[str, Any] | str | None = None, auto_etag: bool = False, ws_limits: WsLimits | None = None, observability: ObservabilityConfig | None = None, global_prefix: str | None = None, global_prefix_exclude: Iterable[Any] | None = None, versioning: Versioning | None = None, options: AppOptions | None = None, plugins: Sequence[LaurenPlugin] = ()) -> LaurenApp
+def create(root_module: type, strict_lifecycle: bool = True, global_middlewares: Iterable[type] | None = None, global_guards: Iterable[type] | None = None, global_interceptors: Iterable[type] | None = None, global_exception_handlers: Iterable[Any] | None = None, global_providers: Iterable[Any] | None = None, global_ws_guards: Iterable[type] | None = None, global_ws_interceptors: Iterable[type] | None = None, max_body_size: int = 1048576, app_state: AppState | None = None, logger: Logger | None = None, openapi_info: Any = _OPENAPI_UNSET, openapi_servers: Any = _OPENAPI_UNSET, openapi_security_schemes: Any = _OPENAPI_UNSET, openapi_url: Any = _OPENAPI_UNSET, docs_url: Any = _OPENAPI_UNSET, redoc_url: Any = _OPENAPI_UNSET, openapi: OpenAPIConfig | None = None, asyncapi: AsyncAPIConfig | None = None, asyncapi_url: str | None = None, asyncapi_docs_url: str | None = None, arena: RequestArena | None = None, arena_capacity: int | None = None, json_encoder: JSONEncoder | None = None, signals: SignalBus | None = None, error_format: str = 'default', root_path: str = '', mounts: dict[str, Any] | None = None, sessions: SessionConfig | None = None, content: ContentConfig | None = None, problem_type_base: str | None = None, debug: bool | DebugConfig = False, lazy_startup: bool = True, hosted_services: bool = True, scheduler: bool = True, validation: ValidationPolicy | None = None, strict_request_scope: bool = False, response_validation: str = 'off', json_fallback: str = 'warn', pagination: PaginationConfig | None = None, routing: RoutingConfig | None = None, proxy: ProxyConfig | None = None, public_base_url: str | None = None, url_signing: UrlSigningConfig | None = None, on_disconnect: str = 'continue', default_timeout: float | None = None, trust_deadline_header: bool = False, default_cache_control: Mapping[str, Any] | str | None = None, auto_etag: bool = False, ws_limits: WsLimits | None = None, ws_shutdown: WsShutdown | None = None, observability: ObservabilityConfig | None = None, global_prefix: str | None = None, global_prefix_exclude: Iterable[Any] | None = None, versioning: Versioning | None = None, options: AppOptions | None = None, plugins: Sequence[LaurenPlugin] = ()) -> LaurenApp
 ```
 
 Build a :class:`LaurenApp` from a root ``@module`` class.
@@ -500,6 +500,14 @@ def begin_draining(self, reason: str = '') -> bool
 
 Same as :meth:`LaurenApp.begin_draining`; ``False`` before the app has compiled.
 
+#### `Lauren.close_websockets`
+
+```python
+def close_websockets(self, timeout: float | None = None) -> None
+```
+
+Same as :meth:`LaurenApp.close_websockets`; does nothing before the app has compiled.
+
 ### `LaurenApp`
 
 ```python
@@ -550,6 +558,24 @@ connections (a ``preStop`` window, a signal handler —
 balancers polling readiness take the instance out of rotation first.
 Synchronous and idempotent: returns ``True`` when it changed the
 state, ``False`` in any state other than ``READY``.
+
+#### `LaurenApp.close_websockets`
+
+```python
+def close_websockets(self, timeout: float | None = None) -> None
+```
+
+End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
+
+Each connection gets its close frame, once the frame it is handling is
+done, then ``@on_disconnect`` and teardown run; one that takes longer than
+``grace`` is cancelled. Returns when all are gone, after at most
+``spread + grace`` seconds and a moment for the cancelled ones; ``timeout``
+shortens that. HTTP requests are still served; the app is ``DRAINING``.
+
+:meth:`shutdown` does this itself. Call it earlier when the server cuts
+WebSocket connections before it sends ``lifespan.shutdown``, as uvicorn
+does. Lauren apps mounted in this one are included, each with its own settings.
 
 #### `LaurenApp.routes`
 
@@ -695,15 +721,18 @@ Steps (each logged as an event):
 1. Mark the app not-running — no new request scheduling — and move
    ``READY → DRAINING`` (a no-op after :meth:`begin_draining`); the
    scheduler stops firing (hosted services keep running).
-2. Drain in-flight requests (up to ``drain_timeout`` seconds).
+2. Close WebSocket connections as ``ws_shutdown=`` says (:meth:`close_websockets`)
+   and drain in-flight requests, together up to ``drain_timeout`` seconds.
 3. Await in-flight scheduled runs (``ScheduleModule`` ``job_drain_timeout``,
    default what is left of ``drain_timeout``), then cancel them.
 4. Stop hosted services in reverse start order.
 5. Await running ``@on_event`` handler tasks with what is left of the
    budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
    after jobs and services, so events they emit while stopping run.
-6. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
-7. Run ``@pre_destruct`` hooks in reverse topological order.
+6. Await signal listeners nobody waits for (``background=True``, ``emit_sync``)
+   with what is left of the budget, then cancel them.
+7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
+8. Run ``@pre_destruct`` hooks in reverse topological order.
 
 The app ends ``STOPPED`` (a ``FAILED`` app stays ``FAILED``).
 Idempotent: concurrent or repeated calls return as soon as the first

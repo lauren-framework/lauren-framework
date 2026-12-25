@@ -743,23 +743,23 @@ def test_module_metadata_is_the_default_and_closest_wins() -> None:
 
 
 def test_typed_metadata_keys_follow_their_merge_policy_across_module_levels() -> None:
-    Pinned = MetadataKey("test.f08_pinned", default="none", merge="outer")
-    Strict = MetadataKey("test.f08_strict", default="none", merge="error")
+    pinned = MetadataKey("test.f08_pinned", default="none", merge="outer")
+    strict = MetadataKey("test.f08_strict", default="none", merge="error")
     seen: dict[str, Any] = {}
 
     class Reader:
         async def can_activate(self, ctx: ExecutionContext) -> bool:
-            seen["pinned"] = ctx.get_metadata(Pinned)
+            seen["pinned"] = ctx.get_metadata(pinned)
             return True
 
-    @Pinned("inner")
+    @pinned("inner")
     @controller("/x")
     class X:
         @get("/")
         async def index(self) -> dict:
             return {}
 
-    @module(metadata={Pinned: "outer"})
+    @module(metadata={pinned: "outer"})
     class Outer: ...
 
     @module(controllers=[X], guards=[Reader])
@@ -772,14 +772,14 @@ def test_typed_metadata_keys_follow_their_merge_policy_across_module_levels() ->
         client.get("/o/i/x")
     assert seen["pinned"] == "outer"  # the outermost level pins a security setting
 
-    @Strict("controller")
+    @strict("controller")
     @controller("/y")
     class Y:
         @get("/")
         async def index(self) -> dict:
             return {}
 
-    @module(controllers=[Y], metadata={Strict: "module"})
+    @module(controllers=[Y], metadata={strict: "module"})
     class Conflicting: ...
 
     from lauren import DecoratorUsageError

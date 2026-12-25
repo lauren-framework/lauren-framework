@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json as _jsonlib
 import logging
+import sys
 import types
 from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
@@ -35,7 +36,6 @@ from ._backends import (
     MsgspecStructNode,
     PydanticAdapterNode,
     PydanticModelNode,
-    translate_msgspec,
     translate_pydantic,
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
@@ -69,6 +69,11 @@ class ValidationRuntime:
         self.max_issues = compiler.max_issues
         self._logger = logger
         self._warned: set[tuple[str, str]] = set()
+        #: The app's ``MergePatch[...]`` compiler (``PatchCompiler``), made on first use.
+        self.merge_patches: Any = None
+        if sys.modules.get("msgspec") is not None:
+            # ``issues_from_exception`` may meet a msgspec error raised by the app's own code.
+            from . import _msgspec_errors  # noqa: F401
 
     def warn(self, route: str, issues: list[ValidationIssue]) -> None:
         """Log issues the native validator would have rejected (warn mode), once per route and type."""
@@ -126,6 +131,8 @@ def issues_from_exception(exc: BaseException | None) -> list[ValidationIssue] | 
         ):
             return translate_pydantic(exc)
         if type(exc).__name__ == "ValidationError" and type(exc).__module__.startswith("msgspec"):
+            from ._msgspec_errors import translate_msgspec
+
             return translate_msgspec(str(exc))
         exc = exc.__cause__ or exc.__context__
         seen += 1
@@ -163,7 +170,7 @@ def param_loc_root(ext: Any) -> tuple[str | int, ...]:
         return ("header", alias or ext.name.replace("_", "-"))
     if source == "cookie":
         return ("cookie", alias or ext.name)
-    if source in ("json", "stream", "bytes", "byte_stream"):
+    if source in ("json", "merge_patch", "stream", "bytes", "byte_stream"):
         return ("body",)
     if source == "upload_file":
         return ("form", alias or ext.name)
@@ -919,6 +926,11 @@ def build_param_plan(
             inner=inner,
             **common,
         )
+
+    if source == "merge_patch":
+        from ._merge_patch import build_merge_patch_plan
+
+        return build_merge_patch_plan(runtime, _target_with(inner, extra), where, common)
 
     if source in ("form", "upload_file"):
         # The route planner receives extractions, not the original annotations.

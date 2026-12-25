@@ -279,6 +279,8 @@ class _AsyncAPIBuilder:
                     else {}
                 ),
             }
+            if gateway.shared is not None:  # which of the gateways at this address the channel is
+                channel["x-lauren-protocol"]["namespace"] = protocol.share_key
             if gateway.host:
                 channel["x-lauren-host"] = gateway.host
             limits: dict[str, Any] = {}

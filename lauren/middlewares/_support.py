@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
-from .._context import current_context
+from .._context import RequestContext, current_context
 from .._urls._url import DEFAULT_PORTS, parse_authority
 from ..exceptions import HTTPError, MiddlewareOptionError
 from ..types import Request, Response
@@ -38,6 +38,18 @@ def error_response(status: int, code: str, message: str, detail: dict[str, Any] 
         return Response.json(error.to_payload(), status=status)
     response: Response = render(error, context.path if context is not None else "")
     return response
+
+
+def serving_context() -> RequestContext | None:
+    """The context of the HTTP request Lauren is serving, which it will finish exactly once.
+
+    ``None`` when ``dispatch`` runs outside ``LaurenApp.__call__``. A context the
+    application derived from the request's is followed back to it.
+    """
+    context = current_context()
+    while context is not None and (context._token is None or context._finished):
+        context = context.parent
+    return context
 
 
 def with_vary(response: Response, *names: str) -> Response:

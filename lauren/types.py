@@ -19,6 +19,7 @@ from typing import (
     Literal,
     Mapping,
     Protocol,
+    Self,
     Sequence,
     TypeVar,
     Union,
@@ -30,8 +31,12 @@ from typing import (
 from urllib.parse import parse_qsl, quote
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
+from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._disposition import content_disposition
+from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_field
+from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
     evaluate_conditions,
@@ -116,6 +121,13 @@ class Headers(Mapping[str, str]):
     def __init__(self, items: list[tuple[str, str]] | None = None) -> None:
         self._items: list[tuple[str, str]] = [(k.lower(), v) for k, v in (items or [])]
 
+    @classmethod
+    def _from_asgi(cls, raw: Iterable[tuple[bytes, bytes]]) -> "Headers":
+        """Decode an ASGI scope's header pairs in one pass."""
+        self = cls.__new__(cls)
+        self._items = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in raw]
+        return self
+
     def __getitem__(self, key: str) -> str:
         key = key.lower()
         for k, v in self._items:
@@ -153,19 +165,46 @@ class Headers(Mapping[str, str]):
         return list(self._items)
 
     def mutable_copy(self) -> "MutableHeaders":
-        return MutableHeaders(list(self._items))
+        return MutableHeaders._of(list(self._items))
 
 
 class MutableHeaders(Headers):
-    """Mutable variant used when building responses."""
+    """Mutable variant used when building responses.
+
+    A :class:`Response` keeps its headers in one, so this is where they are
+    checked: a name that is not a token, and a value with a control character
+    (such as CR, LF or NUL) or a character outside latin-1, raise :class:`ValueError`.
+    """
+
+    def __init__(self, items: list[tuple[str, str]] | None = None) -> None:
+        super().__init__(items)
+        for name, value in self._items:
+            # The usual case inline: no call for a header that is plainly valid.
+            if (
+                name not in COMMON_NAMES
+                or value.__class__ is not str
+                or not value.isascii()
+                or not value.isprintable()
+            ):
+                check_field(name, value)
+
+    @classmethod
+    def _of(cls, items: list[tuple[str, str]]) -> Self:
+        """Wrap ``items`` as they are: lower-cased and checked already. The list is not copied."""
+        self = cls.__new__(cls)
+        self._items = items
+        return self
 
     def set(self, key: str, value: str) -> None:
         key_l = key.lower()
+        check_field(key_l, value)
         self._items = [(k, v) for k, v in self._items if k != key_l]
         self._items.append((key_l, value))
 
     def append(self, key: str, value: str) -> None:
-        self._items.append((key.lower(), value))
+        key_l = key.lower()
+        check_field(key_l, value)
+        self._items.append((key_l, value))
 
     def delete(self, key: str) -> None:
         key_l = key.lower()
@@ -541,6 +580,8 @@ class Request(UrlAccess):
     _body_truncated: bool = False
     _body_waiter: Any = None
     _life: Any = None
+    #: Sends early hints; set by the dispatcher when the server supports them.
+    _early_hints: Any = None
 
     def __init__(
         self,
@@ -840,6 +881,20 @@ class Request(UrlAccess):
         if not ext:
             return _EMPTY_EXTENSIONS
         return MappingProxyType(ext)
+
+    async def send_early_hints(self, *links: Link) -> None:
+        """Send a ``103 Early Hints`` response with these ``Link`` headers, before the final response.
+
+        The browser can then load the resources while the response is still being
+        prepared. May be called several times. Nothing happens when the server does not
+        support it, once the response has started, or when the client is gone::
+
+            await request.send_early_hints(Link.preload("/static/app.css", as_="style"))
+        """
+        check_links(links)
+        sender = self._early_hints
+        if sender is not None and links:
+            await sender.hint(self, links)
 
     # -- Body consumption --------------------------------------------------
 
@@ -1328,9 +1383,16 @@ class Response:
         self._body: bytes = body
         self._stream: AsyncIterable[bytes] | None = stream
         self._status = status
-        hdr = MutableHeaders(list((headers or Headers()).raw()))
-        if media_type and "content-type" not in hdr:
-            hdr.set("content-type", media_type)
+        if headers:
+            hdr = MutableHeaders(headers.raw())
+            if media_type and "content-type" not in hdr:
+                hdr.set("content-type", media_type)
+        elif not media_type:
+            hdr = MutableHeaders()
+        elif media_type in COMMON_MEDIA_TYPES:
+            hdr = MutableHeaders._of([("content-type", media_type)])
+        else:
+            hdr = MutableHeaders([("content-type", media_type)])
         self._headers = hdr
         self._media_type = media_type
 
@@ -1536,7 +1598,6 @@ class Response:
 
         import anyio
 
-        from ._http._disposition import content_disposition
         from ._http._file import FileResponse
 
         file_path = os.fspath(path)
@@ -1635,7 +1696,7 @@ class Response:
     ) -> "Response":
         new = type(self).__new__(type(self))
         new._status = self._status if status is None else status
-        new._headers = MutableHeaders(list(self._headers.raw())) if headers is None else headers
+        new._headers = MutableHeaders._of(self._headers.raw()) if headers is None else headers
         new._body = self._body if body is None else body
         new._stream = self._stream if stream is ... else stream
         new._media_type = self._media_type
@@ -1645,18 +1706,18 @@ class Response:
         return self._clone(status=status)
 
     def with_header(self, key: str, value: str) -> "Response":
-        h = MutableHeaders(list(self._headers.raw()))
+        h = MutableHeaders._of(self._headers.raw())
         h.set(key, value)
         return self._clone(headers=h)
 
     def with_headers(self, mapping: Mapping[str, str]) -> "Response":
-        h = MutableHeaders(list(self._headers.raw()))
+        h = MutableHeaders._of(self._headers.raw())
         for k, v in mapping.items():
             h.set(k, v)
         return self._clone(headers=h)
 
     def without_header(self, key: str) -> "Response":
-        h = MutableHeaders(list(self._headers.raw()))
+        h = MutableHeaders._of(self._headers.raw())
         h.delete(key)
         return self._clone(headers=h)
 
@@ -1733,7 +1794,7 @@ class Response:
             parts.append("HttpOnly")
         if same_site:
             parts.append(f"SameSite={same_site}")
-        h = MutableHeaders(list(self._headers.raw()))
+        h = MutableHeaders._of(self._headers.raw())
         h.append("set-cookie", "; ".join(parts))
         return self._clone(headers=h)
 
@@ -1763,8 +1824,6 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     import decimal
     import pathlib
     import uuid
-
-    from ._config._secret import REDACTED, is_secret
 
     # Pydantic v2 models
     if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):

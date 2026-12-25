@@ -2167,12 +2167,12 @@ class TestParseExtractorHintMultipleFD:
 
 
 class TestIsPydanticModelTypeNoPydantic:
-    """Line 887: _is_pydantic_model_type returns False when _BaseModel is None."""
+    """_is_pydantic_model_type returns False when pydantic is not loaded."""
 
     def test_returns_false_without_pydantic(self, monkeypatch):
-        import lauren.extractors as _ext
+        import sys
 
-        monkeypatch.setattr(_ext, "_BaseModel", None)
+        monkeypatch.setitem(sys.modules, "pydantic", None)
         from lauren.extractors import _is_pydantic_model_type
 
         assert _is_pydantic_model_type(int) is False

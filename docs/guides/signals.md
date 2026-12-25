@@ -95,7 +95,7 @@ WebSocket connections emit three more ([WebSockets](websockets.md)):
 |---|---|---|
 | `WebSocketConnected` | The connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | After each inbound frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | After `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | Once per `WebSocketConnected`, after `@on_disconnect` and scope teardown, also when the connection's task is cancelled | `context`, `close_code`, `duration_s` |
 
 The [application event bus](events.md) adds one more:
 
@@ -161,6 +161,49 @@ async def async_listener(event: RequestComplete) -> None:
 ```
 
 Sync and async listeners can be freely mixed on the same event type.
+
+The request waits for them: a slow `RequestComplete` listener delays the response.
+
+### Background listeners
+
+`background=True` runs each call in a task of its own, and nothing waits for it:
+
+```python
+@app.signals.on(RequestComplete, background=True, timeout=5)
+async def audit(event: RequestComplete) -> None:
+    await audit_api.send(event.request.path, event.status)
+```
+
+* **Order.** Calls start in the order of the events, but they overlap and may finish in any order. The listeners
+  after it do not see its effects. Keep a listener in the foreground if either matters.
+* **Limit.** A listener may have `max_running` unfinished calls (default 1000). Further events are dropped for this
+  listener, not queued. One warning says that it started dropping, another how many it dropped once half of the
+  calls are done. A `timeout` keeps a service that hangs from filling the limit.
+* **Context.** It sees the context variables as they were at the event, so `current_context()` and the log fields
+  of the request work. What it sets stays in its own task. The request is probably over by the time it runs: read what
+  you need from the event, and do not use request-scoped services.
+* **Cancellation.** A client that disconnects does not cancel it.
+* **`def` functions** run in a worker thread.
+* **Shutdown.** `app.shutdown()` waits for running calls with what is left of `drain_timeout`, before the `on_shutdown`
+  callbacks, and cancels the rest.
+
+Work that must not be lost belongs in a job queue: a crash loses the calls that are running.
+
+### Time limit
+
+`timeout=` works with and without `background`. After that many seconds the call is cancelled and logged as a
+failure of the listener, and the next listener runs:
+
+```python
+@app.signals.on(RequestComplete, timeout=0.2)
+async def tag(event: RequestComplete) -> None:
+    await tracer.flush()
+```
+
+Python cannot interrupt a `def` function. Without `background` it therefore has no limit; with it, the bus stops
+waiting and the thread runs to its end.
+
+Registering the same function again for the same event replaces its options.
 
 ### Module-level registration with `@on`
 
@@ -260,6 +303,13 @@ skipped (with their coroutines closed to prevent "never awaited" warnings) if no
 ```python
 bus.emit_sync(StartupBegin(app=app))
 ```
+
+The bus keeps the listeners it starts this way until they finish and logs their failures
+like any other listener's. `app.shutdown()` waits for them with what is left of
+`drain_timeout`, before the `on_shutdown` callbacks, and cancels the rest.
+
+A background or `emit_sync` listener may call `app.shutdown()` itself, also as `asyncio.wait_for(app.shutdown(), 5)`.
+The shutdown does not wait for that listener, even if the listener only starts it and goes on with something else.
 
 User code rarely calls `emit_sync` directly; the framework uses it internally.
 
@@ -578,6 +628,14 @@ await wait_for_shutdown(event)
 
 `install_signal_handlers` returns an `asyncio.Event` that fires when a signal is
 received. `wait_for_shutdown` is a thin wrapper for `await event.wait()`.
+
+`hand_over=True` is for uvicorn, which handles the signals itself: the app's
+WebSocket connections are closed first, then uvicorn's own handler stops the
+server (see [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first)).
+
+Without it, uvicorn's handlers are replaced: the app stops and the server keeps
+running. A `RuntimeWarning` tells you when that happens. The Ctrl-C handler of
+`asyncio.run()` does not count as a server's.
 
 The handlers are idempotent — multiple signals don't trigger multiple shutdowns.
 During `shutdown_delay` the app is `DRAINING`: readiness probes answer 503 while

@@ -96,6 +96,7 @@ Inside the shutdown:
 | Job runs | `job_drain_timeout` (default: the rest of `drain_timeout`) | In-flight scheduled runs finish, or are cancelled. |
 | Hosted services | each service's `stop_timeout` | Stop requested in reverse start order, then cancelled. |
 | Event handler drain | what is left of `drain_timeout` (or `EventsModule.for_root(drain_timeout=...)`) | Running [`@on_event`](../guides/events.md) handler tasks finish; the rest are cancelled and reported as `EventHandlerFailed`. |
+| Signal listeners | what is left of `drain_timeout` | [Signal listeners](../guides/signals.md) nobody waits for (`background=True`, `emit_sync`) finish; the rest are cancelled. |
 | `on_shutdown` callbacks | — (no timeout; keep them short) | User hooks registered via `app.on_shutdown(fn)` (LIFO order). |
 | `@pre_destruct` hooks | per-hook timeout | Provider teardown in reverse topological order. |
 | Goodbye | — | Final log line confirming clean shutdown. |

@@ -215,6 +215,7 @@ class RequestContext:
         "_token",
         "_error",
         "_finished",
+        "_on_finish",
         "_lease",
         "_prefix",
         "_counter",
@@ -281,6 +282,7 @@ class RequestContext:
         self._token: contextvars.Token[RequestContext | None] | None = None
         self._error: BaseException | None = None
         self._finished = False
+        self._on_finish: list[Callable[[], None]] | None = None
         self._lease: Any = None
         self._prefix: str = parent._prefix if parent is not None else ""
         self._counter: Any = None
@@ -308,10 +310,32 @@ class RequestContext:
         self._token = None
         self._error = None
         self._finished = False
+        self._on_finish = None
         self._lease = None
         self._prefix = ""
         self._counter = None
         return self
+
+    def _message(self, event: str, handler: str | None) -> RequestContext:
+        """The context of one inbound WebSocket frame, made per frame (the hot path).
+
+        ``self.child("websocket", handler=handler, baggage={"event": event})`` with
+        the connection's DI scope attached.
+        """
+        labels = self._labels or (None, None, None)
+        child = RequestContext(
+            "websocket",
+            self.method,
+            self.path,
+            route=self.route,
+            handler=handler or labels[0],
+            controller=labels[1],
+            module=labels[2],
+            parent=self,
+        )
+        child._baggage = {**self._baggage, "event": event} if self._baggage else {"event": event}
+        child._lease = self._lease
+        return child
 
     # -- Lazily resolved values --------------------------------------------
 

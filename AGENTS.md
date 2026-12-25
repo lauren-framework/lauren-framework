@@ -102,18 +102,39 @@ This is a repository rule, not a suggestion.
   middleware snapshot taken before routing depends on the params appearing
   in that same object.
 
+## Decorator Rules (Mandatory)
+
+These rules apply to every decorator in the framework and to any decorator
+an agent writes. They take precedence over the general cheatsheet entry
+on decorators.
+
+1. **Decorator names must be `snake_case`.** Write `@use_guards`,
+   `@exception_handler`, `@ws_controller`. Never `PascalCase` or
+   `camelCase` names such as `@UseGuards` or `@useGuards`.
+2. **A decorator MUST NOT modify the decorated entity.** It must not wrap,
+   replace, rename or reassign the function or class, change its signature,
+   or change its behaviour.
+3. **A decorator can ONLY attach metadata.** Attaching metadata (for example
+   by setting a `__lauren_<thing>__` attribute) is the only effect a
+   decorator may have on the decorated entity. It then returns the decoratee
+   unchanged.
+
 ## File-by-File Ownership
 
 | Path                              | Contract                                     |
 | --------------------------------- | -------------------------------------------- |
 | `lauren/__init__.py`              | Public API surface + `__all__`               |
+| `lauren/_loaded.py`               | `loaded(name)`: the module of an optional subsystem when something imported it, else `None`; a leaf without lauren imports |
+| `lauren/_optional.py`             | Factory hooks of the optional subsystems (channels, scheduling, health, cache, stores, config, commands, gateways, pagination): "nothing declared" while the subsystem is not imported, the real hook otherwise |
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
 | `lauren/_asgi/_lifetime.py`       | Request lifetime: `RoutePolicy` (`on_disconnect=` / `timeout=` compiled in Phase 5, run around the request stage), `send_stream` (streams stop on disconnect), the 499 outcome. To bound a route's runtime or stop work for vanished clients, start here |
 | `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
+| `lauren/_eager.py`                | `start_task`: eager tasks on Python 3.12+, scheduled ones on 3.11; used by the channel outbox and concurrent WebSocket frames |
 | `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
 | `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
+| `lauren/_http/_early_hints.py`     | `103 Early Hints`: `Link`, `@early_hints` and the `send` behind `request.send_early_hints(...)` |
 | `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
 | `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
@@ -132,6 +153,8 @@ This is a repository rule, not a suggestion.
 | `lauren/_scheduling/`             | Decorators + discovery markers (`_decorators`), supervisor (`_supervisor`), scheduler + registry (`_scheduler`), cron parser (`_cron`), clocks (`_clock`), contexts (`_context`), locks (`_lock`), `ScheduleModule` + factory phases (`_module`) |
 | `lauren/health.py`                | Public health surface (`HealthModule`, `health_check`, `HealthResult`, `HealthStatus`) |
 | `lauren/_health/`                 | Health internals: `@health_check` marker (`_meta`), values + aggregation (`_types`), built-in indicators (`_indicators`), check validation + per-app `HealthRuntime` (`_runtime`), `HealthModule.for_root` + factory hooks (`_module`) |
+| `lauren/metrics.py`               | Public Prometheus surface (`MetricsModule`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`); loaded only when imported |
+| `lauren/_metrics/`                | Metric families, series limit and text exposition (`_registry`); `MetricsModule.for_root`, the lifecycle-event recorder and the scrape endpoint (`_module`) |
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
 | `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
@@ -151,8 +174,9 @@ This is a repository rule, not a suggestion.
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
-| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_scalars` (shared with `_config/_coerce`) |
+| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + pydantic error translation), `_msgspec_errors`, `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
+| `lauren/_ws_shutdown.py`          | `WsShutdown` and the open-connection registry behind `LaurenApp.close_websockets()` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
 | `lauren/observability.py`         | Public observability surface (`RequestContext`, `ObservabilityConfig`, `TraceContext`, `current_context`, the request / WebSocket events) |
@@ -195,7 +219,7 @@ This is a repository rule, not a suggestion.
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
 | `lauren/logging/__init__.py`      | NestJS-style framework loggers, `LogLevel`; lazy exports of the pipeline |
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
-| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
+| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, compression, gzip, decompression, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
@@ -236,6 +260,17 @@ headers, host allow-list, ...) and the log pipeline are part of the framework:
 `lauren.middlewares` and `lauren.logging`. Do not hand-roll them in examples or
 skills. They add no required dependency, and `import lauren` does not load them;
 keep it that way (`tests/unit/test_builtin_packages.py`).
+
+The same goes for the optional subsystems. A public name of one (`Channels`, `cron`, `reflect_routes`, ...) is
+listed twice in `lauren/__init__.py`, in the `TYPE_CHECKING` block and in `_LAZY_MODULES`, and loads on first
+use. Core modules never import such a subsystem at module level: a factory hook goes through
+`lauren/_optional.py`, which skips it when nothing imported the subsystem. Whatever an app uses must be loaded
+before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgspec
+follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
+them only to build something for a type of theirs.
+
+`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads and the Python calls a request makes. If a
+change exceeds a limit, move the work to startup; raise the limit only when the request really needs it.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
@@ -371,6 +406,7 @@ Welcome aboard.
 | Decouple modules with domain events | `lauren/events.py` | `skills/building-lauren-events/` |
 | Run a hosted service or a scheduled job | `lauren/scheduling.py` | `skills/building-lauren-scheduling/` |
 | Read the request id / route / trace anywhere, carry tenant ids, label metrics | `lauren/_context.py`, `lauren/observability.py` | `docs/guides/observability.md` |
+| Expose Prometheus metrics, add your own | `lauren/metrics.py` | `skills/prometheus-metrics/` |
 | Add liveness / readiness probes, drain before shutdown | `lauren/health.py`, `LaurenApp.lifecycle_state` | `skills/health-check-probes/` |
 | Run code outside HTTP / add an admin command | `lauren/context.py`, `lauren/commands.py` | `skills/building-lauren-commands/` |
 | Add session state | `lauren/sessions.py` | `skills/building-lauren-sessions/` |
@@ -502,7 +538,9 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="ws_reserved_event"`) | `@on_message("$x")` / `@emits(..., event="$x")` — the `$` prefix is reserved for control frames (`$cancel`, `$heartbeat`) | Rename the event |
 | `StartupError` (`reason="ws_duplicate_emit"`) | Two `@emits` share an event name, or one type is declared under two events on a gateway | Declare each event and each type once |
 | `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
-| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
+| `RouterConflictError` (`detail["namespace"]`) | Two `@socketio_controller` classes serve the same path and `namespace=` | Give each its own namespace or path |
+| `StartupError` (`reason="ws_shared_path_options"`) | Socket.IO controllers on one path declare different ping / payload / attachment options, `limits=` or `heartbeat=` — they share the connection | Declare the same value on each |
+| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` / `WsShutdown` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
 | `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
 | `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |
 | `StartupError` (`reason="unconfigured_module"` / `"invalid_module_options"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`; `for_root_async` produced options the native engine rejects | Import `Template.for_root(...)`; fix the options (`detail["module"]`) |

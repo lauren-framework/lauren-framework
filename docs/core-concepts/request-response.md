@@ -147,6 +147,12 @@ resp = (
 )
 ```
 
+A header name that is not valid, and a value that contains a control character
+(such as a line break) or a character outside latin-1, raise `ValueError`. This
+holds for every way to set a response header, cookies and redirects included, so
+user input cannot add headers of its own. Percent-encode it first:
+`Response.redirect(quote(target))`.
+
 `without_header(name)`, `delete_cookie(name)`, and `with_body(bytes_or_str)` round out the toolkit.
 
 Every `with_*` builder preserves the concrete response type. That means a custom

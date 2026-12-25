@@ -239,27 +239,30 @@ class StdlibJSONEncoder:
 
     name = "stdlib"
 
-    __slots__ = ("_default",)
+    __slots__ = ("_default", "_dumps", "_dumps_compact")
 
     def __init__(self, default: Any = None, *, fallback: str | None = None) -> None:
         # ``fallback`` pins this encoder's ``json_fallback`` policy; ``None``
         # follows the app that is encoding (``"dict"`` outside an app).
         self._default = _make_default(default, fallback)
-
-    def encode(self, value: Any) -> bytes:
+        # ``json.dumps`` builds a ``JSONEncoder`` on every call that passes
+        # options. Ours never change, so build the two encoders once; they keep
+        # no state between ``encode`` calls, so sharing them is reentrant.
+        #
         # ``ensure_ascii=False`` is slightly slower but produces the
         # correct UTF-8 byte stream for multilingual content. Matching
         # the behaviour of orjson / msgspec here means all three
         # encoders are byte-equivalent for typical payloads.
-        return _stdlib_json.dumps(value, default=self._default, ensure_ascii=False).encode("utf-8")
+        self._dumps = _stdlib_json.JSONEncoder(default=self._default, ensure_ascii=False).encode
+        self._dumps_compact = _stdlib_json.JSONEncoder(
+            default=self._default, separators=(",", ":"), ensure_ascii=False
+        ).encode
+
+    def encode(self, value: Any) -> bytes:
+        return self._dumps(value).encode("utf-8")
 
     def encode_compact(self, value: Any) -> bytes:
-        return _stdlib_json.dumps(
-            value,
-            default=self._default,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+        return self._dumps_compact(value).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------

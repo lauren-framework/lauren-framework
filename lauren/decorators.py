@@ -77,6 +77,10 @@ RAISES_META = "__lauren_raises__"
 CACHE_CONTROL_META = "__lauren_cache_control__"
 ETAG_META = "__lauren_etag__"
 REQUIRE_IF_MATCH_META = "__lauren_require_if_match__"
+# Markers of optional subsystems that the core has to recognise without importing them.
+WS_CONTROLLER_META = "__lauren_ws_controller__"
+#: Holds a ``lauren._cache._policy.CachePolicy`` on a handler function.
+CACHE_RESPONSE_META = "__lauren_cache_response__"
 
 #: Well-known ``@set_metadata`` key marking a route or controller as public.
 #: Guards that honour it (``ctx.get_metadata(PUBLIC_METADATA_KEY, False)``)
@@ -1815,8 +1819,8 @@ def set_metadata(key: Any, value: Any) -> Callable[[_T], _T]:
 
     *key* is a string (legacy: the last write on a target wins; a more
     specific level replaces a controller's value) or a typed key —
-    ``@set_metadata(Roles, ("admin",))`` is ``@Roles("admin")`` and
-    ``@set_metadata(IsPublic, True)`` is ``@IsPublic(True)``, with the key's
+    ``@set_metadata(roles, ("admin",))`` is ``@roles("admin")`` and
+    ``@set_metadata(is_public, True)`` is ``@is_public(True)``, with the key's
     stacking and merge rules. On classes only the class's **own** metadata is
     read and extended (strict inheritance); use ``@propagate_metadata(Parent)``
     to copy a parent's values deliberately.
