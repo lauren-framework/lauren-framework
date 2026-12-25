@@ -19,6 +19,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   function. They resolve to the same types.
 - The signature of an injectable class is read once instead of for each instance. Building a request-scoped instance
   takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
+  Changing `__signature__` or `__wrapped__` on the `__init__` function itself, or the code of a metaclass's `__call__`,
+  no longer does once the signature was read.
 
 ## [1.16.0] - 2026-12-25
 
