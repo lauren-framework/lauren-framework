@@ -285,6 +285,35 @@ _PUBSUB_CHECKS: dict[str, Callable[[MakeNodes, float], Awaitable[None]]] = {
 }
 
 
+async def _one_order(make: MakeNodes, settle: float) -> None:
+    topics = ["t1", "t2", "t3", "t4"]
+    async with (
+        _nodes(make, 3) as nodes,
+        nodes[0].subscribe(*topics) as first,
+        nodes[1].subscribe(topics[0]) as second,
+    ):
+        await second.add(*topics[1:])
+
+        async def talk(index: int) -> None:
+            for n in range(40):
+                topic = topics[(index + n) % len(topics)]
+                await nodes[index % len(nodes)].publish(_message(topic, f"{index}.{n}".encode()))
+
+        await asyncio.gather(*(talk(index) for index in range(6)))
+        # Accepted one after the other, on other topics and through other nodes.
+        for n in range(40):
+            await nodes[n % len(nodes)].publish(_message(topics[n * 3 % len(topics)], f"last.{n}".encode()))
+        orders = [[m.data for m in await _take(each, 280, settle)] for each in (first, second)]
+    _expect(orders[0] == orders[1], "two subscriptions receive the messages of all topics in the same order")
+    _expect(
+        orders[0][240:] == [f"last.{n}".encode() for n in range(40)],
+        "a message published after another one was accepted arrives after it, whatever their topics and nodes",
+    )
+
+
+_ORDER_CHECKS: dict[str, Callable[[MakeNodes, float], Awaitable[None]]] = {"one_order": _one_order}
+
+
 # ---------------------------------------------------------------------------
 # History checks (backends implementing HistoryPubSub)
 # ---------------------------------------------------------------------------
@@ -451,6 +480,8 @@ _PRESENCE_CHECKS: dict[str, Callable[[PresenceStore, Advance | None], Awaitable[
 
 #: Names of the checks every ``PubSub`` must pass, for ``pytest.mark.parametrize``.
 PUBSUB_CONTRACT_CHECKS: tuple[str, ...] = tuple(_PUBSUB_CHECKS)
+#: Names of the additional checks for a backend used with ``SocketIORecovery(shared=True)``.
+ORDER_CONTRACT_CHECKS: tuple[str, ...] = tuple(_ORDER_CHECKS)
 #: Names of the additional checks a ``HistoryPubSub`` must pass.
 HISTORY_CONTRACT_CHECKS: tuple[str, ...] = tuple(_HISTORY_CHECKS)
 #: Names of the checks a ``PresenceStore`` must pass.
@@ -471,10 +502,11 @@ async def run_pubsub_contract(
     """Run contract checks against backends from ``make_nodes``; return the names run.
 
     Runs :data:`PUBSUB_CONTRACT_CHECKS` by default; name
-    :data:`HISTORY_CONTRACT_CHECKS` too for a backend that keeps history. The
+    :data:`HISTORY_CONTRACT_CHECKS` too for a backend that keeps history, and
+    :data:`ORDER_CONTRACT_CHECKS` for one that Socket.IO clients move over. The
     first violation raises :class:`AssertionError`.
     """
-    known = {**_PUBSUB_CHECKS, **_HISTORY_CHECKS}
+    known = {**_PUBSUB_CHECKS, **_ORDER_CHECKS, **_HISTORY_CHECKS}
     names = _select(checks, _PUBSUB_CHECKS, known)
     for name in names:
         await known[name](make_nodes, settle)
@@ -504,6 +536,7 @@ async def run_presence_store_contract(
 
 __all__ = [
     "HISTORY_CONTRACT_CHECKS",
+    "ORDER_CONTRACT_CHECKS",
     "PRESENCE_CONTRACT_CHECKS",
     "PUBSUB_CONTRACT_CHECKS",
     "run_presence_store_contract",

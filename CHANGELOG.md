@@ -21,6 +21,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
   as before. `Json[...]` had no effect there until now, so a handler that already uses it
   starts to validate.
+- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
+  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
+  backend that connects the workers. The old worker must still be running: after a deploy or a crash, clients get a new
+  connection (`docs/guides/socketio.md`).
+- `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
+  messages of all topics in one order, which `shared=True` needs.
 
 ### Changed
 

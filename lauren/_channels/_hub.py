@@ -50,6 +50,7 @@ from ._types import (
     EVENT_GAP,
     EVENT_LAGGED,
     EVENT_PRESENCE_DIFF,
+    INTERNAL_PREFIX,
     USER_PREFIX,
     ChannelMessage,
     GlobTable,
@@ -88,7 +89,7 @@ class _Topic:
 
     def __init__(self) -> None:
         self.members: dict[str, Connection] = {}
-        self.streams: set[_Stream] = set()
+        self.streams: set[Any] = set()  # ``_Stream``, or a listener of the framework
         #: Members that lost their connection and may come back, by its id.
         self.away: dict[str, Connection] = {}
 
@@ -240,6 +241,8 @@ class Channels:
         self._started = False
         self._draining = False
         self._closed = False
+        #: Set when Socket.IO clients may move between workers (``lauren._socketio_handover``).
+        self._handover: Any = None
         self.presence = Presence(
             self,
             presence,
@@ -384,7 +387,11 @@ class Channels:
 
     def local_topics(self) -> list[str]:
         """The topics with a member or stream on this node."""
-        return [topic for topic, entry in self._topics.items() if entry.members or entry.streams]
+        return [
+            topic
+            for topic, entry in self._topics.items()
+            if (entry.members or entry.streams) and not topic.startswith(INTERNAL_PREFIX)
+        ]
 
     def local_members(self, topic: str) -> list[WebSocket]:
         """The WebSockets on ``topic`` connected to this node (see ``presence.list`` for all nodes)."""
@@ -538,6 +545,24 @@ class Channels:
             if topic not in self._topics:
                 self._spawn(self._release(topic))
 
+    def _listen(self, topic: str, handover: Any) -> None:
+        """Before the start: pass what other nodes publish on ``topic`` to ``handover.offer``."""
+        self._handover = handover
+        self._topics.setdefault(topic, _Topic()).streams.add(handover)
+
+    async def _hold(self, ws: Any, topics: list[str], parked: list[Any]) -> _ParkedConnection:
+        """Subscribe to the topics of a client that comes from another node, as if it were away here.
+
+        The result is in ``parked`` before anything is awaited, for the caller to drop.
+        """
+        rooms = _ParkedConnection(self, Connection(ws, None), tuple(topics))  # type: ignore[arg-type]
+        parked.append(rooms)
+        for topic in topics:
+            self._topics.setdefault(topic, _Topic()).away[rooms.connection.id] = rooms.connection
+        for topic in topics:
+            await self._sync_interest(topic)
+        return rooms
+
     def _forget_away(self, parked: _ParkedConnection) -> None:
         for topic in parked.topics:
             entry = self._topics.get(topic)
@@ -617,13 +642,20 @@ class Channels:
     async def _publish(self, message: ChannelMessage, *, retain: bool = True) -> int:
         self._check_open()
         history = self._history.match(message.topic) if retain and self._history else None
-        if history is not None:
-            # The id must be known before local subscribers see the message.
-            message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
-            delivered = self._deliver(replace(message, id=message_id))
-        else:
-            delivered = self._deliver(message)
-            await self._pubsub.publish(message)
+        sent = None
+        if self._handover is not None:
+            message, sent = self._handover.sending(message)
+        try:
+            if history is not None:
+                # The id must be known before local subscribers see the message.
+                message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
+                delivered = self._deliver(replace(message, id=message_id))
+            else:
+                delivered = self._deliver(message)
+                await self._pubsub.publish(message)
+        finally:
+            if sent is not None:
+                sent.set_result(None)
         # Let the writers run: a burst of broadcasts must not fill buffers by itself.
         await asyncio.sleep(0)
         return delivered
@@ -702,7 +734,10 @@ class Channels:
             protocol = connection.ws._protocol
             key = id(protocol)
             if key not in frames:
-                frames[key] = self._message_frame(protocol, message)
+                frame = self._message_frame(protocol, message)
+                if self._handover is not None:
+                    frame = self._handover.keyed(protocol, frame, message)
+                frames[key] = frame
             frame = frames[key]
             if frame is None:
                 continue
@@ -717,7 +752,10 @@ class Channels:
                     continue
                 protocol = connection.ws._protocol
                 if id(protocol) not in frames:
-                    frames[id(protocol)] = self._message_frame(protocol, message)
+                    frame = self._message_frame(protocol, message)
+                    if self._handover is not None:
+                        frame = self._handover.keyed(protocol, frame, message)
+                    frames[id(protocol)] = frame
                 connection.ws._recovery.keep(frames[id(protocol)])
         for stream in tuple(entry.streams):
             stream.offer(message)

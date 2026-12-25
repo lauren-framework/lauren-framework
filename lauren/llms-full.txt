@@ -6659,6 +6659,11 @@ in the `connect` handler, which runs either way, like the client's `socket.recov
 * A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
   credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
   handle `conn.recovered == False`.
+* `SocketIORecovery(shared=True, ask_timeout=1.0)`: a client may come back to another worker.
+  Needs `ChannelsModule` with a `PubSub` that connects the workers and passes
+  `ORDER_CONTRACT_CHECKS` (one order over all topics). The old worker must still run: a deploy
+  or crash means a new connection. State must be plain JSON, and rooms of a plain
+  `BroadcastGroup` stay behind.
 * Guards run again. Presence is not restored: track it in `connect`.
 * Events without an acknowledgement carry an offset as an extra last argument. `pid` and
   `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
@@ -6975,7 +6980,7 @@ comes from an extension package or your own implementation of the protocol.
 
 `lauren.testing.channels_contract` is the suite every backend must pass:
 `run_pubsub_contract(make_nodes, *, checks=None, settle=5.0)` with
-`PUBSUB_CONTRACT_CHECKS` and `HISTORY_CONTRACT_CHECKS`, and
+`PUBSUB_CONTRACT_CHECKS`, `HISTORY_CONTRACT_CHECKS` and `ORDER_CONTRACT_CHECKS`, and
 `run_presence_store_contract(make_store, *, advance=None, checks=None)` with
 `PRESENCE_CONTRACT_CHECKS`.
 
