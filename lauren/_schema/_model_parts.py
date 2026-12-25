@@ -12,10 +12,12 @@ What counts as a refusal:
 * no member of a union with a model accepts the value.
 
 A wrong scalar beside a model, a missing or surplus field of a dataclass around it and an unconvertible dict key do not
-count: they belong to stdlib types.
+count: they belong to stdlib types. Nor does a value that Pydantic accepts for a stdlib type and the native validator
+does not, such as a Unix timestamp for ``Model | datetime`` (:mod:`lauren._schema._lenient`).
 
-A WebSocket payload or stream item is different: Pydantic refuses invalid stdlib values there in warn mode too. Where it
-is not installed or does not handle the type, :func:`whole_check` lets the native validator do the same.
+A WebSocket payload or stream item is different: Pydantic refuses invalid stdlib values there in warn mode too, and
+there is nothing left to check. Where it is not installed or does not handle the type, :func:`whole_check` refuses the
+same values.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from typing import Any
 
 from ._backends import MsgspecStructNode, PydanticAdapterNode, PydanticModelNode
 from ._issues import ValidationIssue, _Invalid
+from ._lenient import lenient
 from ._nodes import (
     ConstrainedNode,
     DictNode,
@@ -93,11 +96,14 @@ def _holds_model(node: Node) -> bool:
 
 
 def whole_check(node: Node) -> ModelCheck:
-    """Whatever ``node`` refuses is a refusal."""
+    """Whatever ``node`` refuses is a refusal, unless Pydantic would accept it for a stdlib type."""
+    made: list[Node] = []
 
     def check(value: Any) -> list[ValidationIssue]:
+        if not made:  # few apps ever get here
+            made.append(lenient(node))
         try:
-            node.validate(value)
+            made[0].validate(value)
         except _Invalid as exc:
             return exc.issues
         return []

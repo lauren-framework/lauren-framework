@@ -1196,6 +1196,7 @@ exit).
   `_params.py` (per-parameter plans, warn/enforce strategies, 422 aggregation),
   `_fits.py` (warn mode's quick check that a value has no issues),
   `_model_parts.py` (warn mode: does a model inside another type refuse the value),
+  `_lenient.py` (warn mode: scalars that Pydantic accepts and the native validator does not),
   `_backends.py` (pydantic / msgspec + error translation), `_jsonschema.py`.
 - `llms-full.txt` — machine-readable reference, the source of truth
   for what the public API is supposed to do.
