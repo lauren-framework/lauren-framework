@@ -56,6 +56,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Protocol,
     Self,
     TypeVar,
 )
@@ -1140,6 +1141,17 @@ def _encode_json(data: Any, encoder: Any = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+class HasWebSocket(Protocol):
+    """What stands for a :class:`WebSocket` in groups and channels, such as a ``SocketIOConnection``."""
+
+    @property
+    def websocket(self) -> WebSocket: ...
+
+
+#: A connection where a group or ``Channels`` takes one.
+AnyWebSocket = WebSocket | HasWebSocket
+
+
 class BroadcastGroup:
     """A named set of :class:`WebSocket` connections.
 
@@ -1182,20 +1194,25 @@ class BroadcastGroup:
 
     # -- Membership -------------------------------------------------------
 
-    async def subscribe(self, group: str, ws: WebSocket) -> None:
+    async def subscribe(self, group: str, ws: AnyWebSocket) -> None:
         """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected.
 
         Here and in the other methods, ``ws`` may be a ``SocketIOConnection``.
+
+        A member may subscribe before it is accepted. It gets what is sent after ``accept()``.
         """
-        ws = socket_of(ws)
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            add_hook = getattr(ws, "_add_close_hook", None)
+            add_hook = getattr(socket, "_add_close_hook", None)
             if add_hook is not None and not add_hook(
-                self, lambda: self.unsubscribe_all(ws) if ws._recovery is None else self._disconnected(ws)
+                self,
+                lambda: (
+                    self.unsubscribe_all(socket) if socket._recovery is None else self._disconnected(socket)
+                ),
             ):
                 return
-            self._members.setdefault(group, set()).add(ws)
-            self._joined.setdefault(ws, set()).add(group)
+            self._members.setdefault(group, set()).add(socket)
+            self._joined.setdefault(socket, set()).add(group)
 
     def _discard(self, group: str, ws: WebSocket) -> None:
         """Remove one membership (the lock is held); empty groups disappear."""
@@ -1210,23 +1227,23 @@ class BroadcastGroup:
             if not bucket:
                 del self._members[group]
 
-    async def unsubscribe(self, group: str, ws: WebSocket) -> None:
+    async def unsubscribe(self, group: str, ws: AnyWebSocket) -> None:
         """Remove ``ws`` from ``group``. Safe to call if not a member."""
-        ws = socket_of(ws)
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            self._discard(group, ws)
+            self._discard(group, socket)
 
-    async def unsubscribe_all(self, ws: WebSocket) -> None:
+    async def unsubscribe_all(self, ws: AnyWebSocket) -> None:
         """Remove ``ws`` from every group it's a member of.
 
         Called automatically after ``@on_disconnect``; call it yourself only to
         leave every group while staying connected, or to announce a departure to
         the remaining members from ``@on_disconnect``.
         """
-        ws = socket_of(ws)
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            for group in tuple(self._joined.get(ws, ())):
-                self._discard(group, ws)
+            for group in tuple(self._joined.get(socket, ())):
+                self._discard(group, socket)
 
     async def _disconnected(self, ws: WebSocket) -> None:
         """Close hook of a member: it leaves its groups, or keeps its places while it may come back."""
@@ -1257,7 +1274,7 @@ class BroadcastGroup:
         message: Any,
         *,
         as_bytes: bool = False,
-        exclude: WebSocket | None = None,
+        exclude: AnyWebSocket | None = None,
     ) -> int:
         """Deliver ``message`` to every subscriber of ``group``.
 
@@ -1311,6 +1328,8 @@ class BroadcastGroup:
                     await ws.send_json(message)
                 sent += 1
             except Exception:
+                if getattr(ws, "_state_code", None) == WebSocket.STATE_CONNECTING:
+                    continue  # not accepted yet, so not dead either
                 recovery = getattr(ws, "_recovery", None)
                 if recovery is not None and await recovery.send_late(frame):
                     continue  # its client gets the message when it is back
@@ -1341,7 +1360,7 @@ class BroadcastGroup:
         wrap = getattr(protocol, "encode_unnamed", None)
         return text if wrap is None else wrap(text, is_json=is_json)
 
-    async def emit(self, group: str, event: str, *args: Any, exclude: WebSocket | None = None) -> int:
+    async def emit(self, group: str, event: str, *args: Any, exclude: AnyWebSocket | None = None) -> int:
         """Send ``event`` with ``args`` to every subscriber of ``group``; returns how many got it.
 
         Each member receives it in the format of its own gateway. A Socket.IO client's
@@ -1376,13 +1395,15 @@ class BroadcastGroup:
                 await ws.send_frame(frame)
                 sent += 1
             except Exception:
+                if ws._state_code == WebSocket.STATE_CONNECTING:
+                    continue
                 if ws._recovery is None or not await ws._recovery.send_late(frame):
                     dead.append(ws)
         await self._evict(group, dead)
         return sent
 
     async def _receivers(
-        self, group: str, exclude: WebSocket | None
+        self, group: str, exclude: AnyWebSocket | None
     ) -> tuple[list[WebSocket], list[WebSocket]]:
         """The members, and those who are away but may come back."""
         exclude = socket_of(exclude)
@@ -1598,6 +1619,7 @@ __all__ = [
     # Runtime
     "WebSocket",
     "BroadcastGroup",
+    "AnyWebSocket",
     # Wire protocol, replies and limits
     "ControlFrame",
     "InboundFrame",

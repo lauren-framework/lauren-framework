@@ -327,6 +327,11 @@ class AppModule:
 | `group.groups()` | List active group names. |
 | `group.member_count(name)` | Count subscribers in a group. |
 
+A gateway may subscribe a connection before `ws.accept()`, or leave accepting to the framework. The connection is a member
+from then on, but it cannot receive anything yet: a `broadcast` or `emit` sent before `accept()` skips it, does not count
+it and does not remove it. Accept first when the client must not miss anything. With `ChannelsModule`, such messages wait
+and go out after `accept()`.
+
 ### Multi-worker production
 
 The default `BroadcastGroup` connects the clients of **one process**. Import `ChannelsModule` with a networked backend and the injected `BroadcastGroup` reaches every worker, with no change to the gateway:

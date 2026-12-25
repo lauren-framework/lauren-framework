@@ -5561,6 +5561,9 @@ injectable.
 | `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
 
+A member that subscribed before `accept()` stays a member and gets what is sent after it
+(with `ChannelsModule`, earlier messages wait for it).
+
 Groups live in one process. With `ChannelsModule` imported (see
 [Real-Time Channels](#real-time-channels)) the injected `BroadcastGroup` reaches
 every worker; the same controller code works unchanged.

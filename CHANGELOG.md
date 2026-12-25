@@ -155,6 +155,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A WebSocket that subscribed to a `BroadcastGroup` before `accept()` was taken for dead and removed by a broadcast sent
+  in between. It stays a member now, and gets what is sent after `accept()`.
+- The type hints of `BroadcastGroup`, `Channels` and `Presence` methods allow a `SocketIOConnection`, which they already
+  accepted. If you override such a method, widen its parameter to `lauren.websockets.AnyWebSocket`.
 - `conn.emit`, `conn.call`, `conn.send_ack` and returned Socket.IO acknowledgements accept what the app's JSON encoder
   can encode: Pydantic models, dataclasses, datetimes and the types of your own `default=`. They raised `TypeError`.
 - `BroadcastGroup` methods accept a `SocketIOConnection` in place of its `websocket`, as `Channels` does. `subscribe`
