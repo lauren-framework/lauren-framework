@@ -122,15 +122,15 @@ restricted → either matches. Preview with
 default `InMemorySchedulerLock` is per process — pass a shared one:
 
 ```python fragment
-class RedisSchedulerLock:
-    async def acquire(self, key: str, *, ttl: float) -> bool:
-        return bool(await redis.set(key, "1", nx=True, px=int(ttl * 1000)))
+shared = RedisStore("redis://redis:6379/0")          # any Store that all workers share
 
-    async def release(self, key: str) -> None:
-        await redis.delete(key)
-
-ScheduleModule.for_root(lock=RedisSchedulerLock())
+StoresModule.for_root(default=shared)                # starts and closes the store
+ScheduleModule.for_root(lock=StoreSchedulerLock(shared))
 ```
+
+Exclusive `@interval` jobs on a shared lock fire at the multiples of their interval since 1970 (UTC), not at startup.
+While a run is going (`max_instances=1`), no other worker starts the job's next fire; the lock is renewed until the run
+ends, so give jobs a `timeout`. A custom lock with only `acquire` / `release` claims single fires.
 
 Or run jobs in one process: `ScheduleModule.for_root(enabled=False)` /
 `LaurenFactory.create(..., scheduler=False, hosted_services=False)` in the web

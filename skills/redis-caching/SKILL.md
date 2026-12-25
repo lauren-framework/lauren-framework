@@ -30,6 +30,12 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+_EXPIRE_IF_EQUAL = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+"""
 
 # The TTL applies only when the key is new, in one step with the addition.
 _INCR = """
@@ -101,6 +107,9 @@ class RedisStore:
 
     async def delete_if_equal(self, key: str, expected: bytes) -> bool:
         return bool(await self._r.eval(_DELETE_IF_EQUAL, 1, key, expected))
+
+    async def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool:   # optional: Lock(renew=True)
+        return bool(await self._r.eval(_EXPIRE_IF_EQUAL, 1, key, expected, _ms(ttl)))
 
     def namespace(self, prefix: str) -> PrefixedStore:
         return PrefixedStore(self, prefix)

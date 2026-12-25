@@ -256,6 +256,10 @@ def interval(
     ``mode="fixed_rate"`` fires on a grid anchored at startup (``READY``) plus
     ``initial_delay``, so the first run is ``initial_delay`` seconds after
     startup; ``"fixed_delay"`` waits ``seconds`` after each run completes.
+    With ``exclusive=True`` and a lock that workers share, a ``"fixed_rate"``
+    job fires at the multiples of ``seconds`` since 1970-01-01 UTC instead (a
+    minute: at second 0), the first time ``initial_delay`` or more after
+    startup, so that all workers have the same fires.
     ``seconds`` / ``initial_delay`` / ``timeout`` / ``jitter`` /
     ``misfire_grace`` take seconds or a :class:`~datetime.timedelta`. See
     :func:`cron` for the common options. Requires ``ScheduleModule.for_root()``.

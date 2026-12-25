@@ -20,6 +20,10 @@ A backend may also define ``async def startup(self)`` and
 ``async def aclose(self)``; :class:`~lauren.stores.StoresModule` and
 ``SessionConfig(store=...)`` run them with the app's lifecycle.
 
+Optional as well: ``async def expire_if_equal(self, key, expected, ttl) -> bool``
+sets a new TTL only when the key holds ``expected``, atomically. ``Lock(renew=True)``
+and ``@idempotent`` renew with it, and with ``get`` then ``expire`` without it.
+
 #### `Store.get`
 
 ```python
@@ -143,6 +147,14 @@ def exists(self, key: str) -> bool
 def expire(self, key: str, ttl: float) -> bool
 ```
 
+#### `PrefixedStore.expire_if_equal`
+
+```python
+def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool
+```
+
+Renew ``key`` while it holds ``expected``; atomic when the base store's method is.
+
 #### `PrefixedStore.ttl`
 
 ```python
@@ -231,6 +243,14 @@ def exists(self, key: str) -> bool
 ```python
 def expire(self, key: str, ttl: float) -> bool
 ```
+
+#### `MemoryStore.expire_if_equal`
+
+```python
+def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool
+```
+
+Set a new TTL only when the key holds ``expected`` (atomic).
 
 #### `MemoryStore.ttl`
 
@@ -325,7 +345,7 @@ def names(self) -> tuple[str, ...]
 ### `Lock`
 
 ```python
-class Lock(store: Store, name: str, ttl: float, wait: float | None = None, poll_interval: float = 0.05)
+class Lock(store: Store, name: str, ttl: float, wait: float | None = None, poll_interval: float = 0.05, renew: bool = False)
 ```
 
 Async context manager holding the store key ``"lock:<name>"`` for at most ``ttl`` seconds.
@@ -333,8 +353,15 @@ Async context manager holding the store key ``"lock:<name>"`` for at most ``ttl`
 ``wait`` (seconds) is how long :meth:`acquire` keeps retrying, with
 capped exponential backoff starting at ``poll_interval``; ``None`` or
 ``0`` tries once. ``async with`` raises :class:`TimeoutError` when the
-lock could not be acquired. Pick a ``ttl`` longer than the critical
-section: the lease is not extended automatically.
+lock could not be acquired.
+
+``renew=False``: the lease ends after ``ttl``, also while the holder still
+works, so pick a ``ttl`` longer than the critical section. ``renew=True``
+extends it every ``ttl / 3`` until :meth:`release` or the end of the
+block; a holder that hangs then keeps the lock for as long as it hangs.
+The lock can still be lost, for example when the store is unreachable or
+the event loop is blocked for longer than ``ttl``. The holder keeps
+running: check :attr:`lost` before a step that must not run twice.
 
 #### `Lock.acquire`
 

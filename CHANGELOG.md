@@ -27,6 +27,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   connection (`docs/guides/socketio.md`).
 - `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
   messages of all topics in one order, which `shared=True` needs.
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+- `StoreSchedulerLock(store)` makes `exclusive=True` jobs run on one worker when all workers share a store. While a job
+  runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
+  (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
+  method to get the same.
 
 ### Changed
 
@@ -48,6 +57,27 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - With `versioning=` by header, query parameter, media type or a custom function, a refused request (404, 405, an
   unsupported version, a CORS preflight) no longer tries every API version. Its cost used to grow with the number of
   versions, up to about three times for 20 of them, and now stays the same. Responses are unchanged.
+- `@interval` jobs with `exclusive=True` ran once per worker, because each worker counted from its own start. With a lock
+  that workers share, they now fire at the multiples of the interval since 1970-01-01 UTC, so each fire runs once
+  (`docs/guides/scheduling.md`). Jobs on the default in-memory lock, jobs without `exclusive` and `mode="fixed_delay"`
+  still count from the start. What apps with a shared lock notice, also with a single worker:
+    - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
+    - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
+      at 00:00 UTC.
+
+### Fixed
+
+- Schedulers that share one `InMemorySchedulerLock` in a process no longer run an exclusive job twice at the same time
+  when it takes longer than its interval.
+- During shutdown, a worker no longer deletes another worker's claim on an exclusive job when its own had run out.
+- One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
+  lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
+  with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
+  few seconds behind. The claim now lasts until after the next fire. What apps notice:
+    - `SchedulerLock.acquire` gets a longer `ttl`. Custom locks need no change.
+    - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
+    - Until every worker has this version, a fire that an older worker claimed can still run twice.
+    - The scheduling guide lists what `exclusive` guarantees and what it does not.
 
 ## [1.16.1] - 2026-12-25
 

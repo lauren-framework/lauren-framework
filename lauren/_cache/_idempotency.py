@@ -5,11 +5,11 @@ the cache's store; ``D = sha256(scope, K)``):
 
 1. ``rec:D`` holds a completed response → replay it when the payload
    fingerprint matches, else ``422``.
-2. Otherwise take the lease ``lock:D`` with ``set_if_absent``; when another
-   request holds it → ``409`` with ``Retry-After``.
+2. Otherwise take the :class:`~lauren.stores.Lock` ``lock:D``, renewed while the
+   handler runs; when another request holds it → ``409`` with ``Retry-After``.
 3. Re-check ``rec:D`` (the holder may have finished in between), run the
    handler, store the response when its status is below 500 and it is not
-   streamed, release the lease with ``delete_if_equal``.
+   streamed, release the lock.
 
 A handler that raises stores nothing, so a retry runs again.
 
@@ -22,13 +22,12 @@ import asyncio
 import hashlib
 import json
 import logging
-import secrets
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NamedTuple
 
 from .._sessions._session import Session
 from ..exceptions import BadRequestError, ConflictError, HTTPError
-from .._stores._protocol import Store
+from .._stores._lock import Lock
 from ..types import CallHandler, ExecutionContext, Request, Response
 from ._policy import IdempotencyPolicy
 from ._response import decode_response, encode_response
@@ -84,51 +83,6 @@ def caller_of(request: Request) -> Caller:
     return Caller(_sha256(json.dumps(material)) if material else "", _sha256(cookies) if cookies else "")
 
 
-class _Lease:
-    """The claim on a key: renewed while the handler runs, gone ``ttl`` after the process died."""
-
-    __slots__ = ("_key", "_loop", "_renewal", "_store", "_timer", "_token", "_ttl")
-
-    def __init__(self, store: Store, key: str, token: bytes, ttl: float) -> None:
-        self._store = store
-        self._key = key
-        self._token = token
-        self._ttl = ttl
-        self._loop = asyncio.get_running_loop()
-        self._renewal: asyncio.Task[None] | None = None
-        self._schedule()
-
-    def _schedule(self) -> None:
-        # A third: one renewal may fail before the lease runs out.
-        self._timer = self._loop.call_later(self._ttl / 3, self._start_renewal)
-
-    def _start_renewal(self) -> None:
-        self._renewal = self._loop.create_task(self._renew())
-
-    async def _renew(self) -> None:
-        try:
-            if await self._store.get(self._key) != self._token:
-                _log.warning("the key of a running @idempotent request expired; a retry may run it again")
-                return
-            await self._store.expire(self._key, self._ttl)
-        except Exception:
-            _log.exception("could not renew the key of a running @idempotent request")
-        self._schedule()
-
-    async def stop(self) -> None:
-        self._timer.cancel()
-        if self._renewal is not None and not self._renewal.done():
-            self._renewal.cancel()
-            await asyncio.wait((self._renewal,))
-            self._timer.cancel()
-
-    async def release(self) -> None:
-        try:
-            await self._store.delete_if_equal(self._key, self._token)
-        except Exception:
-            _log.exception("could not release the key of an @idempotent request; it expires by itself")
-
-
 class IdempotencyInterceptor:
     """Serves ``@idempotent`` routes; the factory makes it the route's innermost interceptor."""
 
@@ -177,7 +131,7 @@ class IdempotencyInterceptor:
             digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}")
             if caller == ("", "") and context.handler_func in self._guarded:
                 self._warn_unknown_caller(context)
-        record_key, lock_key = f"rec:{digest}", f"lock:{digest}"
+        record_key = f"rec:{digest}"
         fingerprint = request_fingerprint(
             request, context.route_template or request.path, await request.body()
         )
@@ -187,15 +141,14 @@ class IdempotencyInterceptor:
             return replay
         if caller is not None:
             await self._refuse_unknown_owner(raw_key, fingerprint, policy)
-        token = secrets.token_hex(16).encode("ascii")
-        if not await self._store.set_if_absent(lock_key, token, ttl=policy.lock_ttl):
+        lock = Lock(self._store, digest, ttl=policy.lock_ttl, renew=True)
+        if not await lock.acquire():
             raise ConflictError(
                 f"a request with this {policy.header} is still being processed; retry later",
                 code="idempotency_key_in_use",
                 detail={"header": policy.header},
                 headers={"retry-after": "1"},
             )
-        lease = _Lease(self._store, lock_key, token, policy.lock_ttl)
         response: Response | None = None
         extra: dict[str, Any] = {"f": fingerprint}
         if caller is not None:
@@ -209,21 +162,20 @@ class IdempotencyInterceptor:
         finally:
             # A task of its own: a time budget that runs out now must neither lose the
             # response of a handler that has finished nor leave the key locked.
-            settling = asyncio.ensure_future(self._settle(lease, record_key, response, extra, policy))
+            settling = asyncio.ensure_future(self._settle(lock, record_key, response, extra, policy))
             self._settling.add(settling)
             settling.add_done_callback(self._settling.discard)
             await asyncio.shield(settling)
 
     async def _settle(
         self,
-        lease: _Lease,
+        lock: Lock,
         record_key: str,
         response: Response | None,
         extra: dict[str, Any],
         policy: IdempotencyPolicy,
     ) -> None:
         """Store the outcome and release the key; a failing store is logged, never raised."""
-        await lease.stop()
         if response is not None and response.status < 500:
             stored = response.stream_body is None and await self._record(
                 record_key, encode_response(response, extra=extra), policy
@@ -233,8 +185,13 @@ class IdempotencyInterceptor:
                 # status is for workers with an older lauren, which would replay this record.
                 marker = encode_response(Response(b"", status=409), extra={**extra, "n": 1})
                 if not await self._record(record_key, marker, policy):
-                    return  # keep the lease: until it expires, no retry runs the handler again
-        await lease.release()
+                    # Keep the key locked: until the lease ends, no retry runs the handler again.
+                    await lock._stop_renewal()
+                    return
+        try:
+            await lock.release()
+        except Exception:
+            _log.exception("could not release the key of an @idempotent request; it expires by itself")
 
     async def _record(self, record_key: str, payload: bytes, policy: IdempotencyPolicy) -> bool:
         try:

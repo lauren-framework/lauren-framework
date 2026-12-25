@@ -368,7 +368,7 @@ class SchedulingRuntime:
         if sched.firing and exclusive and isinstance(sched.lock, InMemorySchedulerLock):
             self._logger.log(
                 f"{len(exclusive)} exclusive job(s) use the in-memory scheduler lock: exclusivity is per "
-                "process, so with several workers each one runs them (share a store-backed SchedulerLock or "
+                "process, so with several workers each one runs them (pass a StoreSchedulerLock over a shared store, or "
                 "run scheduled work in one process)",
                 context="Scheduler",
                 jobs=exclusive,

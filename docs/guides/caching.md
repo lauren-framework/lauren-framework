@@ -100,6 +100,9 @@ class Store(Protocol):
     def namespace(self, prefix: str) -> Store: ...
 ```
 
+A store may also define `expire_if_equal(key, expected, ttl) -> bool`, which sets a new TTL only when the key holds
+`expected`. It is optional, and [renewed locks](#locks) are safer with it.
+
 | Operation | Semantics |
 |---|---|
 | `get` / `set` / `delete` / `exists` | Bytes values, string keys; `delete` returns how many keys existed. |
@@ -441,6 +444,34 @@ async with Lock(store, "nightly-report", ttl=300, wait=5):
     await build_report()          # TimeoutError if the lock stayed taken for 5 s
 ```
 
+### Work that may take longer than the `ttl`
+
+By default the lock ends after `ttl`, even if the holder is still working, and then a second worker can start the same
+job. With `renew=True` lauren extends the lock every `ttl / 3` while the block runs:
+
+<!-- docs-contract: fragment -->
+```python
+async with Lock(store, "nightly-report", ttl=30, renew=True) as lock:
+    report = await build_report()
+    if lock.lost:
+        raise RuntimeError("another worker may have taken over")
+    await publish(report)
+```
+
+- Renewal ends with the block, also when the block raises or is cancelled. After a crash the lock is free within `ttl`,
+  so a short `ttl` is fine.
+- A block shorter than `ttl / 3` makes no extra store calls.
+- A lock can still be lost: when the store is unreachable or the event loop is blocked for `ttl`, or when the store
+  drops the key. Lauren then logs a warning and sets `lock.lost`, but does not stop your code. Check `lock.lost` before
+  each step that must not happen twice. It makes no store call, and after the block it says whether the lock was held to
+  the end. `lost` also works without `renew=True`.
+- `renew=True` is opt-in because without it `ttl` also limits a holder that hangs. A renewed lock stays taken for as
+  long as its holder hangs, so give the work itself a time limit, for example with `asyncio.timeout()`. With `acquire()`
+  instead of `async with`, renewal runs until `release()`.
+- Renewing is one atomic step when the store has `expire_if_equal`, as `MemoryStore` does. With other stores it is `get`
+  and then `expire`. If the lock changes hands between the two calls, the new holder's remaining time is set to `ttl`
+  once; the lock itself stays with the new holder.
+
 The same two primitives give other features a distributed lock. A scheduler's
 single-runner lock (`acquire(key, *, ttl) -> bool`, `release(key)`), for
 example, plugs into any store like this:
@@ -503,6 +534,7 @@ class RedisStore:
 
     # … set / delete / exists / expire / ttl / incr (a Lua script: the TTL applies only to
     #   a new key) / delete_if_equal (a Lua compare-and-delete) …
+    #   optional: expire_if_equal (a Lua compare-and-pexpire), for atomic lock renewal
 
     def namespace(self, prefix: str) -> PrefixedStore:
         return PrefixedStore(self, prefix)
