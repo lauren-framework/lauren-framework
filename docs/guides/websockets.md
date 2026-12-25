@@ -322,9 +322,15 @@ class AppModule:
 | `await group.subscribe(name, ws)` | Add `ws` to `name`. Idempotent. |
 | `await group.unsubscribe(name, ws)` | Remove. Safe even if not a member. |
 | `await group.unsubscribe_all(ws)` | Leave every group. Runs by itself after `@on_disconnect`. |
-| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber. Returns the count of frames actually sent. Detects and prunes dead sockets automatically. |
+| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber. Returns the count of frames actually sent. Detects and prunes dead sockets automatically. A message that cannot be encoded raises, and nobody gets it. |
+| `await group.emit(name, event, *args, exclude=None)` | Send a named event, in each subscriber's own wire format. Plain gateways get what `ws.emit(event, data)` sends; for Socket.IO see [its guide](socketio.md#broadcasting-with-broadcastgroup). |
 | `group.groups()` | List active group names. |
 | `group.member_count(name)` | Count subscribers in a group. |
+
+A gateway may subscribe a connection before `ws.accept()`, or leave accepting to the framework. The connection is a member
+from then on, but it cannot receive anything yet: a `broadcast` or `emit` sent before `accept()` skips it, does not count
+it and does not remove it. Accept first when the client must not miss anything. With `ChannelsModule`, such messages wait
+and go out after `accept()`.
 
 ### Multi-worker production
 
@@ -1059,6 +1065,7 @@ app = LaurenFactory.create(
 
 * `drain_timeout` of `shutdown()` bounds the whole: if `spread + grace` is longer, the spread is shortened first. A connection cut short may miss part of its cleanup.
 * With `WsConcurrency`, the frames that were already read finish too.
+* A handler that works for a long time can [end itself](server-sent-events.md#ending-long-work-yourself): `ctx.stopping` of its `ctx: RequestContext` turns `True`, and what it still sends arrives before the close frame.
 * New upgrades are refused with a `503`, or a rejected handshake (`403`) on servers without the ASGI extension `websocket.http.response`.
 * `app.begin_draining()` alone only fails readiness: connections stay open and upgrades are accepted.
 * Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. A connection with several [namespaces](socketio.md#namespaces) is one connection here: it closes once, after the handlers of every namespace finished. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
@@ -1080,7 +1087,29 @@ async def handle_signals(event: StartupComplete) -> None:
 
 Install it while the app starts, as here: uvicorn's handlers are in place then. During `shutdown_delay` readiness fails and everything is still served. A second signal goes straight to uvicorn. Without `hand_over=True`, the handlers replace uvicorn's, and the server keeps running after the app has stopped; a `RuntimeWarning` says so.
 
-**Your own runner, or hypercorn:** await `app.close_connections()` before the server stops:
+**hypercorn:** start it from Python with `serve_hypercorn`:
+
+<!-- docs-contract: fragment -->
+```python
+import asyncio
+
+from hypercorn.config import Config
+from lauren.servers import serve_hypercorn
+
+config = Config()
+config.bind = ["0.0.0.0:8000"]
+config.graceful_timeout = 20  # seconds the remaining requests have; hypercorn's default is 3
+
+asyncio.run(serve_hypercorn(app, config, shutdown_delay=5))
+```
+
+On the first signal readiness fails and everything is still served for `shutdown_delay` seconds. Then `app.close_connections()` runs and hypercorn stops accepting connections. Requests that are still open, such as downloads, get `graceful_timeout` seconds and are then cancelled. `app.shutdown()` runs last. A second signal skips the waiting and cancels the open requests at once. The server also stops this way after `config.max_requests`.
+
+The `hypercorn` command cannot do this. On Python 3.12.1 or newer, hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, further signals are ignored, and `lifespan.shutdown` never arrives. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
+
+`serve_hypercorn` runs one process and needs a Lauren app as the outermost one. For several workers, start several processes, for example as replicas.
+
+**Your own runner:** await `app.close_connections()` before the server stops. With hypercorn that is the place for it when another ASGI app wraps yours:
 
 <!-- docs-contract: fragment -->
 ```python
@@ -1090,10 +1119,10 @@ async def stop_requested() -> None:
     await sigterm.wait()  # an asyncio.Event that your signal handler sets
     await app.close_connections()
 
-await serve(app, config, shutdown_trigger=stop_requested)
+await serve(wrapped_app, config, shutdown_trigger=stop_requested)
 ```
 
-This matters most on hypercorn with Python 3.12.1 or newer. There hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, and `lifespan.shutdown` never arrives. The `hypercorn` command has no `shutdown_trigger`, so start the server from Python as above. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
+This does not bound the other requests: a stream that is neither finite nor set to end still keeps hypercorn running.
 
 `close_connections()` ends the WebSocket connections and the [event streams that are to end](server-sent-events.md#when-the-app-shuts-down) (`on_shutdown="end"`, and those of channels), which keep a server running just as long. It does not wait for other responses; the server does. `close_websockets()` does only the first.
 

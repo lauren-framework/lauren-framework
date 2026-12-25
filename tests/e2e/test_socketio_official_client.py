@@ -257,6 +257,157 @@ RECONNECT_CLIENT = textwrap.dedent(
 )
 
 
+RECOVERY_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import LaurenFactory, WsShutdown, module
+    from lauren.channels import Channels, ChannelsModule
+    from lauren.signals import StartupComplete, install_signal_handlers
+    from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            def __init__(self, channels: Channels) -> None:
+                self.channels = channels
+
+            @on_socketio_event("connect")
+            async def hello(self, conn: SocketIOConnection) -> None:
+                if not conn.recovered:
+                    conn.websocket.state.set("name", conn.auth["name"])
+                    await self.channels.join(conn, "news")
+                    await conn.emit("news", "welcome")
+
+            @on_socketio_event("disconnect")
+            async def bye(self, conn: SocketIOConnection) -> None:
+                await self.channels.broadcast("news", "missed " + conn.namespace, event="news")
+                await conn.emit("bytes", b"\\x01\\xff")
+
+            @on_socketio_event("name")
+            async def name(self, conn: SocketIOConnection) -> str:
+                await self.channels.broadcast("news", "live " + conn.namespace, event="news")
+                return conn.websocket.state.get("name")
+
+        return socketio_controller("/socket.io/", namespace=namespace, recovery=SocketIORecovery())(Gateway)
+
+
+    port, *namespaces = sys.argv[1:]
+
+
+    @module(controllers=[gateway(name) for name in namespaces], imports=[ChannelsModule.for_root()])
+    class AppModule: ...
+
+
+    app = LaurenFactory.create(AppModule, ws_shutdown=WsShutdown(code=1012, grace=5))
+
+
+    @app.signals.on(StartupComplete)
+    async def handle_signals(event):
+        install_signal_handlers(app, hand_over=True)
+
+
+    uvicorn.run(app, host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Drops its connection once, then prints ``ready`` and waits for a new server.
+RECOVERY_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const [port, namespace] = process.argv.slice(2);
+    const socket = io(`http://127.0.0.1:${port}${namespace}`, {
+      transports: ["websocket"], reconnectionDelay: 100, reconnectionDelayMax: 300, auth: { name: "amy" },
+    });
+    let connects = 0;
+    let first;
+    socket.on("news", (text) => console.log("news", text));
+    socket.on("bytes", (body) => console.log("bytes", Buffer.from(body).toString("hex")));
+    socket.on("connect", async () => {
+      connects += 1;
+      first = first || socket.id;
+      console.log("connect", connects, "recovered", !!socket.recovered, "same id", socket.id === first);
+      const name = await socket.emitWithAck("name");
+      console.log("name", name);
+      if (connects === 1) setTimeout(() => socket.io.engine.close(), 100);
+      if (connects === 2) console.log("ready");
+      if (connects === 3) process.exit(0);
+    });
+    """
+)
+
+
+BROADCAST_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import BroadcastGroup, LaurenFactory, module
+    from lauren.channels import ChannelsModule
+    from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            def __init__(self, rooms: BroadcastGroup) -> None:
+                self.rooms = rooms
+
+            @on_socketio_event("connect")
+            async def joined(self, conn: SocketIOConnection) -> None:
+                await self.rooms.subscribe("room", conn.websocket)
+
+            @on_socketio_event("go")
+            async def go(self, conn: SocketIOConnection) -> int:
+                await self.rooms.emit("room", "news", 1, {"file": b"\\x01\\xff"}, None)
+                await self.rooms.emit("room", "others", exclude=conn.websocket)
+                await self.rooms.broadcast("room", {"event": "joined"})
+                await self.rooms.broadcast("room", "42 is the answer")
+                return await self.rooms.emit("room", "end")
+
+        return socketio_controller("/socket.io/", namespace=namespace)(Gateway)
+
+
+    port, *options = sys.argv[1:]
+
+
+    @module(
+        controllers=[gateway("/"), gateway("/admin")],
+        imports=[ChannelsModule.for_root()] if options else [],
+    )
+    class AppModule: ...
+
+
+    uvicorn.run(LaurenFactory.create(AppModule), host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Two namespaces in one room; prints what each received, and why it was disconnected if it was.
+BROADCAST_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const url = `http://127.0.0.1:${process.argv[2]}`;
+    const seen = { root: [], admin: [] };
+    const root = io(url, { transports: ["websocket"], reconnection: false });
+    const admin = io(url + "/admin", { transports: ["websocket"], reconnection: false });
+    const finish = () => { console.log(JSON.stringify(seen)); process.exit(0); };
+    let open = 2;
+    for (const [name, socket] of Object.entries({ root, admin })) {
+      socket.onAny((event, ...args) => {
+        seen[name].push([event, ...args.map((a) => (a && a.file ? Buffer.from(a.file).toString("hex") : a))]);
+        if (event === "end" && --open === 0) finish();
+      });
+      socket.on("disconnect", (reason) => { seen[name].push(["disconnect", reason]); finish(); });
+    }
+    const joined = (socket) => new Promise((resolve) => socket.on("connect", resolve));
+    Promise.all([joined(root), joined(admin)]).then(() => setTimeout(() => root.emit("go"), 200));
+    setTimeout(finish, 20000);
+    """
+)
+
+
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -331,10 +482,15 @@ def _server(
                 server.wait()
 
 
-def _outcome(node_modules: Path, tmp_path: Path, server_code: str, client_code: str) -> dict[str, Any]:
+def _outcome(
+    node_modules: Path, tmp_path: Path, server_code: str, client_code: str, *arguments: str
+) -> dict[str, Any]:
     """Run the client against the server for four seconds and return what it printed."""
     port = _free_port()
-    with _script(node_modules, client_code) as client_script, _server(tmp_path, server_code, port):
+    with (
+        _script(node_modules, client_code) as client_script,
+        _server(tmp_path, server_code, port, *arguments),
+    ):
         # 4 s is more than three times pingInterval + pingTimeout (1.2 s): without server PINGs the
         # client would have reported "ping timeout" long before.
         done = subprocess.run(
@@ -419,3 +575,63 @@ def test_the_official_client_reconnects_after_a_restart(
     assert sorted(seen[2 * count :]) == greetings
     stopped = output.read_text(encoding="utf-8").splitlines()[:count]
     assert sorted(stopped) == [f"disconnect {namespace} 1012" for namespace in namespaces]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("namespaces", [["/"], ["/admin", "/"]], ids=["root-only", "namespaces"])
+def test_the_official_client_recovers_after_a_lost_connection_but_not_after_a_restart(
+    node_modules: Path, tmp_path: Path, namespaces: list[str]
+) -> None:
+    port, printed, namespace = _free_port(), tmp_path / "client.log", namespaces[0]
+
+    def lines() -> list[str]:
+        return printed.read_text(encoding="utf-8").splitlines()
+
+    with _script(node_modules, RECOVERY_CLIENT) as script:
+        with _server(tmp_path, RECOVERY_SERVER, port, *namespaces) as (server, _), printed.open("wb") as out:
+            client = subprocess.Popen(
+                ["node", str(script), str(port), namespace], cwd=node_modules, stdout=out, stderr=out
+            )
+            try:
+                _wait(lambda: "ready" in lines() or client.poll() is not None, "the recovery", printed)
+                server.send_signal(signal.SIGTERM)
+                server.wait(timeout=30)
+                with _server(tmp_path, RECOVERY_SERVER, port, *namespaces):
+                    assert client.wait(timeout=60) == 0
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+
+    # A room's messages and direct ones take different ways, so only their connection counts.
+    stays: list[list[str]] = []
+    for line in lines():
+        if line.startswith("connect"):
+            stays.append([])
+        stays[-1].append(line)
+    assert [sorted(stay) for stay in stays] == [
+        ["connect 1 recovered false same id true", "name amy", f"news live {namespace}", "news welcome"],
+        [
+            "bytes 01ff",
+            "connect 2 recovered true same id true",
+            "name amy",
+            f"news live {namespace}",
+            f"news missed {namespace}",
+            "ready",
+        ],
+        ["connect 3 recovered false same id false", "name amy", f"news live {namespace}", "news welcome"],
+    ]
+
+
+@pytest.mark.parametrize("options", [[], ["channels"]], ids=["one-process", "channels"])
+def test_the_official_client_receives_what_is_sent_to_a_group(
+    node_modules: Path, tmp_path: Path, options: list[str]
+) -> None:
+    outcome = _outcome(node_modules, tmp_path, BROADCAST_SERVER, BROADCAST_CLIENT, *options)
+    everybody = [
+        ["news", 1, "01ff", None],
+        ["message", {"event": "joined"}],
+        ["message", "42 is the answer"],
+        ["end"],
+    ]
+    assert outcome == {"root": everybody, "admin": [everybody[0], ["others"], *everybody[1:]]}

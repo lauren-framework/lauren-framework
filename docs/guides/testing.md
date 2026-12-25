@@ -195,6 +195,12 @@ with client.stream("GET", "/events") as response:
 `iter_bytes()`, `iter_text()` and `iter_lines()` are there too, and
 `AsyncTestClient` has the `aiter_*` variants.
 
+`response.aborted` is `True` when the body was not completed: the producer failed midway,
+the body is shorter than its `Content-Length`, or the connection ended early. The status is
+still `200` then, because it was sent before; real clients report an incomplete response.
+`raise_for_status()` raises for it. Buffered responses (`client.get(...)`) have it too. For
+a stream, read it to the end first.
+
 ---
 
 ## Connection semantics and simulated disconnects
@@ -290,6 +296,10 @@ checked right away. A stream that was still running after `drain_timeout` has
 that lacks [`on_shutdown="end"`](server-sent-events.md#when-the-app-shuts-down), and
 to check that an answer is not cut short.
 
+Work that reads [`ctx.stopping`](server-sent-events.md#ending-long-work-yourself) sees
+it turn `True`, so you can test the last event it sends. With `server="uvicorn"` below it
+is told too late for that.
+
 `ws.wait_closed()` returns the close code, `1006` when there was no close frame.
 Frames the server sent before the close can still be received. It raises
 `TimeoutError` when the connection stays open.
@@ -297,10 +307,27 @@ Frames the server sent before the close can still be received. It raises
 `AsyncTestClient` has the same methods, awaited. With `WsTestClient`, await
 `app.shutdown()` and then `ws.wait_closed()`.
 
-This is the shutdown of a server that lets the app end its connections, as with
-`install_signal_handlers(app, hand_over=True)`. Without that, uvicorn closes
-WebSockets itself, with code `1012`, before the app is told; `ws.close(1012)`
-simulates it.
+### As uvicorn does it
+
+`client.shutdown()` lets the app end its connections, as with
+`install_signal_handlers(app, hand_over=True)`. Without that, uvicorn acts first. Pass
+`server="uvicorn"` to see what your app does then:
+
+<!-- docs-contract: fragment -->
+```python
+client.shutdown(server="uvicorn", drain_timeout=5)
+
+assert ws.wait_closed() == 1012         # uvicorn's own close; ws_shutdown= is not used
+response.read()
+assert response.aborted is True         # an endless feed; on_shutdown="end" came too late
+```
+
+Every WebSocket is closed with code `1012` and no reason, a handler that still sends gets
+an `OSError`, and `@on_disconnect` sees `1012`. Then the open responses may finish. The
+app hears of the shutdown last. A response that is still open after `drain_timeout`
+seconds is cut off, as with uvicorn's `--timeout-graceful-shutdown`; without that option,
+uvicorn waits forever. See
+[Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
 
 ---
 

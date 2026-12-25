@@ -7,8 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-25
+
 ### Added
 
+- `ctx.stopping` and `await ctx.wait_stopping()` on `RequestContext`: a handler, stream producer, WebSocket handler,
+  background task or job learns that the app is about to stop, and can end long work itself, for example with a last
+  event that says where to resume (`docs/guides/server-sent-events.md`).
 - `StaticFilesModule.for_root(cache=StaticFileCache(...))` keeps small static files in memory. `max_bytes` bounds the
   memory, and `check_interval` how long a change can go unnoticed (one second by default). Off by default
   (`docs/guides/proxy-and-static-files.md`).
@@ -44,6 +49,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   startup.
   At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
   their namespaces.
+- Socket.IO connection state recovery (`docs/guides/socketio.md`), off by default:
+  `@socketio_controller(path, recovery=SocketIORecovery())`. A client that lost its connection for up to
+  `max_disconnection` seconds gets back its `sid`, state, rooms and the events it missed, and `conn.recovered` is
+  `True`. What is kept is limited by `max_events`, `max_bytes` and `max_sessions`, in one process. Guards run again, and
+  a client with other credentials, or one that would miss something, gets a plain new connection.
+- `await rooms.emit(group, event, *args, exclude=None)` on `BroadcastGroup` (`docs/guides/socketio.md`) sends a named
+  event to a group, encoded once, in each member's wire format. Socket.IO clients get all arguments, binary ones
+  included, in their namespace. With `ChannelsModule` it reaches every worker; all of them must run this version before
+  you emit several arguments or binary values, because older ones cannot read such messages. A custom `PubSub` that does
+  not use `ChannelMessage.to_wire()` must carry the new `attachments` field.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -66,9 +81,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
   chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
   follow that pace too (`docs/guides/server-sent-events.md`).
+- `lauren.servers.serve_hypercorn(app, config, shutdown_delay=0.0)` runs an app under hypercorn and stops it gracefully:
+  WebSockets and endless streams are ended first, other requests have `config.graceful_timeout` seconds, and a second
+  signal skips the waiting. On Python 3.12.1 and newer, hypercorn alone waits for open connections without a limit.
+  hypercorn stays an optional dependency (`docs/guides/websockets.md`).
 - `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
   streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
   `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `client.shutdown(server="uvicorn")` imitates uvicorn without `install_signal_handlers(hand_over=True)`: it closes every
+  WebSocket with `1012` and waits for open responses before the app hears of the shutdown.
 - `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
   wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
   `install_signal_handlers(app, hand_over=True)` calls it.
@@ -82,6 +103,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `LaurenFactory.create` takes 22-33 % less CPU time (100 routes with services, guards, Pydantic models and the OpenAPI
+  document: median 69 to 54 ms, fastest 52 to 35 ms, on a busy machine) and makes 30 % fewer Python calls. Nothing moved
+  to the first request, and the document is the same byte for byte. Handler annotations are resolved once instead of
+  twice, Pydantic no longer searches for shorter schema names that were never used, and providers and schemas are no
+  longer copied for every route. `python benches/startup.py` measures it.
+- `ValidationPolicy(stdlib_models="warn")`, the default, no longer builds a second copy of every dataclass or `TypedDict`
+  JSON body to find out whether it has issues. A check that builds nothing runs first; the validator runs when that check
+  is not sure, so the same warnings are logged.
+- Finding the route of a request with `host="{tenant}.eu.example.com"`-style patterns takes the same time however many
+  patterns an app has. Every pattern used to be tried: with 100 of them the lookup took about 200 µs, now 2 µs. The
+  matching order is unchanged. Paths and exact hosts were already independent of the number of routes.
+- `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
+  midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
   three. `Response.file` reads 256 KiB at a time instead of 64 KiB, which is also what one response holds in memory;
   `chunk_size=` still sets it. Under Uvicorn, a 50 MB file costs about 70 % less CPU time and a 1 KB file about a third less.
@@ -175,6 +209,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A WebSocket that subscribed to a `BroadcastGroup` before `accept()` was taken for dead and removed by a broadcast sent
+  in between. It stays a member now, and gets what is sent after `accept()`.
+- The type hints of `BroadcastGroup`, `Channels` and `Presence` methods allow a `SocketIOConnection`, which they already
+  accepted. If you override such a method, widen its parameter to `lauren.websockets.AnyWebSocket`.
+- `conn.emit`, `conn.call`, `conn.send_ack` and returned Socket.IO acknowledgements accept what the app's JSON encoder
+  can encode: Pydantic models, dataclasses, datetimes and the types of your own `default=`. They raised `TypeError`.
+- `BroadcastGroup` methods accept a `SocketIOConnection` in place of its `websocket`, as `Channels` does. `subscribe`
+  took one before, and the client was dropped at the first message.
+- `BroadcastGroup.broadcast` with a message that cannot be encoded, or `as_bytes=True` without bytes, raises to the
+  caller before anybody gets it. It used to remove every plain WebSocket member from the group instead.
+- `ws.close()` is a no-op when the client is already gone. A Socket.IO client that left right after saying goodbye was
+  logged as an unhandled error.
+- `BroadcastGroup.broadcast(group, message)` disconnected every official Socket.IO client in the group, because it sent
+  them plain JSON or text, which is not a Socket.IO packet. They now receive a `"message"` event with `message` as its
+  argument, as from `Channels.broadcast`. Text that already is an encoded event (`'42["news",1]'`), `as_bytes=True` and
+  what plain WebSocket members get are unchanged.
 - A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
   and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
   gone by then is a `404`, and one that cannot be opened or read a logged `500`, instead of a broken response
@@ -183,6 +233,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
   because the server answered its `CONNECT` packet a second time.
+- User input in a cookie can no longer add attributes to it, such as `Domain`. `with_cookie` and `delete_cookie` raise
+  `ValueError` for a `;` in the value, path or domain, for `=`, `;` or whitespace in the name, for an empty name, a
+  `max_age` that is not a whole number and an unknown `same_site`. A `SessionConfig` with such a cookie name, path or
+  domain fails at startup (`docs/core-concepts/request-response.md`).
+- Whether a strict Pydantic model accepts a JSON body no longer depends on `msgspec` being installed. JSON has no dates,
+  so a `strict=True` model (or field) now takes the JSON form of `date`, `datetime`, `time`, `timedelta`, `Decimal`,
+  `UUID`, enums, `bytes`, sets, tuples and non-string dict keys, as `model_validate_json` does. For apps without
+  `msgspec`, or with `JsonCodec(backend="stdlib")`, such bodies got a 422 before. Strict models inside lists, dicts,
+  unions, dataclasses, `Discriminated[...]` and `Stream[T]` items were refused in every installation.
+  - The 422 of a strict model lists only what JSON rules refuse, and says why (`date_parsing` instead of `date_type`,
+    `uuid_parsing` instead of `is_instance_of`). Lax models report what they did before.
+  - Apps without `msgspec` read a `Decimal` sent as a JSON number like apps with it: `1.0` becomes `Decimal("1")`,
+    not `Decimal("1.0")`, and validators see `info.mode == "json"`.
+  - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
+- Strict Pydantic models take the JSON form of dates, UUIDs, enums, sets, ... from WebSocket messages too, also inside
+  unions, lists and dataclasses. Such messages were refused before, whatever was installed.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
@@ -1820,7 +1886,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0

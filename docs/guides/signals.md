@@ -640,7 +640,8 @@ running. A `RuntimeWarning` tells you when that happens. The Ctrl-C handler of
 The handlers are idempotent — multiple signals don't trigger multiple shutdowns.
 During `shutdown_delay` the app is `DRAINING`: readiness probes answer 503 while
 requests are still served, so load balancers stop routing to it before the
-socket closes (see [Draining before the socket closes](health-checks.md#draining-before-the-socket-closes)).
+socket closes. Running work can read this from `ctx.stopping` and
+[end itself](server-sent-events.md#ending-long-work-yourself) (see [Draining before the socket closes](health-checks.md#draining-before-the-socket-closes)).
 
 See also the [Lifecycle Hooks](../core-concepts/lifecycle.md) guide for the full
 shutdown sequence.

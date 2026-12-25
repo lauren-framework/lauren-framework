@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
+from itertools import islice
 from typing import Any
 
 from .._schema._compiler import TypeCompiler
@@ -44,7 +45,7 @@ def _description(tp: Any) -> str | None:
 def _normalize(schema: Any) -> Any:
     """Use 3.1 null types, including for backend/custom JSON schema output."""
     if isinstance(schema, list):
-        return [_normalize(item) for item in schema]
+        return [_normalize(item) if isinstance(item, (dict, list)) else item for item in schema]
     if not isinstance(schema, dict):
         return schema
     out = {}
@@ -54,7 +55,7 @@ def _normalize(schema: Any) -> Any:
         elif key in ("properties", "patternProperties", "$defs", "dependentSchemas"):
             out[key] = {name: _normalize(sub) for name, sub in value.items()}
         else:
-            out[key] = _normalize(value)
+            out[key] = _normalize(value) if isinstance(value, (dict, list)) else value
     if out.get("format") == "binary":
         out.pop("format")
         out.setdefault("contentMediaType", "application/octet-stream")
@@ -133,6 +134,8 @@ class _SchemaRegistry:
         }
         self._logged_collisions: set[str] = set()
         self._published: set[str] = set()
+        #: How many definitions ``schemas`` already holds.
+        self._exposed = 0
 
     def _token(self, owner: Any, mode: str) -> str:
         key = (owner, mode)
@@ -192,7 +195,7 @@ class _SchemaRegistry:
         if mode not in self._contexts:
             raise ValueError("schema mode must be 'validation' or 'serialization'")
         self._current_where = where or {}
-        existing = set(self._definitions)
+        existing = len(self._definitions)
         try:
             if node is None:
                 node = self.compiler.compile(tp).node
@@ -200,7 +203,7 @@ class _SchemaRegistry:
             other = "serialization" if mode == "validation" else "validation"
             node.schema(self._contexts[other])
         except Exception as exc:
-            for name in self._definitions.keys() - existing:
+            for name in self._defined_since(existing):
                 del self._definitions[name]
             reason = getattr(exc, "reason", None)
             if reason is None:
@@ -214,9 +217,15 @@ class _SchemaRegistry:
             return {}
         finally:
             self._current_where = {}
-        self.schemas.update(self._definitions)
+        for name in self._defined_since(self._exposed):
+            self.schemas[name] = self._definitions[name]
+        self._exposed = len(self._definitions)
         self._roots.append(result)
         return result
+
+    def _defined_since(self, count: int) -> list[str]:
+        """Names defined after the first ``count``, without walking those (a dict keeps its order)."""
+        return list(islice(reversed(self._definitions), len(self._definitions) - count))[::-1]
 
     def _names(self) -> dict[Any, str]:
         counts = Counter(self._owners.values())
@@ -287,7 +296,7 @@ class _SchemaRegistry:
         }
         # A parent referring to an input/output-split child must split as well,
         # even if the parent's own fields have otherwise identical schemas.
-        while True:
+        while different:
             refs = {
                 prefix + token: prefix + names[owner] + ("-" + mode if owner in different else "")
                 for (owner, mode), token in self._tokens.items()
@@ -336,6 +345,7 @@ class _SchemaRegistry:
         # Replace in place so builders holding ``schemas`` keep the same object.
         self._published = set(schemas)
         self.schemas.clear()
+        self._exposed = 0
         self.schemas.update(dict(sorted({**external, **schemas}.items())))
         rewritten = rewrite_refs(document, refs)
         document.clear()

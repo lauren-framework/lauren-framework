@@ -74,7 +74,7 @@ TestClient(
 | Member | Description |
 |---|---|
 | `close()` | Shut down (owning client), cancel leftover tasks with a `RuntimeWarning` naming them, stop the loop |
-| `shutdown(*, drain_timeout=10.0)` | Shut the app down while WebSockets and streams are open, to test what their clients see ([guide](../guides/testing.md#shutting-down-with-open-connections)) |
+| `shutdown(*, drain_timeout=10.0, server=None)` | Shut the app down while WebSockets and streams are open, to test what their clients see; `server="uvicorn"` cuts WebSockets first, as uvicorn does ([guide](../guides/testing.md#shutting-down-with-open-connections)) |
 | `new_session(*, headers=None, cookies=None)` | Same app and loop, empty cookie jar, own default headers; the parent keeps the lifecycle |
 | `resolve(token)` | Resolve a DI token from the app's container on the client's loop |
 | `capture(*events)` | Context manager collecting the app's lifecycle events (all when none named) |
@@ -112,7 +112,7 @@ event loop: `async with AsyncTestClient(app) as client`, `await client.get(...)`
 | `cookies` | `dict[str, str]` | Cookies set by this response |
 | `is_success` / `is_redirect` / `is_client_error` / `is_server_error` / `is_error` / `is_informational` | `bool` | Status class checks |
 | `reason_phrase` / `http_version` | `str` | `"Not Found"`, `"HTTP/1.1"` |
-| `aborted` | `bool` | The response was not completed: the client simulated a disconnect, or a shutdown cut it off |
+| `aborted` | `bool` | The body was not completed: the producer failed midway, it is shorter than its `Content-Length`, the client simulated a disconnect, or a shutdown cut it off |
 | `raise_for_status()` | `TestResponse` | Raise `HTTPStatusAssertionError` for 4xx / 5xx / aborted |
 | `url` | `str` | URL that produced the response |
 | `request` | `SentRequest` | `method`, `url`, `headers`, `content` actually sent |

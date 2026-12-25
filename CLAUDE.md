@@ -164,6 +164,7 @@ lauren/                      — framework package
 ├── metrics.py               — MetricsModule, MetricsRegistry (Prometheus; loaded only when imported; internals in _metrics/)
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
+├── servers.py               — `serve_hypercorn` (graceful shutdown under hypercorn; not imported by `lauren`)
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
 ├── streaming.py             — StreamingResponse[T], Stream, StreamReader
 ├── sse.py                   — EventStream, ServerSentEvent, last_event_id
@@ -1193,6 +1194,7 @@ exit).
 - `lauren/_schema/` — the validation engine: `_compiler.py` (`TypeCompiler`,
   annotations → nodes), `_nodes.py` (validate / project / schema per type kind),
   `_params.py` (per-parameter plans, warn/enforce strategies, 422 aggregation),
+  `_fits.py` (warn mode's quick check that a value has no issues),
   `_backends.py` (pydantic / msgspec + error translation), `_jsonschema.py`.
 - `llms-full.txt` — machine-readable reference, the source of truth
   for what the public API is supposed to do.

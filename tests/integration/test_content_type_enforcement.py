@@ -266,9 +266,18 @@ def test_lauren_forwards_route_content_options() -> None:
 
 
 def test_absurdly_deep_json_is_a_malformed_body() -> None:
-    body = b"[" * 50_000 + b"]" * 50_000
+    # From Python 3.14 on the parser gives up when the C stack is full, not at a fixed depth:
+    # with the usual 8 MB between 50,000 and 100,000 levels.
+    body = b"[" * 250_000 + b"]" * 250_000
 
     response = _post(_client(False), "/items/", "application/json", body=body)
 
     assert response.status_code == 422
     assert response.json()["error"]["detail"]["reason"] == "malformed_body"
+
+
+@pytest.mark.parametrize("depth", [500, 5_000, 50_000])
+def test_deep_json_of_the_wrong_type_is_refused_whether_or_not_it_parses(depth: int) -> None:
+    response = _post(_client(False), "/items/", "application/json", body=b"[" * depth + b"]" * depth)
+
+    assert response.status_code == 422

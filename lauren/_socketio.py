@@ -95,8 +95,11 @@ References
 from __future__ import annotations
 
 import json as _jsonlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
+
+from ._wsproto import Encode, encode_args
 
 
 # ---------------------------------------------------------------------------
@@ -239,24 +242,33 @@ def encode_message(packet: SocketIOPacket) -> str:
     return EIO_MESSAGE + encode_socketio(packet)
 
 
-def encode_frames(packet: SocketIOPacket) -> tuple[str, list[bytes]]:
+def encode_frames(packet: SocketIOPacket, encode: Encode | None = None) -> tuple[str, Sequence[bytes]]:
     """Encode an EVENT / ACK as its text frame plus the attachments that must follow it.
 
     Each ``bytes`` / ``bytearray`` / ``memoryview`` in ``packet.data``, at any
     depth, becomes a placeholder and an attachment, and the packet is sent as
     BINARY_EVENT / BINARY_ACK. Without one, the frame is exactly
     :func:`encode_message`'s and the list is empty.
+
+    ``encode``, the app's encoder, takes over when there are values plain JSON does not
+    know, such as datetimes and models. Without it they raise ``TypeError``.
     """
-    attachments: list[bytes] = []
+    attachments: Sequence[bytes]
+    found: list[bytes] = []
 
     def placeholder(value: Any) -> dict[str, Any]:
         # ``json`` calls this for each value it cannot serialise itself, in document order.
         if isinstance(value, (bytes, bytearray, memoryview)):
-            attachments.append(bytes(value))
-            return {"_placeholder": True, "num": len(attachments) - 1}
+            found.append(bytes(value))
+            return {"_placeholder": True, "num": len(found) - 1}
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
-    payload = _jsonlib.dumps(packet.data, separators=(",", ":"), default=placeholder)
+    try:
+        payload, attachments = _jsonlib.dumps(packet.data, separators=(",", ":"), default=placeholder), found
+    except TypeError:
+        if encode is None:
+            raise
+        payload, attachments = encode_args(tuple(packet.data), encode)
     if attachments:
         packet = replace(
             packet,
@@ -385,6 +397,17 @@ def decode_socketio(payload: str) -> SocketIOPacket:
     return SocketIOPacket(
         type=packet_type, namespace=namespace, ack_id=ack_id, data=data, attachments=attachments
     )
+
+
+def is_event_frame(frame: str) -> bool:
+    """Whether ``frame`` is an encoded event, such as ``42["news",1]``."""
+    if not frame.startswith((f"{EIO_MESSAGE}{SIO_EVENT}", f"{EIO_MESSAGE}{SIO_BINARY_EVENT}")):
+        return False
+    try:
+        data = decode_socketio(frame[1:]).data
+    except SocketIOProtocolError:
+        return False
+    return isinstance(data, list) and bool(data) and isinstance(data[0], str)
 
 
 #: Nesting allowed around a placeholder (``socket.io-parser``'s ``maxBinaryDepth``).

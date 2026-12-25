@@ -566,6 +566,8 @@ def _resolve_methods(cls: type) -> dict[str, tuple[Callable[..., Any], str, Any]
 
     resolved: dict[str, tuple[Callable[..., Any], str, Any]] = {}
     for klass in cls.__mro__:
+        if klass is object:
+            continue  # nothing there carries a marker
         for attr_name, raw in klass.__dict__.items():
             if attr_name in resolved:
                 continue

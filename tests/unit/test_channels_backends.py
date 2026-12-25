@@ -167,6 +167,7 @@ async def test_closing_the_backend_ends_its_subscriptions() -> None:
         ChannelMessage("room:é", "e", '{"a":"é"}'.encode(), origin_node="n", exclude=frozenset({"x", "y"})),
         ChannelMessage("t", None, b"\x00\xff", format="bytes", headers={"k": "v"}, id="7"),
         ChannelMessage("t", None, b"plain", format="text"),
+        ChannelMessage(topic="t", event="e", data=b"[1,2]", format="args", attachments=(b"\x00\xff", b"")),
     ],
 )
 def test_wire_round_trip(message: ChannelMessage) -> None:

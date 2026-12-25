@@ -25,12 +25,20 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from .._context import _CURRENT
 from .._stream_shutdown import FINISHES
-from .._wsproto import JsonEnvelopeProtocol
+from .._wsproto import JsonEnvelopeProtocol, encode_args, encode_group_event, event_data
 from ..decorators import post_construct, pre_destruct
 from ..exceptions import ForbiddenError, LifecycleViolationError
 from ..serialization import get_active_encoder
 from ..sse import ServerSentEvent
-from ..websockets import BroadcastGroup, WebSocket, WebSocketError
+from ..websockets import (
+    AnyWebSocket,
+    BroadcastGroup,
+    WebSocket,
+    WebSocketError,
+    check_event,
+    refuse_binary,
+    socket_of,
+)
 from ._connection import Connection
 from ._outbox import Frame, Outbox
 from ._policy import PolicyTable
@@ -76,11 +84,13 @@ class HubOptions:
 
 
 class _Topic:
-    __slots__ = ("members", "streams")
+    __slots__ = ("members", "streams", "away")
 
     def __init__(self) -> None:
         self.members: dict[str, Connection] = {}
         self.streams: set[_Stream] = set()
+        #: Members that lost their connection and may come back, by its id.
+        self.away: dict[str, Connection] = {}
 
 
 class _Events:
@@ -159,6 +169,11 @@ def _connection_ids(exclude: Any) -> frozenset[str]:
         return frozenset()
     items = [exclude] if isinstance(exclude, str) or not isinstance(exclude, Iterable) else exclude
     return frozenset(item if isinstance(item, str) else _unwrap(item).connection_id for item in items)
+
+
+def _is_text(message: ChannelMessage) -> bool:
+    """Whether an SSE stream can carry it."""
+    return message.format != "bytes" and not message.attachments
 
 
 def _unwrap(ws: Any) -> WebSocket:
@@ -240,7 +255,7 @@ class Channels:
 
     # -- membership -----------------------------------------------------------
 
-    async def join(self, ws: WebSocket, topic: str) -> None:
+    async def join(self, ws: AnyWebSocket, topic: str) -> None:
         """Subscribe a WebSocket to ``topic``. Idempotent; undone automatically on disconnect.
 
         The matching :class:`TopicPolicy` decides (``default_policy`` when none
@@ -257,19 +272,19 @@ class Channels:
         await self._authorize_client(ws, "join", topic)
         await self._atomic(self._join(connection, topic))
 
-    async def leave(self, ws: WebSocket, topic: str) -> None:
+    async def leave(self, ws: AnyWebSocket, topic: str) -> None:
         """Unsubscribe from ``topic`` and drop the connection from its roster. Idempotent."""
         connection = self._find(ws)
         if connection is not None:
             await self._atomic(self._leave(connection, (topic,)))
 
-    async def leave_all(self, ws: WebSocket) -> None:
+    async def leave_all(self, ws: AnyWebSocket) -> None:
         """Leave every topic. Runs by itself after ``@on_disconnect``."""
         connection = self._find(ws)
         if connection is not None:
             await self._atomic(self._leave(connection, None))
 
-    async def identify(self, ws: WebSocket, user_id: Any) -> None:
+    async def identify(self, ws: AnyWebSocket, user_id: Any) -> None:
         """Record who the connection belongs to and join its ``user:{user_id}`` topic.
 
         Call it with an id the server verified; it is not checked against a
@@ -294,7 +309,7 @@ class Channels:
         data: Any,
         *,
         event: str | None = None,
-        exclude: WebSocket | str | Iterable[WebSocket | str] | None = None,
+        exclude: AnyWebSocket | str | Iterable[AnyWebSocket | str] | None = None,
         authorize: bool = True,
     ) -> int:
         """Send ``data`` as ``event`` (default ``"message"``) to every subscriber of ``topic``, on every node.
@@ -310,8 +325,8 @@ class Channels:
         check_topic(topic)
         if event is None:
             event = DEFAULT_EVENT
-        elif not isinstance(event, str) or not event or event.startswith("$"):
-            raise ValueError(f"event must be a nonempty name not starting with '$', got {event!r}")
+        else:
+            check_event(event)
         if authorize:
             await self._authorize_publisher(topic)
         return await self._publish(
@@ -369,7 +384,7 @@ class Channels:
 
     def local_topics(self) -> list[str]:
         """The topics with a member or stream on this node."""
-        return list(self._topics)
+        return [topic for topic, entry in self._topics.items() if entry.members or entry.streams]
 
     def local_members(self, topic: str) -> list[WebSocket]:
         """The WebSockets on ``topic`` connected to this node (see ``presence.list`` for all nodes)."""
@@ -447,7 +462,7 @@ class Channels:
             self._drop_if_empty(topic, entry)
 
     def _drop_if_empty(self, topic: str, entry: _Topic) -> None:
-        if not entry.members and not entry.streams:
+        if not entry.members and not entry.streams and not entry.away:
             del self._topics[topic]
 
     async def _leave(self, connection: Connection, topics: Iterable[str] | None) -> None:
@@ -465,6 +480,11 @@ class Channels:
 
     async def _disconnected(self, connection: Connection) -> None:
         """Close hook of a WebSocket: runs after ``@on_disconnect``, however the connection ended."""
+        recovery = connection.ws._recovery
+        if recovery is not None and recovery.away and not self._closed:
+            await self._settle(self._park(connection, recovery))
+            if connection.closed:
+                return
         connection.closed = True
         self._connections.pop(connection.id, None)
         for topic in connection.topics:  # stop deliveries before anything is awaited
@@ -473,6 +493,58 @@ class Channels:
                 entry.members.pop(connection.id, None)
         await self._settle(connection.outbox.aclose())
         await self._settle(self._leave(connection, None))
+
+    async def _park(self, connection: Connection, recovery: Any) -> None:
+        """Keep the topics of a client that may come back; what is published there is kept for it."""
+        async with connection.lock:
+            frames = await connection.outbox.hand_over()
+            if frames is None:
+                recovery.end()  # messages are missing, so the client must start again
+                return
+            connection.closed = True
+            for frame in frames:
+                recovery.keep(frame)
+            self._connections.pop(connection.id, None)
+            topics = tuple(connection.topics)
+            for topic in topics:
+                entry = self._topics[topic]
+                del entry.members[connection.id]
+                entry.away[connection.id] = connection
+            recovery.parked.append(_ParkedConnection(self, connection, topics))
+            for topic in tuple(connection.presence):
+                await self.presence._forget(connection, topic)
+
+    async def _resume(self, parked: _ParkedConnection, ws: WebSocket) -> None:
+        """Put a client that is back into its topics, except those a policy now refuses."""
+        old = parked.connection
+        connection = self._connect(ws)
+        connection.user_id = old.user_id
+        refused = []
+        for topic in parked.topics:
+            try:
+                await self._authorize_client(ws, "join", topic)
+            except ForbiddenError:
+                refused.append(topic)
+        for topic in parked.topics:
+            entry = self._topics.get(topic)
+            if entry is None or entry.away.pop(old.id, None) is None:
+                continue  # the client left for good in the meantime
+            if topic not in refused:
+                entry.members[connection.id] = connection
+                connection.topics.add(topic)
+                continue
+            logger.warning("channels: a recovered connection may not join %r any more", topic)
+            self._drop_if_empty(topic, entry)
+            if topic not in self._topics:
+                self._spawn(self._release(topic))
+
+    def _forget_away(self, parked: _ParkedConnection) -> None:
+        for topic in parked.topics:
+            entry = self._topics.get(topic)
+            if entry is not None and entry.away.pop(parked.connection.id, None) is not None:
+                self._drop_if_empty(topic, entry)
+                if topic not in self._topics and not self._closed:
+                    self._spawn(self._release(topic))
 
     async def _sync_interest(self, topic: str) -> None:
         """Make the backend subscription match local interest in ``topic``."""
@@ -557,7 +629,7 @@ class Channels:
         return delivered
 
     async def _publish_raw(
-        self, topic: str, data: bytes, format: PayloadFormat, exclude: WebSocket | None
+        self, topic: str, data: bytes, format: PayloadFormat, exclude: AnyWebSocket | None
     ) -> int:
         """``BroadcastGroup.broadcast``: a frame without an event envelope."""
         check_topic(topic)
@@ -570,6 +642,30 @@ class Channels:
                 origin_node=self.node_id,
                 exclude=_connection_ids(exclude),
                 format=format,
+            )
+        )
+
+    async def _publish_event(
+        self, topic: str, event: str, args: tuple[Any, ...], exclude: AnyWebSocket | None
+    ) -> int:
+        """``BroadcastGroup.emit``: an event with any number of arguments, binary ones included."""
+        check_topic(topic)
+        check_event(event)
+        await self._authorize_publisher(topic)
+        text, attachments = encode_args(args, self._encode_text)
+        if attachments:
+            refuse_binary(topic, self.local_members(topic), socket_of(exclude))
+        # The usual form of an event where it says the same: other nodes and history know it.
+        plain = not attachments and (not args or (len(args) == 1 and text != "[null]"))
+        return await self._publish(
+            ChannelMessage(
+                topic=topic,
+                event=event,
+                data=((text[1:-1] or "null") if plain else text).encode("utf-8"),
+                origin_node=self.node_id,
+                exclude=_connection_ids(exclude),
+                format="json" if plain else "args",
+                attachments=attachments,
             )
         )
 
@@ -615,6 +711,14 @@ class Channels:
                 delivered += 1
             elif connection.outbox.put(frame):
                 delivered += 1
+        if entry.away:
+            for connection in tuple(entry.away.values()):  # a full one leaves
+                if connection.id in message.exclude:
+                    continue
+                protocol = connection.ws._protocol
+                if id(protocol) not in frames:
+                    frames[id(protocol)] = self._message_frame(protocol, message)
+                connection.ws._recovery.keep(frames[id(protocol)])
         for stream in tuple(entry.streams):
             stream.offer(message)
             delivered += 1
@@ -625,10 +729,24 @@ class Channels:
             return message.data
         text = message.data.decode("utf-8")
         if message.event is None:
-            return text
-        if type(protocol) is JsonEnvelopeProtocol:  # splice the encoded payload into its envelope
+            wrap = getattr(protocol, "encode_unnamed", None)
+            return text if wrap is None else wrap(text, is_json=message.format == "json")  # type: ignore[no-any-return]
+        if (
+            type(protocol) is JsonEnvelopeProtocol and message.format != "args"
+        ):  # splice the encoded payload into its envelope
             return f'{{"event":{json.dumps(message.event)},"data":{text}}}'
         try:
+            if message.format == "args":
+                frame = encode_group_event(
+                    protocol, message.event, text, message.attachments, self._encode_text
+                )
+                if frame is None:
+                    logger.error(
+                        "channels: event %r on %r has binary data, which its plain WebSocket members cannot get",
+                        message.event,
+                        message.topic,
+                    )
+                return frame
             data = json.loads(text) if message.format == "json" else text
             return protocol.encode_event(message.event, data, encode=self._encode_text)  # type: ignore[no-any-return]
         except Exception:
@@ -669,7 +787,7 @@ class Channels:
                     return
                 if isinstance(received, int):
                     yield ServerSentEvent(event=EVENT_LAGGED, data={"dropped": received})
-                elif received.format != "bytes" and (received.topic, received.id) not in replayed:
+                elif _is_text(received) and (received.topic, received.id) not in replayed:
                     yield self._event(received, positions)
         finally:
             stream.end()
@@ -698,7 +816,7 @@ class Channels:
                 found.append(topic)
             else:
                 positions[topic] = position
-                found.extend(message for message in replay.messages if message.format != "bytes")
+                found.extend(message for message in replay.messages if _is_text(message))
         return found
 
     def _event(self, message: ChannelMessage, positions: dict[str, str]) -> ServerSentEvent:
@@ -707,8 +825,9 @@ class Channels:
             if message.event != EVENT_PRESENCE_DIFF:  # not retained: no position to resume from
                 positions[message.topic] = message.id
             event_id = _POSITION_SEPARATOR.join(positions.values()) or None
+        text = message.data.decode("utf-8")
         return ServerSentEvent(
-            data=message.data.decode("utf-8"),
+            data=text if message.format != "args" else self._encode_text(event_data(text)),
             event=message.event if message.event != DEFAULT_EVENT else None,
             id=event_id,
         )
@@ -851,6 +970,21 @@ async def _call_optional(target: Any, name: str) -> None:
         await method()
 
 
+class _ParkedConnection:
+    """The topics of a client that is away (see ``lauren._socketio_recovery.ParkedRooms``)."""
+
+    def __init__(self, hub: Channels, connection: Connection, topics: tuple[str, ...]) -> None:
+        self._hub = hub
+        self.connection = connection
+        self.topics = topics
+
+    async def resume(self, ws: WebSocket) -> None:
+        await self._hub._resume(self, ws)
+
+    def drop(self) -> None:
+        self._hub._forget_away(self)
+
+
 class ChannelBroadcastGroup(BroadcastGroup):
     """The ``BroadcastGroup`` an app gets with ``ChannelsModule``: groups are topics, on every node.
 
@@ -863,17 +997,17 @@ class ChannelBroadcastGroup(BroadcastGroup):
         super().__init__()
         self._hub = hub
 
-    async def subscribe(self, group: str, ws: WebSocket) -> None:
+    async def subscribe(self, group: str, ws: AnyWebSocket) -> None:
         await self._hub.join(ws, group)
 
-    async def unsubscribe(self, group: str, ws: WebSocket) -> None:
+    async def unsubscribe(self, group: str, ws: AnyWebSocket) -> None:
         await self._hub.leave(ws, group)
 
-    async def unsubscribe_all(self, ws: WebSocket) -> None:
+    async def unsubscribe_all(self, ws: AnyWebSocket) -> None:
         await self._hub.leave_all(ws)
 
     async def broadcast(
-        self, group: str, message: Any, *, as_bytes: bool = False, exclude: WebSocket | None = None
+        self, group: str, message: Any, *, as_bytes: bool = False, exclude: AnyWebSocket | None = None
     ) -> int:
         if as_bytes:
             if not isinstance(message, (bytes, bytearray)):
@@ -882,6 +1016,9 @@ class ChannelBroadcastGroup(BroadcastGroup):
         if isinstance(message, str):
             return await self._hub._publish_raw(group, message.encode("utf-8"), "text", exclude)
         return await self._hub._publish_raw(group, self._hub._encode(message), "json", exclude)
+
+    async def emit(self, group: str, event: str, *args: Any, exclude: AnyWebSocket | None = None) -> int:
+        return await self._hub._publish_event(group, event, args, exclude)
 
     def groups(self) -> list[str]:
         return self._hub.local_topics()

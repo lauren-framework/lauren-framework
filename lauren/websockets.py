@@ -50,11 +50,13 @@ import asyncio
 import json as _jsonlib
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import (
     Any,
     Awaitable,
     Callable,
+    Protocol,
     Self,
     TypeVar,
 )
@@ -68,11 +70,13 @@ from .exceptions import (
 )
 from ._http._fields import check_field
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
+from ._eager import start_task
 from ._wsproto import (
     DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
     EMPTY_EMITS,
     REPLY_MODES,
     WS_EMITS,
+    BinaryPacket,
     ControlFrame,
     EmitRegistry,
     InboundFrame,
@@ -84,6 +88,9 @@ from ._wsproto import (
     WsProtocol,
     WsReply,
     emits,
+    encode_args,
+    encode_group_event,
+    takes_binary_args,
 )
 from ._ws_shutdown import WsShutdown
 from .types import ClientInfo, Headers, MutableHeaders, State
@@ -631,6 +638,12 @@ class WebSocket(UrlAccess):
         self._ending: tuple[int, str] | None = None
         #: Called when the server starts to end the connection (:meth:`_end`, :meth:`close`).
         self._on_ending: Callable[[], None] | None = None
+        #: The peer went away, or stopped answering heartbeats; the server did not decide to close.
+        self._lost = False
+        #: Keeps what the client misses until it reconnects (``lauren._socketio_recovery.Recovery``).
+        self._recovery: Any = None
+        #: The connection this one is a part of, when several gateways share it.
+        self._carrier: WebSocket | None = None
         #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
         self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
@@ -809,6 +822,7 @@ class WebSocket(UrlAccess):
         mtype = msg.get("type")
         if mtype == "websocket.disconnect":
             code = msg.get("code", 1005)
+            self._lost = True
             self._state_code = self.STATE_CLOSED
             self.close_code = code
             raise WebSocketDisconnect(f"peer closed: {code}", close_code=code)
@@ -884,12 +898,77 @@ class WebSocket(UrlAccess):
         """The app's JSON encoder as ``data -> str`` (what protocols encode frames with)."""
         return _encode_json(data, encoder=self._json_encoder)
 
-    async def send_frame(self, frame: str | bytes) -> None:
+    async def send_frame(self, frame: str | bytes | BinaryPacket) -> None:
         """Send an encoded protocol frame: text as a text frame, bytes as a binary one."""
-        if isinstance(frame, bytes):
+        if isinstance(frame, str):
+            # What ``send_text`` does, without its layers: a broadcast runs this for every member.
+            if self._state_code != self.STATE_OPEN:
+                self._ensure_open("send_text")
+            wire = self
+            if self._carrier is not None:
+                recovery = self._recovery
+                if recovery is not None and not recovery.ended and recovery.is_event(frame):
+                    await recovery.send(frame)
+                    return
+                wire = self._carrier
+                if wire._state_code != wire.STATE_OPEN:
+                    wire._ensure_open("send_text")
+            lock = wire._send_lock
+            if lock is None:
+                await wire._send({"type": "websocket.send", "text": frame})
+                return
+            await lock.acquire()
+            try:
+                await wire._send({"type": "websocket.send", "text": frame})
+            finally:
+                lock.release()
+        elif isinstance(frame, bytes):
             await self.send_bytes(frame)
         else:
-            await self.send_text(frame)
+            await self._send_packet(frame.text, frame.attachments)
+
+    async def _send_packet(self, text: str, attachments: tuple[bytes, ...]) -> None:
+        """Send a text frame and its attachments with no other frame in between.
+
+        The send lock is held throughout, so heartbeats, error events and other sends wait
+        too. Once the text frame is on its way the packet is finished even if the caller is
+        cancelled: a client left waiting for an attachment would reject every later packet.
+        """
+        recovery = self._recovery
+        if recovery is not None and not recovery.ended and recovery.is_event(text, attachments):
+            await recovery.send(text, attachments)
+            return
+        self._ensure_open("emit")
+        if self._carrier is not None:
+            await self._carrier._send_packet(text, attachments)
+            return
+        lock = self._send_lock
+        if lock is None:
+            lock = self._send_lock = asyncio.Lock()
+        await lock.acquire()
+        try:
+            self._ensure_open("emit")
+        except BaseException:
+            lock.release()
+            raise
+
+        async def send_all() -> None:
+            await self._send({"type": "websocket.send", "text": text})
+            for attachment in attachments:
+                await self._send({"type": "websocket.send", "bytes": attachment})
+
+        def finished(task: asyncio.Task[None]) -> None:
+            lock.release()
+            if not task.cancelled():
+                task.exception()  # retrieved here in case the caller was cancelled
+
+        sending = start_task(send_all())
+        if sending.done():  # the server took everything at once
+            lock.release()
+            sending.result()
+            return
+        sending.add_done_callback(finished)
+        await asyncio.shield(sending)
 
     async def emit(self, event: Any, data: Any = _NO_DATA) -> None:
         """Push a server-to-client event through the gateway's wire protocol.
@@ -938,7 +1017,8 @@ class WebSocket(UrlAccess):
         """Initiate a server-side close.
 
         Idempotent: calling :meth:`close` after the connection has
-        already terminated is a no-op. The close code / reason are
+        already terminated is a no-op, also when the client left and the
+        server has yet to read that. The close code / reason are
         preserved on the instance for ``@on_disconnect`` hooks.
         """
         if self._state_code == self.STATE_CLOSED:
@@ -955,6 +1035,8 @@ class WebSocket(UrlAccess):
                     "reason": reason,
                 }
             )
+        except OSError:  # what ASGI servers raise when the client is gone
+            logging.getLogger("lauren").debug("WebSocket already gone when closing it", exc_info=True)
         finally:
             self._state_code = self.STATE_CLOSED
 
@@ -1059,6 +1141,17 @@ def _encode_json(data: Any, encoder: Any = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+class HasWebSocket(Protocol):
+    """What stands for a :class:`WebSocket` in groups and channels, such as a ``SocketIOConnection``."""
+
+    @property
+    def websocket(self) -> WebSocket: ...
+
+
+#: A connection where a group or ``Channels`` takes one.
+AnyWebSocket = WebSocket | HasWebSocket
+
+
 class BroadcastGroup:
     """A named set of :class:`WebSocket` connections.
 
@@ -1095,18 +1188,31 @@ class BroadcastGroup:
         self._members: dict[str, set[WebSocket]] = {}
         #: The groups of each member, so a disconnect does not scan every group.
         self._joined: dict[WebSocket, set[str]] = {}
+        #: Members that lost their connection and may come back to their groups.
+        self._away: dict[str, set[WebSocket]] = {}
         self._lock = asyncio.Lock()
 
     # -- Membership -------------------------------------------------------
 
-    async def subscribe(self, group: str, ws: WebSocket) -> None:
-        """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected."""
+    async def subscribe(self, group: str, ws: AnyWebSocket) -> None:
+        """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected.
+
+        Here and in the other methods, ``ws`` may be a ``SocketIOConnection``.
+
+        A member may subscribe before it is accepted. It gets what is sent after ``accept()``.
+        """
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            add_hook = getattr(ws, "_add_close_hook", None)
-            if add_hook is not None and not add_hook(self, lambda: self.unsubscribe_all(ws)):
+            add_hook = getattr(socket, "_add_close_hook", None)
+            if add_hook is not None and not add_hook(
+                self,
+                lambda: (
+                    self.unsubscribe_all(socket) if socket._recovery is None else self._disconnected(socket)
+                ),
+            ):
                 return
-            self._members.setdefault(group, set()).add(ws)
-            self._joined.setdefault(ws, set()).add(group)
+            self._members.setdefault(group, set()).add(socket)
+            self._joined.setdefault(socket, set()).add(group)
 
     def _discard(self, group: str, ws: WebSocket) -> None:
         """Remove one membership (the lock is held); empty groups disappear."""
@@ -1121,21 +1227,44 @@ class BroadcastGroup:
             if not bucket:
                 del self._members[group]
 
-    async def unsubscribe(self, group: str, ws: WebSocket) -> None:
+    async def unsubscribe(self, group: str, ws: AnyWebSocket) -> None:
         """Remove ``ws`` from ``group``. Safe to call if not a member."""
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            self._discard(group, ws)
+            self._discard(group, socket)
 
-    async def unsubscribe_all(self, ws: WebSocket) -> None:
+    async def unsubscribe_all(self, ws: AnyWebSocket) -> None:
         """Remove ``ws`` from every group it's a member of.
 
         Called automatically after ``@on_disconnect``; call it yourself only to
         leave every group while staying connected, or to announce a departure to
         the remaining members from ``@on_disconnect``.
         """
+        socket: WebSocket = socket_of(ws)
         async with self._lock:
-            for group in tuple(self._joined.get(ws, ())):
+            for group in tuple(self._joined.get(socket, ())):
+                self._discard(group, socket)
+
+    async def _disconnected(self, ws: WebSocket) -> None:
+        """Close hook of a member: it leaves its groups, or keeps its places while it may come back."""
+        recovery = ws._recovery
+        if not recovery.away:
+            await self.unsubscribe_all(ws)
+            return
+        async with self._lock:
+            groups = tuple(self._joined.get(ws, ()))
+            for group in groups:
                 self._discard(group, ws)
+                self._away.setdefault(group, set()).add(ws)
+        if groups:
+            recovery.parked.append(_ParkedGroups(self, ws, groups))
+
+    def _drop_away(self, group: str, ws: WebSocket) -> None:
+        bucket = self._away.get(group)
+        if bucket is not None:
+            bucket.discard(ws)
+            if not bucket:
+                del self._away[group]
 
     # -- Fan-out ----------------------------------------------------------
 
@@ -1145,48 +1274,149 @@ class BroadcastGroup:
         message: Any,
         *,
         as_bytes: bool = False,
-        exclude: WebSocket | None = None,
+        exclude: AnyWebSocket | None = None,
     ) -> int:
         """Deliver ``message`` to every subscriber of ``group``.
 
         Returns the count of frames actually sent — callers can use it
-        for basic observability. Dead connections (those whose
-        :meth:`WebSocket.send_json` raises) are detected and removed
-        from the group automatically so broadcast storms don't repeat
-        doomed sends.
+        for basic observability. Dead connections (those whose send
+        raises) are detected and removed from the group automatically
+        so broadcast storms don't repeat doomed sends.
+
+        A message that cannot be encoded raises before anybody gets it,
+        and nobody leaves the group.
 
         ``exclude`` lets a broadcaster skip echoing the message back to
         the original sender, the common pattern for chat UIs.
+
+        A Socket.IO member receives ``message`` as the argument of a ``"message"``
+        event; :meth:`emit` names the event. Text that already is a Socket.IO packet
+        (``'42["news",1]'``) is sent as it is.
         """
-        async with self._lock:
-            targets = list(self._members.get(group, ()))
-        if not targets:
-            return 0
+        if as_bytes and not isinstance(message, (bytes, bytearray)):
+            raise TypeError("as_bytes=True requires bytes or bytearray")
+        targets, away = await self._receivers(group, exclude)
+        # Everything is encoded before anything is sent, so an error is the caller's and a
+        # failure to send is the socket's. One frame per wire protocol and encoder.
+        members = [*targets, *away]
+        frames: list[Any] = []
+        known: dict[tuple[int, int], Any] = {}
+        texts: dict[int, str] = {}
+        protocol = encoder = frame = None
+        for ws in members:
+            last = protocol, encoder
+            protocol, encoder = getattr(ws, "_protocol", None), getattr(ws, "_json_encoder", None)
+            if not frames or protocol is not last[0] or encoder is not last[1]:
+                key = id(protocol), id(encoder)
+                if key not in known:
+                    known[key] = self._frame_for(ws, protocol, message, as_bytes, texts)
+                frame = known[key]
+            frames.append(frame)
+        for ws, frame in zip(away, frames[len(targets) :]):
+            await ws._recovery.send_late(frame)
         sent = 0
         dead: list[WebSocket] = []
-        for ws in targets:
-            if ws is exclude:
-                continue
+        for ws, frame in zip(targets, frames):
             try:
-                if as_bytes:
-                    if not isinstance(message, (bytes, bytearray)):
-                        raise TypeError("as_bytes=True requires bytes or bytearray")
-                    await ws.send_bytes(bytes(message))
+                if isinstance(frame, bytes):
+                    await ws.send_bytes(frame)
+                elif frame is not None:
+                    await ws.send_frame(frame)
                 elif isinstance(message, str):
                     await ws.send_text(message)
                 else:
                     await ws.send_json(message)
                 sent += 1
             except Exception:
+                if getattr(ws, "_state_code", None) == WebSocket.STATE_CONNECTING:
+                    continue  # not accepted yet, so not dead either
+                recovery = getattr(ws, "_recovery", None)
+                if recovery is not None and await recovery.send_late(frame):
+                    continue  # its client gets the message when it is back
                 # The sender errored — likely a closed socket. Collect
                 # for post-loop eviction (so we don't mutate the group
                 # while iterating) and continue.
                 dead.append(ws)
+        await self._evict(group, dead)
+        return sent
+
+    @staticmethod
+    def _frame_for(ws: WebSocket, protocol: Any, message: Any, as_bytes: bool, texts: dict[int, str]) -> Any:
+        """What ``broadcast`` sends to ``ws`` and those with the same protocol and encoder.
+
+        ``texts`` holds the JSON of ``message`` by encoder. ``None`` for a stand-in for a
+        ``WebSocket``, which encodes the message itself.
+        """
+        if as_bytes:
+            return bytes(message)
+        if protocol is None:
+            return None
+        text, is_json = message, not isinstance(message, str)
+        if is_json:
+            encoder = id(ws._json_encoder)
+            if encoder not in texts:
+                texts[encoder] = ws._encode_json(message)
+            text = texts[encoder]
+        wrap = getattr(protocol, "encode_unnamed", None)
+        return text if wrap is None else wrap(text, is_json=is_json)
+
+    async def emit(self, group: str, event: str, *args: Any, exclude: AnyWebSocket | None = None) -> int:
+        """Send ``event`` with ``args`` to every subscriber of ``group``; returns how many got it.
+
+        Each member receives it in the format of its own gateway. A Socket.IO client's
+        ``socket.on(event, (...args) => ...)`` is called, in the namespace the member is in;
+        ``bytes``, ``bytearray`` and ``memoryview`` values, at any depth, arrive as binary.
+        A plain WebSocket gets what ``ws.emit(event, data)`` sends, with several arguments as
+        a list. JSON cannot carry binary values, so such an event raises
+        :class:`WebSocketError` before anybody gets it when the group has a plain member.
+
+        The arguments are encoded once, whatever the number of members.
+        """
+        check_event(event)
+        targets, away = await self._receivers(group, exclude)
+        members = [*targets, *away]
+        if not members:
+            return 0
+        encode = members[0]._encode_json
+        text, attachments = encode_args(args, encode)
+        if attachments:
+            refuse_binary(group, members, None)
+        frames: dict[int, Any] = {}
+        for ws in members:
+            if id(ws._protocol) not in frames:
+                frames[id(ws._protocol)] = encode_group_event(ws._protocol, event, text, attachments, encode)
+        for ws in away:
+            await ws._recovery.send_late(frames[id(ws._protocol)])
+        sent = 0
+        dead: list[WebSocket] = []
+        for ws in targets:
+            frame = frames[id(ws._protocol)]
+            try:
+                await ws.send_frame(frame)
+                sent += 1
+            except Exception:
+                if ws._state_code == WebSocket.STATE_CONNECTING:
+                    continue
+                if ws._recovery is None or not await ws._recovery.send_late(frame):
+                    dead.append(ws)
+        await self._evict(group, dead)
+        return sent
+
+    async def _receivers(
+        self, group: str, exclude: AnyWebSocket | None
+    ) -> tuple[list[WebSocket], list[WebSocket]]:
+        """The members, and those who are away but may come back."""
+        exclude = socket_of(exclude)
+        async with self._lock:
+            targets = [ws for ws in self._members.get(group, ()) if ws is not exclude]
+            away = [ws for ws in self._away.get(group, ()) if ws is not exclude] if self._away else []
+        return targets, away
+
+    async def _evict(self, group: str, dead: list[WebSocket]) -> None:
         if dead:
             async with self._lock:
                 for ws in dead:
                     self._discard(group, ws)
-        return sent
 
     # -- Introspection ----------------------------------------------------
 
@@ -1198,6 +1428,46 @@ class BroadcastGroup:
 
     def member_count(self, group: str) -> int:
         return len(self._members.get(group, ()))
+
+
+def socket_of(ws: Any) -> Any:
+    """The ``WebSocket`` itself, or the one behind a ``SocketIOConnection``."""
+    return getattr(ws, "websocket", ws)
+
+
+def check_event(event: Any) -> None:
+    if not isinstance(event, str) or not event or event.startswith("$"):
+        raise ValueError(f"event must be a nonempty name not starting with '$', got {event!r}")
+
+
+def refuse_binary(group: str, members: Iterable[WebSocket], exclude: Any) -> None:
+    """Raise when a member could not get an event with binary values."""
+    for ws in members:
+        if ws is not exclude and not takes_binary_args(ws._protocol):
+            raise WebSocketError(
+                f"cannot emit binary values to {group!r}: it has plain WebSocket members, whose JSON "
+                "frames cannot carry them; use separate groups, or encode the values as text",
+                detail={"group": group, "reason": "binary_for_plain_member"},
+            )
+
+
+class _ParkedGroups:
+    """The groups of a client that is away (see ``lauren._socketio_recovery.ParkedRooms``)."""
+
+    def __init__(self, rooms: BroadcastGroup, ws: WebSocket, groups: tuple[str, ...]) -> None:
+        self._rooms = rooms
+        self._ws = ws
+        self._groups = groups
+
+    async def resume(self, ws: WebSocket) -> None:
+        for group in self._groups:
+            await self._rooms.subscribe(group, ws)
+            # Never in neither set; in both, a broadcast would reach the client twice.
+            self._rooms._drop_away(group, self._ws)
+
+    def drop(self) -> None:
+        for group in self._groups:
+            self._rooms._drop_away(group, self._ws)
 
 
 # ---------------------------------------------------------------------------
@@ -1349,6 +1619,7 @@ __all__ = [
     # Runtime
     "WebSocket",
     "BroadcastGroup",
+    "AnyWebSocket",
     # Wire protocol, replies and limits
     "ControlFrame",
     "InboundFrame",

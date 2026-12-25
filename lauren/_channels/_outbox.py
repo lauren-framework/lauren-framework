@@ -17,6 +17,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from .._eager import start_task
+from .._wsproto import Frame
 from ..websockets import WebSocket
 
 logger = logging.getLogger("lauren")
@@ -24,8 +25,6 @@ logger = logging.getLogger("lauren")
 #: WebSocket close code "try again later".
 CLOSE_SLOW_CONSUMER = 1013
 _SLOW = "slow consumer"
-
-Frame = str | bytes
 
 
 def spawn_detached(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
@@ -90,8 +89,13 @@ class Outbox:
 
     def put(self, frame: Frame) -> bool:
         """Queue ``frame``; ``False`` when the connection takes no more frames."""
-        if self._closed or self._ws.connection_state == WebSocket.STATE_CLOSED:
+        if self._closed:
             return False
+        if self._ws.connection_state == WebSocket.STATE_CLOSED:
+            recovery = self._ws._recovery
+            if recovery is None or not recovery.away:
+                return False
+            # Queued for :meth:`hand_over`: the client may come back for it.
         if len(self._frames) >= self.size:
             if self._close_on_overflow:
                 self._fail()
@@ -211,6 +215,25 @@ class Outbox:
             writer.cancel()  # it may hold the send lock
             await asyncio.wait({writer})
         await self._ws._abort(CLOSE_SLOW_CONSUMER, _SLOW)
+
+    async def hand_over(self) -> list[Frame] | None:
+        """Close, and return what was not written; ``None`` when messages were lost.
+
+        For a connection whose client may come back. The caller must take over the
+        connection's topics before it awaits anything.
+        """
+        task = self._task
+        if task is not None:
+            await asyncio.wait({task}, timeout=1.0)  # it still has to number the frame it holds
+            if not task.done():
+                await self.aclose()
+        if self._closed:
+            return None
+        frames = list(self._frames)
+        if self._dropped:
+            frames.insert(0, self._lagged(self._dropped))
+        self._stop()
+        return frames
 
     async def aclose(self) -> None:
         """Discard what is queued and stop writing."""

@@ -71,7 +71,9 @@ These responses are left alone:
   (about 75 KB for gzip, 500 KB for Brotli and 800 KB for Zstandard) to save a few bytes
   per event;
 * files (``Response.file``, static files): they keep their byte ranges, strong ``ETag`` and
-  ``sendfile``. ``StaticFilesModule`` serves precompressed files;
+  ``sendfile``. ``StaticFilesModule`` serves precompressed files. The exception are files in a
+  :class:`~lauren.static_files.StaticFileCache`: they are compressed once per coding, and the
+  result is kept in that cache. A ``Range`` request still gets uncompressed bytes;
 * responses that already have a ``Content-Encoding``;
 * partial content (``206``) and anything else without a full body. The answer to a ``HEAD``
   has the headers of the compressed ``GET``, without a ``Content-Length``;

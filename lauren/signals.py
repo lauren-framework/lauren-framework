@@ -1052,9 +1052,10 @@ def install_signal_handlers(
     are in place. After ``shutdown_delay`` the app's WebSocket connections and
     endless streams (``on_shutdown="end"``) are ended (``app.close_connections()``),
     then the server's own handler is called, which stops the server and with it
-    the app. A second signal reaches the server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
-    handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
-    is left alone, with a ``RuntimeWarning``.
+    the app. A second signal reaches the server at once. Without an earlier
+    handler ``app.shutdown()`` runs as usual; a handler set with
+    ``loop.add_signal_handler`` cannot be called and is left alone, with a
+    ``RuntimeWarning``: use ``lauren.servers.serve_hypercorn`` for hypercorn.
 
     Without ``hand_over`` the handlers of a server are replaced: the app stops and
     the server keeps running. A ``RuntimeWarning`` says so.
@@ -1152,8 +1153,8 @@ def install_signal_handlers(
     if left:
         warnings.warn(
             f"install_signal_handlers(hand_over=True): the {', '.join(left)} handler belongs to the event "
-            "loop (hypercorn sets it there) and cannot be called; it was left in place. Await "
-            "app.close_connections() in the server's shutdown trigger instead.",
+            "loop (hypercorn sets it there) and cannot be called; it was left in place. Start hypercorn with "
+            "lauren.servers.serve_hypercorn(), or await app.close_connections() in the server's shutdown trigger.",
             RuntimeWarning,
             stacklevel=2,
         )

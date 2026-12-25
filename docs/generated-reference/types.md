@@ -265,12 +265,12 @@ for ``text/event-stream``, else ``"finish"``. A body with a
 #### `Response.file`
 
 ```python
-def file(cls, path: str, media_type: str | None = None, filename: str | None = None, inline: bool = False, chunk_size: int = 65536, headers: 'Headers | None' = None, etag: Any = True, last_modified: bool = True, accept_ranges: bool = True, max_age: int | None = None) -> 'Response'
+def file(cls, path: str, media_type: str | None = None, filename: str | None = None, inline: bool = False, chunk_size: int = 262144, headers: 'Headers | None' = None, etag: Any = True, last_modified: bool = True, accept_ranges: bool = True, max_age: int | None = None) -> 'Response'
 ```
 
 Stream a file from the filesystem asynchronously.
 
-Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+Reads in worker threads and takes one non-blocking
 ``stat`` so the event loop is never blocked, even for large files.
 MIME type is auto-detected from the file extension when
 ``media_type`` is omitted. The response carries ``Content-Length``, a
@@ -290,7 +290,7 @@ a conditional ``GET`` is answered ``304`` and a ``Range`` request
     (``Content-Disposition: inline``).  When ``False`` (the default)
     the browser opens a Save-As dialog
     (``Content-Disposition: attachment``).
-:param chunk_size: Read buffer size in bytes.  Default is 64 KB.
+:param chunk_size: Bytes read at a time, and so held in memory per response.  Default is 256 KB.
 :param headers: Extra response headers merged before the
     Content-Type and Content-Disposition headers are applied.
 :param etag: ``True`` (default) for a strong stat-based ``ETag``
@@ -433,6 +433,14 @@ Add header names to ``Vary``: merged with the existing value, case-insensitively
 ```python
 def with_cookie(self, key: str, value: str, max_age: int | None = None, path: str = '/', domain: str | None = None, secure: bool = False, http_only: bool = False, same_site: str | None = None) -> 'Response'
 ```
+
+Return a copy that also sets the cookie ``key``.
+
+``value`` is sent as written. Raises ``ValueError`` for input that would
+change the cookie's meaning: a ``;`` in the value, path or domain, a
+``=``, ``;`` or whitespace in the name, an empty name, a ``max_age`` that
+is not a whole number, or an unknown ``same_site``. Percent-encode a
+value that can contain ``;``.
 
 #### `Response.delete_cookie`
 

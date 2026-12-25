@@ -616,7 +616,7 @@ Immutable value object. All `with_*` methods return new instances.
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
 - Every way to set a response header (`Headers` given to a `Response`, builders, cookies, `redirect`, `response.headers.set`, `WebSocket.accept`) raises `ValueError` for a name that is not a token and for a value with a control character (CR, LF, NUL, ...) or a character outside latin-1. Nothing is stripped: percent-encode user input, e.g. `Response.redirect(quote(target))`
-- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)`
+- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)` — the value is sent as written; `ValueError` for `;` in value, path or domain, for `=`, `;` or whitespace in the name (or an empty one), for a `max_age` that is not a whole number and for an unknown `same_site`. Percent-encode values that can contain `;`
 - `delete_cookie(key, *, path="/")`
 - `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
 
@@ -4264,6 +4264,13 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
   close frame; earlier frames can still be received), and after `response.read()`
   `response.aborted` is `False` for a stream that was completed, `True` for one
   `drain_timeout` cut off. `AsyncTestClient`: the same, awaited.
+  `client.shutdown(server="uvicorn")` imitates uvicorn without
+  `install_signal_handlers(hand_over=True)`: every WebSocket is closed with `1012`
+  first (a handler that still sends gets `OSError`), open responses may finish for
+  `drain_timeout` seconds, and the app hears of the shutdown last.
+- **Incomplete responses**: `response.aborted` is `True` whenever the body was not
+  completed, also when the producer failed midway or sent less than its
+  `Content-Length`; the status stays `200`. `raise_for_status()` raises for it.
 - **Diagnostics**: `raise_server_exceptions=True` re-raises errors that became a
   500 (not `HTTPError`s) via a `lauren.testing` scope extension
   (`request.extensions`); `with client.capture(RequestComplete) as events:`
@@ -4936,8 +4943,27 @@ listener: after `shutdown_delay` it awaits `app.close_connections()` instead of
 `app.shutdown()`, then calls uvicorn's own signal handler, which stops the
 server. Without it the server keeps running, and a `RuntimeWarning` says so. A
 handler set with `loop.add_signal_handler` (hypercorn) is left alone, with a
-`RuntimeWarning`: await `app.close_connections()` in hypercorn's `shutdown_trigger`.
-On Python 3.12.1+ hypercorn 0.18 otherwise never stops while a client stays connected.
+`RuntimeWarning`. On Python 3.12.1+ hypercorn 0.18 never stops while a client stays
+connected; start it from Python with the helper:
+
+```python
+import asyncio
+
+from hypercorn.config import Config
+from lauren.servers import serve_hypercorn   # hypercorn is imported when it is called
+
+config = Config()
+config.bind = ["0.0.0.0:8000"]
+config.graceful_timeout = 20                 # seconds for requests that may finish (default 3)
+asyncio.run(serve_hypercorn(app, config, shutdown_delay=5))
+```
+
+`await serve_hypercorn(app, config=None, *, shutdown_delay=0.0, signals=(SIGINT, SIGTERM))`
+— first signal: `begin_draining()`, `shutdown_delay`, `app.close_connections()`,
+hypercorn stops accepting, open requests get `config.graceful_timeout` seconds and are
+then cancelled, `app.shutdown()` runs. A second signal skips the waiting and cancels
+open requests at once. `config.max_requests` stops it the same way. One process; `app`
+must be the Lauren app itself. Without hypercorn installed it raises `ImportError`.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
 server already delivers SIGTERM to the lifespan protocol, so you typically
@@ -4965,7 +4991,7 @@ apps (each with its own setting) are included.
   `begin_draining()` alone they are still accepted.
 * uvicorn closes WebSockets itself (`1012`) before it sends `lifespan.shutdown`:
   use `install_signal_handlers(app, hand_over=True)` there, or await
-  `app.close_connections()` in your own runner or hypercorn's `shutdown_trigger`.
+  `app.close_connections()` in your own runner (`serve_hypercorn` does it for hypercorn).
 
 ```python run
 from lauren import LaurenFactory, WsShutdown, module, on_message, ws_controller
@@ -5010,10 +5036,64 @@ off. One with `on_shutdown="end"` ends between two events instead: the producer 
   `EventSource` retries after that, but not after an error status.
 * uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
   event stream keeps them running. Use `install_signal_handlers(app,
-  hand_over=True)`, or await `app.close_connections()` before the server stops; both
-  end WebSockets too. Neither waits for streams that may finish: uvicorn does, up to
-  its `timeout_graceful_shutdown`.
+  hand_over=True)` or `serve_hypercorn(app, config)`, or await
+  `app.close_connections()` before the server stops; all
+  end WebSockets too. Streams that may finish still hold the server up: uvicorn until
+  its `timeout_graceful_shutdown`, `serve_hypercorn` until `config.graceful_timeout`.
 * With `debug=` the log names each route whose event stream was cut off without a setting.
+
+### Work that ends itself: `ctx.stopping`
+
+`RequestContext.stopping` is `True` once the app is about to stop, and
+`await ctx.wait_stopping()` waits for it. Use it in handlers, stream producers,
+WebSocket handlers, background tasks and jobs (`ctx: RequestContext` or
+`current_context()`); sync handlers read the flag. It costs nothing when unused.
+
+* Turns `True` with `app.begin_draining()` (so at the start of `shutdown_delay`), at
+  the latest when `app.shutdown()` begins; never turns back. A mounted Lauren app
+  follows its parent.
+* Time left from `app.shutdown()` on: `drain_timeout`; for a WebSocket frame's
+  handler the `grace` of `WsShutdown`.
+* Do not combine it with `on_shutdown="end"`, which cancels the producer.
+* Under uvicorn it needs `install_signal_handlers(app, hand_over=True)`, under hypercorn
+  `serve_hypercorn`: on their own they tell the app only after open responses ended.
+
+```python run
+import asyncio
+
+from lauren import EventStream, LaurenFactory, RequestContext, ServerSentEvent, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/answers")
+class AnswerController:
+    @get("/")
+    async def answer(self, ctx: RequestContext) -> EventStream:
+        async def tokens():
+            for number in range(1_000_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"token {number}"
+                await asyncio.sleep(0.01)
+            yield ServerSentEvent(event="done", data={})
+
+        return EventStream(tokens())
+
+
+@module(controllers=[AnswerController])
+class AnswerModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AnswerModule)) as client:
+    with client.stream("GET", "/answers") as response:
+        events = response.iter_sse()
+        assert next(events).data == "token 0"
+        client.shutdown(drain_timeout=5)
+        assert list(events)[-1].event == "interrupted"
+        assert response.aborted is False
+```
 
 ```python run
 import asyncio
@@ -5646,8 +5726,12 @@ injectable.
 | `await group.subscribe(name, ws)`          | Add ``ws`` to ``name``. Idempotent.             |
 | `await group.unsubscribe(name, ws)`        | Remove. Safe to call if not a member.           |
 | `await group.unsubscribe_all(ws)`          | Leave every group. Runs by itself after `@on_disconnect`. |
-| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets. |
+| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets; a message that cannot be encoded raises. |
+| `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
+
+A member that subscribed before `accept()` stays a member and gets what is sent after it
+(with `ChannelsModule`, earlier messages wait for it).
 
 Groups live in one process. With `ChannelsModule` imported (see
 [Real-Time Channels](#real-time-channels)) the injected `BroadcastGroup` reaches
@@ -5848,7 +5932,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/", recovery=None)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6226,7 +6310,7 @@ bodies and background tasks see it. It never holds the pooled `Request`.
 `RequestContext` fields: `kind` (`"http"`, `"websocket"`, `"background"`, `"job"`, `"command"`), `method`, `path`
 (raw, high cardinality), `route`, `handler`, `controller`, `module`, `started_at` (`perf_counter`), `parent`, `baggage`,
 `timings` (phase -> seconds or `None`), `deadline` (the route's `Deadline`, `None` without `timeout=`),
-`client_disconnected`, and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
+`client_disconnected`, `stopping` (the app is about to stop; `await ctx.wait_stopping()`), and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
 same request id, a continued trace with a new span id, a copy of the baggage.
 
 ```python run
@@ -6506,6 +6590,32 @@ app = LaurenFactory.create(AppModule)
   handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
+
+**Rooms.** `await rooms.subscribe(room, conn)` and
+`await rooms.emit(room, event, *args, exclude=conn)` on the injected
+`BroadcastGroup`: any number of arguments, `bytes` at any depth as binary, each member in
+its own namespace, kept for clients that `recovery=` may restore, and on every worker with
+`ChannelsModule`. Plain WebSocket members get `{"event", "data"}` (several arguments as a
+list); a binary value for a group with one raises `WebSocketError`.
+`rooms.broadcast(room, message)` reaches Socket.IO clients as a `"message"` event. Only text
+that is an encoded event (`'42["news",1]'`) goes out as it is, so do not `broadcast` user
+text; `as_bytes=True` makes official clients disconnect.
+
+**Connection state recovery.** `@socketio_controller(path, recovery=SocketIORecovery())`
+(from `lauren.socketio`; off by default; per namespace) restores a client that lost its
+connection: `sid`, `conn.websocket.state`, Channels topics (policies are asked again),
+`BroadcastGroup` groups and the missed events, in order. `conn.recovered` is then `True`
+in the `connect` handler, which runs either way, like the client's `socket.recovered`.
+
+* Limits: `max_disconnection=120.0` seconds, `max_events=500` and `max_bytes=256_000` per
+  client (kept for connected clients too), `max_sessions=10_000` absent clients.
+* A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
+  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
+  handle `conn.recovered == False`.
+* Guards run again. Presence is not restored: track it in `connect`.
+* Events without an acknowledgement carry an offset as an extra last argument. `pid` and
+  `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
+* A path that serves only `/` then waits for the client's `CONNECT`.
 
 JS client::
 
@@ -7347,9 +7457,11 @@ body; other exceptions propagate as 500) and `encode(value) -> bytes` (receives 
   native parser is used. A body the fast parser rejects is re-parsed by
   `json`, which decides — accepted documents and error messages never depend
   on what is installed (opt-in `"orjson"` decodes integers beyond 64 bits as
-  floats). With a fast backend pydantic bodies validate in one pass
-  (`model_validate_json`; on failure the generic path reports, so 422 bodies
-  are identical); msgspec `Struct` bodies always decode in one
+  floats). Pydantic bodies validate in one pass with every
+  backend unless a subclass overrides `decode` (`model_validate_json`; on
+  failure the generic path reports, so 422 bodies are identical). Strict
+  pydantic models, nested ones too, take the JSON form of dates, UUIDs, enums,
+  sets, ... from JSON bodies; other codecs follow `model_validate`; msgspec `Struct` bodies always decode in one
   `msgspec.json.decode`.
 - `MsgpackCodec()` — `application/msgpack` (also `application/x-msgpack`,
   `application/vnd.msgpack`); requires msgspec (`RuntimeError` with an

@@ -262,8 +262,67 @@ app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(event_strea
 
 A stream that is to end and starts during the shutdown, or has no first item yet, answers with an empty `200`. `EventSource` retries after that, but gives up for good after an error status.
 
+### Ending long work yourself
+
+A long answer can also end itself, with a last event that tells the client where to go on. `ctx.stopping` turns `True` when the app is about to stop:
+
+<!-- docs-contract: run -->
+```python
+import asyncio
+
+from lauren import EventStream, LaurenFactory, RequestContext, ServerSentEvent, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/answers")
+class AnswerController:
+    @get("/")
+    async def answer(self, ctx: RequestContext) -> EventStream:
+        async def tokens():
+            for number in range(1_000_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"token {number}"
+                await asyncio.sleep(0.01)
+            yield ServerSentEvent(event="done", data={})
+
+        return EventStream(tokens())
+
+
+@module(controllers=[AnswerController])
+class AnswerModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AnswerModule)) as client:
+    with client.stream("GET", "/answers") as response:
+        events = response.iter_sse()
+        assert next(events).data == "token 0"
+        client.shutdown(drain_timeout=5)
+        assert list(events)[-1].event == "interrupted"
+        assert response.aborted is False
+```
+
+`await ctx.wait_stopping()` waits for that moment. Both work wherever there is a [`RequestContext`](observability.md): in handlers, stream producers, WebSocket handlers, background tasks and jobs, as a `ctx: RequestContext` parameter or through `current_context()`. A sync handler reads `ctx.stopping` between two steps. A worker that does something every 30 seconds sleeps like this:
+
+<!-- docs-contract: fragment -->
+```python
+while not ctx.stopping:
+    await self.refresh()
+    try:
+        await asyncio.wait_for(ctx.wait_stopping(), timeout=30)
+    except asyncio.TimeoutError:
+        pass
+```
+
+* It turns `True` with `app.begin_draining()`, so already at the start of `shutdown_delay`, and at the latest when `app.shutdown()` begins. It never turns back. New requests that arrive until the server stops see `True` as well.
+* From `app.shutdown()` on, the work has `drain_timeout` seconds left; the handler of a WebSocket frame has the `grace` of [`WsShutdown`](websockets.md#when-the-app-shuts-down).
+* `on_shutdown="end"` cancels the producer, usually before it can send a last event. Leave it out for a stream that ends itself.
+* uvicorn and hypercorn on their own tell the app only after the open responses have ended. The app must hear of the signal first, see the next paragraph.
+
 !!! warning "The server waits for open streams"
-    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `await app.close_connections()` in hypercorn's `shutdown_trigger`. Both also close WebSockets. They only end the streams that are to end: uvicorn still waits for the others, up to `--timeout-graceful-shutdown`. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
+    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `serve_hypercorn(app, config)` for hypercorn. Both also close WebSockets. They only end the streams that are to end: uvicorn still waits for the others, up to `--timeout-graceful-shutdown`. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
 
 ## Heterogeneous vs typed streams
 

@@ -224,6 +224,7 @@ on decorators.
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
 | `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, compression, gzip, decompression, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
+| `lauren/servers.py`               | `serve_hypercorn`: run an app under hypercorn with a graceful, bounded shutdown (imports hypercorn when called) |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
 | `lauren/_client/`                 | Client internals: request binding + wire encoding (`_encode`), response / error / stream decoding (`_decode`), transports (`_transports`), contract (`_contract`), Python code generator (`_codegen`, `_codegen_runtime`), vendor extensions (`_extensions`) |
@@ -272,8 +273,10 @@ before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgsp
 follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
 them only to build something for a type of theirs.
 
-`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads and the Python calls a request makes. If a
-change exceeds a limit, move the work to startup; raise the limit only when the request really needs it.
+`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads, the Python calls a request makes and those
+each route costs `LaurenFactory.create`, which must not grow with the size of the app. If a
+change exceeds a limit, move the work to startup or do it once; raise the limit only when the request or the route
+really needs it.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
