@@ -1525,14 +1525,20 @@ async def extract_parameter(
     declaration order. Pipes may freely replace, re-type, or side-effect
     the value.
     """
-    value = await _extract_raw(
-        request,
-        extraction,
-        container=container,
-        request_cache=request_cache,
-        owning_module=owning_module,
-        execution_context=execution_context,
-    )
+    plan = extraction.compiled
+    if plan is not None and extraction.source in _PLAN_SOURCES:
+        value = await plan.extract(request, extraction)
+    else:
+        value = await _extract_raw(
+            request,
+            extraction,
+            container=container,
+            request_cache=request_cache,
+            owning_module=owning_module,
+            execution_context=execution_context,
+        )
+    if not extraction.pipes:
+        return value
     return await _run_pipes(
         value,
         extraction,
@@ -1554,9 +1560,6 @@ async def _extract_raw(
 ) -> object:
     """Source-specific extraction without pipe application."""
     source = extraction.source
-    plan = extraction.compiled
-    if plan is not None and source in _PLAN_SOURCES:
-        return await plan.extract(request, extraction)
     if source == "state_key":
         return read_state_key(request, extraction)
     inner = extraction.inner_type
