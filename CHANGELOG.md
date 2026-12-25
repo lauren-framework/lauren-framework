@@ -36,6 +36,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
         return wrapped
     ```
 
+- Server-sent events: text with line breaks could forge events for the clients that read the stream, with any name, data,
+  `id` and `retry`. Affected are all versions up to 1.16.1:
+    - `EventStream`, `ServerSentEvent` and `format_sse_event` with `str` or `bytes` as data or comment did not treat a
+      carriage return (`\r`) as a line end. `channels.stream()` did the same with text sent by
+      `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was safe.
+    - `Response.sse(...)` wrote strings, and `event` and `id` of mappings, without looking for any line break.
+    - `StreamingResponse[T]` wrote the item's `kind` into the `event:` line in the same way.
+
+    An attacker needs a way to get text of their own into the stream of somebody else, such as a chat message. Now
+    `\r\n` and `\r` in data and comments count as line ends like `\n`, and the client reads each of them as `\n`. In
+    event names and ids they are replaced or removed. Text that needs its `\r` must be sent as JSON.
+
+    Without an upgrade, send text from users inside of JSON (`{"data": {"text": text}}`), or use `EventStream` and
+    replace the line breaks first: `text.replace("\r\n", "\n").replace("\r", "\n")`. For `Response.sse(...)` replacing
+    them does not help. Take event names, ids and `kind` from a fixed set of values.
+
 ### Fixed
 
 - `StreamingResponse[T]`: when the response could not be started because the client had left, the producer's `finally`
