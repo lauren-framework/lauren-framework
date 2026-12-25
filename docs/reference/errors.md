@@ -344,6 +344,8 @@ see [WebSockets](../guides/websockets.md):
 | `WebSocketValidationError` | `WebSocketError` | 1003 | `websocket_validation_error` |
 | `WebSocketRouteNotFoundError` | `WebSocketError` | 1008 | `websocket_route_not_found` |
 | `SocketIOError` | `LaurenError` | — | `socketio_error` (raised in-process, e.g. emitting on a closed Socket.IO connection) |
+| `SocketIOCallError` | `SocketIOError` | — | `socketio_call_failed` (raised in-process: `conn.call` cannot be acknowledged any more; `detail.reason`) |
+| `SocketIOCallTimeout` | `SocketIOCallError`, `TimeoutError` | — | `socketio_call_timeout` (raised in-process: the client did not acknowledge in time) |
 
 ## Programmatic discovery
 
