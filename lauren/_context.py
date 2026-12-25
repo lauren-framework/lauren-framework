@@ -21,6 +21,7 @@ disconnect machinery can call into it without a cycle.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import re
 import time
@@ -120,6 +121,44 @@ def _bad(field: str, got: Any, message: str) -> StartupError:
     )
 
 
+class StopNotice:
+    """Tells an app's running work that the app is about to stop; it cannot be taken back.
+
+    One per app, so contexts reach it through their runtime and a request costs nothing more.
+    """
+
+    __slots__ = ("given", "waiting")
+
+    def __init__(self) -> None:
+        self.given = False
+        self.waiting: set[asyncio.Future[None]] = set()
+
+    def give(self) -> None:
+        """Wake everybody who waits. Safe in a signal handler and from any thread."""
+        self.given = True
+        for future in tuple(self.waiting):
+            try:
+                future.get_loop().call_soon_threadsafe(_wake, future)
+            except RuntimeError:
+                self.waiting.discard(future)  # its event loop is closed: nobody is left to wake
+
+    async def wait(self) -> None:
+        if self.given:
+            return
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.waiting.add(future)
+        try:
+            if not self.given:  # by another thread, just now
+                await future
+        finally:
+            self.waiting.discard(future)
+
+
+def _wake(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
 class ObservabilityRuntime:
     """One app's resolved observability settings plus its signal bus (built once at startup).
 
@@ -138,6 +177,7 @@ class ObservabilityRuntime:
         "server_timing",
         "stamps",
         "render_error",
+        "stop",
         "_factory",
     )
 
@@ -158,6 +198,8 @@ class ObservabilityRuntime:
         #: ``LaurenApp._render_middleware_error``: ``(error, path) -> Response``, in the app's
         #: ``error_format``.
         self.render_error: Callable[..., Any] | None = None
+        #: What ``RequestContext.stopping`` reads.
+        self.stop = StopNotice()
         self._factory = config.request_id_factory
 
     def mint(self) -> str:
@@ -388,6 +430,21 @@ class RequestContext:
             return None
         state = ",".join(header_values(hdr, "tracestate")) or None
         return TraceContext.parse(raw, state)
+
+    @property
+    def stopping(self) -> bool:
+        """``True`` once the app is about to stop: a plain flag, safe to read from sync handlers.
+
+        It turns ``True`` with ``app.begin_draining()``, thus with the first signal under
+        ``install_signal_handlers``, and at the latest when ``app.shutdown()`` begins. Requests
+        are still served then, so long work can come to an end of its own. In a mounted app it
+        also follows the app it is mounted in.
+        """
+        return self._obs.stop.given
+
+    async def wait_stopping(self) -> None:
+        """Wait until :attr:`stopping` is ``True``; returns at once when it already is."""
+        await self._obs.stop.wait()
 
     @property
     def baggage(self) -> dict[str, Any]:

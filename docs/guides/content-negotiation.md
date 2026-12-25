@@ -313,12 +313,15 @@ beyond 64 bits as floats.
 **Strict Pydantic models.** JSON has no dates, UUIDs, enums, sets, tuples or
 bytes, so a model with `strict=True` takes their JSON form (a string, an array)
 from a JSON body, as `model_validate_json` does. This also holds inside lists,
-unions, dataclasses and `Stream[T]` items. Bodies of other codecs follow the
+unions, dataclasses, `Stream[T]` items and WebSocket messages. Bodies of other codecs follow the
 rules of `model_validate`, where a strict `date` field refuses a string.
 
 **`MsgpackCodec`** (needs `msgspec`) serves `application/msgpack`,
 `application/x-msgpack` and `application/vnd.msgpack`. Struct bodies decode with
 `msgspec.msgpack.decode(type=T)`; other targets decode, then validate like JSON.
+A strict Pydantic model needs native types there: a MessagePack timestamp for a
+`datetime`, binary for `bytes`; give a field MessagePack has no type for (`date`,
+`UUID`) `Field(strict=False)`.
 
 ---
 

@@ -344,28 +344,67 @@ async def _find(
     cached = store.fresh(key)
     if cached is not None:
         return cached._clone()  # type: ignore[return-value]
+    if opts.spa_fallback and not fallback and store.is_missing(relative.lstrip("/")):
+        return 404
 
     def look_and_read() -> FileResponse | _Redirect | int:
         looked_at = time.monotonic()
         found = look()
         if not isinstance(found, _Hit):
             store.confirm(key, None, looked_at)
+            if found == 404 and opts.spa_fallback and not fallback:
+                missing = _first_missing(opts.base, relative.lstrip("/"))
+                if missing is not None:
+                    store.put_missing(missing, looked_at)
             return found
         current: Identity = (found.path, *identity(found.stat))
         response = store.confirm(key, current, looked_at)
         if response is not None:
             return response
         response = _file_response(opts, found, relative, fallback)
-        read = read_small_file(found.path, found.stat, store.options.max_file_size)
-        if read is not None:
+        content, keep = store.content(current), True
+        if content is None:
+            read = read_small_file(found.path, found.stat, store.options.max_file_size)
+            if read is None:
+                return response
             content, keep = read
-            response._hold(content, StoredFile(store, current, content) if keep else None)
-            if keep:
-                store.put(key, response, current, looked_at, key_size=len(relative) * 4)
+        response._hold(content, StoredFile(store, current, content) if keep else None)
+        if keep and _is_plain(relative):
+            store.put(key, response, content, current, looked_at, key_size=len(relative) * 4)
         return response
 
     loaded = await anyio.to_thread.run_sync(look_and_read)
     return loaded._clone() if isinstance(loaded, FileResponse) else loaded  # type: ignore[return-value]
+
+
+def _is_plain(relative: str) -> bool:
+    """Whether a path is written the usual way. Anyone can make up others, such as ``a//b`` or ``x/../a/b``."""
+    return not (
+        relative.startswith(("/", "./"))
+        or "//" in relative
+        or "/./" in relative
+        or relative.endswith("/.")
+        or ".." in relative.split("/")
+        or "\\" in relative
+    )
+
+
+def _first_missing(base: _FSPath, relative: str) -> str | None:
+    """The start of ``relative`` up to the first name that does not exist, if everything below it is a 404 too."""
+    if not _is_plain(relative) or "\x00" in relative:
+        return None
+    names = relative.split("/")
+    path = base
+    for count, name in enumerate(names, 1):
+        parent, path = path, path / name
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            # Below a symlink that leaves the tree, the answer is a 403.
+            return "/".join(names[:count]) if _inside(base, parent.resolve()) is not None else None
+        except OSError:
+            return None
+    return None
 
 
 def _file_response(opts: _Options, found: _Hit, relative: str, fallback: bool) -> FileResponse:

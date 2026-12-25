@@ -51,7 +51,7 @@ from ..types import CallNext, Request, Response
 from ._encoding import (
     DEFAULT_COMPRESSIBLE,
     OFFLOAD_BYTES,
-    as_encoded,
+    encoded_headers,
     gzip_bytes,
     import_zstd,
     load_algorithms,
@@ -283,28 +283,26 @@ def compression(
 
     async def cached_file(request: Request, response: FileResponse, body: FileBody) -> Response:
         """A file from a ``StaticFileCache``, compressed if the client accepts it and it is worth it."""
-        if response.size < threshold or no_transform(response):
+        if response.size < threshold:
             return response
         if response.status == 206:
             # Its 200 varies, so it has to say so too (RFC 9110 §15.3.7).
             media_type = body.media_type or response.headers.get("content-type", "")
-            return (
-                with_vary(response, "Accept-Encoding") if media_type.lower().startswith(types) else response
-            )
+            varies = media_type.lower().startswith(types) and not no_transform(response)
+            return with_vary(response, "Accept-Encoding") if varies else response
         if not body.is_whole_file or not may_compress(response, types):
             return response
-        varied = with_vary(response, "Accept-Encoding")
         coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
         if coding is None:
-            return varied
+            return with_vary(response, "Accept-Encoding")
         stored, level = response._stored, cached_levels[coding]
         data = stored.compressed(coding, level)
         if data is None:
             data = await asyncio.to_thread(stored.compress, coding, level, cached_codecs[coding].encode)
         if not data:
-            return varied
-        encoded = as_encoded(varied, coding).with_header("content-length", str(len(data)))
-        return FileResponse._sent(encoded.status, encoded.headers, None, data)
+            return with_vary(response, "Accept-Encoding")
+        headers = encoded_headers(response.headers, coding, len(data))
+        return FileResponse._sent(response.status, headers, None, data)
 
     async def dispatch(self: Any, request: Request, call_next: CallNext) -> Response:
         response = await call_next(request)
@@ -316,23 +314,25 @@ def compression(
         if not is_candidate(response):
             return response
 
-        # The uncompressed copy varies too: caches must keep the two apart.
-        response = with_vary(response, "Accept-Encoding")
         coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
         if coding is None:
-            return response
+            # The uncompressed copy varies too: caches must keep the two apart.
+            return with_vary(response, "Accept-Encoding")
 
         codec = codecs[coding]
         stream = response.stream_body
-        encoded = as_encoded(response, coding)
         if stream is not None:
-            return encoded.without_header("content-length")._clone(stream=_CompressedStream(stream, codec))
+            headers = encoded_headers(response.headers, coding, None)
+            return response._clone(headers=headers, stream=_CompressedStream(stream, codec))
         if request.method == "HEAD":
             # Nobody reads the body, so do not compress it. As a stream it is sent without
             # a length: the uncompressed one would be wrong.
-            return encoded.without_header("content-length")._clone(body=b"", stream=_no_body())
+            headers = encoded_headers(response.headers, coding, None)
+            return response._clone(headers=headers, body=b"", stream=_no_body())
         compressed = await codec.run(codec.encode, response.body)
-        return encoded.with_body(compressed).with_header("content-length", str(len(compressed)))
+        return response._clone(
+            headers=encoded_headers(response.headers, coding, len(compressed)), body=compressed
+        )
 
     cls = type(
         "ConfiguredCompressionMiddleware",

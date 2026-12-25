@@ -24,6 +24,21 @@ _SETTLE_SECONDS = 3.0
 #: file keeps its strong ``ETag`` and byte ranges.
 _WORTHWHILE = 0.95
 
+#: On average, a file is compressed at most once in this many requests after the cache was filled
+#: once. That bounds the CPU time when the cache is too small to keep what was compressed.
+_REQUESTS_PER_COMPRESSION = 64
+
+#: The work of handing a file to a worker thread, as bytes to compress.
+_COMPRESS_OVERHEAD = 4096
+
+#: Entries of one file: spellings of its path that only the file system knows to be the same
+#: (symlinks, upper and lower case) and sets of accepted codings.
+_MAX_NAMES = 16
+
+#: Remembered paths without a file, and the longest one: at most about 1 MB.
+_MAX_MISSING = 1024
+_MAX_MISSING_LENGTH = 256
+
 #: A path and :func:`identity`.
 Identity = tuple[str | int, ...]
 
@@ -39,7 +54,7 @@ class StaticFileCache:
     """
 
     #: Memory for file contents, their compressed forms and bookkeeping, per process and tree. What was used
-    #: least recently goes first.
+    #: least recently goes first. Paths without a file are remembered on top of this, in about 1 MB at most.
     max_bytes: int = 16 * 1024 * 1024
     #: Larger files are not cached.
     max_file_size: int = 256 * 1024
@@ -90,6 +105,8 @@ def read_small_file(path: str, stat: os.stat_result, limit: int) -> tuple[bytes,
 
 @dataclass(slots=True)
 class _Entry:
+    """One spelling of a file's path; ``cost`` leaves out the content, which spellings share."""
+
     response: FileResponse
     identity: Identity
     cost: int
@@ -103,6 +120,13 @@ class _Compressed:
     cost: int
 
 
+@dataclass(slots=True)
+class _Content:
+    data: bytes
+    #: The entries that send it, oldest first.
+    keys: dict[Hashable, None]
+
+
 class StoredFile:
     """The compressed forms of one cached file. Only ``lauren.middlewares.compression`` asks for them."""
 
@@ -114,19 +138,20 @@ class StoredFile:
         self._content = content
 
     def compressed(self, coding: str, level: int) -> bytes | None:
-        """The content in ``coding``; ``b""`` if that is not worth it, ``None`` if it was not tried yet."""
-        return self._store.compressed((self._identity, coding, level))
+        """The content in ``coding``, ``b""`` to send it as it is, or ``None`` if :meth:`compress` should make it."""
+        return self._store.compressed((self._identity, coding, level), len(self._content))
 
     def compress(self, coding: str, level: int, encode: Callable[[bytes], bytes]) -> bytes:
         """Make and keep what :meth:`compressed` returns. Runs in a worker thread, once for concurrent requests."""
         key = (self._identity, coding, level)
+        size = len(self._content)
         with self._store.making(key):
-            data = self._store.compressed(key)
+            data = self._store.compressed(key, size)
             if data is None:
                 data = encode(self._content)
-                if len(data) > len(self._content) * _WORTHWHILE:
+                if len(data) > size * _WORTHWHILE:
                     data = b""
-                self._store.put_compressed(key, data)
+                self._store.put_compressed(key, data, size)
             return data
 
 
@@ -137,17 +162,21 @@ class FileStore:
         self.options = options
         self.used = 0
         self._entries: OrderedDict[Hashable, _Entry | _Compressed] = OrderedDict()
+        self._contents: dict[Identity, _Content] = {}
+        self._missing: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
         self._making: dict[Hashable, threading.Lock] = {}
+        #: Bytes that may be compressed now: enough to fill the cache once with files and their forms in
+        #: three codings, then a share of what is sent.
+        self._allowance = self._most_allowed = 2.0 * options.max_bytes
+
+    # -- Files ------------------------------------------------------------------
 
     def fresh(self, key: Hashable) -> FileResponse | None:
         """The response for ``key`` if its file was looked at within ``check_interval``."""
         with self._lock:
             entry = self._entries.get(key)
-            if (
-                not isinstance(entry, _Entry)
-                or time.monotonic() - entry.checked_at >= self.options.check_interval
-            ):
+            if not isinstance(entry, _Entry) or not self._is_fresh(entry.checked_at):
                 return None
             self._entries.move_to_end(key)
             return entry.response
@@ -165,27 +194,65 @@ class FileStore:
                 self._drop(key)
                 for other in [k for k in self._entries if isinstance(k, tuple) and k[0] == entry.identity]:
                     self._drop(other)  # its compressed forms
+                    self._allow(entry.response.size + _COMPRESS_OVERHEAD)
                 return None
             entry.checked_at = max(entry.checked_at, looked_at)
             self._entries.move_to_end(key)
             return entry.response
 
-    def put(
-        self, key: Hashable, response: FileResponse, current: Identity, looked_at: float, key_size: int
-    ) -> None:
-        cost = response.size + key_size + _ENTRY_OVERHEAD
-        self._keep(key, _Entry(response, current, cost, looked_at))
-
-    def compressed(self, key: Hashable) -> bytes | None:
+    def content(self, current: Identity) -> bytes | None:
+        """The content of the file that is ``current``, if it is held under any path."""
         with self._lock:
-            entry = self._entries.get(key)
-            if not isinstance(entry, _Compressed):
-                return None
-            self._entries.move_to_end(key)
-            return entry.data
+            held = self._contents.get(current)
+            return None if held is None else held.data
 
-    def put_compressed(self, key: Hashable, data: bytes) -> None:
-        self._keep(key, _Compressed(data, len(data) + _ENTRY_OVERHEAD))
+    def put(
+        self,
+        key: Hashable,
+        response: FileResponse,
+        content: bytes,
+        current: Identity,
+        looked_at: float,
+        key_size: int,
+    ) -> None:
+        """Keep ``response``, which nobody else uses yet, and let it send the ``content`` other entries do."""
+        cost = key_size + _ENTRY_OVERHEAD
+        with self._lock:
+            self._drop(key)
+            held = self._contents.get(current)
+            if cost + len(content) > self.options.max_bytes:
+                return
+            if held is None:
+                held = self._contents[current] = _Content(content, {})
+                self.used += len(content)
+            elif len(held.keys) >= _MAX_NAMES:
+                self._drop(next(iter(held.keys)))
+            held.keys[key] = None
+            response._hold(held.data, StoredFile(self, current, held.data))
+            self._add(key, _Entry(response, current, cost, looked_at))
+
+    # -- Compressed forms ---------------------------------------------------------
+
+    def compressed(self, key: Hashable, size: int) -> bytes | None:
+        """See :meth:`StoredFile.compressed`; ``size`` is that of the file.
+
+        A form that does not stay in the cache would be made again and again. So each request
+        allows only a share of the work of compressing its file.
+        """
+        with self._lock:
+            self._allow((size + _COMPRESS_OVERHEAD) / _REQUESTS_PER_COMPRESSION)
+            entry = self._entries.get(key)
+            if isinstance(entry, _Compressed):
+                self._entries.move_to_end(key)
+                return entry.data
+            fits = 2 * (size + _ENTRY_OVERHEAD) <= self.options.max_bytes  # next to the file itself
+            return None if fits and self._allowance >= size + _COMPRESS_OVERHEAD else b""
+
+    def put_compressed(self, key: Hashable, data: bytes, size: int) -> None:
+        with self._lock:
+            self._allowance -= size + _COMPRESS_OVERHEAD
+            self._drop(key)
+            self._add(key, _Compressed(data, len(data) + _ENTRY_OVERHEAD))
 
     @contextmanager
     def making(self, key: Hashable) -> Iterator[None]:
@@ -199,17 +266,57 @@ class FileStore:
             with self._lock:
                 self._making.pop(key, None)
 
-    def _keep(self, key: Hashable, entry: _Entry | _Compressed) -> None:
+    # -- Paths without a file -------------------------------------------------------
+
+    def is_missing(self, relative: str) -> bool:
+        """Whether ``relative``, or a directory it goes through, did not exist within ``check_interval``."""
+        # ``missing/../file`` is a file; the few such paths are looked up.
+        if not self._missing or ".." in relative or "\\" in relative:
+            return False
         with self._lock:
-            self._drop(key)
-            if entry.cost > self.options.max_bytes:
-                return
-            self._entries[key] = entry
-            self.used += entry.cost
-            while self.used > self.options.max_bytes:
-                self._drop(next(iter(self._entries)))
+            end = relative.find("/")
+            while 0 <= end <= _MAX_MISSING_LENGTH:
+                looked_at = self._missing.get(relative[:end])
+                if looked_at is not None and self._is_fresh(looked_at):
+                    return True
+                end = relative.find("/", end + 1)
+            if len(relative) > _MAX_MISSING_LENGTH:
+                return False
+            looked_at = self._missing.get(relative)
+            return looked_at is not None and self._is_fresh(looked_at)
+
+    def put_missing(self, relative: str, looked_at: float) -> None:
+        """Remember that nothing exists at ``relative``. These have room of their own, so they push out no file."""
+        if len(relative) > _MAX_MISSING_LENGTH:
+            return
+        with self._lock:
+            self._missing[relative] = looked_at
+            self._missing.move_to_end(relative)
+            if len(self._missing) > _MAX_MISSING:
+                self._missing.popitem(last=False)
+
+    # -- With the lock held -----------------------------------------------------------
+
+    def _is_fresh(self, looked_at: float) -> bool:
+        return time.monotonic() - looked_at < self.options.check_interval
+
+    def _allow(self, size: float) -> None:
+        self._allowance = min(self._allowance + size, self._most_allowed)
+
+    def _add(self, key: Hashable, entry: _Entry | _Compressed) -> None:
+        self._entries[key] = entry
+        self.used += entry.cost
+        while self.used > self.options.max_bytes:
+            self._drop(next(iter(self._entries)))
 
     def _drop(self, key: Hashable) -> None:
         entry = self._entries.pop(key, None)
-        if entry is not None:
-            self.used -= entry.cost
+        if entry is None:
+            return
+        self.used -= entry.cost
+        if isinstance(entry, _Entry):
+            held = self._contents[entry.identity]
+            del held.keys[key]
+            if not held.keys:
+                del self._contents[entry.identity]
+                self.used -= len(held.data)

@@ -296,6 +296,10 @@ checked right away. A stream that was still running after `drain_timeout` has
 that lacks [`on_shutdown="end"`](server-sent-events.md#when-the-app-shuts-down), and
 to check that an answer is not cut short.
 
+Work that reads [`ctx.stopping`](server-sent-events.md#ending-long-work-yourself) sees
+it turn `True`, so you can test the last event it sends. With `server="uvicorn"` below it
+is told too late for that.
+
 `ws.wait_closed()` returns the close code, `1006` when there was no close frame.
 Frames the server sent before the close can still be received. It raises
 `TimeoutError` when the connection stays open.
