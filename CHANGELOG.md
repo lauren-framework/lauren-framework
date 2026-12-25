@@ -27,6 +27,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
     - `scope=` functions that return `None` are treated the same way. Before, all their callers shared one set of keys.
 
+### Fixed
+
+- One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
+  lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
+  with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
+  few seconds behind. The claim now lasts until after the next fire. What apps notice:
+    - `SchedulerLock.acquire` gets a longer `ttl`. Custom locks need no change.
+    - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
+    - Until every worker has this version, a fire that an older worker claimed can still run twice.
+    - The scheduling guide lists what `exclusive` guarantees and what it does not.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added

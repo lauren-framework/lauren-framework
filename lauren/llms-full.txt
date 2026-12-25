@@ -3559,8 +3559,9 @@ assert [d.day for d in islice(nightly.iter_from(friday_noon), 3)] == [26, 27, 28
 
 `async acquire(key, *, ttl) -> bool` / `async release(key)`. For each fire of
 an `exclusive=True` job the scheduler acquires
-`"lauren:job:{name}:{fire_time_iso}"` with `ttl` = the job's `timeout`, else
-`min(period, 3600)`; a lost race emits `JobSkipped(reason="locked")`. The claim
+`"lauren:job:{name}:{fire_time_iso}"` with a `ttl` that ends after the
+next fire (at least an hour, plus 5 minutes for clocks that differ; `@run_once`:
+a week; intervals under 2 s: `timeout`, else the period); a lost race emits `JobSkipped(reason="locked")`. The claim
 is held until the TTL expires (not released after the run), so a late worker
 cannot re-run the fire. The in-memory default is per process (one INFO log at
 startup says so); share a Redis / database lock across workers, or run
