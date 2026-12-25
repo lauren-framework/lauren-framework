@@ -50,7 +50,7 @@
 ]
 "lauren.WebSocket" = ["connection_id", "emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
 "lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
-"lauren.StreamShutdown" = ["grace", "spread"]
+"lauren.StreamShutdown" = ["grace", "spread", "event_streams"]
 "lauren.WsShutdown" = ["code", "reason", "grace", "spread"]
 "lauren.WsConcurrency" = ["max_in_flight", "ordered", "ordering_key", "drain_timeout", "lane"]
 "lauren.InboundFrame" = ["event", "data", "ref", "has_data", "raw"]
@@ -154,7 +154,7 @@
 "lauren.ReflectedRoute" = [
     "status_code", "responses_typed", "raises", "response_model", "handler", "name", "consumes",
     "produces", "max_body_size", "host", "guards", "interceptors", "middlewares", "on_disconnect", "timeout",
-    "owning_module",
+    "on_shutdown", "owning_module",
 ]
 "lauren.RouterModule" = ["register"]
 "lauren.Route" = ["path", "module", "children"]

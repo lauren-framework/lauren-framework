@@ -157,6 +157,8 @@ class _CompressedStream:
 
     def _trailer(self) -> bytes:
         """The end of the compressed data, when the app ends the body early (at its shutdown)."""
+        if self._iterator is None:  # not started: the compressed form of an empty body
+            return self._codec.start()[1]()
         # A worker thread may still be compressing the chunk the shutdown interrupted.
         if self._end is None or self._compressing:
             return b""

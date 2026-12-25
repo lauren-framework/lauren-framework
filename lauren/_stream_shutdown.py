@@ -1,22 +1,36 @@
 """How an app's endless responses end when it stops: :class:`StreamShutdown` and the per-app registry.
 
 A response that announces its length, or that is not server-sent events, is a download: it is
-left alone and may finish within ``drain_timeout``. An event stream would never finish. It is
-registered here while it is sent (``send_stream`` in ``_asgi/_lifetime.py``), and
-``LaurenApp.close_connections()`` (called by ``shutdown()``) ends it.
+left alone and may finish within ``drain_timeout``. An event stream may never finish. It is
+registered here while it is sent (``send_stream`` in ``_asgi/_lifetime.py``), and while a
+``StreamingResponse[T]`` route waits for its first item. ``LaurenApp.close_connections()``
+(called by ``shutdown()``) ends it.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import logging
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from ._ws_shutdown import CANCEL_WAIT, check_seconds, fit, paced
+from .exceptions import DecoratorUsageError
 
-if TYPE_CHECKING:
-    from .types import Response
+#: What ``on_shutdown=`` and ``StreamShutdown(event_streams=)`` accept.
+CHOICES = ("end", "finish")
+#: :meth:`OpenStreams.first` found no item.
+NO_ITEM: Any = object()
+
+
+class _Streaming(Protocol):
+    """What this module needs of a ``Response`` (importing it, even for typing, would be a cycle)."""
+
+    _on_shutdown: str | None
+
+    @property
+    def headers(self) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -27,27 +41,25 @@ class StreamShutdown:
       close its producer and send the final chunk. Its task is cancelled afterwards.
     * ``spread`` — tell the streams one after the other over this many seconds
       instead of all at once, so that the clients do not all reconnect together.
+    * ``event_streams`` — ``"end"`` (default) or ``"finish"``: what happens to a
+      ``text/event-stream`` response when neither the response nor its route says so
+      with ``on_shutdown=``. Ending one that would have finished by itself, such as
+      a generated answer, truncates it, and the client sees a normal end. Choose
+      ``"finish"`` when that is what the app mostly streams.
     """
 
     grace: float = 5.0
     spread: float = 0.0
+    event_streams: str = "end"
 
     def __post_init__(self) -> None:
+        if self.event_streams not in CHOICES:
+            raise DecoratorUsageError(
+                f"StreamShutdown.event_streams must be 'end' or 'finish', got {self.event_streams!r}",
+                detail={"decorator": "StreamShutdown", "field": "event_streams"},
+            )
         for name in ("grace", "spread"):
             check_seconds("StreamShutdown", name, getattr(self, name))
-
-
-def ends_at_shutdown(response: Response) -> bool:
-    """Whether a streaming ``response`` is told to end, rather than given time to finish.
-
-    ``on_shutdown=`` of the response decides, else its media type. A body with a
-    ``Content-Length`` always finishes: cut short, it would be a broken download.
-    """
-    headers = response.headers
-    choice = response._on_shutdown
-    if choice is None:
-        choice = "end" if (headers.get("content-type") or "").startswith("text/event-stream") else "finish"
-    return choice == "end" and headers.get("content-length") is None
 
 
 class OpenStream:
@@ -122,6 +134,50 @@ class OpenStreams:
         self._open.discard(stream)
         stream.finished()
 
+    def ends(self, choice: str | None, event_stream: bool) -> bool:
+        """Whether a stream is told to end, rather than given time to finish."""
+        if choice is None:
+            choice = self.policy.event_streams if event_stream else "finish"
+        return choice == "end"
+
+    def ends_response(self, response: _Streaming) -> bool:
+        """:meth:`ends` for a streaming ``response``: its ``on_shutdown=``, else its media type.
+
+        A body with a ``Content-Length`` always finishes: cut short, it would be a broken download.
+        """
+        headers = response.headers
+        event_stream = (headers.get("content-type") or "").startswith("text/event-stream")
+        return self.ends(response._on_shutdown, event_stream) and headers.get("content-length") is None
+
+    async def first(self, iterator: AsyncIterator[Any]) -> Any:
+        """The first item of a stream whose response has not started, or :data:`NO_ITEM`.
+
+        There is none when the stream is empty or was told to end meanwhile.
+        """
+        opened = self.add()
+        try:
+            if opened.ended:
+                return NO_ITEM
+            opened.waiting = True
+            try:
+                item = await iterator.__anext__()
+            except StopAsyncIteration:
+                item = NO_ITEM
+            except asyncio.CancelledError:
+                if not opened.absorb():
+                    raise
+                return NO_ITEM
+            except Exception:
+                if not opened.absorb():
+                    raise
+                log_failed_cleanup()
+                return NO_ITEM
+            opened.absorb()
+            return item
+        finally:
+            opened.waiting = False
+            self.discard(opened)
+
     async def close_all(self, *, timeout: float | None = None, told: Callable[[], None]) -> None:
         """End every stream and wait for them, at most ``timeout`` seconds in all.
 
@@ -139,4 +195,9 @@ class OpenStreams:
             await asyncio.gather(*waits)
 
 
-__all__ = ["OpenStream", "OpenStreams", "StreamShutdown", "ends_at_shutdown"]
+def log_failed_cleanup() -> None:
+    """Report the exception of a producer that failed when it was interrupted."""
+    logging.getLogger("lauren").exception("a stream failed while it was ended for the shutdown")
+
+
+__all__ = ["CHOICES", "NO_ITEM", "OpenStream", "OpenStreams", "StreamShutdown", "log_failed_cleanup"]

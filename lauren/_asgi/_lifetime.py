@@ -30,7 +30,7 @@ import anyio.to_thread
 from .._context import current_context
 from .._deadline import DEADLINE_HEADER, UNSET_TIMEOUT, Deadline, is_valid_timeout
 from .._disconnect import ensure_watcher, life_of
-from .._stream_shutdown import OpenStream, OpenStreams
+from .._stream_shutdown import OpenStream, OpenStreams, log_failed_cleanup
 from ..decorators import ON_DISCONNECT_POLICIES
 from ..exceptions import RequestTimeoutError, StartupError
 from ..types import Request, Response
@@ -236,6 +236,19 @@ def is_client_gone(request: Request, exc: BaseException) -> bool:
     return request._disconnected and isinstance(exc, ConnectionError)
 
 
+async def close_unread_stream(stream: Any) -> None:
+    """``aclose()`` a streaming body whose rest nobody reads; errors are logged."""
+    aclose = getattr(stream, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.getLogger("lauren").warning("closing an unread streaming body failed", exc_info=True)
+
+
 async def send_stream(
     request: Request,
     stream: Any,
@@ -294,9 +307,7 @@ async def send_stream(
             if not finished:
                 # The loop stopped early (disconnect, failed send, producer error, server
                 # shutdown): a producer suspended at a ``yield`` still has its ``finally`` to run.
-                from . import _close_unread_stream
-
-                await _close_unread_stream(stream)
+                await close_unread_stream(stream)
         finally:
             if endable is not None and opened is not None:
                 endable.discard(opened)
@@ -328,16 +339,14 @@ async def _send_until_ended(
             if not opened.absorb():
                 raise
             # The producer was interrupted and its cleanup failed: the body is complete all the same.
-            logging.getLogger("lauren").exception("a stream failed while it was ended for the shutdown")
+            log_failed_cleanup()
         else:
             opened.absorb()  # a producer that returned instead of raising ``CancelledError``
         opened.waiting = False
     if opened.ended:
-        from . import _close_unread_stream
-
         trailer = getattr(stream, "_trailer", None)
         tail = trailer() if trailer is not None else b""
-        await _close_unread_stream(stream)
+        await close_unread_stream(stream)
         if tail:
             await send({"type": "http.response.body", "body": tail, "more_body": True})
 
@@ -349,6 +358,7 @@ __all__ = [
     "UNBOUNDED",
     "abandon",
     "check_app_lifetime",
+    "close_unread_stream",
     "compile_policy",
     "deadline_of",
     "is_client_gone",

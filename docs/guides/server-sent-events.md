@@ -220,19 +220,33 @@ Every other streaming response counts as a download. It may finish, for at most 
 
 | Response | At shutdown |
 |---|---|
-| `EventStream`, or any other `text/event-stream` body | ends |
+| `EventStream`, `StreamingResponse[T]` as SSE, or any other `text/event-stream` body | ends |
 | `Response.stream(...)`, files, NDJSON and JSON Lines | may finish |
 | anything with a `Content-Length` | may finish |
 
-`on_shutdown=` overrides this for one response. Use `"finish"` for an event stream that ends by itself, such as one generated answer, and `"end"` for an endless stream of another type:
+!!! danger "An answer that is cut short looks complete"
+    By default a deployment also ends event streams that would have finished by themselves. Take a generated answer, streamed token by token as SSE. The client receives the first half and then a normal end of the response, with no error. Unless your protocol marks the end, for example with a final `done` event, it takes half an answer for the whole one. Give such streams `on_shutdown="finish"`.
+
+`on_shutdown="finish"` lets a stream run on for at most `drain_timeout` seconds. `on_shutdown="end"` ends an endless stream of another type. The most specific setting wins:
+
+1. **The response:** `EventStream(..., on_shutdown=...)` or `Response.stream(..., on_shutdown=...)`.
+2. **The route:** `@get("/answer", on_shutdown="finish")`. This is the one for `StreamingResponse[T]`, which has no response object of its own.
+3. **The app:** `StreamShutdown(event_streams="finish")` for all event streams. It suits an app that mostly streams answers.
 
 <!-- docs-contract: fragment -->
 ```python
-return EventStream(generate_answer(prompt), on_shutdown="finish")
-return Response.stream(camera_frames(), media_type="multipart/x-mixed-replace; boundary=f", on_shutdown="end")
+@post("/answer", on_shutdown="finish")
+async def answer(self, body: Json[Prompt]) -> StreamingResponse[Token]:
+    return self.model.generate(body.text)
+
+@get("/camera")
+async def camera(self) -> Response:
+    return Response.stream(frames(), media_type="multipart/x-mixed-replace; boundary=f", on_shutdown="end")
 ```
 
-`StreamingResponse[T]` follows the format the client asked for: it ends as SSE and may finish as NDJSON or JSON Lines. Return an `EventStream` or a `Response.stream` where you need the other behaviour. Its response starts with the first item: until then it is an ordinary request, which `drain_timeout` bounds and `close_connections()` does not end.
+With `"finish"`, a stream that outlives `drain_timeout` is cut off without its final chunk, so the client does see an error. Make `drain_timeout` longer than your longest answer. If you set `--timeout-graceful-shutdown` on uvicorn, it needs to be at least as long.
+
+Without a setting, `StreamingResponse[T]` follows the format the client asked for: it ends as SSE and may finish as NDJSON or JSON Lines. One that ends before its first item answers with an empty `200`.
 
 `stream_shutdown=` sets the pace for the whole app:
 
@@ -245,7 +259,8 @@ app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(grace=5, sp
 
 * `grace` (default `5.0`): seconds each stream has, once told to end, for its cleanup and the final chunk. Its request is cancelled afterwards.
 * `spread` (default `0.0`): tell the streams one after the other over this many seconds, so that the clients do not all reconnect at once.
-* `drain_timeout` bounds both; a longer spread is shortened first.
+* `event_streams` (default `"end"`): what happens to event streams without an `on_shutdown=` of their own.
+* `drain_timeout` bounds `spread` and `grace`; a longer spread is shortened first.
 
 A stream that starts during the shutdown ends at once with an empty `200`. `EventSource` retries after that, but gives up for good after an error status.
 

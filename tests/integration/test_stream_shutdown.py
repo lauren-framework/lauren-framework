@@ -24,7 +24,9 @@ from lauren import (
     StreamShutdown,
     controller,
     get,
+    get_all_routes,
     module,
+    reflect_routes,
 )
 from lauren.channels import Channels, ChannelsModule
 from lauren.middlewares import compression
@@ -59,6 +61,17 @@ async def download() -> AsyncIterator[bytes]:
         await asyncio.sleep(0.05)
         yield b"part "
     log.append("complete")
+
+
+async def answer(delay: float = 0, step: float = 0.05) -> AsyncIterator[dict[str, int]]:
+    """A finite answer, produced piece by piece."""
+    try:
+        for n in range(3):
+            await asyncio.sleep(step if n else delay)
+            yield {"token": n}
+        log.append("complete")
+    finally:
+        log.append("closed")
 
 
 async def stubborn() -> AsyncIterator[str]:
@@ -111,6 +124,45 @@ class Streams:
     @get("/typed")
     async def typed(self) -> StreamingResponse[dict]:
         return feed()
+
+    @get("/typed/answer", on_shutdown="finish")
+    async def typed_answer(self) -> StreamingResponse[dict]:
+        return answer()
+
+    @get("/typed/late-answer", on_shutdown="finish")
+    async def typed_late_answer(self) -> StreamingResponse[dict]:
+        return answer(delay=0.05)
+
+    @get("/typed/default")
+    async def typed_default(self) -> StreamingResponse[dict]:
+        return answer(step=0.5)  # a shutdown falls between two items on a slow machine too
+
+    @get("/typed/silent")
+    async def typed_silent(self) -> StreamingResponse[dict]:
+        return feed(items=0)
+
+    @get("/typed/silent/end", on_shutdown="end")
+    async def typed_silent_end(self) -> StreamingResponse[dict]:
+        return feed(items=0)
+
+    @get("/typed/silent/fails")
+    async def typed_silent_fails(self) -> StreamingResponse[str]:
+        async def items() -> AsyncIterator[str]:
+            try:
+                await asyncio.sleep(3600)
+                yield ""
+            finally:
+                raise RuntimeError("cleanup failed")
+
+        return items()
+
+    @get("/route-finish", on_shutdown="finish")
+    async def route_finish(self) -> EventStream:
+        return EventStream(download())
+
+    @get("/response-wins", on_shutdown="finish")
+    async def response_wins(self) -> EventStream:
+        return EventStream(feed(), on_shutdown="end")
 
     @get("/download")
     async def download(self) -> Response:
@@ -195,6 +247,104 @@ async def test_finite_streams_may_finish(path: str) -> None:
     assert request.response_complete
     assert body(request).count(b"part") == 3
     assert log == ["complete"]
+
+
+# -- Answers that end by themselves, as ``StreamingResponse[T]`` -------------------
+
+GZIP = (b"accept-encoding", b"gzip")
+
+
+def app_with_gzip(**options: Any) -> Any:
+    middleware = compression(algorithms=("gzip",), compressible_types=("text/event-stream",))
+    return LaurenFactory.create(AppModule, global_middlewares=[middleware], **options)
+
+
+def text(request: Harness) -> bytes:
+    """The decoded body; raises when the compressed data is incomplete."""
+    if (b"content-encoding", b"gzip") in request.sent[0]["headers"]:
+        return gzip.decompress(body(request))
+    return body(request)
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("trigger", ["shutdown", "close_connections"])
+@pytest.mark.parametrize(
+    ("path", "event_streams"),
+    [
+        ("/typed/answer", "end"),
+        ("/typed/late-answer", "end"),  # still without an item when the shutdown begins
+        ("/route-finish", "end"),
+        ("/typed/default", "finish"),
+    ],
+)
+async def test_an_answer_may_choose_to_finish(
+    path: str, event_streams: str, trigger: str, compressed: bool
+) -> None:
+    app = app_with_gzip(stream_shutdown=StreamShutdown(event_streams=event_streams))
+    headers = [*SSE, GZIP] if compressed else SSE
+    async with streaming(app, path, headers=headers) as (request,):
+        await getattr(app, trigger)()
+
+    assert request.response_complete
+    assert text(request).count(b"data: ") == 3
+    assert "complete" in log
+    await app.shutdown()
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_an_answer_is_cut_short_by_default(compressed: bool) -> None:
+    """The documented risk: nothing tells the client that this answer is incomplete."""
+    app = app_with_gzip()
+    headers = [*SSE, GZIP] if compressed else SSE
+    async with streaming(app, "/typed/default", headers=headers) as (request,):
+        await app.shutdown()
+
+    assert request.response_complete
+    assert text(request) == b'data: {"token":0}\n\n'
+    assert log == ["closed"]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("path", ["/typed/silent", "/typed/silent/end"])
+async def test_a_typed_stream_without_an_item_yet_is_ended(path: str, compressed: bool) -> None:
+    app = app_with_gzip()
+    accept = [] if path.endswith("end") else SSE  # the route option also covers JSON Lines
+    async with streaming(app, path, headers=[*accept, GZIP] if compressed else accept) as (request,):
+        assert request.sent == []
+        await app.close_connections()
+        await request.ticks()
+        assert request.response_complete
+
+    assert request.sent[0]["status"] == 200  # an EventSource retries
+    assert text(request) == b""
+    assert log == ["interrupted", "cleaned up"]
+    await app.shutdown()
+
+
+async def test_a_failing_cleanup_before_the_first_item(caplog: pytest.LogCaptureFixture) -> None:
+    app = LaurenFactory.create(AppModule)
+    async with streaming(app, "/typed/silent/fails", headers=SSE) as (request,):
+        await app.shutdown()
+
+    assert request.sent[0]["status"] == 200
+    assert "cleanup failed" in caplog.text
+
+
+async def test_the_response_wins_over_its_route() -> None:
+    app = LaurenFactory.create(AppModule)
+    async with streaming(app, "/response-wins") as (request,):
+        await app.close_connections()
+        assert request.response_complete
+    await app.shutdown()
+
+
+async def test_a_typed_producer_is_closed_when_its_frames_are_never_read() -> None:
+    """The first item was already taken: without ``aclose()`` its cleanup would wait for the GC."""
+    app = LaurenFactory.create(AppModule)
+    await app.startup()
+    await Harness(app, method="HEAD", path="/typed/default", headers=SSE).run()
+    assert log == ["closed"]
+    await app.shutdown()
 
 
 async def test_the_drain_timeout_bounds_a_finite_stream() -> None:
@@ -337,10 +487,7 @@ async def test_a_client_that_leaves_first_is_an_ordinary_disconnect() -> None:
 
 
 async def test_a_compressed_stream_gets_its_trailer() -> None:
-    app = LaurenFactory.create(
-        AppModule,
-        global_middlewares=[compression(algorithms=("gzip",), compressible_types=("text/event-stream",))],
-    )
+    app = app_with_gzip()
     async with streaming(app, "/feed", headers=[(b"accept-encoding", b"gzip")]) as (request,):
         await app.shutdown()
 
@@ -380,6 +527,27 @@ async def test_channel_streams_are_spread_too() -> None:
 def test_invalid_values_are_refused(field: str, value: Any) -> None:
     with pytest.raises(DecoratorUsageError, match=rf"StreamShutdown\.{field}"):
         StreamShutdown(**{field: value})
+
+
+def test_event_streams_is_end_or_finish() -> None:
+    with pytest.raises(DecoratorUsageError, match=r"StreamShutdown\.event_streams"):
+        StreamShutdown(event_streams="later")
+
+
+async def test_the_route_option_is_checked_and_reflected() -> None:
+    with pytest.raises(DecoratorUsageError, match="on_shutdown must be 'end' or 'finish'") as caught:
+
+        @get("/", on_shutdown="now")
+        async def handler() -> None: ...
+
+    assert caught.value.detail["reason"] == "invalid_on_shutdown"
+    declared = {route.full_path: route.on_shutdown for route in reflect_routes(Streams)}
+    app = LaurenFactory.create(AppModule)
+    await app.startup()
+    compiled = {route.full_path: route.on_shutdown for route in get_all_routes(app)}
+    await app.shutdown()
+    assert declared["/typed/answer"] == compiled["/typed/answer"] == "finish"
+    assert declared["/feed"] is compiled["/feed"] is None
 
 
 def test_the_factory_wants_a_stream_shutdown() -> None:

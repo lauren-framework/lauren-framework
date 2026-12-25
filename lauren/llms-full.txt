@@ -414,7 +414,7 @@ class UserController:
 
 ### Route decorators
 
-- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, name=None)`
+- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, on_shutdown=None, name=None)`
 - `@post(...)`, `@put(...)`, `@patch(...)`, `@delete(...)`, `@head(...)`, `@options(...)`
 - `@route(path="", *, methods=["GET", "POST"], **options)` — one metadata entry per verb; invalid methods raise `DecoratorUsageError` at decoration time.
 - `@any_method(path="", **options)` — catch any method at a node; explicit verb handlers win. Not an OpenAPI operation.
@@ -431,6 +431,7 @@ Each decorator attaches a `RouteMeta` to the method. Multiple route decorators o
 - `max_body_size` — this route's body limit in bytes (positive `int`; larger or smaller than the app's).
 - `on_disconnect` — `"continue"` or `"cancel"`: what a client disconnect does to this route's request stage (route, else controller, else the app's `on_disconnect=`). See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
 - `timeout` — the route's time budget in seconds (positive, finite); `None` opts out of the controller's / app's budget. Exhausting it answers 504 `request_timeout`. `@controller(...)` takes both options as defaults for its routes.
+- `on_shutdown` — `"end"` or `"finish"`: what happens to this route's streaming response when the app shuts down; `None`: event streams end, others may finish (see [Event streams at shutdown](#event-streams-at-shutdown)).
 - `name` — the route name for URL building (dot-separated identifiers); without it a route is named `ControllerClass.method` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
 
 Invalid option values fail at decoration time with `DecoratorUsageError`
@@ -4969,13 +4970,19 @@ waits, its `finally` runs, the final chunk is sent, and `EventSource` clients
 reconnect. Any other streaming response, and any body with a `Content-Length`,
 may finish within `drain_timeout`.
 
-* `EventStream(..., on_shutdown="finish")` — for an event stream that ends by
-  itself (one generated answer). `Response.stream(..., on_shutdown="end")` — for
-  an endless stream of another type. Other values raise `ValueError`.
-* `LaurenFactory.create(..., stream_shutdown=StreamShutdown(grace=5.0, spread=0.0))`
+* **Truncation risk:** a finite event stream, such as an answer generated token by
+  token, is cut short too, and the client sees a normal end. Give it
+  `on_shutdown="finish"`, and a `drain_timeout` longer than the longest answer.
+* `on_shutdown="finish" | "end"` — on the response (`EventStream`,
+  `Response.stream`), else on the route (`@get(..., on_shutdown=)`; the way to
+  choose for `StreamingResponse[T]`), else app-wide
+  `StreamShutdown(event_streams=)` for event streams. `"end"` also ends an endless
+  stream of another type. A bad value raises `ValueError` / `DecoratorUsageError`.
+* `LaurenFactory.create(..., stream_shutdown=StreamShutdown(grace=5.0, spread=0.0, event_streams="end"))`
   — `grace`: seconds per stream for its cleanup, then its request is cancelled;
   `spread`: end the streams one after the other over this many seconds.
-* A stream that starts during the shutdown ends at once with an empty `200`:
+* A stream that starts during the shutdown, or a `StreamingResponse[T]` without its
+  first item yet, ends at once with an empty `200`:
   `EventSource` retries after that, but not after an error status.
 * uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
   event stream keeps them running. Use `install_signal_handlers(app,
@@ -4983,17 +4990,17 @@ may finish within `drain_timeout`.
   end WebSockets too.
 
 ```python run
-from lauren import EventStream, LaurenFactory, StreamShutdown, controller, get, module
+from lauren import LaurenFactory, StreamingResponse, StreamShutdown, controller, get, module
 
 @controller("/answers")
 class AnswerController:
-    @get("/")
-    async def answer(self) -> EventStream:
+    @get("/", on_shutdown="finish")
+    async def answer(self) -> StreamingResponse[str]:
         async def tokens():
             for token in ("Hello", "world"):
                 yield token
 
-        return EventStream(tokens(), on_shutdown="finish")
+        return tokens()
 
 @module(controllers=[AnswerController])
 class AnswerModule: ...

@@ -8,7 +8,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
@@ -203,7 +203,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
-from .._stream_shutdown import OpenStreams, StreamShutdown, ends_at_shutdown
+from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
@@ -213,6 +213,7 @@ from ._lifetime import (
     compile_policy,
     deadline_of as _deadline_of,
     is_client_gone as _is_client_gone,
+    close_unread_stream as _close_unread_stream,
     send_stream as _send_stream,
 )
 from .._deadline import Deadline as _DeadlineType
@@ -3017,6 +3018,8 @@ class LaurenApp:
                                     adapter=compiled.streaming_adapter,
                                     plan=_plan,
                                     on_violation=self._log_contract_violation,
+                                    streams=self._streams_open,
+                                    on_shutdown=compiled.route_meta.on_shutdown,
                                 )
                             if _negotiation is not None and _produces_structured(raw):
                                 return self._negotiated_response(
@@ -3036,8 +3039,12 @@ class LaurenApp:
                         invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
+                        on_shutdown = compiled.route_meta.on_shutdown
                         if not effective_interceptors:
-                            return _finalize_http(req2, await invoke(), compiled.http_policy)
+                            result = await invoke()
+                            if on_shutdown is not None and result._on_shutdown is None:
+                                result._on_shutdown = on_shutdown
+                            return _finalize_http(req2, result, compiled.http_policy)
                         call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
@@ -3055,6 +3062,8 @@ class LaurenApp:
                             result = _coerce_to_response(
                                 result, encoder=effective_encoder, pagination=self._pagination
                             )
+                        if on_shutdown is not None and result._on_shutdown is None:
+                            result._on_shutdown = on_shutdown
                         # Cache-Control / auto ETag, 304 / 412, byte ranges (GET / HEAD).
                         return _finalize_http(req2, result, compiled.http_policy)
 
@@ -3843,6 +3852,8 @@ async def _coerce_streaming_response(
     adapter: Any = _BUILD_ADAPTER,
     plan: Any = None,
     on_violation: Callable[[ResponseContractViolation, Request], None] | None = None,
+    streams: OpenStreams | None = None,
+    on_shutdown: str | None = None,
 ) -> Response:
     """Serialize an async iterable of ``item_type`` as a typed stream.
 
@@ -3912,12 +3923,11 @@ async def _coerce_streaming_response(
     def _frame(item: Any) -> list[bytes]:
         body = _dump(item)
         if fmt == "sse":
-            out: list[bytes] = []
+            event = b"data: " + body + b"\n\n"
             kind = getattr(item, "kind", None)
             if isinstance(kind, str) and kind:
-                out.append(f"event: {kind}\n".encode("utf-8"))
-            out.append(b"data: " + body + b"\n\n")
-            return out
+                event = f"event: {kind}\n".encode("utf-8") + event
+            return [event]  # whole events only: the app may end the stream between two chunks
         return [body + b"\n"]
 
     iterator = iterable.__aiter__()
@@ -3925,15 +3935,17 @@ async def _coerce_streaming_response(
     # --- Priming step: pull the first item eagerly so any validation
     # error surfaces *before* response headers are committed. If the
     # stream is empty we still return a 200 with an empty body.
-    try:
-        first = await iterator.__anext__()
-        first_frames = _frame(first)
-        has_first = True
-    except StopAsyncIteration:
-        has_first = False
-        first_frames = []
+    if streams is not None and streams.ends(on_shutdown, fmt == "sse"):
+        first = await streams.first(iterator)  # the app may shut down before there is an item
+    else:
+        try:
+            first = await iterator.__anext__()
+        except StopAsyncIteration:
+            first = NO_ITEM
+    has_first = first is not NO_ITEM
+    first_frames = _frame(first) if has_first else []
 
-    async def _produce() -> "Any":
+    async def _produce() -> AsyncGenerator[bytes, None]:
         if has_first:
             for frame in first_frames:
                 yield frame
@@ -3964,10 +3976,40 @@ async def _coerce_streaming_response(
                 yield b"data: " + payload + b"\n\n"
             else:
                 yield payload + b"\n"
+        finally:
+            await _close_iterator(iterator)
 
     headers = Headers([("cache-control", "no-cache")]) if fmt == "sse" else None
     status = plan.default_status if plan is not None else 200
-    return Response.stream(_produce(), status=status, media_type=media_type, headers=headers)
+    body = _TypedBody(_produce(), iterator)
+    return Response.stream(body, status=status, media_type=media_type, headers=headers)
+
+
+async def _close_iterator(iterator: Any) -> None:
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is not None:
+        await aclose()
+
+
+class _TypedBody:
+    """The frames of a ``StreamingResponse[T]``.
+
+    Its first item was taken before the response started. The producer is therefore closed even
+    when the frames were never asked for (a ``HEAD`` request, a shutdown).
+    """
+
+    __slots__ = ("_frames", "_items")
+
+    def __init__(self, frames: AsyncGenerator[bytes, None], items: Any) -> None:
+        self._frames = frames
+        self._items = items
+
+    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        return self._frames
+
+    async def aclose(self) -> None:
+        await self._frames.aclose()
+        await _close_iterator(self._items)
 
 
 #: Registry mapping HTTP status codes to RFC 7807 type URIs.
@@ -4176,7 +4218,7 @@ async def _send_response(
         #   connection when this coroutine returns without a more_body=False
         #   chunk, which is the correct signal for an interrupted stream.
         if request is not None:
-            endable = streams if streams is not None and ends_at_shutdown(response) else None
+            endable = streams if streams is not None and streams.ends_response(response) else None
             await _send_stream(request, stream, send, endable)
             return
         try:
@@ -4189,19 +4231,6 @@ async def _send_response(
             raise
         except Exception:
             pass  # client disconnected mid-stream; connection will be closed
-
-
-async def _close_unread_stream(stream: Any) -> None:
-    """``aclose()`` a streaming body that will never be iterated (HEAD); errors are logged."""
-    aclose = getattr(stream, "aclose", None)
-    if aclose is None:
-        return
-    try:
-        await aclose()
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.warning("closing an unread streaming body for a HEAD response failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
