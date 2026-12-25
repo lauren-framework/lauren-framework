@@ -79,7 +79,7 @@ pip install "lauren[pydantic]"      # adds pydantic>=2.0
 pip install "lauren[msgspec]"       # adds msgspec>=0.18
 pip install "lauren[full]"          # pydantic + msgspec
 pip install "lauren[redis]"         # redis>=5.0: lauren.middlewares.RedisRateLimitStore
-pip install "lauren[brotli]"        # brotli>=1.1: "br" in lauren.middlewares.compression
+pip install "lauren[brotli]"        # brotli>=1.2: "br" in lauren.middlewares.compression / decompression
 pip install "lauren[zstd]"          # backports.zstd>=1.0 before Python 3.14 (then stdlib): "zstd" in the same
 pip install "lauren[structlog]"     # structlog>=24.0: lauren.logging.StructlogBackend
 pip install "lauren[otel]"          # opentelemetry-api>=1.20: lauren.logging.OpenTelemetryProcessor
@@ -4743,8 +4743,10 @@ app = LaurenFactory.create(
 |---|---|
 | `cors(allow_origins=, allow_origin_regex=, allow_credentials=, allow_headers=, expose_headers=, ...)` | Answers preflights (204). The regex must match the whole origin. Credentials with `"*"` is an error. |
 | `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
+| `concurrency_limit(max_in_flight=, max_queue=, queue_timeout=1.0, key=, exempt_paths=, exempt=, retry_after=1)` | Per process: runs `max_in_flight` requests, queues `max_queue` (FIFO, default the same number), refuses the rest with 503 `overloaded` + `Retry-After`. The slot is held until the response, streams included, is over. |
 | `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
 | `compression(algorithms=None, minimum_size=500, zstd_level=3, br_level=5, gzip_level=6, compressible_types=)` | Use instead of `gzip`. Negotiates `zstd`, `br`, `gzip` by `q`; the order of `algorithms` breaks ties. `None`: those installed (`lauren[brotli]`, `lauren[zstd]`); naming a missing one raises. Streams are flushed per chunk. Not SSE (unless `compressible_types` names `text/event-stream`), files, ranges or encoded bodies; makes ETags weak. |
+| `decompression(max_bytes=None, algorithms=None)` | Decodes request bodies in `gzip`, `br`, `zstd` (at most two stacked) while they are read; hides `Content-Encoding` / `Content-Length`. `max_bytes` (default: the effective `max_body_size`) and `max_body_size` count decompressed bytes; `body_size_limit` before it counts compressed ones, after it decompressed ones. 415 `unsupported_content_encoding` with `Accept-Encoding`, 400 `invalid_compressed_body`, 413. |
 | `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
 | `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |
 | `trusted_hosts(allowed_hosts=, www_redirect=)` | 400 for other hosts; `"*.example.com"` excludes the apex. |

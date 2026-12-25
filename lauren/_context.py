@@ -215,6 +215,7 @@ class RequestContext:
         "_token",
         "_error",
         "_finished",
+        "_on_finish",
         "_lease",
         "_prefix",
         "_counter",
@@ -281,6 +282,7 @@ class RequestContext:
         self._token: contextvars.Token[RequestContext | None] | None = None
         self._error: BaseException | None = None
         self._finished = False
+        self._on_finish: list[Callable[[], None]] | None = None
         self._lease: Any = None
         self._prefix: str = parent._prefix if parent is not None else ""
         self._counter: Any = None
@@ -308,6 +310,7 @@ class RequestContext:
         self._token = None
         self._error = None
         self._finished = False
+        self._on_finish = None
         self._lease = None
         self._prefix = ""
         self._counter = None

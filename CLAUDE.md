@@ -144,7 +144,7 @@ lauren/                      — framework package
 ├── exceptions.py            — the closed error catalog (docstrings feed docs/reference/errors.md)
 ├── extractors.py            — Path/Query/Json/Depends + pipes + custom extractors
 ├── logging/                 — `__init__.py`: built-in NestJS-style loggers + `LogLevel`; submodules (lazy): `LoggingModule` pipeline, backends/, processors/, context binding, request_logging
-├── middlewares/             — built-in middlewares (cors, rate_limit, compression, gzip, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
+├── middlewares/             — built-in middlewares (cors, rate_limit, concurrency_limit, compression, gzip, decompression, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
 ├── serialization.py         — JSON encoders (stdlib, orjson, msgspec, pydantic)
 ├── background.py            — BackgroundTasks, TaskHandle (fire-and-forget after response)
 ├── context.py               — ApplicationContext (create_context) + OperationScope (app.scope())
