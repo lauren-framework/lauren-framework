@@ -21,8 +21,31 @@ class Level(enum.IntEnum):
     LOW = 1
 
 
+class Color(str, enum.Enum):
+    RED = "red"
+
+
+class Plain(enum.Enum):
+    ONE = 1
+
+
+class Ratio(float, enum.Enum):
+    HALF = 0.5
+
+
 class Name(str):
-    pass
+    def __str__(self) -> str:
+        return "not used"
+
+
+class Count(int):
+    def __repr__(self) -> str:
+        return "not used"
+
+
+class Price(float):
+    def __repr__(self) -> str:
+        return "not used"
 
 
 class Custom:
@@ -38,6 +61,9 @@ def _default(value: Any) -> Any:
 LEAVES = [
     None, True, 0, -5, 2**70, 1.5, 1e300, float("nan"), float("inf"), float("-inf"), "", "é\u2028\x00\"\\", "\U0001f600",
     Name("sub"), Level.LOW, Point(1, "y"), Custom(), (), [], {}, {1: 2, None: 3, 1.5: 4, Level.LOW: 6},
+    Count(3), Price(2.5), Price("nan"), Price("inf"), Color.RED, Ratio.HALF, Plain.ONE, {Plain.ONE: 1}, {Name("k"): 1},
+    {Count(3): 1}, {Price(2.5): 1}, {Price("-inf"): 1}, {float("nan"): 1}, {Color.RED: 1}, {Ratio.HALF: 1}, {True: 1},
+    {Custom(): 1}, [Custom(), {"deep": Custom()}],
     OrderedDict(b=1, a=2), defaultdict(int, z=1), {(1, 2): 3}, object(), b"bytes", "\ud800",
 ]  # fmt: skip
 
@@ -79,6 +105,43 @@ def test_a_cycle_is_found_and_does_not_disturb_the_next_value() -> None:
             encoder.encode_compact(loop)
     loop.pop()
     assert encoder.encode_compact([loop, loop]) == b"[[1],[1]]"
+
+
+def test_a_cycle_through_default_is_found() -> None:
+    encoder = StdlibJSONEncoder(default=lambda value: {"again": [value]})
+    plain = json.JSONEncoder(default=lambda value: {"again": [value]}, separators=(",", ":"))
+    value = [Custom()]
+    expected = _outcome(plain.encode, value)
+    assert expected == (ValueError, "Circular reference detected")
+    assert _outcome(encoder.encode_compact, value) == expected
+
+
+def _nested(depth: int, wrap: Any) -> Any:
+    value: Any = 1
+    for _ in range(depth):
+        value = wrap(value)
+    return value
+
+
+@pytest.mark.parametrize("wrap", [lambda v: [v], lambda v: {"k": v}], ids=["list", "dict"])
+def test_nesting_is_as_deep_as_with_json(wrap: Any) -> None:
+    plain = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+    encoder = StdlibJSONEncoder()
+    for depth in (100, 500, 100_000):
+        value = _nested(depth, wrap)
+        expected = _outcome(lambda v: plain.encode(v).encode("utf-8"), value)
+        found = _outcome(encoder.encode_compact, value)
+        if isinstance(expected, bytes):  # how deep it may get depends on the version and the stack
+            assert found == expected
+        else:
+            assert depth > 500 and found[0] is expected[0] is RecursionError
+        assert encoder.encode_compact([1]) == b"[1]"  # it still works afterwards
+
+
+def test_a_default_that_never_ends_is_a_recursion_error() -> None:
+    encoder = StdlibJSONEncoder(default=lambda _: [Custom()])
+    with pytest.raises(RecursionError):
+        encoder.encode_compact(Custom())
 
 
 def test_the_same_value_can_be_encoded_while_it_is_encoded() -> None:
