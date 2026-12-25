@@ -145,7 +145,7 @@ lauren/                      — framework package
 ├── exceptions.py            — the closed error catalog (docstrings feed docs/reference/errors.md)
 ├── extractors.py            — Path/Query/Json/Depends + pipes + custom extractors
 ├── logging/                 — `__init__.py`: built-in NestJS-style loggers + `LogLevel`; submodules (lazy): `LoggingModule` pipeline, backends/, processors/, context binding, request_logging
-├── middlewares/             — built-in middlewares (cors, rate_limit, gzip, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
+├── middlewares/             — built-in middlewares (cors, rate_limit, concurrency_limit, compression, gzip, decompression, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
 ├── serialization.py         — JSON encoders (stdlib, orjson, msgspec, pydantic)
 ├── background.py            — BackgroundTasks, TaskHandle (fire-and-forget after response)
 ├── context.py               — ApplicationContext (create_context) + OperationScope (app.scope())
@@ -298,8 +298,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | A dependency that may not exist | `sms: SmsGateway \| None` (constructor, function provider, field, handler) |
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
-| Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
-| CORS, rate limits, gzip, security headers, access log | `from lauren.middlewares import cors, ...` in `global_middlewares=[...]`; never hand-rolled |
+| Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(key)` |
+| CORS, rate limits, compression, security headers, access log | `from lauren.middlewares import cors, ...` in `global_middlewares=[...]`; never hand-rolled |
 | Structured application logs | `imports=[LoggingModule.for_root(LoggingConfig...)]`, inject `LoggingService` |
 | Install an extension package | `LaurenFactory.create(AppModule, plugins=[AuthPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
 | Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |

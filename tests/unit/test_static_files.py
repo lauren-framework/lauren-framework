@@ -240,6 +240,9 @@ def test_content_type_adds_charset_for_text_like_types(name: str, expected: str)
         ("GZIP", {"gzip"}),
         ("br;q=oops", set()),
         ("*", {"*", "br", "gzip", "zstd"}),
+        ("gzip;q=0, *", {"*", "br", "zstd"}),
+        ("*, x-gzip;q=0", {"*", "br", "zstd"}),
+        ("*;q=0, br", {"br"}),
     ],
 )
 def test_accepted_encodings(header: str | None, expected: set[str]) -> None:

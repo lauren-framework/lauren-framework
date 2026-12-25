@@ -143,7 +143,8 @@ Reads from ``cls.__dict__`` only.
 
 Return all ``@on_message`` declarations on *cls*.
 
-Reads only from ``cls.__dict__`` — inherited messages are NOT included.
+Reads only what *cls* itself declares — inherited messages are NOT included.
+A ``@socketio_controller`` class reports the framework's ``"*"`` handler.
 Returns an empty tuple when *cls* has no ``@on_message`` methods.
 
 ### `reflect_guards`
@@ -289,7 +290,7 @@ Reads ``obj.__dict__`` for classes (own-class rule) and attribute lookup
 for functions; entries are in application order (an inner composition
 precedes the one that contains it)::
 
-    admin = compose(use_guards(JwtGuard), Roles("admin"), name="admin")
+    admin = compose(use_guards(JwtGuard), roles("admin"), name="admin")
 
     @controller("/stats")
     class Stats:

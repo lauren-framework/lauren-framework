@@ -160,6 +160,9 @@ core ideas:
   Python `dataclass`, and `TypedDict` types — stdlib models are validated
   natively without pydantic (nested models, `Annotated[int, Ge(13)]`
   constraints), and a 422 lists every failing field as structured `issues`.
+* **Partial updates** — `MergePatch[Model]` reads a JSON Merge Patch (RFC 7396)
+  `PATCH` body, applies it to the current instance and validates the result, so
+  an absent field and an explicit `null` stay distinct.
 * **Pydantic-free discriminated unions** — `Discriminated[Cat | Dog, "kind"]`
   routes tagged-union JSON bodies to the correct variant class using only
   stdlib. Works with `@dataclass`, `TypedDict`, `msgspec.Struct`, and
@@ -316,7 +319,8 @@ core ideas:
   go multipart, and `generate_python_client` writes a standalone typed package
   with a `--check`-style drift gate.
 * **Built-in middlewares** — `lauren.middlewares` has `cors`, `rate_limit`
-  (in memory or Redis), `gzip`, `security_headers`, `request_id`,
+  (in memory or Redis), `concurrency_limit`, `compression` (Zstandard, Brotli,
+  gzip), `gzip`, `decompression` (of request bodies), `security_headers`, `request_id`,
   `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit` and
   `timeout`. Forwarded headers only count from a proxy you trust. See
   [Built-in Middlewares](docs/guides/middlewares.md).
@@ -374,6 +378,8 @@ Optional extras:
 * `pip install "lauren[msgspec]"` — adds `msgspec>=0.18` for struct-based serialisation.
 * `pip install "lauren[full]"` — installs both.
 * `pip install "lauren[redis]"` — adds `redis>=5.0` for the shared rate-limit store.
+* `pip install "lauren[brotli]"` — adds `brotli>=1.2` for Brotli in the `compression` and `decompression` middlewares.
+* `pip install "lauren[zstd]"` — adds `backports.zstd>=1.0` for Zstandard in the same two (built into Python 3.14).
 * `pip install "lauren[structlog]"` — adds `structlog>=24.0` for `StructlogBackend`.
 * `pip install "lauren[otel]"` — adds `opentelemetry-api>=1.20` for `OpenTelemetryProcessor`.
 
@@ -445,7 +451,7 @@ from dataclasses import dataclass
 from typing import Annotated
 from lauren import MetadataSetKey, StateKey, provides_state, use_guards
 
-Roles = MetadataSetKey[str]("app.roles")
+roles = MetadataSetKey[str]("app.roles")
 
 @dataclass
 class Principal:
@@ -457,9 +463,9 @@ CurrentUser = StateKey[Principal]("app.user", require_provider=True)
 class AuthGuard:
     async def can_activate(self, ctx):
         ctx.request.state[CurrentUser] = Principal(id="alice")
-        return "admin" in ctx.get_metadata(Roles)
+        return "admin" in ctx.get_metadata(roles)
 
-@Roles("admin")
+@roles("admin")
 @use_guards(AuthGuard)
 @controller("/private")
 class PrivateController:
@@ -468,7 +474,7 @@ class PrivateController:
         return {"id": user.id}
 ```
 
-`compose(use_guards(AuthGuard), Roles("admin"), name="admin")` bundles those
+`compose(use_guards(AuthGuard), roles("admin"), name="admin")` bundles those
 decorators without wrapping the handler. [Typed metadata, state keys and
 composition](docs/guides/typed-metadata-and-state.md) covers merging,
 provenance checks and WebSocket use.
@@ -929,6 +935,7 @@ full tables, the method and the pinned dependency set are on the
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
 | `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
 | `redis` | `RedisRateLimitStore` of `lauren.middlewares` (`lauren[redis]`) |
+| `brotli` / `backports.zstd` | Brotli and Zstandard in `compression` and `decompression` of `lauren.middlewares` (`lauren[brotli]`, `lauren[zstd]`); Python 3.14 has Zstandard built in |
 | `structlog` / `opentelemetry-api` | `StructlogBackend` and `OpenTelemetryProcessor` of `lauren.logging` (`lauren[structlog]`, `lauren[otel]`) |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.

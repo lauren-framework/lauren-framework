@@ -48,6 +48,39 @@ class Cookie
 class Json
 ```
 
+### `MergePatch`
+
+```python
+class MergePatch(document: Mapping[str, Any], target: Any, field: str = 'body')
+```
+
+A JSON Merge Patch (RFC 7396) request body for a model.
+
+``patch: MergePatch[User]`` gives the handler the patch, not a ``User``:
+call :meth:`apply` with the current instance to get the new one::
+
+    @patch("/users/{id}")
+    async def update(self, id: int, changes: MergePatch[User]) -> User:
+        user = changes.apply(await self.repo.get(id))
+        return await self.repo.save(user)
+
+A member the client leaves out keeps its value, ``null`` removes it (the
+field gets its default, or a 422 when it has none), objects merge member by
+member and arrays are replaced whole. Members use the names a
+``Json[User]`` body uses, aliases included.
+
+#### `MergePatch.apply`
+
+```python
+def apply(self, current: T) -> T
+```
+
+Return a new, validated instance: ``current`` with this patch merged in.
+
+``current`` is never changed. A result the model rejects raises
+:class:`~lauren.exceptions.ExtractorError`, the 422 an invalid
+``Json[...]`` body gets, with locations such as ``["body", "email"]``.
+
 ### `Form`
 
 ```python

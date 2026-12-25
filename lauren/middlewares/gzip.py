@@ -6,7 +6,7 @@ A buffered response is compressed when its media type is compressible, it has at
 These responses are never touched:
 
 * streams (``Response.stream``, SSE, ``Response.file``): compressing them here would
-  buffer the whole body. Let a proxy or CDN do it;
+  buffer the whole body. Use ``compression``, which can compress streams;
 * responses that already have a ``Content-Encoding``;
 * partial content (``206``) and anything else without a full body;
 * responses marked ``Cache-Control: no-transform`` or carrying a body digest.
@@ -22,61 +22,28 @@ secret through its length (BREACH). Do not echo request data next to one.
 from __future__ import annotations
 
 import asyncio
-import gzip as _gzip
 from collections.abc import Iterable
 from typing import Any
 
+from .._http._encoding import accepted_codings, choose_coding
 from ..decorators import middleware
 from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
-from ._support import as_tuple, with_vary
-
-_DEFAULT_COMPRESSIBLE = (
-    "text/",
-    "application/json",
-    "application/javascript",
-    "application/xml",
-    "application/x-ndjson",
-    "image/svg+xml",
+from ._encoding import (
+    DEFAULT_COMPRESSIBLE,
+    OFFLOAD_BYTES,
+    as_encoded,
+    gzip_bytes,
+    may_compress,
 )
-
-#: Digests of the bytes as sent; they would no longer match after compression.
-_DIGEST_HEADERS = ("content-digest", "repr-digest", "digest", "content-md5")
-
-#: From this many bytes on, compression takes milliseconds, so it leaves the event loop.
-_OFFLOAD_BYTES = 128 * 1024
-
-
-def _accepts_gzip(request: Request) -> bool:
-    """Whether ``Accept-Encoding`` allows gzip and does not prefer the identity coding."""
-    weights: dict[str, float] = {}
-    for item in ",".join(request.headers.getall("accept-encoding")).split(","):
-        coding, *params = (part.strip().lower() for part in item.split(";"))
-        weight = 1.0
-        for param in params:
-            name, _, value = param.partition("=")
-            if name.strip() == "q":
-                try:
-                    weight = float(value)
-                except ValueError:
-                    weight = 0.0
-        weights[coding] = weight
-    accepted = weights.get("gzip", weights.get("x-gzip", weights.get("*", 0.0)))
-    return accepted > 0 and accepted >= weights.get("identity", 0.0)
-
-
-def _weaken_etag(response: Response) -> Response:
-    tag = response.headers.get("etag")
-    if tag and not tag.startswith("W/"):
-        return response.with_header("etag", f"W/{tag}")
-    return response
+from ._support import as_tuple, with_vary
 
 
 def gzip(
     *,
     minimum_size: int = 500,
     compresslevel: int = 6,
-    compressible_types: str | Iterable[str] = _DEFAULT_COMPRESSIBLE,
+    compressible_types: str | Iterable[str] = DEFAULT_COMPRESSIBLE,
 ) -> type[Any]:
     """Build a configured GZip compression middleware class.
 
@@ -101,21 +68,11 @@ def gzip(
 
     def is_candidate(response: Response) -> bool:
         """Whether some client would get this response compressed."""
-        headers = response.headers
         return (
             response.stream_body is None
             and len(response.body) >= max(threshold, 1)
-            and response.status not in (204, 206, 304)
-            and not headers.get("content-encoding")
-            and not headers.get("content-range")
-            and headers.get("content-type", "").lower().startswith(types)
-            and "no-transform" not in ",".join(headers.getall("cache-control")).lower()
-            and not any(name in headers for name in _DIGEST_HEADERS)
+            and may_compress(response, types)
         )
-
-    def compress(body: bytes) -> bytes:
-        # A fixed mtime keeps the output identical for identical bodies.
-        return _gzip.compress(body, compresslevel=level, mtime=0)
 
     async def dispatch(self: Any, request: Request, call_next: CallNext) -> Response:
         response = await call_next(request)
@@ -124,20 +81,18 @@ def gzip(
 
         # The uncompressed copy varies too: caches must keep the two apart.
         response = with_vary(response, "Accept-Encoding")
-        if not _accepts_gzip(request):
+        if choose_coding(accepted_codings(request.headers.getall("accept-encoding")), ("gzip",)) is None:
             return response
 
         body = response.body
-        if len(body) >= _OFFLOAD_BYTES:
-            compressed = await asyncio.to_thread(compress, body)
+        if len(body) >= OFFLOAD_BYTES:
+            compressed = await asyncio.to_thread(gzip_bytes, body, level)
         else:
-            compressed = compress(body)
+            compressed = gzip_bytes(body, level)
         return (
-            _weaken_etag(response)
+            as_encoded(response, "gzip")
             .with_body(compressed)
-            .with_header("content-encoding", "gzip")
             .with_header("content-length", str(len(compressed)))
-            .without_header("accept-ranges")
         )
 
     cls = type(

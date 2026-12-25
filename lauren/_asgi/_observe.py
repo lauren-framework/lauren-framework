@@ -142,6 +142,10 @@ async def finish_http(
     if ctx._finished:
         return
     ctx._finished = True
+    if ctx._on_finish is not None:
+        callbacks, ctx._on_finish = ctx._on_finish, None
+        for callback in callbacks:
+            callback()
     obs = ctx._obs
     if request._disconnected:
         ctx.client_disconnected = True

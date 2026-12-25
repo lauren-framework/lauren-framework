@@ -1819,8 +1819,8 @@ def set_metadata(key: Any, value: Any) -> Callable[[_T], _T]:
 
     *key* is a string (legacy: the last write on a target wins; a more
     specific level replaces a controller's value) or a typed key —
-    ``@set_metadata(Roles, ("admin",))`` is ``@Roles("admin")`` and
-    ``@set_metadata(IsPublic, True)`` is ``@IsPublic(True)``, with the key's
+    ``@set_metadata(roles, ("admin",))`` is ``@roles("admin")`` and
+    ``@set_metadata(is_public, True)`` is ``@is_public(True)``, with the key's
     stacking and merge rules. On classes only the class's **own** metadata is
     read and extended (strict inheritance); use ``@propagate_metadata(Parent)``
     to copy a parent's values deliberately.
