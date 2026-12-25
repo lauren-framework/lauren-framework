@@ -74,8 +74,9 @@ class JsonCodec:
     re-parsed with :mod:`json`, which has the final word — so the accepted
     documents (``NaN``, huge integers, UTF-16 bodies) and the error messages
     do not depend on what is installed. The one exception is opt-in:
-    orjson decodes integers beyond 64 bits as floats. With a fast backend,
-    pydantic bodies are also validated in one pass (``model_validate_json``).
+    orjson decodes integers beyond 64 bits as floats. Pydantic bodies are
+    validated in one pass (``model_validate_json``) with every backend,
+    unless a subclass overrides ``decode``.
 
     ``encode`` uses ``encoder`` (a :class:`~lauren.serialization.JSONEncoder`)
     or the process-wide encoder. Inside an app, JSON responses are always
@@ -84,7 +85,7 @@ class JsonCodec:
 
     media_types: tuple[str, ...] = ("application/json",)
 
-    __slots__ = ("backend", "_loads", "_encoder")
+    __slots__ = ("backend", "_one_pass", "_loads", "_encoder")
 
     def __init__(self, *, backend: str = "auto", encoder: Any = None) -> None:
         if backend not in JSON_BACKENDS:
@@ -93,6 +94,8 @@ class JsonCodec:
             )
         #: The resolved backend: ``"orjson"``, ``"msgspec"`` or ``"stdlib"``.
         self.backend, self._loads = _fast_json_loads(backend)
+        #: Pydantic may read the body itself: nothing but standard JSON is decoded here.
+        self._one_pass = type(self).decode is JsonCodec.decode
         self._encoder = encoder
 
     @property

@@ -7246,9 +7246,11 @@ body; other exceptions propagate as 500) and `encode(value) -> bytes` (receives 
   native parser is used. A body the fast parser rejects is re-parsed by
   `json`, which decides — accepted documents and error messages never depend
   on what is installed (opt-in `"orjson"` decodes integers beyond 64 bits as
-  floats). With a fast backend pydantic bodies validate in one pass
-  (`model_validate_json`; on failure the generic path reports, so 422 bodies
-  are identical); msgspec `Struct` bodies always decode in one
+  floats). Pydantic bodies validate in one pass with every
+  backend unless a subclass overrides `decode` (`model_validate_json`; on
+  failure the generic path reports, so 422 bodies are identical). Strict
+  pydantic models, nested ones too, take the JSON form of dates, UUIDs, enums,
+  sets, ... from JSON bodies; other codecs follow `model_validate`; msgspec `Struct` bodies always decode in one
   `msgspec.json.decode`.
 - `MsgpackCodec()` — `application/msgpack` (also `application/x-msgpack`,
   `application/vnd.msgpack`); requires msgspec (`RuntimeError` with an

@@ -145,6 +145,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Whether a strict Pydantic model accepts a JSON body no longer depends on `msgspec` being installed. JSON has no dates,
+  so a `strict=True` model (or field) now takes the JSON form of `date`, `datetime`, `time`, `timedelta`, `Decimal`,
+  `UUID`, enums, `bytes`, sets, tuples and non-string dict keys, as `model_validate_json` does. For apps without
+  `msgspec`, or with `JsonCodec(backend="stdlib")`, such bodies got a 422 before. Strict models inside lists, dicts,
+  unions, dataclasses, `Discriminated[...]` and `Stream[T]` items were refused in every installation.
+  - The 422 of a strict model lists only what JSON rules refuse, and says why (`date_parsing` instead of `date_type`,
+    `uuid_parsing` instead of `is_instance_of`). Lax models report what they did before.
+  - Apps without `msgspec` read a `Decimal` sent as a JSON number like apps with it: `1.0` becomes `Decimal("1")`,
+    not `Decimal("1.0")`, and validators see `info.mode == "json"`.
+  - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
