@@ -25,7 +25,7 @@ import asyncio
 from collections.abc import Iterable
 from typing import Any
 
-from .._http._encoding import accepted_codings, choose_coding
+from .._http._encoding import negotiate_coding
 from ..decorators import middleware
 from ..exceptions import MiddlewareOptionError
 from ..types import CallNext, Request, Response
@@ -81,7 +81,7 @@ def gzip(
 
         # The uncompressed copy varies too: caches must keep the two apart.
         response = with_vary(response, "Accept-Encoding")
-        if choose_coding(accepted_codings(request.headers.getall("accept-encoding")), ("gzip",)) is None:
+        if negotiate_coding(",".join(request.headers.getall("accept-encoding")), ("gzip",)) is None:
             return response
 
         body = response.body
