@@ -4012,7 +4012,9 @@ async def _coerce_streaming_response(
             if isinstance(kind, str) and kind:
                 event = f"{event_line(kind)}\n".encode("utf-8") + event
             return [event]  # whole events only: the app may end the stream between two chunks
-        return [json_line(body) + b"\n"]
+        if b"\xe2\x80" in body or b"\xc2\x85" in body:  # few items: spare the others a call
+            body = json_line(body)
+        return [body + b"\n"]
 
     iterator = iterable.__aiter__()
 
