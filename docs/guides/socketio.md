@@ -87,6 +87,7 @@ Mounts a class as a Socket.IO endpoint.
     ping_timeout_ms=20_000,    # Engine.IO ping timeout (default 20 s)
     max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
     max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
+    namespace="/",             # Socket.IO namespace the class serves (default: the root)
 )
 class MyGateway:
     ...
@@ -126,6 +127,76 @@ Transport-level pings (`uvicorn --ws-ping-interval`) are a separate, server-side
 A handler that raises is reported to the client as a Socket.IO `error` event
 (`["error", {"code", "message", "detail"}]`) after its ack, so the client keeps parsing the stream.
 
+### Namespaces
+
+Controllers that share a path form one endpoint. Each serves one
+[namespace](https://socket.io/docs/v4/namespaces/), and a client joins any of them over a single
+connection:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, module, use_guards
+from lauren.socketio import SocketIOAuth, SocketIOConnection, on_socketio_event, socketio_controller
+
+class AdminOnly:
+    async def can_activate(self, ctx) -> bool:
+        return ctx.request.state[SocketIOAuth].get("token") == "s3cret"
+
+@socketio_controller("/socket.io/")
+class ChatGateway:
+    @on_socketio_event("chat:message")
+    async def on_message(self, conn: SocketIOConnection, payload: dict) -> dict:
+        return {"echo": payload}
+
+@use_guards(AdminOnly)
+@socketio_controller("/socket.io/", namespace="/admin")
+class AdminGateway:
+    @on_socketio_event("connect")
+    async def on_connect(self, conn: SocketIOConnection) -> None:
+        await conn.emit("hello", {"namespace": conn.namespace, "sid": conn.sid})
+
+@module(controllers=[ChatGateway, AdminGateway])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+```
+
+```javascript
+const chat = io("http://localhost:8000", { transports: ["websocket"] });
+const admin = io("http://localhost:8000/admin", { transports: ["websocket"], auth: { token: "s3cret" } });
+admin.on("connect_error", (err) => console.log(err.message, err.data));  // "forbidden", { code: 1008 }
+```
+
+To its controller, each namespace a client joins is a connection of its own. It has its own `sid`,
+`auth` payload, guards, interceptors, controller instance, DI scope and `"connect"` /
+`"disconnect"` events, and namespaces do not wait for each other's handlers.
+
+| Event | What happens |
+|---|---|
+| The client joins a declared namespace | Global and class guards run, then the client gets its `sid`, then the `"connect"` handler runs |
+| A guard refuses, or the namespace is not declared | `CONNECT_ERROR` for that namespace only. `err.data.code` is the close code a guard chose (`1008` by default) |
+| The `"connect"` handler raises | `CONNECT_ERROR` with the exception's message, after the `sid` was sent, as on the root namespace |
+| The client joins a namespace again | It keeps the connection it has; if it is just leaving, it joins anew afterwards |
+| An event arrives before the client was accepted | Dropped |
+| `conn.disconnect()`, or the client's `socket.disconnect()` | Ends that namespace; the others stay connected |
+| The transport closes | The `"disconnect"` handler of every joined namespace runs once |
+
+`conn.websocket` also belongs to the namespace: its `state`, `BroadcastGroup` and Channels
+memberships, `emit` and `close()` concern only that one.
+
+A few things to know:
+
+* The ping, payload and attachment options and `WsLimits` apply to the connection, so controllers
+  that share a path must declare the same values. Otherwise startup fails.
+* Two controllers with the same path and namespace fail startup with `RouterConflictError`.
+* An endpoint that serves only `/` sends the `CONNECT` answer as soon as the socket opens, and its
+  guards run during the WebSocket handshake. Once a path has another namespace, the server waits for the
+  client's `CONNECT`, as the protocol specifies, and guards run then, also for `/`. Official clients
+  work with both.
+* A client that is in no namespace for 45 seconds is disconnected (`1008`).
+* Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
+  from the client until it catches up.
+
 ### Strict inheritance
 
 Like every other class-level decorator in Lauren, `@socketio_controller` does **not**
@@ -162,7 +233,7 @@ Two names map to lifecycle hooks rather than inbound events:
 | Name | Runs when | Notes |
 |---|---|---|
 | `"connect"` | After the Socket.IO handshake completes | Raise an exception to reject the connection with `CONNECT_ERROR` |
-| `"disconnect"` | When the transport closes (peer or server) | Cleanup subscriptions, broadcast "user left", etc. |
+| `"disconnect"` | When the client leaves the namespace or the transport closes (peer or server) | Cleanup subscriptions, broadcast "user left", etc. |
 
 ### Handler signature
 
@@ -235,9 +306,10 @@ The per-connection facade passed to every event handler.
 | Property | Type | Description |
 |---|---|---|
 | `conn.sid` | `str` | Stable session identifier, generated at handshake time. |
-| `conn.namespace` | `str` | Socket.IO namespace (`"/"` always). |
-| `conn.connected` | `bool` | `True` while the underlying transport is open. |
-| `conn.websocket` | `WebSocket` | Escape hatch to the raw Lauren `WebSocket`. |
+| `conn.namespace` | `str` | Socket.IO namespace: the controller's `namespace=` (`"/"` by default). |
+| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called. |
+| `conn.connected` | `bool` | `True` while the client is in the namespace and the transport is open. |
+| `conn.websocket` | `WebSocket` | Escape hatch to the Lauren `WebSocket` (one per [namespace](#namespaces)). |
 | `conn.app_state` | `State` | App-level state (sealed after startup). |
 
 ### `emit(event, *args)`
@@ -278,7 +350,8 @@ await conn.disconnect()
 ```
 
 Sends the Socket.IO `DISCONNECT` packet, the Engine.IO `CLOSE` packet, and closes the
-underlying WebSocket in sequence. Idempotent.
+underlying WebSocket in sequence. Idempotent. When the path has
+[several namespaces](#namespaces), only this one is left and the WebSocket stays open.
 
 ---
 
@@ -376,7 +449,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Multiple Socket.IO namespaces per controller | Not supported — use multiple `@socketio_controller` classes at different paths |
+| Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 
 ---

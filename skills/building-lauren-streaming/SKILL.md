@@ -234,7 +234,9 @@ app = LaurenFactory.create(App)
 ```
 
 Key differences from raw `@ws_controller`:
-- `SocketIOConnection` provides `emit(event, data)`, `sid`, and `rooms`
+- `SocketIOConnection` provides `emit(event, *args)`, `sid`, `namespace` and `auth`
 - `@on_socketio_event("connect")` fires after the Engine.IO handshake
 - Returning a dict from the handler sends a Socket.IO ACK to the sender
+- `@socketio_controller("/socket.io/", namespace="/admin")` adds a namespace to the same
+  path; its guards, `sid` and DI scope are its own, and a refusal leaves the others connected
 - Compatible with the official `socket.io-client` JS/TS/Swift/Kotlin SDKs

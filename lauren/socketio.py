@@ -48,6 +48,24 @@ JavaScript client::
     const socket = io("ws://localhost:8000", { transports: ["websocket"] });
     socket.emit("chat:message", {text: "hi"}, (ack) => console.log(ack));
 
+Namespaces
+----------
+
+Controllers that share a path form one endpoint and serve one namespace each,
+over the same connection::
+
+    @socketio_controller("/socket.io/")
+    class ChatGateway: ...
+
+    @use_guards(AdminOnly)
+    @socketio_controller("/socket.io/", namespace="/admin")
+    class AdminGateway: ...
+
+Every namespace a client joins is a connection of its own for its controller:
+its own ``sid``, ``auth`` payload (:data:`SocketIOAuth`), guards, interceptors,
+DI scope and ``connect`` / ``disconnect`` events. A guard that refuses one
+namespace answers it with ``CONNECT_ERROR`` and leaves the others alone.
+
 What this module provides
 -------------------------
 
@@ -68,21 +86,24 @@ Out of scope
 
 * HTTP long-polling fallback. The JS client uses WebSocket-only mode
   (``transports: ["websocket"]``) for every modern deployment.
-* Multi-namespace routing within one controller. Each
-  :func:`socketio_controller` serves the root namespace ``/``;
-  parallel controllers at different paths give the same effect.
+* Dynamic namespaces (a regular expression or a function that decides which
+  names exist). Every namespace is declared by a controller.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
+import logging
 import secrets
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
+from ._metadata import StateKey
 from ._wsproto import ControlFrame, Encode, ErrorObject, InboundFrame
 from .decorators import USE_GUARDS, USE_INTERCEPTORS, USE_MIDDLEWARES
 from .exceptions import (
@@ -91,10 +112,12 @@ from .exceptions import (
     InterceptorConfigError,
     LaurenError,
     MiddlewareConfigError,
+    StartupError,
 )
 from .websockets import (
     WS_HOOK_PROVIDER,
     WebSocket,
+    WebSocketDisconnect,
     WebSocketError,
     on_connect,
     on_disconnect,
@@ -119,6 +142,13 @@ SOCKETIO_EVENT_META = "__lauren_socketio_event__"
 #: ``"disconnect"`` runs once when the transport closes (peer- or
 #: server-initiated).
 RESERVED_EVENT_NAMES = frozenset({"connect", "disconnect"})
+
+#: The ``auth`` payload the client sent when it joined the namespace, as a ``dict``
+#: (empty when it sent none). A guard reads it with
+#: ``ctx.request.state[SocketIOAuth]``, an event handler with ``conn.auth``.
+SocketIOAuth: StateKey[dict[str, Any]] = StateKey(
+    "socketio.auth", description="The Socket.IO client's auth payload for this namespace."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +186,7 @@ class SocketIOControllerMeta:
     ping_timeout_ms: int
     max_payload_bytes: int
     max_attachments: int = 10
+    namespace: str = _proto.DEFAULT_NAMESPACE
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +210,9 @@ class SocketIOConnection:
     object is intentionally small: it wraps the underlying
     :class:`~lauren.WebSocket` and adds Socket.IO-aware send helpers
     (:meth:`emit`, :meth:`send_ack`, :meth:`disconnect`).
+
+    On an endpoint with several namespaces a client has one of these per
+    namespace it joined.
 
     Lifecycle
     ---------
@@ -208,6 +242,7 @@ class SocketIOConnection:
         "_send_lock",
         "_closed",
         "_app_state",
+        "_member",
     )
 
     def __init__(
@@ -223,6 +258,8 @@ class SocketIOConnection:
         self._send_lock = asyncio.Lock()
         self._closed = False
         self._app_state = ws.app_state
+        #: This namespace's place on a shared transport; ``None`` when the connection has only one.
+        self._member: _NamespaceMember | None = None
 
     # ---- Identity --------------------------------------------------------
 
@@ -238,19 +275,27 @@ class SocketIOConnection:
 
     @property
     def namespace(self) -> str:
-        """Socket.IO namespace this connection is joined to.
-
-        Always ``"/"`` in this implementation. Exposed as a property so
-        future namespace support is non-breaking.
-        """
+        """Socket.IO namespace this connection is joined to: its controller's ``namespace=``."""
         return self._namespace
+
+    @property
+    def auth(self) -> dict[str, Any]:
+        """The ``auth`` payload the client joined this namespace with (empty when it sent none).
+
+        An endpoint that serves only ``/`` accepts the client before its
+        ``CONNECT`` packet, so there the ``"connect"`` handler sees an empty one.
+        """
+        auth: dict[str, Any] = self._ws.state.get(SocketIOAuth.name, None) or {}
+        return auth
 
     @property
     def websocket(self) -> WebSocket:
         """The underlying lauren :class:`~lauren.WebSocket`.
 
         Exposed as an escape hatch for callers that need raw frame
-        access (custom binary protocols, low-level inspection).
+        access (custom binary protocols, low-level inspection). With several
+        namespaces on one connection, each has its own: its ``state``, rooms and
+        ``emit`` belong to the namespace, and ``close()`` leaves only that namespace.
         """
         return self._ws
 
@@ -266,8 +311,10 @@ class SocketIOConnection:
 
     @property
     def connected(self) -> bool:
-        """``True`` while the underlying transport is open."""
-        return not self._closed and self._ws.connected
+        """``True`` while the client is in this namespace and the transport is open."""
+        return (
+            not self._closed and self._ws.connected and (self._member is None or self._member.transport_open)
+        )
 
     # ---- Outbound emits --------------------------------------------------
 
@@ -313,7 +360,10 @@ class SocketIOConnection:
     async def disconnect(self) -> None:
         """Initiate a graceful Socket.IO + transport closure.
 
-        Sends the Socket.IO ``DISCONNECT`` packet, then the Engine.IO
+        On an endpoint with several namespaces the client leaves only this
+        one, and the transport stays open for the others.
+
+        Otherwise sends the Socket.IO ``DISCONNECT`` packet, then the Engine.IO
         ``CLOSE`` packet, then closes the underlying WebSocket. The
         sequence matches what the official Socket.IO server does so
         the JS client surfaces the disconnect cleanly.
@@ -321,6 +371,9 @@ class SocketIOConnection:
         if self._closed:
             return
         self._closed = True
+        if self._member is not None:
+            await self._ws.close(code=1000)  # the member says DISCONNECT
+            return
         try:
             async with self._send_lock:
                 disconnect_packet = _proto.SocketIOPacket(
@@ -342,12 +395,17 @@ class SocketIOConnection:
         text, attachments = _proto.encode_frames(packet)
         async with self._send_lock:
             if attachments:
-                await _send_together(self._ws, text, attachments)
+                wire = self._ws if self._member is None else self._member.session.ws
+                await _send_together(wire, text, attachments)
             else:
                 await self._ws.send_text(text)
 
     def _ensure_open(self, op: str) -> None:
-        if self._closed or not self._ws.connected:
+        if (
+            self._closed
+            or not self._ws.connected
+            or (self._member is not None and not self._member.transport_open)
+        ):
             raise SocketIOError(
                 f"cannot {op}() on a closed Socket.IO connection",
                 detail={"sid": self._sid},
@@ -413,6 +471,11 @@ class SocketIOProtocol:
     each frame with ``WsLimits(max_message_bytes=...)``. ``@socketio_controller``
     also closes a connection whose binary packet has more than ``max_attachments``
     attachments (1003) or more than ``max_payload`` bytes of them in total (1009).
+
+    Gateways on the same path with different ``namespace`` values share its
+    connections. The endpoint then sends ``CONNECT`` only in answer to the client's,
+    once per namespace, and the ``raw`` of a gateway's ``InboundFrame`` is the decoded
+    Socket.IO packet, with its attachments in place.
     """
 
     name: ClassVar[str] = "socket.io.v5"
@@ -425,7 +488,13 @@ class SocketIOProtocol:
         ping_timeout: float = 20.0,
         max_payload: int = 1_000_000,
         max_attachments: int = 10,
+        namespace: str = _proto.DEFAULT_NAMESPACE,
     ) -> None:
+        if not isinstance(namespace, str) or not namespace.startswith("/") or set(namespace) & {",", "?"}:
+            raise DecoratorUsageError(
+                f"SocketIOProtocol(namespace=...) must start with '/' and contain no ',' or '?', got {namespace!r}",
+                detail={"decorator": "SocketIOProtocol", "field": "namespace"},
+            )
         for field_name, value in (
             ("ping_interval", ping_interval),
             ("ping_timeout", ping_timeout),
@@ -445,6 +514,10 @@ class SocketIOProtocol:
         self.ping_timeout = float(ping_timeout)
         self.max_payload = int(max_payload)
         self.max_attachments = max_attachments
+        self.namespace = namespace
+        #: Gateways on one path with different keys share its connections.
+        self.share_key = namespace
+        self._prefix = "" if namespace == _proto.DEFAULT_NAMESPACE else f"{namespace},"
         #: The runtime sends :meth:`heartbeat` this often and waits this long for the ack.
         self.heartbeat_interval: float | None = self.ping_interval
         self.heartbeat_timeout: float | None = self.ping_timeout
@@ -453,22 +526,19 @@ class SocketIOProtocol:
         return (
             f"SocketIOProtocol(ping_interval={self.ping_interval}, "
             f"ping_timeout={self.ping_timeout}, max_payload={self.max_payload}, "
-            f"max_attachments={self.max_attachments})"
+            f"max_attachments={self.max_attachments}"
+            + (f", namespace={self.namespace!r})" if self._prefix else ")")
         )
+
+    def share(self, path: str, protocols: Mapping[str, SocketIOProtocol]) -> _NamespaceEndpoint | None:
+        """Join the namespaces of ``path``; ``None`` when ``/`` is the only one."""
+        if list(protocols) == [_proto.DEFAULT_NAMESPACE]:
+            return None
+        return _NamespaceEndpoint(path, protocols)
 
     async def on_open(self, ws: WebSocket) -> None:
         sid = secrets.token_urlsafe(16)
-        handshake = _proto.HandshakeConfig(
-            sid=sid,
-            ping_interval=round(self.ping_interval * 1000),
-            ping_timeout=round(self.ping_timeout * 1000),
-            max_payload=self.max_payload,
-        )
-        await ws.send_text(
-            _proto.encode_engineio(
-                _proto.EngineIOPacket(type=_proto.EIO_OPEN, inner=handshake.to_open_payload())
-            )
-        )
+        await ws.send_text(self._open_frame(sid))
         await ws.send_text(
             _proto.encode_message(_proto.SocketIOPacket(type=_proto.SIO_CONNECT, data={"sid": sid}))
         )
@@ -479,6 +549,18 @@ class SocketIOProtocol:
         )
         if ws._send_lock is None:  # a binary packet's frames must stay together on the wire
             ws._send_lock = asyncio.Lock()
+
+    def _open_frame(self, sid: str) -> str:
+        """The Engine.IO ``OPEN`` packet."""
+        handshake = _proto.HandshakeConfig(
+            sid=sid,
+            ping_interval=round(self.ping_interval * 1000),
+            ping_timeout=round(self.ping_timeout * 1000),
+            max_payload=self.max_payload,
+        )
+        return _proto.encode_engineio(
+            _proto.EngineIOPacket(type=_proto.EIO_OPEN, inner=handshake.to_open_payload())
+        )
 
     def decode(self, message: str | bytes) -> InboundFrame | ControlFrame | None:
         if isinstance(message, bytes):
@@ -500,7 +582,7 @@ class SocketIOProtocol:
 
     def encode_event(self, event: str, data: Any, *, encode: Encode) -> str:
         args = [event] if data is None else [event, data]
-        return _proto.EIO_MESSAGE + str(_proto.SIO_EVENT) + encode(args)
+        return _proto.EIO_MESSAGE + str(_proto.SIO_EVENT) + self._prefix + encode(args)
 
     def encode_reply(
         self,
@@ -514,7 +596,7 @@ class SocketIOProtocol:
     ) -> str:
         body = data if ok else {"error": dict(error or {})}
         if isinstance(frame.ref, int):
-            return _proto.EIO_MESSAGE + str(_proto.SIO_ACK) + str(frame.ref) + encode([body])
+            return _proto.EIO_MESSAGE + str(_proto.SIO_ACK) + self._prefix + str(frame.ref) + encode([body])
         return self.encode_event(event or frame.event, body, encode=encode)
 
     def encode_error(self, error: ErrorObject, *, encode: Encode) -> str:
@@ -523,6 +605,343 @@ class SocketIOProtocol:
 
     def heartbeat(self) -> str:
         return _proto.EIO_PING
+
+
+# ---------------------------------------------------------------------------
+# Several namespaces on one connection
+# ---------------------------------------------------------------------------
+
+#: Where the scope of a namespace's virtual connection keeps its :class:`_NamespaceMember`.
+_MEMBER_KEY = "lauren.socketio.member"
+
+#: Seconds a client may keep the transport open without being in any namespace
+#: (the reference server's ``connectTimeout``).
+_CONNECT_TIMEOUT = 45.0
+
+#: Events one namespace may have waiting; beyond that the transport is not read any further.
+_MAX_QUEUED_EVENTS = 16
+
+
+class _NamespaceProtocol(SocketIOProtocol):
+    """What one namespace's gateway speaks on its virtual connection.
+
+    The transport's session has already read the packets, so frames are
+    :class:`~lauren._socketio.SocketIOPacket` objects, and it owns the heartbeat.
+    """
+
+    def __init__(self, protocol: SocketIOProtocol) -> None:
+        super().__init__(
+            ping_interval=protocol.ping_interval,
+            ping_timeout=protocol.ping_timeout,
+            max_payload=protocol.max_payload,
+            max_attachments=protocol.max_attachments,
+            namespace=protocol.namespace,
+        )
+        self.heartbeat_interval = self.heartbeat_timeout = None
+
+    def bind(self, ws: WebSocket) -> None:
+        ws.state.set(SocketIOAuth.name, ws._scope[_MEMBER_KEY].auth)
+
+    async def on_open(self, ws: WebSocket) -> None:
+        member: _NamespaceMember = ws._scope[_MEMBER_KEY]
+        conn = SocketIOConnection(ws, sid=member.sid, namespace=self.namespace)
+        conn._member = member
+        ws.state.set("__sio_conn__", conn)
+
+    def decode(self, message: Any) -> InboundFrame:
+        return InboundFrame("*", message, None, False, message)
+
+
+class _NamespaceEndpoint:
+    """The namespaces of one path (a :class:`~lauren._wsproto.SharedEndpoint`)."""
+
+    def __init__(self, path: str, protocols: Mapping[str, SocketIOProtocol]) -> None:
+        first = next(iter(protocols.values()))
+        for namespace, protocol in protocols.items():
+            for option in ("ping_interval", "ping_timeout", "max_payload", "max_attachments"):
+                if getattr(protocol, option) != getattr(first, option):
+                    raise StartupError(
+                        f"Socket.IO namespaces {first.namespace!r} and {namespace!r} share the connections of "
+                        f"{path} but declare a different {option}; give both controllers the same value",
+                        detail={"reason": "ws_shared_path_options", "path": path, "option": option},
+                    )
+        self.transport = first
+        self.members = {namespace: _NamespaceProtocol(protocol) for namespace, protocol in protocols.items()}
+
+    def member(self, key: str) -> _NamespaceProtocol:
+        return self.members[key]
+
+    def connect(
+        self, ws: WebSocket, serve: Callable[..., Awaitable[None]], stop: asyncio.Event
+    ) -> _NamespaceSession:
+        return _NamespaceSession(self, ws, serve, stop)
+
+
+class _NamespaceSession:
+    """One client's transport and the namespaces it is in (a :class:`~lauren._wsproto.SharedSession`)."""
+
+    def __init__(
+        self,
+        endpoint: _NamespaceEndpoint,
+        ws: WebSocket,
+        serve: Callable[..., Awaitable[None]],
+        stop: asyncio.Event,
+    ) -> None:
+        protocol = endpoint.transport
+        self.ws = ws
+        self.serve = serve
+        self.heartbeat_interval = protocol.heartbeat_interval
+        self.heartbeat_timeout = protocol.heartbeat_timeout
+        self.closing = (1000, "")
+        self.members: dict[str, _NamespaceMember] = {}
+        self._namespaces = endpoint.members
+        self._protocol = protocol
+        self._stop = stop
+        self._decoder = _proto.PacketDecoder(
+            max_attachments=protocol.max_attachments, max_bytes=protocol.max_payload
+        )
+        self._closed = False
+        self._timer: asyncio.TimerHandle | None = None
+        #: Every member starts from the transport's context, also when it replaces an earlier one.
+        self._context = contextvars.copy_context()
+
+    # -- The transport's side --
+
+    async def on_open(self, ws: WebSocket) -> None:
+        ws._send_lock = asyncio.Lock()  # every namespace writes to this socket
+        await ws.send_text(self._protocol._open_frame(secrets.token_urlsafe(16)))
+        self._expect_namespace()
+
+    def decode(self, message: str | bytes) -> InboundFrame | ControlFrame | None:
+        return self._protocol.decode(message)
+
+    def heartbeat(self) -> str:
+        return _proto.EIO_PING
+
+    def encode_error(self, error: ErrorObject, *, encode: Encode) -> str:
+        # The client only looks at packets of a namespace it is in.
+        joined = next((name for name, member in self.members.items() if member.joined), None)
+        return self._namespaces.get(joined or "", self._protocol).encode_error(error, encode=encode)
+
+    async def feed(self, raw: Any) -> None:
+        """Act on one Socket.IO packet, or pass it to the namespace it names."""
+        try:
+            if isinstance(raw, _proto.EngineIOPacket):
+                packet = self._decoder.add_text(raw.inner)
+            else:
+                packet = self._decoder.add_binary(raw)
+        except _proto.SocketIOBinaryError as exc:
+            await self.ws.close(code=exc.close_code, reason=str(exc))
+            return
+        except _proto.SocketIOProtocolError as exc:
+            # Not a CONNECT_ERROR: that would end a namespace the client is in.
+            error = SocketIOError(str(exc)).to_payload()["error"]
+            await self.ws.send_text(self.encode_error(error, encode=self.ws._encode_json))
+            return
+        if packet is None:  # a binary packet that still waits for attachments
+            return
+        namespace = packet.namespace
+        member = self.members.get(namespace)
+        if packet.type == _proto.SIO_EVENT:
+            # Before the namespace has accepted the client, events have no receiver.
+            if member is not None and member.joined:
+                await member.put(packet)
+        elif packet.type == _proto.SIO_CONNECT:
+            auth = packet.data if isinstance(packet.data, dict) else {}
+            if namespace not in self._namespaces:
+                await self.ws.send_text(_connect_error(namespace, "Invalid namespace"))
+            elif member is None:
+                self._join(namespace, auth)
+            elif member.leaving:
+                member.rejoin = auth  # once the old connection has ended
+            elif member.joined:
+                await member.acknowledge()
+        elif packet.type == _proto.SIO_DISCONNECT and member is not None:
+            member.rejoin = None
+            member.leave(1000)
+        # SIO_ACK: dropped, as on an endpoint with one namespace.
+
+    async def close(self, code: int, *, cancel: bool) -> None:
+        self._closed = True
+        self._decoder.reset()
+        if self._timer is not None:
+            self._timer.cancel()
+        tasks = []
+        for member in self.members.values():
+            member.leave(code)
+            if cancel:
+                member.task.cancel()
+            tasks.append(member.task)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    # -- The namespaces' side --
+
+    def abort(self) -> None:
+        """End the transport: its client does not read what a namespace has to send."""
+        self._stop.set()
+
+    def joined(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _join(self, namespace: str, auth: dict[str, Any]) -> None:
+        member = self.members[namespace] = _NamespaceMember(self, namespace, auth)
+        member.task = asyncio.create_task(self._run(member), context=self._context.copy())
+
+    async def _run(self, member: _NamespaceMember) -> None:
+        """One stay of the client in one namespace, from its CONNECT to the end of its DI scope."""
+        try:
+            scope = {**self.ws._scope, _MEMBER_KEY: member}
+            await self.serve(member.namespace, scope, member.receive, member.send)
+        except Exception:
+            logging.getLogger("lauren").exception("Socket.IO namespace %s failed", member.namespace)
+            await member.send({"type": "websocket.close", "code": 1011})
+        finally:
+            member.leave(1000)  # wakes a reader that waits for room in the queue
+            del self.members[member.namespace]
+            if not self._closed:
+                if member.rejoin is not None:
+                    self._join(member.namespace, member.rejoin)
+                self._expect_namespace()
+
+    def _expect_namespace(self) -> None:
+        """Give a client that is in no namespace ``_CONNECT_TIMEOUT`` seconds to join one."""
+        if self._timer is None and not any(member.joined for member in self.members.values()):
+            self._timer = asyncio.get_running_loop().call_later(_CONNECT_TIMEOUT, self._give_up)
+
+    def _give_up(self) -> None:
+        self.closing = (1008, "no_namespace")
+        self._stop.set()
+
+
+class _NamespaceMember:
+    """A client in one namespace: the ``receive`` / ``send`` of that gateway's virtual WebSocket."""
+
+    __slots__ = (
+        "session",
+        "namespace",
+        "auth",
+        "sid",
+        "task",
+        "joined",
+        "leaving",
+        "left",
+        "refused",
+        "rejoin",
+        "_code",
+        "_queue",
+        "_room",
+    )
+
+    task: asyncio.Task[None]
+
+    def __init__(self, session: _NamespaceSession, namespace: str, auth: dict[str, Any]) -> None:
+        self.session = session
+        self.namespace = namespace
+        self.auth = auth
+        self.sid = secrets.token_urlsafe(16)
+        #: The gateway accepted the client.
+        self.joined = False
+        #: No more input: the client or the transport went away, or the gateway closed.
+        self.leaving = False
+        #: The gateway knows it.
+        self.left = False
+        #: A CONNECT_ERROR was sent, which needs no DISCONNECT after it.
+        self.refused = False
+        #: The ``auth`` of a CONNECT that arrived while this connection was ending.
+        self.rejoin: dict[str, Any] | None = None
+        self._code = 1000
+        self._queue: asyncio.Queue[_proto.SocketIOPacket | None] = asyncio.Queue()
+        self._room = asyncio.Semaphore(_MAX_QUEUED_EVENTS)
+
+    @property
+    def transport_open(self) -> bool:
+        return self.session.ws.connected
+
+    async def put(self, packet: _proto.SocketIOPacket) -> None:
+        """Queue one event; waits while the gateway is ``_MAX_QUEUED_EVENTS`` behind."""
+        if self.leaving:
+            return
+        await self._room.acquire()
+        if not self.leaving:
+            self._queue.put_nowait(packet)
+
+    def leave(self, code: int) -> None:
+        """End the input, after what is already queued."""
+        if self.leaving:
+            return
+        self.leaving = True
+        self._code = code
+        self._queue.put_nowait(None)
+        self._room.release()
+
+    async def acknowledge(self) -> None:
+        ack = _proto.SocketIOPacket(type=_proto.SIO_CONNECT, namespace=self.namespace, data={"sid": self.sid})
+        await self.session.ws.send_text(_proto.encode_message(ack))
+
+    async def receive(self) -> dict[str, Any]:
+        packet = await self._queue.get()
+        if packet is None or self.left:
+            self.left = True
+            return {"type": "websocket.disconnect", "code": self._code}
+        self._room.release()
+        return {"type": "websocket.receive", "text": packet}
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if message["type"] == "websocket.close":
+            await self._close(message)
+            return
+        if self.left or not self.transport_open:
+            raise WebSocketDisconnect("the client has left the namespace", close_code=self._code)
+        if message["type"] == "websocket.accept":
+            if self.leaving:
+                raise WebSocketDisconnect("the client left before it was accepted", close_code=self._code)
+            self.joined = True
+            self.session.joined()
+            await self.acknowledge()
+            return
+        self.refused = self.refused or message.get("text", "").startswith(_CONNECT_ERROR_HEAD)
+        await self.session.ws._send_message(message)
+
+    async def _close(self, message: dict[str, Any]) -> None:
+        """The gateway ends the connection: tell the client, on a transport that stays open."""
+        if self.left:
+            return
+        client_left = self.leaving
+        self.left = True
+        self.leave(message["code"])
+        if self.refused or client_left or not self.transport_open:
+            return
+        if self.joined:
+            packet = _proto.SocketIOPacket(type=_proto.SIO_DISCONNECT, namespace=self.namespace)
+            text = _proto.encode_message(packet)
+        else:
+            code = message["code"]
+            reason = message.get("reason") or ("internal error" if code == 1011 else "connection refused")
+            text = _connect_error(self.namespace, reason, {"code": code})
+        try:
+            await self.session.ws.send_text(text)
+        except asyncio.CancelledError:
+            self.session.abort()
+            raise
+        except Exception:
+            # The transport is gone; its own loop ends every namespace.
+            logging.getLogger("lauren").debug("Socket.IO transport already gone", exc_info=True)
+
+
+#: How the frame of a CONNECT_ERROR packet starts.
+_CONNECT_ERROR_HEAD = _proto.EIO_MESSAGE + str(_proto.SIO_CONNECT_ERROR)
+
+
+def _connect_error(namespace: str, message: str, data: dict[str, Any] | None = None) -> str:
+    """The CONNECT_ERROR frame; a JS client reads ``err.message`` and ``err.data``."""
+    body: dict[str, Any] = {"message": message}
+    if data is not None:
+        body["data"] = data
+    return _proto.encode_message(
+        _proto.SocketIOPacket(type=_proto.SIO_CONNECT_ERROR, namespace=namespace, data=body)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -636,12 +1055,8 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
                 # Reject the connection cleanly with a
                 # CONNECT_ERROR so the JS client's
                 # ``connect_error`` listener fires.
-                err_packet = _proto.SocketIOPacket(
-                    type=_proto.SIO_CONNECT_ERROR,
-                    data={"message": str(exc)},
-                )
                 try:
-                    await ws.send_text(_proto.encode_message(err_packet))
+                    await ws.send_text(_connect_error(conn.namespace, str(exc)))
                 finally:
                     await ws.close(code=4000, reason=str(exc)[:120])
                 raise
@@ -654,11 +1069,12 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
     async def _sio_on_message(self: Any, ws: WebSocket, frame: InboundFrame) -> None:
         decoder: _proto.PacketDecoder = ws.state.get("__sio_decoder__")
         try:
-            pkt = (
-                decoder.add_text(frame.raw.inner)
-                if isinstance(frame.raw, _proto.EngineIOPacket)
-                else decoder.add_binary(frame.raw)
-            )
+            if isinstance(frame.raw, _proto.EngineIOPacket):
+                pkt = decoder.add_text(frame.raw.inner)
+            elif isinstance(frame.raw, _proto.SocketIOPacket):
+                pkt = frame.raw  # a namespace on a shared connection: its session read the packet
+            else:
+                pkt = decoder.add_binary(frame.raw)
         except _proto.SocketIOBinaryError as exc:
             await ws.close(code=exc.close_code, reason=str(exc))
             return
@@ -666,21 +1082,25 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             # Malformed Socket.IO payload: reply with a non-fatal
             # CONNECT_ERROR so the client surfaces the error
             # without dropping the connection.
-            err_packet = _proto.SocketIOPacket(
-                type=_proto.SIO_CONNECT_ERROR,
-                data={"message": str(exc)},
-            )
-            await ws.send_text(_proto.encode_message(err_packet))
+            await ws.send_text(_connect_error(_proto.DEFAULT_NAMESPACE, str(exc)))
             return
 
         if pkt is None:  # a binary packet that still waits for attachments
+            return
+        if pkt is not frame.raw and pkt.namespace != _proto.DEFAULT_NAMESPACE:
+            # This endpoint serves only ``/``; the packet belongs to no controller.
+            if pkt.type == _proto.SIO_CONNECT:
+                await ws.send_text(_connect_error(pkt.namespace, "Invalid namespace"))
             return
         if pkt.type == _proto.SIO_DISCONNECT:
             await ws.close(code=1000)
             return
         if pkt.type == _proto.SIO_CONNECT:
             # Some clients re-send CONNECT after a transport
-            # upgrade; tolerate it by re-emitting the ack.
+            # upgrade; tolerate it by re-emitting the ack. Official
+            # clients send it once, with their ``auth`` payload.
+            if isinstance(pkt.data, dict):
+                ws.state.set(SocketIOAuth.name, pkt.data)
             conn = ws.state.get("__sio_conn__")
             if conn is not None:
                 ack_packet = _proto.SocketIOPacket(
@@ -742,6 +1162,7 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
 def socketio_controller(
     path: str,
     *,
+    namespace: str = _proto.DEFAULT_NAMESPACE,
     ping_interval_ms: int = 25_000,
     ping_timeout_ms: int = 20_000,
     max_payload_bytes: int = 1_000_000,
@@ -761,6 +1182,13 @@ def socketio_controller(
 
     An inbound binary packet may carry up to ``max_attachments`` attachments and
     ``max_payload_bytes`` of them in total; a connection that sends more is closed.
+
+    ``namespace`` is the Socket.IO namespace the class serves. Controllers with the
+    same ``path`` form one endpoint: a client joins any of their namespaces over one
+    connection, and each stay in a namespace has its own ``sid``, guards, DI scope and
+    ``connect`` / ``disconnect`` events. They must agree on the options below, which
+    belong to the connection. Two controllers with the same path and namespace fail
+    startup with :class:`~lauren.exceptions.RouterConflictError`.
 
     The class gains metadata only, no methods. At startup the framework reads the
     event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -793,6 +1221,7 @@ def socketio_controller(
             ping_timeout_ms=ping_timeout_ms,
             max_payload_bytes=max_payload_bytes,
             max_attachments=max_attachments,
+            namespace=namespace,
         )
         setattr(cls, SOCKETIO_CONTROLLER_META, sio_meta)
         setattr(cls, WS_HOOK_PROVIDER, _SocketIODispatch(events))
@@ -802,6 +1231,7 @@ def socketio_controller(
             ping_timeout=ping_timeout_ms / 1000,
             max_payload=max_payload_bytes,
             max_attachments=max_attachments,
+            namespace=namespace,
         )
 
         # Finally apply @ws_controller so the routing layer mounts us.
@@ -877,6 +1307,7 @@ async def _invoke_user_event_hook(
 
 
 __all__ = [
+    "SocketIOAuth",
     "SocketIOConnection",
     "SocketIOControllerMeta",
     "SocketIOError",

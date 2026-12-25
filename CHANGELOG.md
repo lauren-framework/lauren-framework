@@ -25,6 +25,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
+  the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
+  payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`
+  events. A refused namespace gets a `CONNECT_ERROR` and the others stay up. The same path and namespace twice fails
+  startup.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -70,6 +75,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
   `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+- A Socket.IO endpoint that serves only `/` answers a client that joins another namespace with `CONNECT_ERROR`
+  (`Invalid namespace`), and ignores the other packets of that namespace. It used to repeat the root namespace's
+  `CONNECT`, which left official clients waiting, and to pass such events to the root controller.
 
 ### Fixed
 
