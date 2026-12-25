@@ -12,7 +12,6 @@ import pytest
 from lauren import LaurenFactory, module
 from lauren import _static_cache, _staticfiles
 from lauren.exceptions import StartupError
-from lauren.middlewares import compression
 from lauren.static_files import StaticFileCache, StaticFilesModule
 from lauren.testing import TestClient
 
@@ -95,13 +94,9 @@ def _headers(response: Any) -> list[tuple[str, str]]:
         {"accept-encoding": "gzip"},
     ],
 )
-@pytest.mark.parametrize("compressed", [False, True])
-def test_a_cached_file_is_answered_like_any_other(
-    site: Site, method: str, headers: dict[str, str], compressed: bool
-) -> None:
-    middlewares = [compression()] if compressed else []
-    plain = site.client(None, *middlewares).request(method, "/a.txt", headers=headers)
-    client = site.client(StaticFileCache(), *middlewares)
+def test_a_cached_file_is_answered_like_any_other(site: Site, method: str, headers: dict[str, str]) -> None:
+    plain = site.client(None).request(method, "/a.txt", headers=headers)
+    client = site.client()
     for _ in range(2):
         response = client.request(method, "/a.txt", headers=headers)
         assert (response.status_code, _headers(response)) == (plain.status_code, _headers(plain))
@@ -204,11 +199,12 @@ def test_content_in_memory_is_not_handed_to_the_server_by_path() -> None:
 def test_the_store_counts_what_it_holds() -> None:
     store = _static_cache.FileStore(StaticFileCache(max_bytes=10_000))
     stat = os.stat(__file__)
-    for size in (3000, 5000, 100, 9000):
+    for number, size in enumerate((3000, 5000, 100, 9000)):
         response = _staticfiles.FileResponse(__file__, size=size)
-        store.put("same key", response, (1,), 0.0, key_size=8)
-        store.put(size, response, (1,), 0.0, key_size=8)
+        for key in ("same key", size):  # two names of one file
+            store.put(key, response, bytes(size), (number,), 0.0, key_size=8)
         held = [entry.cost for entry in store._entries.values()]
+        held += [len(content.data) for content in store._contents.values()]
         assert store.used == sum(held) <= 10_000
     assert _static_cache.identity(stat)
 
@@ -242,7 +238,7 @@ def test_the_fallback_page_keeps_its_own_headers(site: Site) -> None:
         assert client.get("/some/page", headers={"accept": "text/html"}).header("cache-control") == "no-cache"
         assert client.get("/shell.html").header("cache-control") == "public, max-age=3600"
         assert client.get("/some/page").status_code == 404
-    assert site.reads == 2
+    assert site.reads == 1  # both send the same content
 
 
 def test_a_header_added_to_one_response_does_not_reach_the_next(site: Site) -> None:

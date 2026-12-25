@@ -4875,7 +4875,7 @@ app = LaurenFactory.create(
 | `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
 | `concurrency_limit(max_in_flight=, max_queue=, queue_timeout=1.0, key=, exempt_paths=, exempt=, retry_after=1)` | Per process: runs `max_in_flight` requests, queues `max_queue` (FIFO, default the same number), refuses the rest with 503 `overloaded` + `Retry-After`. The slot is held until the response, streams included, is over. |
 | `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
-| `compression(algorithms=None, minimum_size=500, zstd_level=3, br_level=5, gzip_level=6, compressible_types=)` | Use instead of `gzip`. Negotiates `zstd`, `br`, `gzip` by `q`; the order of `algorithms` breaks ties. `None`: those installed (`lauren[brotli]`, `lauren[zstd]`); naming a missing one raises. Streams are flushed per chunk. Not SSE (unless `compressible_types` names `text/event-stream`), files, ranges or encoded bodies; makes ETags weak. |
+| `compression(algorithms=None, minimum_size=500, zstd_level=3, br_level=5, gzip_level=6, compressible_types=)` | Use instead of `gzip`. Negotiates `zstd`, `br`, `gzip` by `q`; the order of `algorithms` breaks ties. `None`: those installed (`lauren[brotli]`, `lauren[zstd]`); naming a missing one raises. Streams are flushed per chunk. Not SSE (unless `compressible_types` names `text/event-stream`), files (unless in a `StaticFileCache`), ranges or encoded bodies; makes ETags weak. |
 | `decompression(max_bytes=None, algorithms=None)` | Decodes request bodies in `gzip`, `br`, `zstd` (at most two stacked) while they are read; hides `Content-Encoding` / `Content-Length`. `max_bytes` (default: the effective `max_body_size`) and `max_body_size` count decompressed bytes; `body_size_limit` before it counts compressed ones, after it decompressed ones. 415 `unsupported_content_encoding` with `Accept-Encoding`, 400 `invalid_compressed_body`, 413. |
 | `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
 | `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |
@@ -5041,6 +5041,59 @@ off. One with `on_shutdown="end"` ends between two events instead: the producer 
   end WebSockets too. Streams that may finish still hold the server up: uvicorn until
   its `timeout_graceful_shutdown`, `serve_hypercorn` until `config.graceful_timeout`.
 * With `debug=` the log names each route whose event stream was cut off without a setting.
+
+### Work that ends itself: `ctx.stopping`
+
+`RequestContext.stopping` is `True` once the app is about to stop, and
+`await ctx.wait_stopping()` waits for it. Use it in handlers, stream producers,
+WebSocket handlers, background tasks and jobs (`ctx: RequestContext` or
+`current_context()`); sync handlers read the flag. It costs nothing when unused.
+
+* Turns `True` with `app.begin_draining()` (so at the start of `shutdown_delay`), at
+  the latest when `app.shutdown()` begins; never turns back. A mounted Lauren app
+  follows its parent.
+* Time left from `app.shutdown()` on: `drain_timeout`; for a WebSocket frame's
+  handler the `grace` of `WsShutdown`.
+* Do not combine it with `on_shutdown="end"`, which cancels the producer.
+* Under uvicorn it needs `install_signal_handlers(app, hand_over=True)`, under hypercorn
+  `serve_hypercorn`: on their own they tell the app only after open responses ended.
+
+```python run
+import asyncio
+
+from lauren import EventStream, LaurenFactory, RequestContext, ServerSentEvent, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/answers")
+class AnswerController:
+    @get("/")
+    async def answer(self, ctx: RequestContext) -> EventStream:
+        async def tokens():
+            for number in range(1_000_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"token {number}"
+                await asyncio.sleep(0.01)
+            yield ServerSentEvent(event="done", data={})
+
+        return EventStream(tokens())
+
+
+@module(controllers=[AnswerController])
+class AnswerModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AnswerModule)) as client:
+    with client.stream("GET", "/answers") as response:
+        events = response.iter_sse()
+        assert next(events).data == "token 0"
+        client.shutdown(drain_timeout=5)
+        assert list(events)[-1].event == "interrupted"
+        assert response.aborted is False
+```
 
 ```python run
 import asyncio
@@ -5673,9 +5726,12 @@ injectable.
 | `await group.subscribe(name, ws)`          | Add ``ws`` to ``name``. Idempotent.             |
 | `await group.unsubscribe(name, ws)`        | Remove. Safe to call if not a member.           |
 | `await group.unsubscribe_all(ws)`          | Leave every group. Runs by itself after `@on_disconnect`. |
-| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets. |
+| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets; a message that cannot be encoded raises. |
 | `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
+
+A member that subscribed before `accept()` stays a member and gets what is sent after it
+(with `ChannelsModule`, earlier messages wait for it).
 
 Groups live in one process. With `ChannelsModule` imported (see
 [Real-Time Channels](#real-time-channels)) the injected `BroadcastGroup` reaches
@@ -6254,7 +6310,7 @@ bodies and background tasks see it. It never holds the pooled `Request`.
 `RequestContext` fields: `kind` (`"http"`, `"websocket"`, `"background"`, `"job"`, `"command"`), `method`, `path`
 (raw, high cardinality), `route`, `handler`, `controller`, `module`, `started_at` (`perf_counter`), `parent`, `baggage`,
 `timings` (phase -> seconds or `None`), `deadline` (the route's `Deadline`, `None` without `timeout=`),
-`client_disconnected`, and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
+`client_disconnected`, `stopping` (the app is about to stop; `await ctx.wait_stopping()`), and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
 same request id, a continued trace with a new span id, a copy of the baggage.
 
 ```python run
@@ -6535,8 +6591,8 @@ app = LaurenFactory.create(AppModule)
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
 
-**Rooms.** `await rooms.subscribe(room, conn.websocket)` and
-`await rooms.emit(room, event, *args, exclude=conn.websocket)` on the injected
+**Rooms.** `await rooms.subscribe(room, conn)` and
+`await rooms.emit(room, event, *args, exclude=conn)` on the injected
 `BroadcastGroup`: any number of arguments, `bytes` at any depth as binary, each member in
 its own namespace, kept for clients that `recovery=` may restore, and on every worker with
 `ChannelsModule`. Plain WebSocket members get `{"event", "data"}` (several arguments as a
@@ -7776,7 +7832,7 @@ or a `\` detour is judged like its `/` form); missing file → empty 404.
 - `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
 - `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
 - `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
-- `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. Same headers, `304` and ranges. Off by default.
+- `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. `spa_fallback` deep links are answered from memory too (missing paths are remembered for `check_interval`, about 1 MB at most, outside `max_bytes`). Same headers, `304` and ranges. Off by default. With the `compression` middleware, cached files are also sent compressed: once per coding, kept inside `max_bytes`, at `zstd` 9 / `br` 8 / `gzip` 6 or your higher level (uncompressed when the cache is too small to keep them); weak `ETag`, no `Accept-Ranges`, while a `Range` request gets the uncompressed file.
 - `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
 
 **Dotfiles are not served by default:** any path segment starting with `.`

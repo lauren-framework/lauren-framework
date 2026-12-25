@@ -333,6 +333,9 @@ class DIContainer:
         #: Instance-cache key -> provider, for scope teardown. Built by
         #: :meth:`compile` and rebuilt lazily after a late registration.
         self._instance_index: dict[Any, Provider] | None = None
+        #: ``id(provider)`` -> the provider, which keeps the id taken, and which of its factory's
+        #: parameters have a default. Filled by :meth:`compile`, which the factory runs twice.
+        self._default_maps: dict[int, tuple[Provider, dict[str, bool]]] = {}
         #: ``(token, owning_module)`` -> the one provider :meth:`resolve` picked
         #: for it. Bindings and visibility only change through registration, so
         #: the choice is made once; every registration path clears this map.
@@ -1369,7 +1372,10 @@ class DIContainer:
                 color[tok] = BLACK
                 return
             # Map param name -> has_default for this provider's factory.
-            defaults = _callable_default_map(provider)
+            known = self._default_maps.get(id(provider))
+            if known is None:
+                known = self._default_maps[id(provider)] = (provider, _callable_default_map(provider))
+            defaults = known[1]
             # Field-injected attributes are always required (they have no
             # parameter-level default concept); add them to the dep graph.
             dep_iter = list(provider.deps) + list(provider.field_deps)
@@ -1510,6 +1516,13 @@ class DIContainer:
 
     def all_providers(self) -> list[Provider]:
         return list(self._providers.values())
+
+    def provides_class(self, cls: Any) -> bool:
+        """Whether one of :meth:`all_providers` is for ``cls``; one lookup when it is, else a walk."""
+        provider = self._providers.get(cls)
+        if provider is not None and provider.cls is cls:
+            return True
+        return cls in {provider.cls for provider in self._providers.values()}
 
     def registered_providers(self) -> tuple[Provider, ...]:
         """Return every provider in registration order.
@@ -1840,7 +1853,8 @@ class DIContainer:
         # Build ``kwargs`` for the factory: function-provider parameters
         # and class-provider __init__ / __new__ parameters are resolved
         # identically.
-        defaults = _callable_default_map(provider)
+        known = self._default_maps.get(id(provider))
+        defaults = known[1] if known is not None else _callable_default_map(provider)
         kwargs: dict[str, Any] = {}
         for name, dep_type in provider.deps:
             if (
@@ -2436,15 +2450,17 @@ def _resolve_class_signature_hints(cls: type, sig: inspect.Signature) -> inspect
     init_fn = cls.__dict__.get("__init__")
     new_fn = cls.__dict__.get("__new__")
     for fn in (init_fn, new_fn):
-        if fn is not None:
-            globalns.update(getattr(fn, "__globals__", {}) or {})
+        found = getattr(fn, "__globals__", None)
+        if found and found is not globalns:
+            # A module's namespace can be large, so it is copied only to merge two of them.
+            globalns = {**globalns, **found} if globalns else found
     if not globalns:
         # No user-defined initializer; pull the class module's globals.
         import sys as _sys
 
         mod = _sys.modules.get(cls.__module__)
         if mod is not None:
-            globalns.update(vars(mod))
+            globalns = vars(mod)
 
     # Walk the calling stack so locally-defined types (class declared
     # inside a function) still resolve. Mirrors the fallback in the

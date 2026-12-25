@@ -30,7 +30,15 @@ from ..decorators import post_construct, pre_destruct
 from ..exceptions import ForbiddenError, LifecycleViolationError
 from ..serialization import get_active_encoder
 from ..sse import ServerSentEvent
-from ..websockets import BroadcastGroup, WebSocket, WebSocketError, check_event, refuse_binary
+from ..websockets import (
+    AnyWebSocket,
+    BroadcastGroup,
+    WebSocket,
+    WebSocketError,
+    check_event,
+    refuse_binary,
+    socket_of,
+)
 from ._connection import Connection
 from ._outbox import Frame, Outbox
 from ._policy import PolicyTable
@@ -247,7 +255,7 @@ class Channels:
 
     # -- membership -----------------------------------------------------------
 
-    async def join(self, ws: WebSocket, topic: str) -> None:
+    async def join(self, ws: AnyWebSocket, topic: str) -> None:
         """Subscribe a WebSocket to ``topic``. Idempotent; undone automatically on disconnect.
 
         The matching :class:`TopicPolicy` decides (``default_policy`` when none
@@ -264,19 +272,19 @@ class Channels:
         await self._authorize_client(ws, "join", topic)
         await self._atomic(self._join(connection, topic))
 
-    async def leave(self, ws: WebSocket, topic: str) -> None:
+    async def leave(self, ws: AnyWebSocket, topic: str) -> None:
         """Unsubscribe from ``topic`` and drop the connection from its roster. Idempotent."""
         connection = self._find(ws)
         if connection is not None:
             await self._atomic(self._leave(connection, (topic,)))
 
-    async def leave_all(self, ws: WebSocket) -> None:
+    async def leave_all(self, ws: AnyWebSocket) -> None:
         """Leave every topic. Runs by itself after ``@on_disconnect``."""
         connection = self._find(ws)
         if connection is not None:
             await self._atomic(self._leave(connection, None))
 
-    async def identify(self, ws: WebSocket, user_id: Any) -> None:
+    async def identify(self, ws: AnyWebSocket, user_id: Any) -> None:
         """Record who the connection belongs to and join its ``user:{user_id}`` topic.
 
         Call it with an id the server verified; it is not checked against a
@@ -301,7 +309,7 @@ class Channels:
         data: Any,
         *,
         event: str | None = None,
-        exclude: WebSocket | str | Iterable[WebSocket | str] | None = None,
+        exclude: AnyWebSocket | str | Iterable[AnyWebSocket | str] | None = None,
         authorize: bool = True,
     ) -> int:
         """Send ``data`` as ``event`` (default ``"message"``) to every subscriber of ``topic``, on every node.
@@ -621,7 +629,7 @@ class Channels:
         return delivered
 
     async def _publish_raw(
-        self, topic: str, data: bytes, format: PayloadFormat, exclude: WebSocket | None
+        self, topic: str, data: bytes, format: PayloadFormat, exclude: AnyWebSocket | None
     ) -> int:
         """``BroadcastGroup.broadcast``: a frame without an event envelope."""
         check_topic(topic)
@@ -638,7 +646,7 @@ class Channels:
         )
 
     async def _publish_event(
-        self, topic: str, event: str, args: tuple[Any, ...], exclude: WebSocket | None
+        self, topic: str, event: str, args: tuple[Any, ...], exclude: AnyWebSocket | None
     ) -> int:
         """``BroadcastGroup.emit``: an event with any number of arguments, binary ones included."""
         check_topic(topic)
@@ -646,7 +654,7 @@ class Channels:
         await self._authorize_publisher(topic)
         text, attachments = encode_args(args, self._encode_text)
         if attachments:
-            refuse_binary(topic, self.local_members(topic), exclude)
+            refuse_binary(topic, self.local_members(topic), socket_of(exclude))
         # The usual form of an event where it says the same: other nodes and history know it.
         plain = not attachments and (not args or (len(args) == 1 and text != "[null]"))
         return await self._publish(
@@ -989,17 +997,17 @@ class ChannelBroadcastGroup(BroadcastGroup):
         super().__init__()
         self._hub = hub
 
-    async def subscribe(self, group: str, ws: WebSocket) -> None:
+    async def subscribe(self, group: str, ws: AnyWebSocket) -> None:
         await self._hub.join(ws, group)
 
-    async def unsubscribe(self, group: str, ws: WebSocket) -> None:
+    async def unsubscribe(self, group: str, ws: AnyWebSocket) -> None:
         await self._hub.leave(ws, group)
 
-    async def unsubscribe_all(self, ws: WebSocket) -> None:
+    async def unsubscribe_all(self, ws: AnyWebSocket) -> None:
         await self._hub.leave_all(ws)
 
     async def broadcast(
-        self, group: str, message: Any, *, as_bytes: bool = False, exclude: WebSocket | None = None
+        self, group: str, message: Any, *, as_bytes: bool = False, exclude: AnyWebSocket | None = None
     ) -> int:
         if as_bytes:
             if not isinstance(message, (bytes, bytearray)):
@@ -1009,7 +1017,7 @@ class ChannelBroadcastGroup(BroadcastGroup):
             return await self._hub._publish_raw(group, message.encode("utf-8"), "text", exclude)
         return await self._hub._publish_raw(group, self._hub._encode(message), "json", exclude)
 
-    async def emit(self, group: str, event: str, *args: Any, exclude: WebSocket | None = None) -> int:
+    async def emit(self, group: str, event: str, *args: Any, exclude: AnyWebSocket | None = None) -> int:
         return await self._hub._publish_event(group, event, args, exclude)
 
     def groups(self) -> list[str]:

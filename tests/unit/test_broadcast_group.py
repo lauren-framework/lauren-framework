@@ -159,14 +159,13 @@ class TestBroadcast:
     @pytest.mark.asyncio
     async def test_broadcast_bytes_requires_bytes_type(self):
         bg = BroadcastGroup()
-        ws = _FakeWebSocket("a")
-        await bg.subscribe("room", ws)
-        # Non-bytes payload with as_bytes=True \u2014 the error is swallowed
-        # by the per-socket try/except and the socket is evicted, so
-        # the broadcast reports zero successful sends.
-        sent = await bg.broadcast("room", {"not": "bytes"}, as_bytes=True)
-        assert sent == 0
-        assert bg.member_count("room") == 0
+        a = _FakeWebSocket("a")
+        await bg.subscribe("room", a)
+        # The caller's mistake: it must hear of it, and the member stays.
+        with pytest.raises(TypeError, match="as_bytes"):
+            await bg.broadcast("room", {"not": "bytes"}, as_bytes=True)
+        assert bg.members("room") == [a]
+        assert a.bytes_received == []
 
     @pytest.mark.asyncio
     async def test_broadcast_evicts_dead_sockets(self):

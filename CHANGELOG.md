@@ -7,11 +7,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-25
+
 ### Added
 
+- `ctx.stopping` and `await ctx.wait_stopping()` on `RequestContext`: a handler, stream producer, WebSocket handler,
+  background task or job learns that the app is about to stop, and can end long work itself, for example with a last
+  event that says where to resume (`docs/guides/server-sent-events.md`).
 - `StaticFilesModule.for_root(cache=StaticFileCache(...))` keeps small static files in memory. `max_bytes` bounds the
   memory, and `check_interval` how long a change can go unnoticed (one second by default). Off by default
   (`docs/guides/proxy-and-static-files.md`).
+- With `lauren.middlewares.compression`, files in a `StaticFileCache` are sent compressed. Each is compressed once per
+  algorithm and kept in the cache, inside `max_bytes`. Other files are still sent as they are.
+  When the cache is too small to keep the result, files are sent uncompressed instead of compressed on each request.
+- With a `StaticFileCache`, `spa_fallback` answers deep links from memory. A file created at such a path shows after
+  `check_interval` at most.
 - `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
   `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
   from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
@@ -93,6 +103,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `LaurenFactory.create` takes 22-33 % less CPU time (100 routes with services, guards, Pydantic models and the OpenAPI
+  document: median 69 to 54 ms, fastest 52 to 35 ms, on a busy machine) and makes 30 % fewer Python calls. Nothing moved
+  to the first request, and the document is the same byte for byte. Handler annotations are resolved once instead of
+  twice, Pydantic no longer searches for shorter schema names that were never used, and providers and schemas are no
+  longer copied for every route. `python benches/startup.py` measures it.
+- `ValidationPolicy(stdlib_models="warn")`, the default, no longer builds a second copy of every dataclass or `TypedDict`
+  JSON body to find out whether it has issues. A check that builds nothing runs first; the validator runs when that check
+  is not sure, so the same warnings are logged.
+- Finding the route of a request with `host="{tenant}.eu.example.com"`-style patterns takes the same time however many
+  patterns an app has. Every pattern used to be tried: with 100 of them the lookup took about 200 µs, now 2 µs. The
+  matching order is unchanged. Paths and exact hosts were already independent of the number of routes.
 - `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
   midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
@@ -188,6 +209,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A WebSocket that subscribed to a `BroadcastGroup` before `accept()` was taken for dead and removed by a broadcast sent
+  in between. It stays a member now, and gets what is sent after `accept()`.
+- The type hints of `BroadcastGroup`, `Channels` and `Presence` methods allow a `SocketIOConnection`, which they already
+  accepted. If you override such a method, widen its parameter to `lauren.websockets.AnyWebSocket`.
+- `conn.emit`, `conn.call`, `conn.send_ack` and returned Socket.IO acknowledgements accept what the app's JSON encoder
+  can encode: Pydantic models, dataclasses, datetimes and the types of your own `default=`. They raised `TypeError`.
+- `BroadcastGroup` methods accept a `SocketIOConnection` in place of its `websocket`, as `Channels` does. `subscribe`
+  took one before, and the client was dropped at the first message.
+- `BroadcastGroup.broadcast` with a message that cannot be encoded, or `as_bytes=True` without bytes, raises to the
+  caller before anybody gets it. It used to remove every plain WebSocket member from the group instead.
+- `ws.close()` is a no-op when the client is already gone. A Socket.IO client that left right after saying goodbye was
+  logged as an unhandled error.
 - `BroadcastGroup.broadcast(group, message)` disconnected every official Socket.IO client in the group, because it sent
   them plain JSON or text, which is not a Socket.IO packet. They now receive a `"message"` event with `message` as its
   argument, as from `Channels.broadcast`. Text that already is an encoded event (`'42["news",1]'`), `as_bytes=True` and
@@ -214,6 +247,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - Apps without `msgspec` read a `Decimal` sent as a JSON number like apps with it: `1.0` becomes `Decimal("1")`,
     not `Decimal("1.0")`, and validators see `info.mode == "json"`.
   - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
+- Strict Pydantic models take the JSON form of dates, UUIDs, enums, sets, ... from WebSocket messages too, also inside
+  unions, lists and dataclasses. Such messages were refused before, whatever was installed.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
@@ -1851,7 +1886,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0

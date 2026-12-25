@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
 from .._scheduling._clock import Clock, SystemClock
-from ..websockets import WebSocket, WebSocketError
+from ..websockets import AnyWebSocket, WebSocketError
 from ._connection import Connection
 from ._types import (
     EVENT_PRESENCE_DIFF,
@@ -223,7 +223,7 @@ class Presence:
     # -- public API -----------------------------------------------------------
 
     async def track(
-        self, ws: WebSocket, topic: str, *, key: Any, meta: Mapping[str, Any] | None = None
+        self, ws: AnyWebSocket, topic: str, *, key: Any, meta: Mapping[str, Any] | None = None
     ) -> None:
         """List ``ws`` on ``topic`` (which it must have joined) under ``key``, usually the user id.
 
@@ -243,12 +243,12 @@ class Presence:
         entry = self._entry(connection, topic, name, self._snapshot(meta or {}))
         await self._hub._atomic(self._track(connection, entry))
 
-    async def update(self, ws: WebSocket, topic: str, *, meta: Mapping[str, Any]) -> None:
+    async def update(self, ws: AnyWebSocket, topic: str, *, meta: Mapping[str, Any]) -> None:
         """Merge ``meta`` into the connection's entry and tell the topic."""
         connection = self._hub._member(ws, topic)
         await self._hub._atomic(self._update(connection, topic, self._snapshot(meta)))
 
-    async def untrack(self, ws: WebSocket, topic: str) -> None:
+    async def untrack(self, ws: AnyWebSocket, topic: str) -> None:
         """Remove the connection from the topic's roster. A no-op when it is not tracked."""
         connection = self._hub._find(ws)
         if connection is not None:
