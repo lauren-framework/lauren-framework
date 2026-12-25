@@ -225,6 +225,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     Named routes, `request.url_for` / `url_path_for` from a name or a handler reference, the injectable `UrlBuilder`, the request URL model behind trusted proxies (`ProxyConfig`), and expiring signed links (`ValidSignature`).
 
+-   :material-webhook: [__Signed Webhooks__](signed-webhooks.md)
+
+    ---
+    `@use_guards(webhook_guard(secret=...))` checks who sent a webhook before the handler runs: the Standard Webhooks format, GitHub, Slack, Stripe and other HMAC headers, secret rotation, replays, and signing your own.
+
 -   :material-api: [__Typed API Clients__](typed-clients.md)
 
     ---

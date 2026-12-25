@@ -1715,10 +1715,17 @@ class OpenAPISecurityMeta:
     so their requirements are merged into a single requirement object.
     """
 
-    __slots__ = ("requirements",)
+    __slots__ = ("requirements", "schemes")
 
-    def __init__(self, requirements: list[dict[str, list[str]]]) -> None:
+    def __init__(
+        self,
+        requirements: list[dict[str, list[str]]],
+        *,
+        schemes: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
         self.requirements = requirements
+        #: Definitions for ``components.securitySchemes`` that a built-in guard brings along.
+        self.schemes = schemes or {}
 
 
 def openapi_security(

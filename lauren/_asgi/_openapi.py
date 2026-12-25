@@ -720,6 +720,7 @@ class _OpenAPIBuilder:
         # The registry finalizes late collisions after all visible operations.
         # Do not emit hidden routes or wrapper types merely to reserve names.
         paths: dict[str, Any] = {}
+        guard_schemes: dict[str, Any] = {}
         tag_info = {str(tag["name"]): dict(tag) for tag in self.config.tags if "name" in tag}
         ordinals: dict[tuple[Any, ...], int] = {}
         selected = []
@@ -790,9 +791,12 @@ class _OpenAPIBuilder:
                     app_config=self.app._pagination,
                     item_schema=lambda tp, _: self.schema(tp, mode="serialization"),
                 )
-                security = ctrl.security or _collect_guard_security(
-                    tuple((*self.app._global_guards, *compiled.guards))
-                )
+                guards = (*self.app._global_guards, *compiled.guards)
+                security = ctrl.security or _collect_guard_security(guards)
+                for guard in guards if not ctrl.security else ():
+                    metadata = getattr(guard, OPENAPI_SECURITY_META, None)
+                    if metadata is not None:
+                        guard_schemes.update(metadata.schemes)
                 if security:
                     operation["security"] = [dict(value) for value in security]
             host = getattr(entry, "_host_pattern", None)
@@ -827,8 +831,9 @@ class _OpenAPIBuilder:
         servers = self.config.servers or ([{"url": self.app._root_path}] if self.app._root_path else ())
         if servers:
             doc["servers"] = [dict(server) for server in servers]
-        if self.config.security_schemes:
-            doc["components"]["securitySchemes"] = copy.deepcopy(dict(self.config.security_schemes))
+        security_schemes = {**guard_schemes, **(self.config.security_schemes or {})}
+        if security_schemes:
+            doc["components"]["securitySchemes"] = copy.deepcopy(security_schemes)
         if tag_info:
             doc["tags"] = list(tag_info.values())
         if self.config.webhooks:

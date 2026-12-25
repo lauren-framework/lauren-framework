@@ -482,7 +482,8 @@ time too.
 - **A handler that reads a stream has already seen the first bytes** when a `400` or `413` occurs.
   Do not keep a partial result.
 - **Signatures of the raw body.** A middleware that checks one must come before `decompression` in
-  the list. Reading the body there applies `max_body_size` to the compressed bytes too.
+  the list. Reading the body there applies `max_body_size` to the compressed bytes too. The guard
+  for [signed webhooks](signed-webhooks.md) runs after it and checks the decompressed bytes.
 - Large bodies are decoded in a thread, so they do not block other requests.
 
 All options: [`decompression`](../reference/middlewares.md#lauren.middlewares.decompression).
