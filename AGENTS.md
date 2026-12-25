@@ -164,6 +164,7 @@ on decorators.
 | `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |
 | `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
 | `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
+| `lauren/_routing/_versions.py`    | Index of all version trees: which API versions serve a path, in one walk (404 / 405 / unsupported version) |
 | `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
 | `lauren/versioning.py`            | Public versioning surface: `@version`, `@deprecated`, `ApiVersion`, `Versioning`, `Deprecation`, `VERSION_NEUTRAL` |
 | `lauren/_versioning/`             | Version rules and dates (`_model.py`), strategies (`_strategies.py`), per-app resolution, selection, headers and per-version documents (`_runtime.py`) |
