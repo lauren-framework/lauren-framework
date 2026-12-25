@@ -81,6 +81,7 @@ import asyncio
 import inspect
 import secrets
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
@@ -94,6 +95,7 @@ from .exceptions import (
     MiddlewareConfigError,
 )
 from .websockets import (
+    WS_HOOK_PROVIDER,
     WebSocket,
     WebSocketError,
     on_connect,
@@ -544,6 +546,131 @@ def _event_handler(fn: Callable[..., Any]) -> _EventHandler:
     return _EventHandler(fn, max(sum(1 for p in parameters if p.name != "self") - 1, 0))
 
 
+class _SocketIODispatch:
+    """The event table of one ``@socketio_controller`` class, stored as ``WS_HOOK_PROVIDER`` metadata.
+
+    The framework reads :attr:`hooks` when it compiles the gateway at startup, so
+    the dispatch functions belong to the framework and never to the user's class.
+    """
+
+    def __init__(self, events: dict[str, _EventHandler]) -> None:
+        self.events = events
+
+    @cached_property
+    def hooks(self) -> dict[str, Callable[..., Any]]:
+        """The WebSocket hooks that dispatch to :attr:`events`, built once on first use."""
+        return _dispatch_hooks(self.events)
+
+
+def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[..., Any]]:
+    """Build the connect / message / disconnect hooks that call the handlers in ``events``."""
+    connect_hook = events.get("connect")
+    disconnect_hook = events.get("disconnect")
+    event_hooks = {name: handler for name, handler in events.items() if name not in RESERVED_EVENT_NAMES}
+
+    # @on_connect: accepting runs ``SocketIOProtocol.on_open`` (Engine.IO
+    # OPEN + Socket.IO CONNECT, and the SocketIOConnection on ws.state);
+    # then the user's "connect" handler runs.
+    async def _sio_on_connect(self: Any, ws: WebSocket) -> None:
+        await ws.accept()
+        conn = ws.state.get("__sio_conn__")
+        if connect_hook is not None:
+            try:
+                await _invoke_user_event_hook(self, connect_hook, conn, ())
+            except Exception as exc:
+                # Reject the connection cleanly with a
+                # CONNECT_ERROR so the JS client's
+                # ``connect_error`` listener fires.
+                err_packet = _proto.SocketIOPacket(
+                    type=_proto.SIO_CONNECT_ERROR,
+                    data={"message": str(exc)},
+                )
+                try:
+                    await ws.send_text(_proto.encode_message(err_packet))
+                finally:
+                    await ws.close(code=4000, reason=str(exc)[:120])
+                raise
+
+    # @on_message wildcard: the protocol delivers every Engine.IO MESSAGE
+    # packet here as an InboundFrame (its PING / PONG / CLOSE packets are
+    # control frames the runtime handles itself).
+    @on_message("*")
+    async def _sio_on_message(self: Any, ws: WebSocket, frame: InboundFrame) -> None:
+        eio = frame.raw
+        try:
+            pkt = _proto.decode_socketio(eio.inner)
+        except _proto.SocketIOProtocolError as exc:
+            # Malformed Socket.IO payload: reply with a non-fatal
+            # CONNECT_ERROR so the client surfaces the error
+            # without dropping the connection.
+            err_packet = _proto.SocketIOPacket(
+                type=_proto.SIO_CONNECT_ERROR,
+                data={"message": str(exc)},
+            )
+            await ws.send_text(_proto.encode_message(err_packet))
+            return
+
+        if pkt.type == _proto.SIO_DISCONNECT:
+            await ws.close(code=1000)
+            return
+        if pkt.type == _proto.SIO_CONNECT:
+            # Some clients re-send CONNECT after a transport
+            # upgrade; tolerate it by re-emitting the ack.
+            conn = ws.state.get("__sio_conn__")
+            if conn is not None:
+                ack_packet = _proto.SocketIOPacket(
+                    type=_proto.SIO_CONNECT,
+                    data={"sid": conn.sid},
+                )
+                await ws.send_text(_proto.encode_message(ack_packet))
+            return
+        if pkt.type == _proto.SIO_EVENT:
+            conn = ws.state.get("__sio_conn__")
+            if conn is None:
+                return
+            if not isinstance(pkt.data, list) or not pkt.data:
+                return
+            event_name = pkt.data[0]
+            if not isinstance(event_name, str):
+                return
+            args = tuple(pkt.data[1:])
+            handler = event_hooks.get(event_name)
+            if handler is None:
+                # Unknown event: log + drop. Sending an error
+                # frame would surprise the JS client which treats
+                # unknown events as no-ops by design.
+                return
+            try:
+                result = await _invoke_user_event_hook(self, handler, conn, args)
+            except Exception as exc:
+                if pkt.ack_id is not None:
+                    await conn.send_ack(pkt.ack_id, {"error": str(exc)})
+                raise
+            # Auto-ack with the handler's return value when the
+            # client supplied an ack callback.
+            if pkt.ack_id is not None:
+                if isinstance(result, tuple):
+                    await conn.send_ack(pkt.ack_id, *result)
+                else:
+                    await conn.send_ack(pkt.ack_id, result)
+            return
+        # SIO_ACK: silently dropped — the server emits no ack-tagged events,
+        # so there is no callback to invoke.
+
+    # @on_disconnect: invoke the user's handler if any.
+    async def _sio_on_disconnect(self: Any, ws: WebSocket) -> None:
+        conn = ws.state.get("__sio_conn__")
+        if disconnect_hook is None or conn is None:
+            return
+        await _invoke_user_event_hook(self, disconnect_hook, conn, ())
+
+    return {
+        "_sio_on_connect": on_connect(_sio_on_connect),
+        "_sio_on_message": _sio_on_message,
+        "_sio_on_disconnect": on_disconnect(_sio_on_disconnect),
+    }
+
+
 def socketio_controller(
     path: str,
     *,
@@ -558,17 +685,17 @@ def socketio_controller(
 
     1. discovers every method marked with :func:`on_socketio_event` and reads
        each handler's arity once,
-    2. attaches ``@on_connect`` / ``@on_message("*")`` / ``@on_disconnect``
-       methods that translate the protocol's connection lifecycle and Socket.IO
-       packets into calls of those handlers,
+    2. attaches the resulting event table to the class as metadata,
     3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
        WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
        like any hand-written gateway.
 
-    The synthesised hooks live on the class's own ``__dict__``, never on a
-    parent class, so the framework rule "inheritance does NOT propagate
-    metadata" is preserved. The runtime holds no Socket.IO special case: the
-    wire format arrives entirely through the protocol.
+    The class gains metadata only, no methods. At startup the framework reads the
+    event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
+    ``@on_disconnect`` hooks that translate the protocol's connection lifecycle
+    and Socket.IO packets into calls of those handlers. A subclass must be
+    decorated itself to be a gateway. The runtime holds no Socket.IO special
+    case: the wire format arrives entirely through the protocol.
     """
 
     def decorator(cls: type) -> type:
@@ -595,122 +722,16 @@ def socketio_controller(
             max_payload_bytes=max_payload_bytes,
         )
         setattr(cls, SOCKETIO_CONTROLLER_META, sio_meta)
+        setattr(cls, WS_HOOK_PROVIDER, _SocketIODispatch(events))
 
-        connect_hook = events.get("connect")
-        disconnect_hook = events.get("disconnect")
-        event_hooks = {name: handler for name, handler in events.items() if name not in RESERVED_EVENT_NAMES}
         protocol = SocketIOProtocol(
             ping_interval=ping_interval_ms / 1000,
             ping_timeout=ping_timeout_ms / 1000,
             max_payload=max_payload_bytes,
         )
 
-        # @on_connect: accepting runs ``SocketIOProtocol.on_open`` (Engine.IO
-        # OPEN + Socket.IO CONNECT, and the SocketIOConnection on ws.state);
-        # then the user's "connect" handler runs.
-        async def _sio_on_connect(self: Any, ws: WebSocket) -> None:
-            await ws.accept()
-            conn = ws.state.get("__sio_conn__")
-            if connect_hook is not None:
-                try:
-                    await _invoke_user_event_hook(self, connect_hook, conn, ())
-                except Exception as exc:
-                    # Reject the connection cleanly with a
-                    # CONNECT_ERROR so the JS client's
-                    # ``connect_error`` listener fires.
-                    err_packet = _proto.SocketIOPacket(
-                        type=_proto.SIO_CONNECT_ERROR,
-                        data={"message": str(exc)},
-                    )
-                    try:
-                        await ws.send_text(_proto.encode_message(err_packet))
-                    finally:
-                        await ws.close(code=4000, reason=str(exc)[:120])
-                    raise
-
-        setattr(cls, "_sio_on_connect", on_connect(_sio_on_connect))
-
-        # @on_message wildcard: the protocol delivers every Engine.IO MESSAGE
-        # packet here as an InboundFrame (its PING / PONG / CLOSE packets are
-        # control frames the runtime handles itself).
-        @on_message("*")
-        async def _sio_on_message(self: Any, ws: WebSocket, frame: InboundFrame) -> None:
-            eio = frame.raw
-            try:
-                pkt = _proto.decode_socketio(eio.inner)
-            except _proto.SocketIOProtocolError as exc:
-                # Malformed Socket.IO payload: reply with a non-fatal
-                # CONNECT_ERROR so the client surfaces the error
-                # without dropping the connection.
-                err_packet = _proto.SocketIOPacket(
-                    type=_proto.SIO_CONNECT_ERROR,
-                    data={"message": str(exc)},
-                )
-                await ws.send_text(_proto.encode_message(err_packet))
-                return
-
-            if pkt.type == _proto.SIO_DISCONNECT:
-                await ws.close(code=1000)
-                return
-            if pkt.type == _proto.SIO_CONNECT:
-                # Some clients re-send CONNECT after a transport
-                # upgrade; tolerate it by re-emitting the ack.
-                conn = ws.state.get("__sio_conn__")
-                if conn is not None:
-                    ack_packet = _proto.SocketIOPacket(
-                        type=_proto.SIO_CONNECT,
-                        data={"sid": conn.sid},
-                    )
-                    await ws.send_text(_proto.encode_message(ack_packet))
-                return
-            if pkt.type == _proto.SIO_EVENT:
-                conn = ws.state.get("__sio_conn__")
-                if conn is None:
-                    return
-                if not isinstance(pkt.data, list) or not pkt.data:
-                    return
-                event_name = pkt.data[0]
-                if not isinstance(event_name, str):
-                    return
-                args = tuple(pkt.data[1:])
-                handler = event_hooks.get(event_name)
-                if handler is None:
-                    # Unknown event: log + drop. Sending an error
-                    # frame would surprise the JS client which treats
-                    # unknown events as no-ops by design.
-                    return
-                try:
-                    result = await _invoke_user_event_hook(self, handler, conn, args)
-                except Exception as exc:
-                    if pkt.ack_id is not None:
-                        await conn.send_ack(pkt.ack_id, {"error": str(exc)})
-                    raise
-                # Auto-ack with the handler's return value when the
-                # client supplied an ack callback.
-                if pkt.ack_id is not None:
-                    if isinstance(result, tuple):
-                        await conn.send_ack(pkt.ack_id, *result)
-                    else:
-                        await conn.send_ack(pkt.ack_id, result)
-                return
-            # SIO_ACK: silently dropped — the server emits no ack-tagged events,
-            # so there is no callback to invoke.
-
-        setattr(cls, "_sio_on_message", _sio_on_message)
-
-        # @on_disconnect: invoke the user's handler if any.
-        async def _sio_on_disconnect(self: Any, ws: WebSocket) -> None:
-            conn = ws.state.get("__sio_conn__")
-            if disconnect_hook is None or conn is None:
-                return
-            await _invoke_user_event_hook(self, disconnect_hook, conn, ())
-
-        setattr(cls, "_sio_on_disconnect", on_disconnect(_sio_on_disconnect))
-
         # Finally apply @ws_controller so the routing layer mounts us.
-        cls = ws_controller(path, protocol=protocol)(cls)
-
-        return cls
+        return ws_controller(path, protocol=protocol)(cls)
 
     return decorator
 

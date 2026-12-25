@@ -194,9 +194,9 @@ use :func:`route` to document a fixed method list.
 
 A typed scalar route-metadata key: a decorator and a typed lookup handle.
 
-``IsPublic = MetadataKey[bool]("app.is_public", default=False)`` declares
-the key; ``@IsPublic(True)`` attaches a value to a controller, route or
-WebSocket gateway; ``ctx.get_metadata(IsPublic)`` reads it back as ``bool``
+``is_public = MetadataKey[bool]("app.is_public", default=False)`` declares
+the key; ``@is_public(True)`` attaches a value to a controller, route or
+WebSocket gateway; ``ctx.get_metadata(is_public)`` reads it back as ``bool``
 (the ``default`` when no level set it). Stacking the key twice on one
 target with different values raises :class:`DecoratorUsageError` at
 decoration time. Across levels (controller ⟵ route) ``merge`` decides:
@@ -210,8 +210,8 @@ decoration time; ``public=True`` records future manifest visibility.
 
 A typed collection route-metadata key whose items accumulate.
 
-``Roles = MetadataSetKey[str]("app.roles")`` declares the key;
-``@Roles("admin", "auditor")`` adds items; ``ctx.get_metadata(Roles)``
+``roles = MetadataSetKey[str]("app.roles")`` declares the key;
+``@roles("admin", "auditor")`` adds items; ``ctx.get_metadata(roles)``
 reads ``tuple[str, ...]`` (``()`` when no level set it). Stacked
 decorators on one target accumulate (de-duplicated, application order,
 like ``@use_guards``). Across levels ``merge="union"`` (default) gives the
@@ -247,8 +247,8 @@ Attach metadata observable from ``ExecutionContext.get_metadata``.
 
 *key* is a string (legacy: the last write on a target wins; a more
 specific level replaces a controller's value) or a typed key —
-``@set_metadata(Roles, ("admin",))`` is ``@Roles("admin")`` and
-``@set_metadata(IsPublic, True)`` is ``@IsPublic(True)``, with the key's
+``@set_metadata(roles, ("admin",))`` is ``@roles("admin")`` and
+``@set_metadata(is_public, True)`` is ``@is_public(True)``, with the key's
 stacking and merge rules. On classes only the class's **own** metadata is
 read and extended (strict inheritance); use ``@propagate_metadata(Parent)``
 to copy a parent's values deliberately.
@@ -264,9 +264,9 @@ attach metadata): a wrapping decorator raises
 :class:`DecoratorUsageError` naming it. Each application is recorded on
 the target (``lauren.reflect.reflect_composed``)::
 
-    def auth(*roles: str):
-        reject_bare_usage("auth", roles[0] if roles else None)
-        return compose(use_guards(JwtGuard, RolesGuard), Roles(*roles), name="auth")
+    def auth(*role_names: str):
+        reject_bare_usage("auth", role_names[0] if role_names else None)
+        return compose(use_guards(JwtGuard, RolesGuard), roles(*role_names), name="auth")
 
 ### `propagate_metadata`
 
@@ -348,9 +348,9 @@ a confusing downstream error (or, worse, silently "succeeds" and
 creates a broken registration). Call this with the factory's first
 argument to surface the mistake at decoration time::
 
-    def auth(*roles: str):
-        reject_bare_usage("auth", roles[0] if roles else None)
-        return compose(use_guards(JwtGuard), Roles(*roles), name="auth")
+    def auth(*role_names: str):
+        reject_bare_usage("auth", role_names[0] if role_names else None)
+        return compose(use_guards(JwtGuard), roles(*role_names), name="auth")
 
 ## Middleware & Guards
 

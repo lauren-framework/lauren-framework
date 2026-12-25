@@ -96,8 +96,7 @@ Under the hood, `@socketio_controller` is
 
 1. It discovers all `@on_socketio_event`-marked methods (reading each handler's
    signature once, at decoration — nothing is inspected per event).
-2. It attaches `@on_connect` / `@on_message("*")` / `@on_disconnect` hooks that turn the
-   protocol's lifecycle and Socket.IO packets into calls of those handlers.
+2. It attaches the resulting event table to the class as metadata.
 3. It applies `@ws_controller(path, protocol=SocketIOProtocol(...))`, so the existing
    WebSocket runtime (DI, lifecycle, limits, heartbeat) mounts the route.
 
@@ -106,8 +105,10 @@ the runtime has no Socket.IO special case and patches nothing at import time. Yo
 use the protocol directly with a plain `@ws_controller("/x", protocol=SocketIOProtocol())`
 and an `@on_message("*")` handler that takes an `InboundFrame`.
 
-The synthesized hooks live on the class's own `__dict__`, never a parent class, so
-Lauren's **strict inheritance rule** is preserved.
+The decorator adds metadata only, never methods, and returns the same class. At startup the
+framework reads the event table and supplies the `@on_connect` / `@on_message("*")` /
+`@on_disconnect` hooks that turn the protocol's lifecycle and Socket.IO packets into calls of
+your handlers. Lauren's **strict inheritance rule** applies: a subclass must be decorated itself.
 
 ### Heartbeat
 

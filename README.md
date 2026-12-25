@@ -447,7 +447,7 @@ from dataclasses import dataclass
 from typing import Annotated
 from lauren import MetadataSetKey, StateKey, provides_state, use_guards
 
-Roles = MetadataSetKey[str]("app.roles")
+roles = MetadataSetKey[str]("app.roles")
 
 @dataclass
 class Principal:
@@ -459,9 +459,9 @@ CurrentUser = StateKey[Principal]("app.user", require_provider=True)
 class AuthGuard:
     async def can_activate(self, ctx):
         ctx.request.state[CurrentUser] = Principal(id="alice")
-        return "admin" in ctx.get_metadata(Roles)
+        return "admin" in ctx.get_metadata(roles)
 
-@Roles("admin")
+@roles("admin")
 @use_guards(AuthGuard)
 @controller("/private")
 class PrivateController:
@@ -470,7 +470,7 @@ class PrivateController:
         return {"id": user.id}
 ```
 
-`compose(use_guards(AuthGuard), Roles("admin"), name="admin")` bundles those
+`compose(use_guards(AuthGuard), roles("admin"), name="admin")` bundles those
 decorators without wrapping the handler. [Typed metadata, state keys and
 composition](docs/guides/typed-metadata-and-state.md) covers merging,
 provenance checks and WebSocket use.

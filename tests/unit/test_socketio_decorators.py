@@ -4,8 +4,8 @@ These tests pin down behaviour that doesn't need a transport:
 
 * :func:`on_socketio_event` validates its arguments and attaches the
   expected metadata sentinel.
-* :func:`socketio_controller` synthesises the right WebSocket hooks on
-  the decorated class and refuses obviously-broken usage.
+* :func:`socketio_controller` attaches metadata only (the framework supplies
+  the WebSocket hooks) and refuses obviously-broken usage.
 * :class:`SocketIOConnection` enforces the closed-connection invariant.
 
 Full end-to-end behaviour (handshake, dispatch, ack flow) is covered
@@ -19,6 +19,7 @@ import asyncio
 import pytest
 
 from lauren.exceptions import DecoratorUsageError
+from lauren.reflect import reflect_ws_messages
 from lauren.socketio import (
     RESERVED_EVENT_NAMES,
     SOCKETIO_CONTROLLER_META,
@@ -35,6 +36,7 @@ from lauren.websockets import (
     WS_ON_CONNECT,
     WS_ON_DISCONNECT,
     WS_ON_MESSAGE,
+    discover_ws_hooks,
 )
 
 
@@ -146,24 +148,77 @@ class TestSocketioControllerDecorator:
 
         assert WS_CONTROLLER_META in Gw.__dict__
 
-    def test_synthesizes_on_connect_on_message_on_disconnect(self):
+    def test_attaches_only_metadata_and_returns_the_same_class(self):
+        class Gw:
+            @on_socketio_event("connect")
+            async def hello(self, conn):
+                return None
+
+            @on_socketio_event("chat")
+            async def chat(self, conn, payload):
+                return None
+
+            @on_socketio_event("disconnect")
+            async def bye(self, conn):
+                return None
+
+        before = dict(Gw.__dict__)
+        decorated = socketio_controller("/sio/")(Gw)
+        after = dict(Gw.__dict__)
+
+        assert decorated is Gw
+        # Nothing the user wrote was replaced or removed ...
+        assert {name: after.get(name) for name in before} == before
+        # ... and everything added is inert ``__lauren_*__`` metadata.
+        added = {name: value for name, value in after.items() if name not in before}
+        assert SOCKETIO_CONTROLLER_META in added
+        assert WS_CONTROLLER_META in added
+        for name, value in added.items():
+            assert name.startswith("__lauren_") and name.endswith("__"), name
+            assert not callable(value), name
+            assert not isinstance(value, (staticmethod, classmethod, property)), name
+
+    def test_framework_supplies_the_websocket_hooks(self):
         @socketio_controller("/sio/")
         class Gw:
             pass
 
-        # The synthetic methods are class-level attributes carrying the
-        # framework's WS markers. They fire for every Socket.IO
-        # connection regardless of whether the user declared a
-        # ``connect`` / ``disconnect`` event.
-        connect_method = Gw.__dict__.get("_sio_on_connect")
-        message_method = Gw.__dict__.get("_sio_on_message")
-        disconnect_method = Gw.__dict__.get("_sio_on_disconnect")
-        assert connect_method is not None
-        assert message_method is not None
-        assert disconnect_method is not None
-        assert getattr(connect_method, WS_ON_CONNECT, False)
-        assert getattr(message_method, WS_ON_MESSAGE, [])
-        assert getattr(disconnect_method, WS_ON_DISCONNECT, False)
+        # The hooks exist for every Socket.IO gateway, whether or not the user
+        # declared a ``connect`` / ``disconnect`` event, but only where the
+        # framework looks for hooks: never as attributes of the class.
+        hooks = discover_ws_hooks(Gw)
+        assert getattr(hooks["on_connect"], WS_ON_CONNECT, False)
+        assert getattr(hooks["on_disconnect"], WS_ON_DISCONNECT, False)
+        assert [event for event, _fn, _meta in hooks["messages"]] == ["*"]
+        assert getattr(hooks["messages"][0][1], WS_ON_MESSAGE, [])
+        supplied = (hooks["on_connect"], hooks["on_disconnect"], hooks["messages"][0][1])
+        assert not [name for name, value in Gw.__dict__.items() if any(value is fn for fn in supplied)]
+
+    def test_reflection_reports_the_wildcard_message_handler(self):
+        @socketio_controller("/sio/")
+        class Gw:
+            pass
+
+        class Child(Gw):
+            pass
+
+        assert [message.event for message in reflect_ws_messages(Gw)] == ["*"]
+        assert reflect_ws_messages(Child) == ()
+
+    def test_redecorated_subclass_dispatches_its_own_events_only(self):
+        @socketio_controller("/parent/")
+        class Parent:
+            @on_socketio_event("chat")
+            async def chat(self, conn):
+                return None
+
+        @socketio_controller("/child/")
+        class Child(Parent):
+            pass
+
+        hooks = discover_ws_hooks(Child)
+        assert [event for event, _fn, _meta in hooks["messages"]] == ["*"]
+        assert hooks["on_connect"] is not discover_ws_hooks(Parent)["on_connect"]
 
     def test_collects_user_event_handlers(self):
         @socketio_controller("/sio/")

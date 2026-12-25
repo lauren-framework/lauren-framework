@@ -2039,19 +2039,19 @@ declared on the controller and the route accumulate:
 ```python run
 from lauren import MetadataSetKey, controller, get, use_guards
 
-RequiredRoles = MetadataSetKey[str]("app.required_roles")
+required_roles = MetadataSetKey[str]("app.required_roles")
 
 class RoleGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         user = ctx.request.state.get(CurrentUser)
-        return user is not None and user.role in ctx.get_metadata(RequiredRoles)   # tuple[str, ...]
+        return user is not None and user.role in ctx.get_metadata(required_roles)   # tuple[str, ...]
 
-@RequiredRoles("admin")
+@required_roles("admin")
 @use_guards(RoleGuard)
 @controller("/ops")
 class Ops:
     @get("/purge")
-    @RequiredRoles("operator")              # effective: ("admin", "operator")
+    @required_roles("operator")             # effective: ("admin", "operator")
     async def purge(self) -> dict: ...
 ```
 
@@ -2325,13 +2325,13 @@ stored under the key's **name**, so string readers (`ctx.get_metadata("app.roles
 ### `MetadataKey[T]` / `MetadataSetKey[T]`
 
 - `MetadataKey[T](name, *, default, merge="override", validate=False, public=False, description=None)`
-  — a scalar key. `@Key(value)` attaches a value; `ctx.get_metadata(Key) -> T`
+  — a scalar key. `@key(value)` attaches a value; `ctx.get_metadata(key) -> T`
   returns it or the (required) `default`.
 - `MetadataSetKey[T](name, *, merge="union", validate=False, public=False, description=None)`
-  — a collection key. `@Key(*items)` adds items; `ctx.get_metadata(Key) -> tuple[T, ...]`
+  — a collection key. `@key(*items)` adds items; `ctx.get_metadata(key) -> tuple[T, ...]`
   (`()` when unset).
-- `@set_metadata(Key, value)` is the same as `@Key(value)` (a `MetadataSetKey`
-  takes a tuple: `@set_metadata(Roles, ("admin",))`).
+- `@set_metadata(key, value)` is the same as `@key(value)` (a `MetadataSetKey`
+  takes a tuple: `@set_metadata(roles, ("admin",))`).
 
 | | `MetadataKey[T]` | `MetadataSetKey[T]` |
 |---|---|---|
@@ -2340,8 +2340,8 @@ stored under the key's **name**, so string readers (`ctx.get_metadata("app.roles
 
 Rules:
 
-- **Readers** — `get_metadata(Key)` on `ExecutionContext`, `WsConnectionContext`
-  and `WsMessageContext`; `lauren.reflect.reflect_user_metadata(obj, Key)` reads
+- **Readers** — `get_metadata(key)` on `ExecutionContext`, `WsConnectionContext`
+  and `WsMessageContext`; `lauren.reflect.reflect_user_metadata(obj, key)` reads
   what one class / function declares. A typed read takes no `default` argument.
 - **Merging happens once, in `LaurenFactory.create`.** `ctx.metadata` is a
   read-only mapping shared by every request of the route (no per-request
@@ -2351,7 +2351,7 @@ Rules:
   target or in one route's merge raise `DecoratorUsageError`
   (`reason="metadata_key_collision"`, `detail["definitions"]` = both
   `module:line` sites). There is no process-wide registry.
-- **Bare usage** — `@Key` without a value is rejected (`reason="bare_metadata_key"`);
+- **Bare usage** — `@key` without a value is rejected (`reason="bare_metadata_key"`);
   a class or function *value* needs a key typed for it (`MetadataKey[type[Base]]`).
 - **`validate=True`** checks every decorated value against `T` at decoration
   time (`bool`/`int`/`str`/classes, unions, `Literal`, `tuple[...]` by origin);
@@ -2428,8 +2428,8 @@ class AuthUser:
     roles: frozenset[str]
 
 
-Roles = MetadataSetKey[str]("app.roles")
-IsPublic = MetadataKey[bool]("app.is_public", default=False)
+roles = MetadataSetKey[str]("app.roles")
+is_public = MetadataKey[bool]("app.is_public", default=False)
 CurrentUser = StateKey[AuthUser]("app.user", on_missing=UnauthorizedError, require_provider=True)
 User = Annotated[AuthUser, CurrentUser]
 TOKENS = {"t-alice": AuthUser("alice", frozenset({"admin", "auditor"})), "t-bob": AuthUser("bob", frozenset({"auditor"}))}
@@ -2440,7 +2440,7 @@ class TokenGuard:
     deny_error = UnauthorizedError
 
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IsPublic):                        # bool, default False
+        if ctx.get_metadata(is_public):                       # bool, default False
             return True
         user = TOKENS.get(ctx.request.headers.get("x-token", ""))
         if user is None:
@@ -2452,13 +2452,13 @@ class TokenGuard:
 class RolesGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         user = ctx.request.state.get(CurrentUser)             # AuthUser | None
-        return ctx.get_metadata(IsPublic) or (user is not None and set(ctx.get_metadata(Roles)) <= user.roles)
+        return ctx.get_metadata(is_public) or (user is not None and set(ctx.get_metadata(roles)) <= user.roles)
 
 
-def auth(*roles: str):
+def auth(*role_names: str):
     """Require a token and every listed role."""
-    reject_bare_usage("auth", roles[0] if roles else None)
-    return compose(use_guards(TokenGuard, RolesGuard), Roles(*roles), name="auth")
+    reject_bare_usage("auth", role_names[0] if role_names else None)
+    return compose(use_guards(TokenGuard, RolesGuard), roles(*role_names), name="auth")
 
 
 @auth("auditor")
@@ -2469,12 +2469,12 @@ class Reports:
         return {"viewer": user.id}
 
     @get("/purge")
-    @Roles("admin")                                           # unions with the controller: auditor + admin
+    @roles("admin")                                           # unions with the controller: auditor + admin
     async def purge(self, user: User) -> dict:
         return {"purged_by": user.id}
 
     @get("/status")
-    @IsPublic(True)
+    @is_public(True)
     async def status(self) -> dict:
         return {"ok": True}
 
@@ -8129,10 +8129,10 @@ check who owns its name on PyPI.
 | Add a guard to all routes on a controller | `@use_guards(MyGuard)` on the class |
 | Override JSON encoder for one route | `@use_encoder(OrjsonEncoder())` on the method |
 | Override JSON encoder for all routes on a controller | `@use_encoder(MsgspecEncoder())` on the class |
-| Read per-route metadata in a guard | `Roles = MetadataSetKey[str]("app.roles")`, `@Roles("admin")`, `ctx.get_metadata(Roles)` (strings: `ctx.get_metadata("key", default)`) |
+| Read per-route metadata in a guard | `roles = MetadataSetKey[str]("app.roles")`, `@roles("admin")`, `ctx.get_metadata(roles)` (strings: `ctx.get_metadata("key", default)`) |
 | Pass typed data from a guard to a handler | `CurrentUser = StateKey[User]("app.user")`; guard: `ctx.request.state[CurrentUser] = user`; handler: `user: Annotated[User, CurrentUser]` |
 | Fail startup when a route lacks the guard that sets a value | `StateKey(..., require_provider=True)` + `@provides_state(Key)` on the guard |
-| Build a reusable `@auth("admin")` decorator | `compose(use_guards(...), Roles(*roles), name="auth")` + `reject_bare_usage("auth", roles[0] if roles else None)` |
+| Build a reusable `@auth("admin")` decorator | `compose(use_guards(...), roles(*role_names), name="auth")` + `reject_bare_usage("auth", role_names[0] if role_names else None)` |
 | Attach a singleton explicitly | `app.container.set_singleton(MyCls, instance)` |
 | Run post-construct hook | `@post_construct` on an `async def` method of an `@injectable` |
 | Run a long-lived loop for the app's lifetime | `@hosted_service()` class with `async def run(self, ctx)`; list it in `providers` |
