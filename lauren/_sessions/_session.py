@@ -14,6 +14,7 @@ verifying who the user is belongs in a guard.
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Iterator, MutableMapping
 
 _SENTINEL: Any = object()
@@ -36,6 +37,7 @@ class Session(MutableMapping[str, Any]):
         "_modified",
         "_invalidated",
         "_regenerated",
+        "_started_at",
         "_new_id_factory",
     )
 
@@ -55,6 +57,8 @@ class Session(MutableMapping[str, Any]):
         #: Set by ``regenerate_id()`` so the engine can revoke the prior
         #: cookie token (deny-list) when revocation is enabled.
         self._regenerated = False
+        #: When ``regenerate_id()`` was called: a user cutoff before it does not count.
+        self._started_at = 0.0
         self._new_id_factory = new_id_factory or (lambda: "")
 
     # -- identity ------------------------------------------------------
@@ -149,12 +153,14 @@ class Session(MutableMapping[str, Any]):
         The canonical session-fixation defence: call this whenever the
         trust level of the session changes (e.g. right after a successful
         login). The engine deletes the old server-side row and re-sends
-        the cookie with the new id.
+        the cookie with the new id. A ``revoke_user()`` before this call no
+        longer ends the session. It does not last longer than before.
         """
         self._id = self._new_id_factory()
         self._is_new = False
         self._modified = True
         self._regenerated = True
+        self._started_at = time.time()
 
     def invalidate(self) -> None:
         """Drop the session: clears the data, deletes the server-side row

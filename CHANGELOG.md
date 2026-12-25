@@ -48,6 +48,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
     - Until every worker has this version, a fire that an older worker claimed can still run twice.
     - The scheduling guide lists what `exclusive` guarantees and what it does not.
+- With a revocation store, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the guide for
+  "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
+  the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
+  revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
 
 ## [1.16.1] - 2026-12-25
 

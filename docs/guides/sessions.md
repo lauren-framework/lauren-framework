@@ -323,6 +323,12 @@ async def logout_everywhere(self, session: Session, revocation: RevocationStore)
     return {"ok": True}
 ```
 
+`regenerate_id()` starts the session anew at the moment of the call: a `revoke_user()` before it no longer ends this
+session, one after it does. The session does not last longer than before. If another request revokes the
+user while this one is running, the session ends with all others. With a revocation store you wrote yourself, lauren
+cannot tell which request set the cutoff, so the example logs out this device as well. Pass a
+[`Store`](#any-store) as `revocation_store=` to avoid that.
+
 Ids are compared as text, so `42` and `"42"` are the same user. `revoke_user(None)` raises a
 `TypeError`. In a store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`:
 lauren asks for `str(session["user_id"])`.

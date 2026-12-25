@@ -32,6 +32,7 @@ from typing import Any, Awaitable, Callable
 from .._metadata import StateKey, provides_state
 from ..types import Request, Response
 from ._config import ResolvedSessionConfig
+from ._revocation import own_cutoffs
 from ._session import Session
 
 #: The state slot the engine fills (``request.state.session``). Declared with
@@ -65,6 +66,8 @@ class _Inbound:
     original_jti: str | None = None  # cookie token id (revocation)
     original_iat: float | None = None  # issued-at stamp (revocation)
     loaded_expiry: float | None = None  # the inbound cookie's expiry
+    user: str | None = None  # the user the session belonged to (revocation)
+    own_cutoffs: dict[str, tuple[float | None, float]] | None = None  # set by this request
     valid: bool = False  # the request came with a session that still counts
 
 
@@ -120,7 +123,15 @@ class _SessionEngine:
     ) -> Response:
         session, inbound = await self._load(request)
         request.state.session = session
-        response = await call_next(request)
+        if self.revocation is None:
+            response = await call_next(request)
+        else:
+            context = own_cutoffs.set({})
+            try:
+                response = await call_next(request)
+                inbound.own_cutoffs = own_cutoffs.get()
+            finally:
+                own_cutoffs.reset(context)
         return await self._persist(response, session, inbound)
 
     # -- load ----------------------------------------------------------
@@ -196,7 +207,8 @@ class _SessionEngine:
         # Per-user cutoff — "log out everywhere" / force-logout-on-change.
         uid = candidate.get(self.user_id_key)
         if uid not in (None, "") and iat is not None:  # 0 is an id too
-            cutoff = await self.revocation.user_cutoff(str(uid))
+            inbound.user = str(uid)
+            cutoff = await self.revocation.user_cutoff(inbound.user)
             if cutoff is not None and iat < cutoff:
                 return {}, True
 
@@ -279,7 +291,7 @@ class _SessionEngine:
         if emptied:
             return self._drop_emptied(response, inbound)
 
-        iat = inbound.original_iat if inbound.original_iat is not None else _now()
+        iat = await self._start_time(session, inbound)
         jti = inbound.original_jti
         if jti is None or session._regenerated:
             jti = _token()
@@ -322,6 +334,21 @@ class _SessionEngine:
     def _drop_emptied(self, response: Response, inbound: _Inbound) -> Response:
         """The data was in the cookie: without a new header the browser would keep sending it."""
         return self._expire_cookie(response) if inbound.valid else response
+
+    async def _start_time(self, session: Session, inbound: _Inbound) -> float:
+        """The time a user cutoff is compared with: that of the login or of the last ``regenerate_id()``."""
+        original = inbound.original_iat
+        if not session._regenerated:
+            return _now() if original is None else original
+        if original is not None and inbound.user is not None:
+            # Another request may have revoked the user while this one was running. Then the session
+            # is over: a stolen one must not wait in a slow request and start anew afterwards.
+            assert self.revocation is not None
+            cutoff = await self.revocation.user_cutoff(inbound.user)
+            before, own = (inbound.own_cutoffs or {}).get(inbound.user, (None, original))
+            if (before is not None and before > original) or (cutoff is not None and cutoff > own):
+                return original
+        return session._started_at
 
     # -- helpers -------------------------------------------------------
 

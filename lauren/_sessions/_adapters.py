@@ -14,7 +14,7 @@ import time
 from typing import Any, ClassVar
 
 from .._stores._protocol import Store
-from ._revocation import user_key
+from ._revocation import note_own_cutoff, own_cutoffs, user_key
 from ._serializer import JSONSessionSerializer, SessionSerializer
 
 
@@ -118,6 +118,8 @@ class StoreRevocationStore:
         at = cutoff if cutoff is not None else time.time()
         write, seconds = _entry_ttl(ttl)
         if write:
+            if own_cutoffs.get() is not None:
+                note_own_cutoff(user_key(user_id), await self.user_cutoff(user_id), float(at))
             await self._store.set(f"user:{user_key(user_id)}", repr(float(at)).encode("ascii"), ttl=seconds)
 
     async def user_cutoff(self, user_id: str) -> float | None:
