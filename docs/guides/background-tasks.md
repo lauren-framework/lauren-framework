@@ -150,7 +150,11 @@ class AlertService:
 Tasks run in the **same `asyncio.Task`** as the request that queued them. That task
 is registered in `LaurenApp._in_flight` until `release_request` returns — which only
 happens after all background tasks complete. On `SIGTERM` / `SIGINT`, the drain
-phase waits for all in-flight tasks (including queued background work) before teardown.
+phase waits for all in-flight tasks (including queued background work) before teardown,
+for at most `drain_timeout` seconds. A long task can save its progress before that:
+`current_context().stopping` is `True` once the app is about to stop, and
+`await current_context().wait_stopping()` waits for it
+(see [Ending long work yourself](server-sent-events.md#ending-long-work-yourself)).
 
 ---
 

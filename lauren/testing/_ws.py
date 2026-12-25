@@ -65,6 +65,8 @@ class WebSocketTestSession:
 
     #: Seconds ``request`` / ``expect_event`` wait by default (``timeout=`` of the client).
     _timeout: float = 2.0
+    #: The connection was cut by the server (see ``_cut``); the app cannot send any more.
+    _server_gone: bool = False
     #: The task currently reading the next server message into the inbox (see ``_advance``).
     _puller: asyncio.Future[None] | None = None
 
@@ -136,6 +138,8 @@ class WebSocketTestSession:
             return await self._to_server.get()
 
         async def send(msg: dict[str, Any]) -> None:
+            if self._server_gone:
+                raise OSError("the server has closed this WebSocket")
             await self._to_client.put(msg)
 
         # Kick off the server-side coroutine immediately. ASGI
@@ -357,6 +361,35 @@ class WebSocketTestSession:
         await self._to_server.put({"type": "websocket.disconnect", "code": code})
         await self._wait_server()
 
+    def _cut(self, code: int) -> None:
+        """Close the connection as a server does that does not ask the app."""
+        if not self._server_gone:
+            self._server_gone = True
+            self._to_client.put_nowait({"type": "websocket.close", "code": code, "reason": ""})
+            self._to_server.put_nowait({"type": "websocket.disconnect", "code": code})
+
+    async def wait_closed(self, *, timeout: float | None = None) -> int | None:
+        """Wait until the server closes the connection and return the close code.
+
+        ``1006`` stands for a connection that ended without a close frame. Frames the
+        server sent before can still be received. Raises :class:`TimeoutError` after
+        ``timeout`` seconds (default: as :meth:`request`).
+        """
+        limit = self._timeout if timeout is None else timeout
+
+        async def closed() -> None:
+            while not self._closed:
+                await self._advance()
+
+        try:
+            await asyncio.wait_for(closed(), limit)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"the server did not close the WebSocket within {limit} seconds") from None
+        except RuntimeError:
+            if not self._closed:
+                raise  # otherwise it ended without a close frame: that is what 1006 says
+        return self.close_code
+
     # -- Internal ---------------------------------------------------------
 
     def _require_open(self) -> None:
@@ -373,6 +406,11 @@ class WebSocketTestSession:
             # Bounded so a stuck gateway cannot deadlock the test forever
             # (``server_timeout=`` on ``WsTestClient.connect``).
             await asyncio.wait_for(self._server_task, timeout=timeout)
+        except asyncio.CancelledError:
+            me = asyncio.current_task()
+            if not self._server_task.cancelled() or (me is not None and me.cancelling()):
+                raise
+            # A shutdown cancelled the connection, not this test.
         except asyncio.TimeoutError:
             # ``wait_for`` already cancelled the task; wait for it without
             # re-raising its CancelledError into the test.

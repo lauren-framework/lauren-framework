@@ -15,7 +15,9 @@ These responses are left alone:
   (about 75 KB for gzip, 500 KB for Brotli and 800 KB for Zstandard) to save a few bytes
   per event;
 * files (``Response.file``, static files): they keep their byte ranges, strong ``ETag`` and
-  ``sendfile``. ``StaticFilesModule`` serves precompressed files;
+  ``sendfile``. ``StaticFilesModule`` serves precompressed files. The exception are files in a
+  :class:`~lauren.static_files.StaticFileCache`: they are compressed once per coding, and the
+  result is kept in that cache. A ``Range`` request still gets uncompressed bytes;
 * responses that already have a ``Content-Encoding``;
 * partial content (``206``) and anything else without a full body. The answer to a ``HEAD``
   has the headers of the compressed ``GET``, without a ``Content-Length``;
@@ -41,6 +43,7 @@ from typing import Any
 
 from .._http._encoding import accepted_codings, choose_coding
 from .._http._file import FileResponse
+from .._http._file_body import FileBody
 from .._http._validators import EntityTag, parse_entity_tag, parse_entity_tags
 from ..decorators import middleware
 from ..exceptions import MiddlewareOptionError
@@ -48,7 +51,7 @@ from ..types import CallNext, Request, Response
 from ._encoding import (
     DEFAULT_COMPRESSIBLE,
     OFFLOAD_BYTES,
-    as_encoded,
+    encoded_headers,
     gzip_bytes,
     import_zstd,
     load_algorithms,
@@ -59,6 +62,10 @@ from ._encoding import (
 from ._support import as_tuple, with_vary
 
 _EVENT_STREAM = "text/event-stream"
+
+#: Lowest levels for a cached file, which is compressed once and sent often. Up to these, a file of
+#: 200 KB takes about 5 ms; the next ones save 1 to 3 % for several times the CPU time.
+_CACHED_LEVELS = {"zstd": 9, "br": 8, "gzip": 6}
 
 #: The offload threshold of the slowest levels, which need up to 1 ms per KiB.
 _SLOW_OFFLOAD_BYTES = 4 * 1024
@@ -129,6 +136,7 @@ class _CompressedStream:
         self._iterator: Any = None
         self._add: Callable[[bytes], bytes] | None = None
         self._end: Callable[[], bytes] | None = None
+        self._compressing = False
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self
@@ -146,9 +154,22 @@ class _CompressedStream:
                 break
             data = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
             if data:
-                return await self._codec.run(self._add, data)
+                self._compressing = True
+                compressed = await self._codec.run(self._add, data)
+                self._compressing = False
+                return compressed
         end, self._add, self._end = self._end, None, None
         assert end is not None
+        return end()
+
+    def _trailer(self) -> bytes:
+        """The end of the compressed data, when the app ends the body early (at its shutdown)."""
+        if self._iterator is None:  # not started: the compressed form of an empty body
+            return self._codec.start()[1]()
+        # A worker thread may still be compressing the chunk the shutdown interrupted.
+        if self._end is None or self._compressing:
+            return b""
+        end, self._add, self._end = self._end, None, None
         return end()
 
     async def aclose(self) -> None:
@@ -234,6 +255,11 @@ def compression(
         {name: partial(codec, levels[name]) for name, codec in _CODECS.items()},
     )
     offers = tuple(codecs)
+    cached_levels = {name: max(levels[name], _CACHED_LEVELS[name]) for name in offers}
+    cached_codecs = {
+        name: codecs[name] if level == levels[name] else _CODECS[name](level)
+        for name, level in cached_levels.items()
+    }
     threshold = max(int(minimum_size), 1)
     types = tuple(t.lower() for t in as_tuple(compressible_types))
     with_events = any(t.startswith(_EVENT_STREAM) for t in types)
@@ -255,30 +281,58 @@ def compression(
             )
         )
 
+    async def cached_file(request: Request, response: FileResponse, body: FileBody) -> Response:
+        """A file from a ``StaticFileCache``, compressed if the client accepts it and it is worth it."""
+        if response.size < threshold:
+            return response
+        if response.status == 206:
+            # Its 200 varies, so it has to say so too (RFC 9110 §15.3.7).
+            media_type = body.media_type or response.headers.get("content-type", "")
+            varies = media_type.lower().startswith(types) and not no_transform(response)
+            return with_vary(response, "Accept-Encoding") if varies else response
+        if not body.is_whole_file or not may_compress(response, types):
+            return response
+        coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
+        if coding is None:
+            return with_vary(response, "Accept-Encoding")
+        stored, level = response._stored, cached_levels[coding]
+        data = stored.compressed(coding, level)
+        if data is None:
+            data = await asyncio.to_thread(stored.compress, coding, level, cached_codecs[coding].encode)
+        if not data:
+            return with_vary(response, "Accept-Encoding")
+        headers = encoded_headers(response.headers, coding, len(data))
+        return FileResponse._sent(response.status, headers, None, data)
+
     async def dispatch(self: Any, request: Request, call_next: CallNext) -> Response:
         response = await call_next(request)
         if response.status == 304:
             return _as_not_modified(request, response)
+        if isinstance(response, FileResponse) and response._stored is not None:
+            if isinstance(response.stream_body, FileBody):  # no other middleware replaced the body
+                return await cached_file(request, response, response.stream_body)
         if not is_candidate(response):
             return response
 
-        # The uncompressed copy varies too: caches must keep the two apart.
-        response = with_vary(response, "Accept-Encoding")
         coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
         if coding is None:
-            return response
+            # The uncompressed copy varies too: caches must keep the two apart.
+            return with_vary(response, "Accept-Encoding")
 
         codec = codecs[coding]
         stream = response.stream_body
-        encoded = as_encoded(response, coding)
         if stream is not None:
-            return encoded.without_header("content-length")._clone(stream=_CompressedStream(stream, codec))
+            headers = encoded_headers(response.headers, coding, None)
+            return response._clone(headers=headers, stream=_CompressedStream(stream, codec))
         if request.method == "HEAD":
             # Nobody reads the body, so do not compress it. As a stream it is sent without
             # a length: the uncompressed one would be wrong.
-            return encoded.without_header("content-length")._clone(body=b"", stream=_no_body())
+            headers = encoded_headers(response.headers, coding, None)
+            return response._clone(headers=headers, body=b"", stream=_no_body())
         compressed = await codec.run(codec.encode, response.body)
-        return encoded.with_body(compressed).with_header("content-length", str(len(compressed)))
+        return response._clone(
+            headers=encoded_headers(response.headers, coding, len(compressed)), body=compressed
+        )
 
     cls = type(
         "ConfiguredCompressionMiddleware",

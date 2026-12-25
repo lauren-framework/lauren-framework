@@ -93,6 +93,7 @@ assert current_context() is None         # nothing outlives the request
 | `parent` | The context this one derives from (a background task's request) |
 | `deadline` | The route's [`Deadline`](request-deadlines.md) (`timeout=`), `None` otherwise |
 | `client_disconnected` | The client is known to be gone (set the moment Lauren sees it) |
+| `stopping`, `await wait_stopping()` | The app is about to stop: [end long work yourself](server-sent-events.md#ending-long-work-yourself) |
 | `timings` | Phase → seconds with `phase_timings=True`, else `None` |
 
 The context never holds the `Request` (requests are pooled and reset between uses):

@@ -70,6 +70,7 @@ import os
 import posixpath
 import re
 import stat as stat_module
+import time
 from dataclasses import dataclass
 from pathlib import Path as _FSPath
 from typing import Any, Literal
@@ -78,6 +79,7 @@ from urllib.parse import quote
 from ._http._encoding import accepted_codings
 from ._http._file import FileResponse
 from ._modules.configurable import ConfigurableModule, ModuleParts
+from ._static_cache import FileStore, Identity, StaticFileCache, StoredFile, identity, read_small_file
 from .decorators import controller, get, module
 from .exceptions import StartupError
 from .extractors import Path as PathParam
@@ -134,6 +136,7 @@ class _Options:
     follow_symlinks: bool = True
     #: The URL prefix the tree is mounted at (``"/"`` for the root).
     prefix: str = "/"
+    cache: StaticFileCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,7 +294,9 @@ def _redirect_to_directory(request: Request) -> Response:
     return Response(b"", status=308, headers=Headers([("location", location)]))
 
 
-async def _serve_file(opts: _Options, relative: str, request: Request) -> Response:
+async def _serve_file(
+    opts: _Options, relative: str, request: Request, store: FileStore | None = None
+) -> Response:
     """Resolve *relative* inside the served tree and return the appropriate response.
 
     Returns a streaming :class:`~lauren.http_caching.FileResponse` (the
@@ -300,24 +305,109 @@ async def _serve_file(opts: _Options, relative: str, request: Request) -> Respon
     trailing slash, ``403`` on path traversal, or ``404`` for missing files
     and for dotfile paths the *dotfiles* policy hides.
     """
-    import anyio
-
     request_headers = request.headers
     accepted = (
         _accepted_encodings(request_headers.get("accept-encoding")) if opts.precompressed else frozenset()
     )
     slash = request.path.endswith("/")
-    found = await anyio.to_thread.run_sync(lambda: _lookup(opts, relative, accepted, directory_slash=slash))
-    fallback = False
+    found = await _find(opts, store, relative, accepted, directory_slash=slash)
     if found == 404 and opts.spa_fallback and _wants_html(request_headers.get("accept")):
-        found = await anyio.to_thread.run_sync(
-            lambda: _lookup(opts, opts.spa_fallback or "", accepted, directory_slash=True, subpath=True)
-        )
-        fallback = True
+        found = await _find(opts, store, opts.spa_fallback, accepted, directory_slash=True, fallback=True)
     if isinstance(found, _Redirect):
         return _redirect_to_directory(request)
     if isinstance(found, int):
         return Response(b"", status=found)
+    return found
+
+
+async def _find(
+    opts: _Options,
+    store: FileStore | None,
+    relative: str,
+    accepted: frozenset[str],
+    *,
+    directory_slash: bool,
+    fallback: bool = False,
+) -> FileResponse | _Redirect | int:
+    """:func:`_lookup` in a worker thread, or a response from ``store`` without one."""
+    import anyio
+
+    def look() -> _Hit | _Redirect | int:
+        return _lookup(opts, relative, accepted, directory_slash=directory_slash, subpath=fallback)
+
+    if store is None:
+        found = await anyio.to_thread.run_sync(look)
+        return _file_response(opts, found, relative, fallback) if isinstance(found, _Hit) else found
+
+    accepted = accepted.intersection(opts.precompressed)  # other codings make no difference
+    key = (relative, accepted, directory_slash, fallback)
+    cached = store.fresh(key)
+    if cached is not None:
+        return cached._clone()  # type: ignore[return-value]
+    if opts.spa_fallback and not fallback and store.is_missing(relative.lstrip("/")):
+        return 404
+
+    def look_and_read() -> FileResponse | _Redirect | int:
+        looked_at = time.monotonic()
+        found = look()
+        if not isinstance(found, _Hit):
+            store.confirm(key, None, looked_at)
+            if found == 404 and opts.spa_fallback and not fallback:
+                missing = _first_missing(opts.base, relative.lstrip("/"))
+                if missing is not None:
+                    store.put_missing(missing, looked_at)
+            return found
+        current: Identity = (found.path, *identity(found.stat))
+        response = store.confirm(key, current, looked_at)
+        if response is not None:
+            return response
+        response = _file_response(opts, found, relative, fallback)
+        content, keep = store.content(current), True
+        if content is None:
+            read = read_small_file(found.path, found.stat, store.options.max_file_size)
+            if read is None:
+                return response
+            content, keep = read
+        response._hold(content, StoredFile(store, current, content) if keep else None)
+        if keep and _is_plain(relative):
+            store.put(key, response, content, current, looked_at, key_size=len(relative) * 4)
+        return response
+
+    loaded = await anyio.to_thread.run_sync(look_and_read)
+    return loaded._clone() if isinstance(loaded, FileResponse) else loaded  # type: ignore[return-value]
+
+
+def _is_plain(relative: str) -> bool:
+    """Whether a path is written the usual way. Anyone can make up others, such as ``a//b`` or ``x/../a/b``."""
+    return not (
+        relative.startswith(("/", "./"))
+        or "//" in relative
+        or "/./" in relative
+        or relative.endswith("/.")
+        or ".." in relative.split("/")
+        or "\\" in relative
+    )
+
+
+def _first_missing(base: _FSPath, relative: str) -> str | None:
+    """The start of ``relative`` up to the first name that does not exist, if everything below it is a 404 too."""
+    if not _is_plain(relative) or "\x00" in relative:
+        return None
+    names = relative.split("/")
+    path = base
+    for count, name in enumerate(names, 1):
+        parent, path = path, path / name
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            # Below a symlink that leaves the tree, the answer is a 403.
+            return "/".join(names[:count]) if _inside(base, parent.resolve()) is not None else None
+        except OSError:
+            return None
+    return None
+
+
+def _file_response(opts: _Options, found: _Hit, relative: str, fallback: bool) -> FileResponse:
     extra: list[tuple[str, str]] = []
     if found.encoding is not None:
         extra.append(("content-encoding", found.encoding))
@@ -346,12 +436,14 @@ def _option_error(option: str, message: str, **detail: Any) -> StartupError:
 def _static_controller(opts: _Options) -> type:
     """The controller serving one configured tree: ``GET <prefix>/`` and ``GET <prefix>/{*filepath}``."""
 
+    store = FileStore(opts.cache) if opts.cache is not None else None
+
     @version(VERSION_NEUTRAL)
     @controller(opts.prefix)
     class _StaticFilesController:
         @get("/", include_in_schema=False)
         async def serve_index(self, request: Request) -> Response:
-            return await _serve_file(opts, "", request)
+            return await _serve_file(opts, "", request, store)
 
         @get("/{*filepath}", include_in_schema=False)
         async def serve_file(
@@ -359,7 +451,7 @@ def _static_controller(opts: _Options) -> type:
             filepath: PathParam[str],  # type: ignore[type-arg]
             request: Request,  # type: ignore[arg-type]
         ) -> Response:
-            return await _serve_file(opts, filepath, request)  # type: ignore[arg-type]
+            return await _serve_file(opts, filepath, request, store)  # type: ignore[arg-type]
 
     return _StaticFilesController
 
@@ -403,6 +495,7 @@ class StaticFilesModule(ConfigurableModule[_Options]):
         precompressed: tuple[str, ...] | list[str] = (),
         follow_symlinks: bool = True,
         check_dir: bool | Literal["warn"] = "warn",
+        cache: StaticFileCache | None = None,
     ) -> type:
         """Return a configured module that serves *directory* at *path*.
 
@@ -448,6 +541,10 @@ class StaticFilesModule(ConfigurableModule[_Options]):
             when *directory* is not a directory (or *spa_fallback* is not a
             file in it); ``"warn"`` (default) logs a warning instead; ``False``
             skips the checks.
+        cache:
+            A :class:`~lauren.static_files.StaticFileCache` keeps small files in
+            memory. A changed file is then served as it was for up to its
+            ``check_interval`` (one second by default). Off by default.
 
         Returns
         -------
@@ -462,6 +559,8 @@ class StaticFilesModule(ConfigurableModule[_Options]):
             )
         if check_dir not in (True, False, "warn"):
             raise _option_error("check_dir", f"expected True, False or 'warn', got {check_dir!r}")
+        if cache is not None and not isinstance(cache, StaticFileCache):
+            raise _option_error("cache", f"expected a StaticFileCache, got {type(cache).__name__}")
         if index is not None and (not isinstance(index, str) or not index or "/" in index or "\\" in index):
             raise _option_error("index", f"expected a file name without a path, got {index!r}")
         pattern: re.Pattern[str] | None = None
@@ -517,8 +616,9 @@ class StaticFilesModule(ConfigurableModule[_Options]):
             immutable=pattern,
             follow_symlinks=follow_symlinks,
             prefix=_prefix,
+            cache=cache,
         )
         return cls.configure(opts)
 
 
-__all__ = ["StaticFilesModule"]
+__all__ = ["StaticFileCache", "StaticFilesModule"]

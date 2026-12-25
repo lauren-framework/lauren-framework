@@ -195,6 +195,12 @@ with client.stream("GET", "/events") as response:
 `iter_bytes()`, `iter_text()` and `iter_lines()` are there too, and
 `AsyncTestClient` has the `aiter_*` variants.
 
+`response.aborted` is `True` when the body was not completed: the producer failed midway,
+the body is shorter than its `Content-Length`, or the connection ended early. The status is
+still `200` then, because it was sent before; real clients report an incomplete response.
+`raise_for_status()` raises for it. Buffered responses (`client.get(...)`) have it too. For
+a stream, read it to the end first.
+
 ---
 
 ## Connection semantics and simulated disconnects
@@ -225,6 +231,103 @@ is Lauren itself — `on_disconnect="cancel"` and the stream watcher. These test
 exercise exactly that: a route with `on_disconnect="cancel"` is cancelled by
 `client.post(..., disconnect_after=0.05)` and an `EventStream` producer's
 `finally` runs; see [Request Deadlines & Client Disconnects](request-deadlines.md).
+
+---
+
+## Shutting down with open connections
+
+Leaving `with TestClient(app)` shuts the app down after your test closed its
+connections. To see what clients see during a deployment, call `client.shutdown()`
+while a WebSocket or a stream is still open:
+
+<!-- docs-contract: run -->
+```python
+import asyncio
+
+from lauren import EventStream, LaurenFactory, WebSocket, controller, get, module, on_disconnect, ws_controller
+from lauren.testing import TestClient
+
+cleaned_up = []
+
+
+@ws_controller("/room")
+class Room:
+    @on_disconnect
+    async def leave(self, ws: WebSocket) -> None:
+        cleaned_up.append(f"room {ws.close_code}")
+
+
+@controller("/")
+class Feeds:
+    @get("/feed", on_shutdown="end")
+    async def feed(self) -> EventStream:
+        async def events():
+            try:
+                yield "hello"
+                await asyncio.sleep(3600)
+            finally:
+                cleaned_up.append("feed")
+
+        return EventStream(events())
+
+
+@module(controllers=[Room, Feeds])
+class LiveModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(LiveModule)) as client:
+    with client.websocket_connect("/room") as ws, client.stream("GET", "/feed") as response:
+        assert next(response.iter_sse()).data == "hello"
+
+        client.shutdown(drain_timeout=5)
+
+        assert ws.wait_closed() == 1001     # the code of ws_shutdown=
+        response.read()                     # what was sent until the end
+        assert response.aborted is False    # completed, so an EventSource reconnects
+
+assert sorted(cleaned_up) == ["feed", "room 1001"]
+```
+
+`client.shutdown(drain_timeout=10.0)` runs `app.shutdown()` and returns when it is
+done, so the side effects of `@on_disconnect` and of a producer's `finally` can be
+checked right away. A stream that was still running after `drain_timeout` has
+`response.aborted is True`: the client got no proper end. That is how to find a feed
+that lacks [`on_shutdown="end"`](server-sent-events.md#when-the-app-shuts-down), and
+to check that an answer is not cut short.
+
+Work that reads [`ctx.stopping`](server-sent-events.md#ending-long-work-yourself) sees
+it turn `True`, so you can test the last event it sends. With `server="uvicorn"` below it
+is told too late for that.
+
+`ws.wait_closed()` returns the close code, `1006` when there was no close frame.
+Frames the server sent before the close can still be received. It raises
+`TimeoutError` when the connection stays open.
+
+`AsyncTestClient` has the same methods, awaited. With `WsTestClient`, await
+`app.shutdown()` and then `ws.wait_closed()`.
+
+### As uvicorn does it
+
+`client.shutdown()` lets the app end its connections, as with
+`install_signal_handlers(app, hand_over=True)`. Without that, uvicorn acts first. Pass
+`server="uvicorn"` to see what your app does then:
+
+<!-- docs-contract: fragment -->
+```python
+client.shutdown(server="uvicorn", drain_timeout=5)
+
+assert ws.wait_closed() == 1012         # uvicorn's own close; ws_shutdown= is not used
+response.read()
+assert response.aborted is True         # an endless feed; on_shutdown="end" came too late
+```
+
+Every WebSocket is closed with code `1012` and no reason, a handler that still sends gets
+an `OSError`, and `@on_disconnect` sees `1012`. Then the open responses may finish. The
+app hears of the shutdown last. A response that is still open after `drain_timeout`
+seconds is cut off, as with uvicorn's `--timeout-graceful-shutdown`; without that option,
+uvicorn waits forever. See
+[Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
 
 ---
 

@@ -304,15 +304,24 @@ client error. Two codecs claiming one media type fail at startup
 installed, else the standard library; a body the fast parser rejects is
 re-parsed by `json`, which decides — so what is accepted (`NaN`, huge
 integers, UTF-16) and every error message are the same whatever is installed.
-With a fast backend, pydantic bodies validate in one `model_validate_json` pass
-and `msgspec.Struct` bodies in one `msgspec.json.decode`; a failure is reported
-by the generic path, so 422 bodies are identical. `JsonCodec(backend="stdlib")`
-turns the fast paths off; `backend="orjson"` is opt-in because orjson decodes
-integers beyond 64 bits as floats.
+Pydantic bodies validate in one `model_validate_json` pass with every backend
+(unless a subclass overrides `decode`), and `msgspec.Struct` bodies in one
+`msgspec.json.decode`; a failure is reported by the generic path, so 422 bodies
+are identical. `backend="orjson"` is opt-in because orjson decodes integers
+beyond 64 bits as floats.
+
+**Strict Pydantic models.** JSON has no dates, UUIDs, enums, sets, tuples or
+bytes, so a model with `strict=True` takes their JSON form (a string, an array)
+from a JSON body, as `model_validate_json` does. This also holds inside lists,
+unions, dataclasses, `Stream[T]` items and WebSocket messages. Bodies of other codecs follow the
+rules of `model_validate`, where a strict `date` field refuses a string.
 
 **`MsgpackCodec`** (needs `msgspec`) serves `application/msgpack`,
 `application/x-msgpack` and `application/vnd.msgpack`. Struct bodies decode with
 `msgspec.msgpack.decode(type=T)`; other targets decode, then validate like JSON.
+A strict Pydantic model needs native types there: a MessagePack timestamp for a
+`datetime`, binary for `bytes`; give a field MessagePack has no type for (`date`,
+`UUID`) `Field(strict=False)`.
 
 ---
 

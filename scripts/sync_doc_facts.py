@@ -23,10 +23,11 @@ docs_contract``) exits 1 when a region is stale instead of rewriting it.
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import inspect
 import re
 import sys
+import types
 from collections.abc import Callable
 from pathlib import Path
 
@@ -44,18 +45,21 @@ def _import_exceptions():  # noqa: ANN202 - module object
     """Return ``lauren.exceptions`` without importing the ``lauren`` package.
 
     ``nox -s docs`` runs this script in a virtualenv that has the docs tooling
-    but not lauren's runtime dependencies (``anyio``, ...), and the module only
-    needs the standard library, so load the file directly. An already-imported
-    module (as under pytest) is reused so its classes stay the framework's own.
+    but not lauren's runtime dependencies (``anyio``, ...). The module and what it
+    imports only need the standard library, so a bare package stands in for
+    ``lauren`` while it loads. An already-imported module (as under pytest) is
+    reused so its classes stay the framework's own.
     """
-    loaded = sys.modules.get("lauren.exceptions")
-    if loaded is not None:
-        return loaded
-    spec = importlib.util.spec_from_file_location("lauren.exceptions", ROOT / "lauren" / "exceptions.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    if "lauren" in sys.modules:
+        return importlib.import_module("lauren.exceptions")
+    package = types.ModuleType("lauren")
+    package.__path__ = [str(ROOT / "lauren")]
+    sys.modules["lauren"] = package
+    try:
+        return importlib.import_module("lauren.exceptions")
+    finally:
+        for name in [name for name in sys.modules if name.split(".")[0] == "lauren"]:
+            del sys.modules[name]
 
 
 def _catalog() -> list[type]:

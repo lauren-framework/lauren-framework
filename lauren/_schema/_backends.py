@@ -18,8 +18,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .._json_rules import JsonRulesError, from_json, has_strict_part, is_strict_model, validate_decoded
 from ._issues import MISSING, ValidationIssue, _Invalid, jsonable
-from ._nodes import Node
+from ._nodes import Field, Node
 
 # ---------------------------------------------------------------------------
 # pydantic
@@ -52,7 +53,7 @@ def translate_pydantic(exc: Any) -> list[ValidationIssue]:
 class PydanticModelNode(Node):
     """A pydantic ``BaseModel``: ``model_validate`` / ``model_dump(mode="json")``."""
 
-    __slots__ = ("model", "_error")
+    __slots__ = ("model", "strict", "_error")
     KIND = "model"
 
     def __init__(self, model: type) -> None:
@@ -60,6 +61,8 @@ class PydanticModelNode(Node):
         import pydantic
 
         self.model = model
+        #: Has a strict part, so JSON values need the JSON rules (:mod:`lauren._json_rules`).
+        self.strict = is_strict_model(model)
         self._error = pydantic.ValidationError
         self.exact_types = (model,)
 
@@ -67,8 +70,14 @@ class PydanticModelNode(Node):
         if isinstance(value, self.model):
             return value
         try:
+            if self.strict and from_json.get():
+                return validate_decoded(
+                    value,
+                    self.model.model_validate,  # type: ignore[attr-defined]
+                    self.model.model_validate_json,  # type: ignore[attr-defined]
+                )
             return self.model.model_validate(value)  # type: ignore[attr-defined]
-        except self._error as exc:
+        except (self._error, JsonRulesError) as exc:
             raise _Invalid(translate_pydantic(exc)) from None
 
     def validate_json(self, body: bytes) -> Any:
@@ -109,7 +118,7 @@ class PydanticModelNode(Node):
 class PydanticAdapterNode(Node):
     """Anything pydantic owns that is not a model (tagged unions, pydantic dataclasses)."""
 
-    __slots__ = ("annotation", "_adapter", "_error", "_cls")
+    __slots__ = ("annotation", "strict", "_adapter", "_error", "_cls")
     KIND = "pydantic"
 
     def __init__(self, annotation: Any) -> None:
@@ -118,6 +127,7 @@ class PydanticAdapterNode(Node):
 
         self.annotation = annotation
         self._adapter: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(annotation)
+        self.strict = has_strict_part(self._adapter.core_schema)
         self._error = pydantic.ValidationError
         self._cls = annotation if isinstance(annotation, type) else None
         if self._cls is not None:
@@ -125,8 +135,10 @@ class PydanticAdapterNode(Node):
 
     def validate(self, value: Any) -> Any:
         try:
+            if self.strict and from_json.get():
+                return validate_decoded(value, self._adapter.validate_python, self._adapter.validate_json)
             return self._adapter.validate_python(value)
-        except self._error as exc:
+        except (self._error, JsonRulesError) as exc:
             raise _Invalid(translate_pydantic(exc)) from None
 
     def validate_json(self, body: bytes) -> Any:
@@ -150,6 +162,21 @@ class PydanticAdapterNode(Node):
         return _pydantic_schema(self._adapter.core_schema, self._adapter.json_schema, ctx, root=self._cls)
 
 
+class _KeepNames:
+    """Pydantic's definitions remapping (its interface since 2.0), changing nothing."""
+
+    __slots__ = ()
+
+    def remap_defs_ref(self, ref: str) -> str:
+        return ref
+
+    def remap_json_ref(self, ref: str) -> str:
+        return ref
+
+    def remap_json_schema(self, schema: Any) -> Any:
+        return schema
+
+
 def _pydantic_schema(
     core_schema: Any,
     generate: Callable[..., dict[str, Any]],
@@ -166,6 +193,9 @@ def _pydantic_schema(
     """
     from pydantic.json_schema import GenerateJsonSchema
 
+    # The default remapping copies every definition to look for shorter names. Here each
+    # name has one choice, itself, so there is nothing to look for.
+    keep_names: Any = _KeepNames()
     classes: dict[str, Any] = {}
     seen: set[int] = set()
 
@@ -197,6 +227,17 @@ def _pydantic_schema(
             owners[name] = owner
             return name
 
+        def _build_definitions_remapping(self) -> Any:
+            return keep_names
+
+        def encode_default(self, dft: Any) -> Any:
+            # Pydantic compiles a serializer per default. These values need none.
+            if dft is None or type(dft) in (str, bool, int):
+                return dft
+            if type(dft) in (list, dict) and not dft:
+                return type(dft)()
+            return super().encode_default(dft)
+
     raw = generate(ref_template="#/$defs/{model}", schema_generator=_IdentityGenerator, mode=ctx.mode)
     return ctx.import_schema(raw, owners, root=root)
 
@@ -204,6 +245,28 @@ def _pydantic_schema(
 # ---------------------------------------------------------------------------
 # msgspec
 # ---------------------------------------------------------------------------
+
+
+def has_strict_model(node: Node) -> bool:
+    """Whether ``node`` or a node below it is a Pydantic type with a strict part."""
+    seen: set[int] = set()
+    todo: list[Any] = [node]
+    while todo:
+        item = todo.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, (PydanticModelNode, PydanticAdapterNode)):
+            if item.strict:
+                return True
+        elif isinstance(item, (Node, Field)):
+            names = (name for cls in type(item).__mro__ for name in getattr(cls, "__slots__", ()))
+            todo.extend(getattr(item, name, None) for name in names)
+        elif isinstance(item, (list, tuple)):
+            todo.extend(item)
+        elif isinstance(item, dict):
+            todo.extend(item.values())
+    return False
 
 
 class MsgspecDecodeError(Exception):

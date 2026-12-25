@@ -137,6 +137,7 @@ on decorators.
 | `lauren/_http/_early_hints.py`     | `103 Early Hints`: `Link`, `@early_hints` and the `send` behind `request.send_early_hints(...)` |
 | `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
 | `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
+| `lauren/_static_cache.py`         | `StaticFileCache`: opt-in, bounded memory cache for small static files, checked again after `check_interval` |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
 | `lauren/_di/_advanced.py`         | `ModuleRef`, `Lazy`, `Factory`, `Keyed`, the `T \| None` / `Lazy` / `Factory` / `dict[str, T]` dependency specs, keyed tokens and `single_flight` |
 | `lauren/_di/custom.py`            | `use_value` / `use_class` / `use_factory` /  |
@@ -156,7 +157,7 @@ on decorators.
 | `lauren/metrics.py`               | Public Prometheus surface (`MetricsModule`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`); loaded only when imported |
 | `lauren/_metrics/`                | Metric families, series limit and text exposition (`_registry`); `MetricsModule.for_root`, the lifecycle-event recorder and the scrape endpoint (`_module`) |
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
-| `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
+| `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`); `_models.py` writes pydantic models straight to JSON when that yields the same bytes |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
 | `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, controller ownership (`controller_declared_twice`), `route_prefix` / `policies_for` lookups |
 | `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |
@@ -176,6 +177,7 @@ on decorators.
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
 | `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + pydantic error translation), `_msgspec_errors`, `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
+| `lauren/_stream_shutdown.py`      | `StreamShutdown`, which streams end at shutdown, and their registry behind `LaurenApp.close_connections()` |
 | `lauren/_ws_shutdown.py`          | `WsShutdown` and the open-connection registry behind `LaurenApp.close_websockets()` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
@@ -221,6 +223,7 @@ on decorators.
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
 | `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, compression, gzip, decompression, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
+| `lauren/servers.py`               | `serve_hypercorn`: run an app under hypercorn with a graceful, bounded shutdown (imports hypercorn when called) |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |
 | `lauren/_client/`                 | Client internals: request binding + wire encoding (`_encode`), response / error / stream decoding (`_decode`), transports (`_transports`), contract (`_contract`), Python code generator (`_codegen`, `_codegen_runtime`), vendor extensions (`_extensions`) |
@@ -269,8 +272,10 @@ before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgsp
 follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
 them only to build something for a type of theirs.
 
-`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads and the Python calls a request makes. If a
-change exceeds a limit, move the work to startup; raise the limit only when the request really needs it.
+`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads, the Python calls a request makes and those
+each route costs `LaurenFactory.create`, which must not grow with the size of the app. If a
+change exceeds a limit, move the work to startup or do it once; raise the limit only when the request or the route
+really needs it.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
@@ -540,7 +545,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
 | `RouterConflictError` (`detail["namespace"]`) | Two `@socketio_controller` classes serve the same path and `namespace=` | Give each its own namespace or path |
 | `StartupError` (`reason="ws_shared_path_options"`) | Socket.IO controllers on one path declare different ping / payload / attachment options, `limits=` or `heartbeat=` — they share the connection | Declare the same value on each |
-| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` / `WsShutdown` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
+| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` / `WsShutdown` / `StreamShutdown` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
 | `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
 | `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |
 | `StartupError` (`reason="unconfigured_module"` / `"invalid_module_options"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`; `for_root_async` produced options the native engine rejects | Import `Template.for_root(...)`; fix the options (`detail["module"]`) |

@@ -41,7 +41,7 @@ Basic usage::
 #### `SignalBus.on`
 
 ```python
-def on(self, event_type: type[E]) -> Callable[[Listener], Listener]
+def on(self, event_type: type[E], background: bool = False, timeout: float | None = None, max_running: int | None = None) -> Callable[[Listener], Listener]
 ```
 
 Register ``fn`` as a listener for ``event_type``.
@@ -54,7 +54,21 @@ perspective.
 A listener is registered at most once per ``(event_type, fn)``
 pair — re-registration is silently idempotent so module
 reloads during development do not create duplicate
-subscriptions.
+subscriptions. Registering it again with other options
+replaces the options.
+
+``background=True`` runs each call in a task of its own: :meth:`emit`
+does not wait for it, so it cannot hold up a response. A ``def`` function
+then runs in a worker thread. Calls start in the order of the events but may
+overlap and finish in any order. ``app.shutdown()`` waits for them within its
+``drain_timeout`` and cancels the rest. While a listener has ``max_running``
+unfinished calls (default 1000), further events are dropped for it, with a
+logged warning.
+
+``timeout`` cancels a call after that many seconds and logs it as a
+failure of the listener. It works with and without ``background``, but a
+``def`` function cannot be interrupted: without ``background`` it has no
+limit, and with it the thread is left to finish.
 
 #### `SignalBus.off`
 
@@ -300,3 +314,27 @@ class JobSkipped(timestamp: float = time.monotonic(), name: str = '', reason: st
 ```
 
 Emitted when a fire does not run: ``reason`` is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``.
+
+## Running under hypercorn
+
+### `serve_hypercorn`
+
+```python
+def serve_hypercorn(app: LaurenApp | Lauren, config: Any = None, shutdown_delay: float = 0.0, signals: Iterable[int] = DEFAULT_SIGNALS) -> None
+```
+
+Serve ``app`` with hypercorn until a signal arrives, then stop it gracefully.
+
+``config`` is a ``hypercorn.config.Config`` (default: ``Config()``, port 8000 of
+localhost). Use it as ``asyncio.run(serve_hypercorn(app, config))``.
+
+On the first of ``signals`` readiness fails while everything is served for
+``shutdown_delay`` more seconds. Then ``app.close_connections()`` ends WebSockets
+and endless streams, and hypercorn stops accepting connections. Other requests
+may finish within ``config.graceful_timeout`` seconds (hypercorn's default is 3)
+and are cancelled afterwards; hypercorn alone would wait for them without a limit
+on Python 3.12.1 and newer. ``app.shutdown()`` runs last, through the lifespan.
+
+A second signal skips what is left of the waiting and cancels the open requests
+at once; ``app.shutdown()`` still runs. ``config.max_requests`` stops the server
+in the same way as a signal. Raises :class:`ImportError` without hypercorn.

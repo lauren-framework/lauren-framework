@@ -556,6 +556,14 @@ def get_provider(self, token: Any, owning_module: type | None = None) -> Provide
 def all_providers(self) -> list[Provider]
 ```
 
+#### `DIContainer.provides_class`
+
+```python
+def provides_class(self, cls: Any) -> bool
+```
+
+Whether one of :meth:`all_providers` is for ``cls``; one lookup when it is, else a walk.
+
 #### `DIContainer.registered_providers`
 
 ```python

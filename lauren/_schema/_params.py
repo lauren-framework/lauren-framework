@@ -30,15 +30,19 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .._codecs._media import is_json_media, media_type_of
+from .._json_rules import from_json
+from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 from ..exceptions import BadRequestError, ExtractorError, ExtractorFieldError, HTTPError
 from ._backends import (
     MsgspecDecodeError,
     MsgspecStructNode,
     PydanticAdapterNode,
     PydanticModelNode,
+    has_strict_model,
     translate_pydantic,
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
+from ._fits import Fits, compile_fits
 from ._issues import ValidationIssue, _Invalid, make_issue
 from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode
 from ._nodes import OptionalNode as _OptionalNode
@@ -256,10 +260,28 @@ def _legacy_call(fn: Callable[[], Any], name: str, source: str) -> Any:
         ) from exc
 
 
+def _fits(fits: Fits | None, value: Any) -> bool:
+    try:
+        return fits is not None and fits(value)
+    except Exception:  # noqa: BLE001 — the validator runs next and handles it as always
+        return False
+
+
 class ParamPlan:
     """Base plan: strategy dispatch shared by every parameter source."""
 
-    __slots__ = ("runtime", "node", "strategy", "loc", "route", "field", "error_cls", "source", "name")
+    __slots__ = (
+        "runtime",
+        "node",
+        "strategy",
+        "loc",
+        "route",
+        "field",
+        "error_cls",
+        "source",
+        "name",
+        "fits",
+    )
 
     def __init__(
         self,
@@ -283,6 +305,8 @@ class ParamPlan:
         self.error_cls = error_cls
         self.source = source
         self.name = name
+        #: Warn mode: a quick check that the native validator has nothing to report (JSON bodies).
+        self.fits: Fits | None = None
 
     def native(self, raw: Any) -> Any:
         assert self.node is not None
@@ -334,7 +358,7 @@ class ParamPlan:
             native_issues = self._native_issues(nraw) if self.node is not None else None
             raise self._error(err, native_issues or synthesize_issues(err, self.loc)) from err.__cause__
         if strategy == WARN and self.node is not None:
-            shadow = self._native_issues(nraw)
+            shadow = None if _fits(self.fits, nraw) else self._native_issues(nraw)
             if shadow:
                 self.runtime.warn(self.route, shadow)
         return value
@@ -419,17 +443,30 @@ class ScalarPlan(ParamPlan):
         return self.run(raw, lambda value: self._legacy(value, ext))
 
 
+def _reads_plain_json(codec: Any) -> bool:
+    """Whether a codec that is not lauren's ``JsonCodec`` lets Pydantic read the body (``fast = True``)."""
+    return not hasattr(codec, "_one_pass") and bool(getattr(codec, "fast", False))
+
+
 class JsonPlan(ParamPlan):
     """``Json[T]`` and implicit model bodies."""
 
-    __slots__ = ("inner", "single_decode", "typed_json", "decoding")
+    __slots__ = ("inner", "single_decode", "typed_json", "has_strict_model", "decoding", "_validator")
 
     def __init__(self, *args: Any, inner: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        from ..extractors import json_validator
+
         self.inner = inner
+        if self.strategy == WARN and self.node is not None:
+            self.fits = compile_fits(self.node)
+        #: The pre-engine validator of ``inner``; ``None`` when it accepts any JSON.
+        self._validator = json_validator(inner)
         #: msgspec ``Struct`` bodies decode and validate in one ``msgspec.json.decode``.
         self.single_decode = isinstance(self.node, MsgspecStructNode) and self.strategy == NATIVE
-        #: pydantic bodies may validate in one ``model_validate_json`` (fast JSON codecs only).
+        #: Decoded JSON has to be validated by the rules of JSON (:mod:`lauren._json_rules`).
+        self.has_strict_model = self.node is not None and has_strict_model(self.node)
+        #: pydantic bodies validate in one ``model_validate_json``, unless the app's own codec decodes them.
         self.typed_json = isinstance(self.node, (PydanticModelNode, PydanticAdapterNode)) and (
             self.strategy == NATIVE
         )
@@ -471,6 +508,9 @@ class JsonPlan(ParamPlan):
             err = ExtractorError(message, detail={"field": ext.name, "reason": "malformed_body"})
         return cast(HTTPError, attach_issues(err, [issue], include_input=False))
 
+    def _legacy(self, value: Any) -> Any:
+        return value if self._validator is None else self._validator(value, self.name)
+
     async def extract(self, request: Any, ext: Any) -> Any:
         body = await request.body()
         if not body:
@@ -510,7 +550,9 @@ class JsonPlan(ParamPlan):
                 # validation plan decide so accepted values, 400 locations and
                 # 422 issues stay independent of the fast path.
                 pass
-        if self.typed_json and codec is not None and getattr(codec, "fast", False):
+        if self.typed_json and (
+            codec is None or getattr(codec, "_one_pass", None) or _reads_plain_json(codec)
+        ):
             try:
                 return self.node.validate_json(body)  # type: ignore[union-attr]
             except _Invalid:
@@ -522,12 +564,13 @@ class JsonPlan(ParamPlan):
         except (ValueError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
             raise self._malformed(ext, exc) from exc
 
-        def legacy(value: Any) -> Any:
-            from ..extractors import _validate_json
-
-            return _validate_json(value, self.inner, ext.name)
-
-        return self.run(data, legacy)
+        if not self.has_strict_model:
+            return self.run(data, self._legacy)
+        token = from_json.set(True)
+        try:
+            return self.run(data, self._legacy)
+        finally:
+            from_json.reset(token)
 
     def validate_codec_body(self, body: bytes, ext: Any, codec: Any, request: Any) -> Any:
         """Decode a non-JSON body (``consumes=``) with its codec, then validate it."""
@@ -547,12 +590,7 @@ class JsonPlan(ParamPlan):
         except ValueError as exc:  # codec syntax errors (msgspec.DecodeError is a ValueError)
             raise self._malformed(ext, exc, media_type) from exc
 
-        def legacy(value: Any) -> Any:
-            from ..extractors import _validate_json
-
-            return _validate_json(value, self.inner, ext.name)
-
-        return self.run(data, legacy)
+        return self.run(data, self._legacy)
 
 
 class ModelPlan(ParamPlan):
@@ -679,7 +717,7 @@ def _legacy_errors(exc: BaseException) -> list[Any]:
 class ItemPlan:
     """Validates WebSocket payloads and inbound ``Stream[T]`` items (same strategies as HTTP)."""
 
-    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type")
+    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type", "fits", "has_strict_model")
 
     def __init__(
         self,
@@ -696,6 +734,9 @@ class ItemPlan:
         self.legacy_adapter = legacy_adapter
         self.route = route
         self.type = tp
+        self.fits = compile_fits(node) if strategy == WARN and node is not None else None
+        #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
+        self.has_strict_model = node is not None and has_strict_model(node)
 
     def _legacy(self, data: Any) -> Any:
         adapter = self.legacy_adapter
@@ -739,7 +780,7 @@ class ItemPlan:
                 ]
             raise ItemFailure(found, _legacy_errors(exc), exc) from exc
         if strategy == WARN and self.node is not None:
-            shadow = self._native_issues(data)
+            shadow = None if _fits(self.fits, data) else self._native_issues(data)
             if shadow:
                 self.runtime.warn(self.route, shadow)
         return value
@@ -948,10 +989,13 @@ def _json_flavor(runtime: ValidationRuntime) -> int:
     return STRICT if runtime.policy.json_mode == "strict" else LAX
 
 
-def _model_kind(tp: Any) -> str | None:
-    from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
+#: The types most parameters and fields have, answered without asking every backend. Not a set: a class
+#: need not be hashable.
+_NO_MODELS = (str, int, float, bool, bytes, type(None), list, dict)
 
-    if not isinstance(tp, type):
+
+def _model_kind(tp: Any) -> str | None:
+    if not isinstance(tp, type) or tp in _NO_MODELS:
         return None
     if is_pydantic_model(tp):
         return "pydantic"

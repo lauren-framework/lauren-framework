@@ -212,6 +212,118 @@ yield ServerSentEvent(event="end", data={"final": True})
 
 …and have the client `es.close()` itself when it sees that event. The SSE spec has no formal "stream is done" frame; this is the idiomatic substitute.
 
+## When the app shuts down
+
+A streaming response may finish while the app shuts down, for at most `drain_timeout` seconds. That suits a download or a generated answer. A feed that never ends by itself uses up the whole `drain_timeout` and is then cut off. Give it `on_shutdown="end"`:
+
+<!-- docs-contract: fragment -->
+```python
+@get("/notifications", on_shutdown="end")
+async def notifications(self) -> EventStream:
+    return EventStream(self.events.subscribe())
+```
+
+It then ends between two events. The producer gets `CancelledError` where it waits, its `finally` runs, and the response is completed. The browser's `EventSource` sees a normal end and reconnects, to another instance by then.
+
+!!! tip "Endless feeds should end"
+    Use `on_shutdown="end"` for every feed without an end of its own. Deployments get faster and clients reconnect at once.
+
+    Do not use it for a stream that ends by itself, such as an answer generated token by token. The client would receive the first half and then a normal end of the response, with no error. Unless your protocol marks the end, for example with a final `done` event, it takes half an answer for the whole one.
+
+The most specific setting wins:
+
+1. **The response:** `EventStream(..., on_shutdown=...)` or `Response.stream(..., on_shutdown=...)`.
+2. **The route:** `@get("/feed", on_shutdown="end")`. This is the one for `StreamingResponse[T]`, which has no response object of its own.
+3. **The app:** `StreamShutdown(event_streams="end")` for all `text/event-stream` responses. It suits an app that streams only feeds; answers then need `on_shutdown="finish"`.
+
+| Response without `on_shutdown=` | At shutdown |
+|---|---|
+| `EventStream(channels.stream(...))` | ends: a [channel](channels.md#server-sent-events) is known to be endless, whatever `event_streams` says |
+| any other `text/event-stream` body, `StreamingResponse[T]` as SSE included | may finish, or ends with `event_streams="end"` |
+| `Response.stream(...)`, files, NDJSON and JSON Lines | may finish |
+
+A body with a `Content-Length` always may finish, even with `on_shutdown="end"`.
+
+A stream that outlives `drain_timeout` is cut off without its final chunk, so the client sees an error. Make `drain_timeout` longer than your longest answer. If you set `--timeout-graceful-shutdown` on uvicorn, it needs to be at least as long. In [debug mode](debugging.md), the log names each route whose event stream was cut off this way without a setting.
+
+`stream_shutdown=` sets the app-wide choice and the pace at which streams end:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren import LaurenFactory, StreamShutdown
+
+app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(event_streams="end", grace=5, spread=10))
+```
+
+* `grace` (default `5.0`): seconds each stream has, once told to end, for its cleanup and the final chunk. Its request is cancelled afterwards.
+* `spread` (default `0.0`): tell the streams one after the other over this many seconds, so that the clients do not all reconnect at once.
+* `event_streams` (default `"finish"`): what happens to event streams without an `on_shutdown=` of their own.
+* `drain_timeout` bounds `spread` and `grace`; a longer spread is shortened first.
+
+A stream that is to end and starts during the shutdown, or has no first item yet, answers with an empty `200`. `EventSource` retries after that, but gives up for good after an error status.
+
+### Ending long work yourself
+
+A long answer can also end itself, with a last event that tells the client where to go on. `ctx.stopping` turns `True` when the app is about to stop:
+
+<!-- docs-contract: run -->
+```python
+import asyncio
+
+from lauren import EventStream, LaurenFactory, RequestContext, ServerSentEvent, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/answers")
+class AnswerController:
+    @get("/")
+    async def answer(self, ctx: RequestContext) -> EventStream:
+        async def tokens():
+            for number in range(1_000_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"token {number}"
+                await asyncio.sleep(0.01)
+            yield ServerSentEvent(event="done", data={})
+
+        return EventStream(tokens())
+
+
+@module(controllers=[AnswerController])
+class AnswerModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AnswerModule)) as client:
+    with client.stream("GET", "/answers") as response:
+        events = response.iter_sse()
+        assert next(events).data == "token 0"
+        client.shutdown(drain_timeout=5)
+        assert list(events)[-1].event == "interrupted"
+        assert response.aborted is False
+```
+
+`await ctx.wait_stopping()` waits for that moment. Both work wherever there is a [`RequestContext`](observability.md): in handlers, stream producers, WebSocket handlers, background tasks and jobs, as a `ctx: RequestContext` parameter or through `current_context()`. A sync handler reads `ctx.stopping` between two steps. A worker that does something every 30 seconds sleeps like this:
+
+<!-- docs-contract: fragment -->
+```python
+while not ctx.stopping:
+    await self.refresh()
+    try:
+        await asyncio.wait_for(ctx.wait_stopping(), timeout=30)
+    except asyncio.TimeoutError:
+        pass
+```
+
+* It turns `True` with `app.begin_draining()`, so already at the start of `shutdown_delay`, and at the latest when `app.shutdown()` begins. It never turns back. New requests that arrive until the server stops see `True` as well.
+* From `app.shutdown()` on, the work has `drain_timeout` seconds left; the handler of a WebSocket frame has the `grace` of [`WsShutdown`](websockets.md#when-the-app-shuts-down).
+* `on_shutdown="end"` cancels the producer, usually before it can send a last event. Leave it out for a stream that ends itself.
+* uvicorn and hypercorn on their own tell the app only after the open responses have ended. The app must hear of the signal first, see the next paragraph.
+
+!!! warning "The server waits for open streams"
+    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `serve_hypercorn(app, config)` for hypercorn. Both also close WebSockets. They only end the streams that are to end: uvicorn still waits for the others, up to `--timeout-graceful-shutdown`. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
+
 ## Heterogeneous vs typed streams
 
 `EventStream` is **untyped** by design: it lets you mix event names freely, control the envelope explicitly, and stream JSON payloads of any shape. That's the right tool when the stream represents a *log* of events with varying types.
