@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- `await conn.call(event, *args, timeout=10.0)` on `SocketIOConnection` (`docs/guides/socketio.md`) emits a Socket.IO
+  event and returns the client's acknowledgement, binary values included. It works inside a handler, whose
+  connection otherwise handles one event at a time. `SocketIOCallTimeout` (a `TimeoutError`) is raised after
+  `timeout`, and `SocketIOCallError` at once when the client leaves, the app shuts down or too much is pending.
 - Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
   the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
   payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`
@@ -154,6 +158,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
+- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
+  because the server answered its `CONNECT` packet a second time.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client

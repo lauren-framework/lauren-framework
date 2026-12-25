@@ -13,6 +13,9 @@ dist/
 wheels/
 pip-wheel-metadata/
 
+# npm (tests/e2e/socketio_js)
+node_modules/
+
 # MISC
 .python-version
 uv.lock

@@ -195,7 +195,7 @@ A few things to know:
   work with both.
 * A client that is in no namespace for 45 seconds is disconnected (`1008`).
 * Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
-  from the client until it catches up.
+  from the client until it catches up (up to 64 while a [`call`](#callevent-args-timeout100) is pending).
 * When the app [shuts down](websockets.md#when-the-app-shuts-down), the connection is told to end once. Events that
   were already read are handled, then the WebSocket closes with the code of `ws_shutdown=`, and every namespace's
   `"disconnect"` handler runs. No `disconnect` packet is sent, so official clients reconnect to all their namespaces.
@@ -331,6 +331,52 @@ await conn.emit("batch", item1, item2, item3)   # multiple args
 Outbound emits go through a per-connection `asyncio.Lock` so concurrent calls from
 different coroutines never interleave frames. A binary packet and its attachments are
 always sent together, with no other frame in between.
+
+### `call(event, *args, timeout=10.0)`
+
+Emit an event and wait for the client's acknowledgement, like `socket.emitWithAck` in the other
+direction:
+
+```python
+from lauren.socketio import SocketIOCallError, SocketIOCallTimeout
+
+@on_socketio_event("delete")
+async def delete(self, conn: SocketIOConnection, item: str) -> str:
+    try:
+        sure = await conn.call("confirm", f"Delete {item}?", timeout=30)
+    except SocketIOCallTimeout:        # also a TimeoutError
+        return "no answer"
+    except SocketIOCallError as exc:   # exc.reason: "disconnected", "shutdown", ...
+        return exc.reason
+    return "deleted" if sure else "kept"
+```
+
+```javascript
+socket.on("confirm", (question, callback) => callback(window.confirm(question)));
+```
+
+The result is what the client passed to the callback: `None` for no argument, the value for one,
+a `tuple` for several. Binary values are `bytes`. Every [namespace](#namespaces) has its own calls.
+
+You can call from any handler, `"connect"` included, and from a background task. A connection runs one
+handler at a time, and acknowledgements are read past it, so a waiting handler gets its answer. The
+client's other events are kept until the handler is done. This has two consequences:
+
+* The client must be able to answer without the server handling another of its events first. A client
+  that emits with an acknowledgement of its own, and waits for that before it calls back, waits for
+  the handler that waits for it, until `timeout`. Call from a background task in such a case.
+* If 64 other events pile up in front of the acknowledgement, the call fails at once with the reason
+  `"too_many_events"`.
+
+| Raised | When |
+|---|---|
+| `SocketIOCallTimeout` | No acknowledgement within `timeout` seconds (sending included). A late one is ignored. |
+| `SocketIOCallError`, `"disconnected"` | The client left, the server disconnected it, or it was gone already. |
+| `SocketIOCallError`, `"shutdown"` | The app is [shutting down](websockets.md#when-the-app-shuts-down). The call fails at once, so the handler can still finish within the grace. |
+| `SocketIOCallError`, `"too_many_calls"` | The client has 100 calls to acknowledge already. |
+| `SocketIOCallError`, `"too_many_events"` | See above. |
+
+A handler may let the error pass. When its own client left, nothing is logged.
 
 ### `send_ack(ack_id, *args)`
 
