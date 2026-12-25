@@ -31,6 +31,23 @@ Creating a second client for an app that a live client already drives
 attaches it to that client's loop (it shares the lifecycle, like
 :meth:`new_session`); entering such a client with ``with`` raises.
 
+#### `TestClient.shutdown`
+
+```python
+def shutdown(self, drain_timeout: float = 10.0) -> None
+```
+
+Shut the app down while WebSockets and streams of this client are still open.
+
+Runs ``app.shutdown(drain_timeout=...)`` as a server does when it stops, and
+returns when that is done. The open sessions then show what clients see:
+:meth:`WebSocketSession.wait_closed` gives the close code, and a stream can be
+read to its end (it goes on arriving meanwhile, however long). ``response.aborted`` is ``True`` afterwards when
+``drain_timeout`` cut the stream off, ``False`` when it was completed.
+
+Call it once, inside the blocks of the connections; leaving the client's own
+block then has nothing left to shut down.
+
 #### `TestClient.close`
 
 ```python

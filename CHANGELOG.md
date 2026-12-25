@@ -54,6 +54,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
   chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
   follow that pace too (`docs/guides/server-sent-events.md`).
+- `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
+  streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
+  `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
 - `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
   wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
   `install_signal_handlers(app, hand_over=True)` calls it.

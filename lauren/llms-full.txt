@@ -4258,6 +4258,12 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
   truncated, later sends are dropped, and the call returns after the app's
   coroutine finished with `r.aborted is True` (`status_code` is `None` if the
   response never started).
+- **Shutdown with open connections**: `client.shutdown(drain_timeout=10.0)`, called
+  inside `websocket_connect(...)` / `stream(...)` blocks, runs `app.shutdown()` and
+  returns when it is done. Then `ws.wait_closed()` returns the close code (`1006`: no
+  close frame; earlier frames can still be received), and after `response.read()`
+  `response.aborted` is `False` for a stream that was completed, `True` for one
+  `drain_timeout` cut off. `AsyncTestClient`: the same, awaited.
 - **Diagnostics**: `raise_server_exceptions=True` re-raises errors that became a
   500 (not `HTTPError`s) via a `lauren.testing` scope extension
   (`request.extensions`); `with client.capture(RequestComplete) as events:`
@@ -4279,6 +4285,22 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
 `is_server_error`, `raise_for_status()` (raises
 `HTTPStatusAssertionError(AssertionError)`), `aborted`, `url`, `request`,
 `elapsed`, `history`, `early_hints`.
+
+```python run
+from lauren import LaurenFactory, WsShutdown, module, ws_controller
+from lauren.testing import TestClient
+
+@ws_controller("/room")
+class RoomGateway: ...
+
+@module(controllers=[RoomGateway])
+class RoomModule: ...
+
+room_app = LaurenFactory.create(RoomModule, ws_shutdown=WsShutdown(code=1012, reason="deploy"))
+with TestClient(room_app) as client, client.websocket_connect("/room") as ws:
+    client.shutdown()
+    assert (ws.wait_closed(), ws.close_reason) == (1012, "deploy")
+```
 
 `AsyncTestClient` has the same keywords and methods, awaited, on the caller's
 loop (`async with AsyncTestClient(app) as client`, `await client.get(...)`,
@@ -5752,7 +5774,7 @@ class HistoryGateway:
 class HistoryModule: ...
 
 history_app = LaurenFactory.create(HistoryModule)
-async with WsTestClient(history_app).connect("/history/r1") as ws:
+async with WsTestClient(history_app, timeout=10).connect("/history/r1") as ws:
     assert await ws.request("history.get", {"limit": 2}) == [
         {"room": "r1", "n": 0}, {"room": "r1", "n": 1},
     ]

@@ -15,11 +15,12 @@
 "lauren.testing.TestClient" = [
     "get", "post", "put", "patch", "delete", "options", "head", "request", "arequest",
     "stream", "websocket_connect", "close", "new_session", "resolve", "capture", "set_session",
-    "timeout", "persists_cookies",
+    "timeout", "persists_cookies", "shutdown",
 ]
 "lauren.testing.AsyncTestClient" = [
     "get", "post", "put", "patch", "delete", "options", "head", "request",
     "stream", "websocket_connect", "aclose", "new_session", "resolve", "capture", "set_session",
+    "shutdown",
 ]
 "lauren.testing.ResponseHeaders" = ["get", "getall", "get_list", "keys", "values", "items", "multi_items"]
 "lauren.testing.StreamingTestResponse" = [
@@ -40,13 +41,13 @@
 "lauren.testing.WebSocketTestSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
-    "request", "expect_event", "cancel",
+    "request", "expect_event", "cancel", "wait_closed",
 ]
 "lauren.testing.WebSocketSession" = [
     "send_text", "send_bytes", "send_json", "send_event",
     "receive", "receive_text", "receive_bytes", "receive_json", "receive_event", "close",
     "close_code", "close_reason", "accepted_subprotocol",
-    "request", "expect_event", "cancel",
+    "request", "expect_event", "cancel", "wait_closed",
 ]
 "lauren.WebSocket" = ["connection_id", "emit", "send_frame", "send_text", "send_bytes", "send_json", "accept", "close"]
 "lauren.WsLimits" = ["max_message_bytes", "messages_per_second", "burst", "idle_timeout", "bucket_capacity"]
