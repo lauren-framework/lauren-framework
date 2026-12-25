@@ -762,7 +762,7 @@ Steps (each logged as an event):
 5. Await running ``@on_event`` handler tasks with what is left of the
    budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
    after jobs and services, so events they emit while stopping run.
-6. Await async signal listeners started without waiting (``emit_sync``)
+6. Await signal listeners nobody waits for (``background=True``, ``emit_sync``)
    with what is left of the budget, then cancel them.
 7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
 8. Run ``@pre_destruct`` hooks in reverse topological order.
