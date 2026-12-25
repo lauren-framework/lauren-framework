@@ -27,8 +27,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
     - `scope=` functions that return `None` or an empty string are treated the same way. Before, all their callers shared
       one set of keys.
-    - While workers with the old and the new version run side by side, a retry that reaches a worker with the other
-      version can run the handler twice.
+    - While workers with 1.16.0 and this version share a store, routes without `scope=` behave like this. A 1.16.0
+      worker never sees what the new version stored: a retry that reaches it runs the handler again, and nobody gets
+      another caller's response from there. The same goes for a rollback. A new worker answers a retry of a request that a
+      1.16.0 worker finished with the `422` above. If the first request is still running on a worker with the other
+      version, the retry runs the handler at the same time. 1.16.0 workers still mix up callers among themselves, until
+      the last one is gone. Routes whose `scope=` returns an id work across both versions.
 
 ### Fixed
 
