@@ -29,7 +29,6 @@ surface (decorators, :class:`WebSocket`, :class:`BroadcastGroup`).
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect as _inspect
 import logging as _stdlib_logging
 import time as _time
@@ -1880,6 +1879,24 @@ async def _heartbeat_loop(
         return
 
 
+class _Lane(asyncio.Lock):
+    """The lock of one ordering lane; ``users`` counts the frames that hold it or wait for it."""
+
+    users = 0
+
+
+class _Pending:
+    """A frame between being read and being done."""
+
+    __slots__ = ("frame", "task", "cancelled")
+
+    def __init__(self, frame: InboundFrame) -> None:
+        self.frame = frame
+        #: The task handling the frame, once it has begun to.
+        self.task: asyncio.Task[Any] | None = None
+        self.cancelled = False
+
+
 class _FrameRunner:
     """Runs a connection's frames concurrently (``WsConcurrency(max_in_flight > 1)``).
 
@@ -1889,7 +1906,9 @@ class _FrameRunner:
     ``max_in_flight + 1`` frames; beyond that the loop stops reading, so the
     transport pushes back instead of the server buffering. A frame that ends
     hands its slot to the oldest waiting one. Frames in the same ordering lane
-    take a per-lane lock in arrival order, so they run strictly one after another.
+    take a per-lane lock in arrival order, so they run strictly one after another;
+    a lane exists only while a frame uses it. Everything kept here is bounded by the
+    frames in flight, whatever ordering keys and refs the client sends.
     ``close`` cancels everything still running and waits ``drain_timeout``.
     """
 
@@ -1908,15 +1927,11 @@ class _FrameRunner:
         self._on_error = on_error
         self._concurrency = concurrency
         self._lookahead = concurrency.max_in_flight + 1
-        self._waiting: deque[InboundFrame] = deque()
+        self._waiting: deque[_Pending] = deque()
         #: Set while the frame loop waits for the lookahead to have room.
         self._room: asyncio.Future[None] | None = None
-        self._lanes: dict[Any, asyncio.Lock] = {}
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._by_ref: dict[Any, asyncio.Task[None]] = {}
-        #: Refs of frames that have not begun to run: waiting, or their task had no turn yet.
-        self._queued: set[Any] = set()
-        self._cancelled: set[Any] = set()
+        self._lanes: dict[Any, _Lane] = {}
+        self._tasks: dict[asyncio.Task[None], _Pending] = {}
         self._closed = False
 
     async def feed(self, msg: dict[str, Any]) -> None:
@@ -1937,8 +1952,7 @@ class _FrameRunner:
                 else:
                     await _handle_control(self._ws, frame)
                 return
-        if frame.ref is not None:
-            self._queued.add(frame.ref)
+        pending = _Pending(frame)
         if len(self._waiting) >= self._lookahead:
             self._room = asyncio.get_running_loop().create_future()
             try:
@@ -1946,36 +1960,33 @@ class _FrameRunner:
             finally:
                 self._room = None
         if len(self._tasks) < self._concurrency.max_in_flight:
-            self._start(frame)  # nothing waits while a slot is free
+            self._start(pending)  # nothing waits while a slot is free
         else:
-            self._waiting.append(frame)
+            self._waiting.append(pending)
 
     def cancel(self, ref: Any) -> None:
-        """Cancel the frame with this ``ref``, running or still queued; an unknown ref is ignored."""
-        task = self._by_ref.get(ref)
-        if task is not None:
-            self._cancelled.add(ref)
-            task.cancel()
-        elif ref in self._queued:
-            self._cancelled.add(ref)  # it answers when its turn comes
+        """Cancel the frame with this ``ref``, running or still queued; an unknown ref is ignored.
 
-    def _start(self, frame: InboundFrame) -> None:
-        """Run ``frame`` in a task of its own; a handler that never waits is done when this returns."""
-        task = start_task(self._run(frame))
-        if task.done():
-            self._forget(task, frame.ref)
-        else:
-            self._tasks.add(task)
-            task.add_done_callback(functools.partial(self._finished, ref=frame.ref))
+        When a client reuses the ref of a frame that is not done, the older frame is the one cancelled.
+        """
+        if ref is None:
+            return
+        for pending in (*self._tasks.values(), *self._waiting):
+            if pending.frame.ref == ref:
+                pending.cancelled = True
+                if pending.task is not None:
+                    pending.task.cancel()
+                return  # one that has not begun to run answers when its turn comes
 
-    def _forget(self, task: asyncio.Task[None], ref: Any) -> None:
-        if ref is not None and self._by_ref.get(ref) is task:
-            del self._by_ref[ref]
-            self._cancelled.discard(ref)
+    def _start(self, pending: _Pending) -> None:
+        """Run a frame in a task of its own; a handler that never waits is done when this returns."""
+        task = start_task(self._run(pending))
+        if not task.done():
+            self._tasks[task] = pending
+            task.add_done_callback(self._finished)
 
-    def _finished(self, task: asyncio.Task[None], *, ref: Any) -> None:
-        self._tasks.discard(task)
-        self._forget(task, ref)
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.pop(task, None)
         if self._closed:
             return
         while self._waiting and len(self._tasks) < self._concurrency.max_in_flight:
@@ -1983,29 +1994,30 @@ class _FrameRunner:
         if self._room is not None and not self._room.done():
             self._room.set_result(None)
 
-    async def _run(self, frame: InboundFrame) -> None:
-        ref = frame.ref
-        if ref is not None:
-            self._queued.discard(ref)
-            if ref in self._cancelled:
-                self._cancelled.discard(ref)
-                await self._reply_cancelled(frame)
-                return
-            task = asyncio.current_task()
-            assert task is not None
-            self._by_ref[ref] = task  # from here on ``$cancel`` interrupts it
+    async def _run(self, pending: _Pending) -> None:
+        frame = pending.frame
+        if pending.cancelled:
+            await self._reply_cancelled(frame)
+            return
+        pending.task = asyncio.current_task()  # from here on ``$cancel`` interrupts it
         try:
-            lane = self._concurrency.lane(frame.event, frame.data)
-            if lane is None:
+            key = self._concurrency.lane(frame.event, frame.data)
+            if key is None:
                 await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
                 return
-            lock = self._lanes.get(lane)
-            if lock is None:
-                lock = self._lanes[lane] = asyncio.Lock()
-            async with lock:
-                await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
+            lane = self._lanes.get(key)
+            if lane is None:
+                lane = self._lanes[key] = _Lane()
+            lane.users += 1
+            try:
+                async with lane:
+                    await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
+            finally:
+                lane.users -= 1
+                if not lane.users:  # nothing awaits in between, so a new frame never misses this one
+                    self._lanes.pop(key, None)
         except asyncio.CancelledError:
-            if ref is None or ref not in self._cancelled:
+            if not pending.cancelled:
                 raise  # the connection is closing, not a ``$cancel``
             await self._reply_cancelled(frame)
         except WebSocketDisconnect:

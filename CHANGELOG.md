@@ -88,6 +88,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A gateway with `WsConcurrency(ordering_key=...)` kept a lock for every key a client had used until the connection
+  closed, so a client sending ever new keys grew the server's memory. A lane now ends with its last frame.
+- With `WsConcurrency`, `$cancel` for a `ref` that the client had reused while its first frame was still running could
+  cancel the second frame too and leave the first one unanswered. It now cancels the older frame only.
 - `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
   `asyncio.eager_task_factory`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
