@@ -7250,22 +7250,28 @@ Retries of an unsafe request with the same key run the handler once
 |---|---|
 | No header, `required=True` | `400` `BadRequestError` (`code="idempotency_key_missing"`); a key over 255 characters → `code="idempotency_key_invalid"` |
 | No header, `required=False` | handler runs normally |
-| First request with key `K` | handler runs; its response (status < 500, not streamed, `Set-Cookie` dropped) is stored for `ttl` |
+| First request with key `K` | handler runs; its response (status < 500, `Set-Cookie` dropped) is stored for `ttl` |
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
 | Same `K`, same payload, not clearly the same caller | `422` (`code="idempotency_caller_mismatch"`) |
-| Handler raised | nothing stored — the retry runs again |
+| Same `K`, completed, but the response was streamed or the store rejected it | `409` (`code="idempotency_response_not_stored"`), the handler does not run |
+| Handler raised, answered 5xx or timed out | nothing stored — the retry runs again |
 
 The payload fingerprint is SHA-256 over method, route template, path, query
 and body. `scope(ctx)` partitions keys per user / tenant. Without it (or when
-it returns `None`) each value of `Authorization` / `X-API-Key` / `API-Key` /
+it returns `None` or `""`) each value of `Authorization` / `X-API-Key` / `API-Key` /
 `X-Auth-Token` / `X-Access-Token` and each server-side session has its own
 keys; with neither a session nor a bearer token a retry must also carry the
 same `Cookie` header. Requests that show no credentials count as one caller,
 so pass `scope` for client certificates, custom headers or query tokens, and
-when tokens are renewed between retries. `lock_ttl` bounds
-how long an in-flight request holds its key. Needs a `Cache` (same startup
+when tokens are renewed between retries. The key is claimed for `lock_ttl`
+(60 s) and the claim is renewed while the handler runs, so a crashed process
+frees it within `lock_ttl` and a retry then runs the handler again. A store
+error before the handler fails the request; after it, the response is still
+sent, the error is logged and, if nothing could be stored, retries get `409`
+until the claim expires. Several workers need a shared store. OpenAPI lists
+the header and the `400` / `409` / `422` answers. Needs a `Cache` (same startup
 check as `@cache_response`).
 
 ### Testing stores

@@ -13,11 +13,12 @@ the cache's store; ``D = sha256(scope, K)``):
 
 A handler that raises stores nothing, so a retry runs again.
 
-Without ``scope=`` the scope is the :class:`Caller` the request's credentials show.
+Without ``scope=``, or when it returns ``None`` or ``""``, the scope is the :class:`Caller` the request's credentials show.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -27,6 +28,7 @@ from typing import Any, Callable, NamedTuple
 
 from .._sessions._session import Session
 from ..exceptions import BadRequestError, ConflictError, HTTPError
+from .._stores._protocol import Store
 from ..types import CallHandler, ExecutionContext, Request, Response
 from ._policy import IdempotencyPolicy
 from ._response import decode_response, encode_response
@@ -38,6 +40,8 @@ MAX_KEY_LENGTH = 255
 REPLAYED_HEADER = "idempotent-replayed"
 #: Request headers whose value tells callers apart.
 CREDENTIAL_HEADERS = ("authorization", "x-api-key", "api-key", "x-auth-token", "x-access-token")
+
+_log = logging.getLogger(__name__)
 
 
 def request_fingerprint(request: Request, route_template: str, body: bytes) -> str:
@@ -80,6 +84,51 @@ def caller_of(request: Request) -> Caller:
     return Caller(_sha256(json.dumps(material)) if material else "", _sha256(cookies) if cookies else "")
 
 
+class _Lease:
+    """The claim on a key: renewed while the handler runs, gone ``ttl`` after the process died."""
+
+    __slots__ = ("_key", "_loop", "_renewal", "_store", "_timer", "_token", "_ttl")
+
+    def __init__(self, store: Store, key: str, token: bytes, ttl: float) -> None:
+        self._store = store
+        self._key = key
+        self._token = token
+        self._ttl = ttl
+        self._loop = asyncio.get_running_loop()
+        self._renewal: asyncio.Task[None] | None = None
+        self._schedule()
+
+    def _schedule(self) -> None:
+        # A third: one renewal may fail before the lease runs out.
+        self._timer = self._loop.call_later(self._ttl / 3, self._start_renewal)
+
+    def _start_renewal(self) -> None:
+        self._renewal = self._loop.create_task(self._renew())
+
+    async def _renew(self) -> None:
+        try:
+            if await self._store.get(self._key) != self._token:
+                _log.warning("the key of a running @idempotent request expired; a retry may run it again")
+                return
+            await self._store.expire(self._key, self._ttl)
+        except Exception:
+            _log.exception("could not renew the key of a running @idempotent request")
+        self._schedule()
+
+    async def stop(self) -> None:
+        self._timer.cancel()
+        if self._renewal is not None and not self._renewal.done():
+            self._renewal.cancel()
+            await asyncio.wait((self._renewal,))
+            self._timer.cancel()
+
+    async def release(self) -> None:
+        try:
+            await self._store.delete_if_equal(self._key, self._token)
+        except Exception:
+            _log.exception("could not release the key of an @idempotent request; it expires by itself")
+
+
 class IdempotencyInterceptor:
     """Serves ``@idempotent`` routes; the factory makes it the route's innermost interceptor."""
 
@@ -93,6 +142,7 @@ class IdempotencyInterceptor:
         self._policies = dict(policies)
         #: Handlers with guards, until the warning about unknown callers was logged for them.
         self._guarded = set(guarded)
+        self._settling: set[asyncio.Future[None]] = set()
 
     async def intercept(self, context: ExecutionContext, call_handler: CallHandler) -> Response:
         policy = self._policies.get(context.handler_func)  # type: ignore[arg-type]
@@ -115,14 +165,16 @@ class IdempotencyInterceptor:
                 detail={"header": policy.header, "max_length": MAX_KEY_LENGTH},
             )
         scope = policy.scope(context) if policy.scope is not None else None
+        if scope == "":
+            scope = None  # ``headers.get("x-user", "")``: a missing id names nobody
         caller: Caller | None = None
-        shared_digest = _sha256(f"\0{raw_key}")
         if scope is not None:
             digest = _sha256(f"{scope}\0{raw_key}")
         else:
             caller = caller_of(request)
-            # A header value has no NUL, so this is never the digest of an anonymous caller's key.
-            digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}") if caller.identity else shared_digest
+            # A header value has no NUL, so this is never the digest lauren 1.16 makes of a key. A
+            # worker with that version would replay the record to anybody.
+            digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}")
             if caller == ("", "") and context.handler_func in self._guarded:
                 self._warn_unknown_caller(context)
         record_key, lock_key = f"rec:{digest}", f"lock:{digest}"
@@ -133,8 +185,8 @@ class IdempotencyInterceptor:
         replay = await self._replay(record_key, fingerprint, policy, caller)
         if replay is not None:
             return replay
-        if caller is not None and caller.identity:
-            await self._refuse_unknown_owner(f"rec:{shared_digest}", fingerprint, policy)
+        if caller is not None:
+            await self._refuse_unknown_owner(raw_key, fingerprint, policy)
         token = secrets.token_hex(16).encode("ascii")
         if not await self._store.set_if_absent(lock_key, token, ttl=policy.lock_ttl):
             raise ConflictError(
@@ -143,19 +195,54 @@ class IdempotencyInterceptor:
                 detail={"header": policy.header},
                 headers={"retry-after": "1"},
             )
+        lease = _Lease(self._store, lock_key, token, policy.lock_ttl)
+        response: Response | None = None
+        extra: dict[str, Any] = {"f": fingerprint}
+        if caller is not None:
+            extra["c"] = caller.cookies
         try:
             replay = await self._replay(record_key, fingerprint, policy, caller)
             if replay is not None:
                 return replay
             response = await call_handler.handle()
-            if response.status < 500 and response.stream_body is None:
-                extra = {"f": fingerprint}
-                if caller is not None:
-                    extra["c"] = caller.cookies
-                await self._store.set(record_key, encode_response(response, extra=extra), ttl=policy.ttl)
             return response
         finally:
-            await self._store.delete_if_equal(lock_key, token)
+            # A task of its own: a time budget that runs out now must neither lose the
+            # response of a handler that has finished nor leave the key locked.
+            settling = asyncio.ensure_future(self._settle(lease, record_key, response, extra, policy))
+            self._settling.add(settling)
+            settling.add_done_callback(self._settling.discard)
+            await asyncio.shield(settling)
+
+    async def _settle(
+        self,
+        lease: _Lease,
+        record_key: str,
+        response: Response | None,
+        extra: dict[str, Any],
+        policy: IdempotencyPolicy,
+    ) -> None:
+        """Store the outcome and release the key; a failing store is logged, never raised."""
+        await lease.stop()
+        if response is not None and response.status < 500:
+            stored = response.stream_body is None and await self._record(
+                record_key, encode_response(response, extra=extra), policy
+            )
+            if not stored:
+                # Retries have to learn that the handler ran, although its response is gone. The
+                # status is for workers with an older lauren, which would replay this record.
+                marker = encode_response(Response(b"", status=409), extra={**extra, "n": 1})
+                if not await self._record(record_key, marker, policy):
+                    return  # keep the lease: until it expires, no retry runs the handler again
+        await lease.release()
+
+    async def _record(self, record_key: str, payload: bytes, policy: IdempotencyPolicy) -> bool:
+        try:
+            await self._store.set(record_key, payload, ttl=policy.ttl)
+        except Exception:
+            _log.exception("could not store the outcome of an @idempotent request (%d bytes)", len(payload))
+            return False
+        return True
 
     def _warn_unknown_caller(self, context: ExecutionContext) -> None:
         handler: Any = context.handler_func
@@ -168,19 +255,15 @@ class IdempotencyInterceptor:
             ", ".join(CREDENTIAL_HEADERS),
         )
 
-    async def _refuse_unknown_owner(
-        self, record_key: str, fingerprint: str, policy: IdempotencyPolicy
-    ) -> None:
-        """Refuse a retry whose response lauren 1.16 or older stored, without recording the caller.
+    async def _refuse_unknown_owner(self, raw_key: str, fingerprint: str, policy: IdempotencyPolicy) -> None:
+        """Refuse a retry whose response lauren 1.16 or older stored: under one key for all callers.
 
         It may be this caller's, so the handler must not run again, or another's, so it
-        must not be replayed.
+        must not be replayed. Not needed any more once those records have expired.
         """
-        raw = await self._store.get(record_key)
-        if raw is not None:
-            _, header = decode_response(raw)
-            if "c" not in header and header.get("f") == fingerprint:
-                raise _caller_mismatch(policy)
+        raw = await self._store.get("rec:" + _sha256(f"\0{raw_key}"))
+        if raw is not None and decode_response(raw)[1].get("f") == fingerprint:
+            raise _caller_mismatch(policy)
 
     async def _replay(
         self, record_key: str, fingerprint: str, policy: IdempotencyPolicy, caller: Caller | None
@@ -196,11 +279,15 @@ class IdempotencyInterceptor:
                 code="idempotency_key_mismatch",
                 detail={"header": policy.header},
             )
-        if caller is not None:
-            # ``None``: stored by lauren 1.16 or older, nobody knows for whom.
-            owner = header.get("c")
-            if owner is None or (owner and owner != caller.cookies):
-                raise _caller_mismatch(policy)
+        if caller is not None and header["c"] and header["c"] != caller.cookies:
+            raise _caller_mismatch(policy)
+        if header.get("n"):
+            raise ConflictError(
+                f"a request with this {policy.header} was already processed, and its response cannot be "
+                "sent again",
+                code="idempotency_response_not_stored",
+                detail={"header": policy.header},
+            )
         response.headers.set(REPLAYED_HEADER, "true")
         return response
 
