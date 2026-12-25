@@ -17,6 +17,7 @@ route's policy is resolved once at startup (:func:`compile_policy`) into a
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import math
@@ -30,6 +31,7 @@ import anyio.to_thread
 from .._context import current_context
 from .._deadline import DEADLINE_HEADER, UNSET_TIMEOUT, Deadline, is_valid_timeout
 from .._disconnect import ensure_watcher, life_of
+from .._stalled import SENDING, Sending
 from .._stream_shutdown import OpenStream, OpenStreams, log_failed_cleanup
 from ..decorators import ON_DISCONNECT_POLICIES
 from ..exceptions import RequestTimeoutError, StartupError
@@ -249,6 +251,12 @@ async def close_unread_stream(stream: Any) -> None:
         logging.getLogger("lauren").warning("closing an unread streaming body failed", exc_info=True)
 
 
+#: A stream lets the event loop go on at least this often (seconds), also when neither its
+#: producer nor the server ever waits. Nothing else would run then, and nobody would notice
+#: that the client has left.
+_TURN = 0.02
+
+
 async def send_stream(
     request: Request,
     stream: Any,
@@ -271,38 +279,46 @@ async def send_stream(
     watcher = ensure_watcher(request)
     opened = endable.add() if endable is not None else None
     finished = False
-    sending = False  # inside ``send()``: an OSError there is the connection, not the producer
+    progress = Sending()
+    progress.request, progress.send, progress.context = request, send, contextvars.copy_context()
+    token = SENDING.set(progress)
+    turn = time.monotonic()  # when the event loop last ran something else, at the latest
     try:
         with anyio.CancelScope() as scope:
             watcher.on_fire(scope.cancel)
             try:
                 if opened is not None:
-                    await _send_until_ended(stream, send, opened)
+                    await _send_until_ended(stream, send, opened, progress)
                 else:
                     async for chunk in stream:
                         if isinstance(chunk, str):
                             chunk = chunk.encode("utf-8")
-                        sending = True
+                        progress.steps += 1
                         await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                        sending = False
+                        progress.steps += 1
+                        if time.monotonic() - turn > _TURN:
+                            await asyncio.sleep(0)
+                            turn = time.monotonic()
                 # Servers answer ``receive()`` with ``http.disconnect`` once a response
                 # completes: stop watching before the last chunk so that is not
                 # mistaken for a client that left.
                 watcher.discard(scope.cancel)
                 watcher.stop()
-                sending = True
+                progress.steps += 1
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
                 finished = True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if opened is not None:
-                    sending = sending or not opened.waiting
+                # Inside ``send()``, an OSError is the connection, not the producer.
+                sending = progress.steps % 2 or (opened is not None and not opened.waiting)
                 if sending and isinstance(exc, OSError):
                     request._note_disconnect()
             finally:
                 watcher.discard(scope.cancel)
     finally:
+        progress.request = progress.send = progress.context = None
+        SENDING.reset(token)
         try:
             if not finished:
                 # The loop stopped early (disconnect, failed send, producer error, server
@@ -314,7 +330,10 @@ async def send_stream(
 
 
 async def _send_until_ended(
-    stream: Any, send: Callable[[dict[str, Any]], Awaitable[None]], opened: OpenStream
+    stream: Any,
+    send: Callable[[dict[str, Any]], Awaitable[None]],
+    opened: OpenStream,
+    progress: Sending,
 ) -> None:
     """Send the chunks of ``stream`` until it is exhausted or ``opened`` is told to end.
 
@@ -322,13 +341,19 @@ async def _send_until_ended(
     and a compressed body gets its trailer.
     """
     if not opened.ended:
+        turn = time.monotonic()
         try:
             opened.waiting = True
             async for chunk in stream:
                 opened.waiting = False
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8")
+                progress.steps += 1
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                progress.steps += 1
+                if time.monotonic() - turn > _TURN:
+                    await asyncio.sleep(0)
+                    turn = time.monotonic()
                 if opened.ended:
                     break
                 opened.waiting = True
@@ -348,7 +373,9 @@ async def _send_until_ended(
         tail = trailer() if trailer is not None else b""
         await close_unread_stream(stream)
         if tail:
+            progress.steps += 1
             await send({"type": "http.response.body", "body": tail, "more_body": True})
+            progress.steps += 1
 
 
 __all__ = [

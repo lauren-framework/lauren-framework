@@ -203,11 +203,19 @@ class Recovery:
         """Send an event, or only keep it while the client is away or catches up."""
         while not (self.replaying or self.away):
             transport = self.transport
-            async with transport._send_lock:
+            try:
+                await transport._send_lock.acquire()
+            except asyncio.CancelledError:
+                if self.away:  # it was dropped because it takes nothing
+                    self.record(text, attachments)
+                raise
+            try:
                 if transport is self.transport and not self.replaying:  # not back on another one by now
                     # Numbered under the lock: the client reports the last event it *received*.
                     await self._write(transport, self.record(text, attachments), attachments)
                     return
+            finally:
+                transport._send_lock.release()
         self.record(text, attachments)
 
     async def send_late(self, frame: Any) -> bool:

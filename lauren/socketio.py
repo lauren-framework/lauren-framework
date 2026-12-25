@@ -758,7 +758,7 @@ class _Inbox:
                     packet = _proto.decode_socketio(text[1:])
         except _proto.SocketIOBinaryError as exc:
             self._decoder = None
-            await self._ws.close(code=exc.close_code, reason=str(exc))
+            await self._ws._hang_up(exc.close_code, str(exc))
             return True
         except _proto.SocketIOProtocolError:
             return False  # the loop answers it
@@ -1102,7 +1102,7 @@ class _NamespaceSession:
             else:
                 packet = self._decoder.add_binary(raw)
         except _proto.SocketIOBinaryError as exc:
-            await self.ws.close(code=exc.close_code, reason=str(exc))
+            await self.ws._hang_up(exc.close_code, str(exc))
             return
         except _proto.SocketIOProtocolError as exc:
             # Not a CONNECT_ERROR: that would end a namespace the client is in.
@@ -1162,7 +1162,15 @@ class _NamespaceSession:
                     member.ws._end(*member.ending)  # it reports the policy's code, not its own
                 member.task.cancel()
             tasks.append(member.task)
-        await asyncio.gather(*tasks, return_exceptions=True)
+        ending = asyncio.gather(*tasks, return_exceptions=True)
+        while self.ws._lost and not ending.done():
+            # A handler may still wait for the client to take something.
+            await asyncio.wait({ending}, timeout=1.0)
+            if not ending.done():
+                for member in tuple(self.members.values()):
+                    if member.ws is not None:
+                        member.ws._release_handler()
+        await ending
 
     # -- The namespaces' side --
 
@@ -1577,7 +1585,7 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
                 try:
                     await ws.send_text(_connect_error(conn.namespace, str(exc)))
                 finally:
-                    await ws.close(code=4000, reason=str(exc)[:120])
+                    await ws._hang_up(4000, str(exc)[:120])
                 raise
 
     # @on_message wildcard: the protocol delivers every Engine.IO MESSAGE
@@ -1595,7 +1603,7 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             else:
                 pkt = decoder.add_binary(frame.raw)
         except _proto.SocketIOBinaryError as exc:
-            await ws.close(code=exc.close_code, reason=str(exc))
+            await ws._hang_up(exc.close_code, str(exc))
             return
         except _proto.SocketIOProtocolError as exc:
             # Malformed Socket.IO payload: reply with a non-fatal
@@ -1612,7 +1620,7 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
                 await ws.send_text(_connect_error(pkt.namespace, "Invalid namespace"))
             return
         if pkt.type == _proto.SIO_DISCONNECT:
-            await ws.close(code=1000)
+            await ws._hang_up(1000)
             return
         if pkt.type == _proto.SIO_CONNECT:
             # Official clients send it once, with their ``auth`` payload. It was

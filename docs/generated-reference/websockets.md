@@ -338,6 +338,9 @@ for basic observability. Dead connections (those whose send
 raises) are detected and removed from the group automatically
 so broadcast storms don't repeat doomed sends.
 
+All members are sent to at the same time. The call returns when each has taken the
+message, or after :attr:`send_timeout` seconds: who has not is disconnected.
+
 A message that cannot be encoded raises before anybody gets it,
 and nobody leaves the group.
 

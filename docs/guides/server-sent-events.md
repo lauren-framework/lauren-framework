@@ -203,6 +203,9 @@ async def producer():
         await handle.release()
 ```
 
+A producer that always has the next item and never waits does not block the worker: the stream lets other work run every
+20 ms.
+
 For an explicit "end of stream" signal that the browser will respect (no automatic reconnect), the conventional pattern is to send a sentinel event the client knows to handle:
 
 <!-- docs-contract: fragment -->

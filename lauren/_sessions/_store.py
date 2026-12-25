@@ -48,6 +48,11 @@ class SessionStore(Protocol):
     def new_id(self) -> str: ...
 
 
+#: How long a store remembers that a session has ended. A request that loaded the session before
+#: and saves it later than this could bring it back.
+ENDED_TTL = 86_400
+
+
 def _new_id() -> str:
     """Return an unguessable, URL-safe, cookie-safe session id."""
     return secrets.token_urlsafe(32)
@@ -82,10 +87,30 @@ class InMemorySessionStore:
         self._entries: TTLMap[dict[str, Any]] = TTLMap(
             max_entries=max_entries, sweep_interval=sweep_interval, clock=clock
         )
+        #: Ended session -> the session its data moved to, or ``""``.
+        self._ended: TTLMap[str] = TTLMap(max_entries=max_entries, sweep_interval=sweep_interval, clock=clock)
         self._lock = threading.Lock()
 
     def new_id(self) -> str:
         return _new_id()
+
+    async def _end(self, session_id: str, successor: str) -> str | None:
+        """Note that the session has ended; see ``_SessionEngine``.
+
+        ``None``: noted now. Otherwise somebody else was first, and this is the successor they noted.
+        """
+        with self._lock:
+            now = self._ended.clock()
+            self._ended.maybe_sweep(now)
+            entry = self._ended.get(session_id, now)
+            if entry is not None:
+                return entry[0]
+            self._ended.put(session_id, successor, now + ENDED_TTL, now)
+            return None
+
+    async def _has_ended(self, session_id: str) -> bool:
+        with self._lock:
+            return self._ended.get(session_id, self._ended.clock()) is not None
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:

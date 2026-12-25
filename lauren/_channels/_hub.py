@@ -14,6 +14,7 @@ one local member or stream. State changes run in their own tracked tasks
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import random
@@ -24,6 +25,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .._context import _CURRENT
+from .._stalled import SENDING, Sending
 from .._stream_shutdown import FINISHES
 from .._wsproto import JsonEnvelopeProtocol, encode_args, encode_group_event, event_data
 from ..decorators import post_construct, pre_destruct
@@ -115,9 +117,22 @@ class _Events:
 class _Stream:
     """The buffer of one SSE subscriber."""
 
-    __slots__ = ("finishes", "_size", "_messages", "_dropped", "_missed", "_ended", "_wake")
+    __slots__ = (
+        "finishes",
+        "_size",
+        "_messages",
+        "_dropped",
+        "_missed",
+        "_ended",
+        "_wake",
+        "_limit",
+        "sending",
+    )
 
-    def __init__(self, size: int) -> None:
+    def __init__(self, size: int, send_timeout: float) -> None:
+        self._limit = send_timeout
+        #: The response that its last message went to, if it is one.
+        self.sending: Sending | None = None
         #: Its response was given ``on_shutdown="finish"``.
         self.finishes = False
         self._size = size
@@ -138,6 +153,8 @@ class _Stream:
             self._missed += 1
             if self._missed >= self._size:  # a whole buffer went by unread: give up on it
                 self.end()
+                if self.sending is not None:
+                    self._watch(self.sending, -1)
                 return
         self._messages.append(message)
         self._wake.set()
@@ -148,6 +165,22 @@ class _Stream:
             self._dropped += len(self._messages)
         self._messages.clear()
         self._wake.set()
+
+    def _watch(self, sending: Sending, steps: int) -> None:
+        """Give up on a client that takes nothing for ``send_timeout`` seconds after :meth:`offer` did.
+
+        The response may have more to send than this stream, so a client that reads is left alone.
+        """
+        if sending.request is None:
+            return
+        if sending.steps == steps and steps % 2:
+            logger.warning("channels: ending an event stream: nothing was taken within %.1fs", self._limit)
+            sending.give_up()
+            return
+        # Not in the context of the publisher, whose request this may be.
+        asyncio.get_running_loop().call_later(
+            self._limit, self._watch, sending, sending.steps, context=contextvars.Context()
+        )
 
     async def next(self) -> ChannelMessage | int | None:
         """The next message, a count of dropped ones to report first, or ``None`` at the end."""
@@ -782,7 +815,7 @@ class Channels:
         finishes = FINISHES.get()
         if self._closed or (self._draining and not finishes):
             return
-        stream = _Stream(self._options.stream_buffer)
+        stream = _Stream(self._options.stream_buffer, self._options.send_timeout)
         stream.finishes = finishes
         # The position the client has reached on each topic that can be resumed.
         positions = {topic: "" for topic in topics if self._history and self._history.match(topic)}
@@ -792,6 +825,7 @@ class Channels:
             for topic in topics:
                 await self._atomic(self._sync_interest(topic))
             replayed: set[tuple[str, str | None]] = set()
+            stream.sending = SENDING.get()
             if last_event_id and positions:
                 # Live messages are already being buffered, so nothing falls between the two.
                 for item in await self._replay(positions, last_event_id):
@@ -802,6 +836,7 @@ class Channels:
                         yield self._event(item, positions)
             while True:
                 received = await stream.next()
+                stream.sending = SENDING.get()
                 if received is None:
                     return
                 if isinstance(received, int):

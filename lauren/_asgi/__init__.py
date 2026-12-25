@@ -4327,6 +4327,7 @@ async def _send_response(
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8")
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await asyncio.sleep(0)  # see ``send_stream``
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         except asyncio.CancelledError:
             raise
