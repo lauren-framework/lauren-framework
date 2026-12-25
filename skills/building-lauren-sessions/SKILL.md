@@ -171,6 +171,19 @@ with TestClient(app) as client:              # app built with sessions=SessionCo
 `TestClient(app)` (no `with`) does not store `Set-Cookie` unless
 `persist_cookies=True` (1.x behaviour).
 
+## Test a store of your own
+
+```python fragment
+import asyncio
+from lauren.testing.sessions_contract import run_session_store_contract
+
+store = RedisSessionStore("redis://localhost:6379/0")
+await store.connect()
+await run_session_store_contract(lambda: store, advance=asyncio.sleep)
+```
+
+`run_revocation_store_contract` does the same for a `RevocationStore`.
+
 ## Key points
 
 - Always call `session.regenerate_id()` at login / privilege change (fixation).

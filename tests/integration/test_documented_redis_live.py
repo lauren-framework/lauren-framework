@@ -9,13 +9,11 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 
 from lauren import (
-    InMemorySessionStore,
     LaurenFactory,
     ScheduleModule,
     Session,
@@ -26,8 +24,14 @@ from lauren import (
     module,
     post,
 )
+from lauren.stores import StoreRevocationStore, StoreSessionStore
 from lauren.testing import AsyncTestClient
-from tests.fixtures.redis_store import documented
+from lauren.testing.sessions_contract import (
+    SESSION_STORE_CONTRACT_CHECKS,
+    run_revocation_store_contract,
+    run_session_store_contract,
+)
+from tests.fixtures.redis_store import documented, redis_store_class
 
 REDIS_URL = os.environ.get("REDIS_URL", "")
 SECRET = "s" * 32
@@ -68,49 +72,28 @@ def session_example(page: str) -> dict[str, Any]:
 SESSION_PAGES = ["docs/guides/sessions.md", "skills/building-lauren-sessions/SKILL.md"]
 
 
-# The built-in store passes the same checks, so they ask for nothing the protocol does not promise.
-@pytest.fixture(params=["built-in", *(pytest.param(page, marks=live) for page in SESSION_PAGES)])
-async def sessions(request: pytest.FixtureRequest) -> AsyncIterator[SessionStore]:
-    if request.param == "built-in":
-        yield InMemorySessionStore()
-        return
-    store = session_example(request.param)["RedisSessionStore"]()
+@live
+@pytest.mark.parametrize("check", SESSION_STORE_CONTRACT_CHECKS)
+@pytest.mark.parametrize("page", SESSION_PAGES)
+async def test_the_documented_session_store_fulfils_the_contract(page: str, check: str) -> None:
+    store = session_example(page)["RedisSessionStore"]()
     await store.connect()
-    yield store
-    await store.close()
+    try:
+        await run_session_store_contract(lambda: store, advance=asyncio.sleep, checks=[check])
+    finally:
+        await store.close()
 
 
-async def test_a_session_store_keeps_replaces_and_deletes(sessions: SessionStore) -> None:
-    assert isinstance(sessions, SessionStore)
-    one, two = sessions.new_id(), sessions.new_id()
-    assert one != two and len(one) >= 32
-    assert await sessions.load(one) is None
-    await sessions.save(one, {"n": 1, "é": [None, {"x": 1.5}]}, max_age=60)
-    await sessions.save(two, {}, max_age=60)
-    assert await sessions.load(one) == {"n": 1, "é": [None, {"x": 1.5}]}
-    assert await sessions.load(two) == {}
-    await sessions.save(one, {"n": 2}, max_age=60)
-    assert await sessions.load(one) == {"n": 2}
-    await sessions.delete(one)
-    await sessions.delete(one)
-    assert await sessions.load(one) is None
-    assert await sessions.load(two) == {}
-    await sessions.delete(two)
-
-
-async def test_a_session_expires_after_max_age(sessions: SessionStore) -> None:
-    ids = [sessions.new_id() for _ in range(4)]
-    short, renewed, forever, zero = ids
-    await sessions.save(short, {"a": 1}, max_age=1)
-    await sessions.save(renewed, {"a": 1}, max_age=1)
-    await sessions.save(renewed, {"a": 2}, max_age=60)
-    await sessions.save(forever, {"a": 1}, max_age=1)
-    await sessions.save(forever, {"a": 3}, max_age=None)
-    await sessions.save(zero, {"a": 4}, max_age=0)  # 0 is no limit, like None
-    await asyncio.sleep(1.2)
-    assert [await sessions.load(i) for i in ids] == [None, {"a": 2}, {"a": 3}, {"a": 4}]
-    for i in ids:
-        await sessions.delete(i)
+@live
+async def test_sessions_and_revocations_on_the_store_of_the_skill() -> None:
+    store = redis_store_class()(REDIS_URL)
+    await store.startup()
+    keys = store.namespace(f"test-{uuid.uuid4().hex}")
+    try:
+        await run_session_store_contract(lambda: StoreSessionStore(keys), advance=asyncio.sleep)
+        await run_revocation_store_contract(lambda: StoreRevocationStore(keys), advance=asyncio.sleep)
+    finally:
+        await store.aclose()
 
 
 @live

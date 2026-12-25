@@ -32,6 +32,9 @@ class SessionStore(Protocol):
     removes it; ``new_id`` mints an unguessable id. ``client_side`` marks
     stateless cookie stores so the engine keeps the payload in the cookie
     instead of calling ``load``/``save`` for data.
+
+    :func:`lauren.testing.sessions_contract.run_session_store_contract` checks
+    an implementation.
     """
 
     #: When ``True`` the factory rejects an empty signing secret.

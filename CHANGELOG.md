@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
+  `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
+  deletion, ids and parallel use.
+
 ### Changed
 
 - `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
