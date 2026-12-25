@@ -63,8 +63,8 @@ class Harness:
                 await conn.disconnect()
 
             @on_socketio_event("stop")
-            async def stop(self, conn: SocketIOConnection) -> None:
-                await harness.app.close_websockets()
+            async def stop(self, conn: SocketIOConnection, trigger: str) -> None:
+                await getattr(harness.app, trigger)()
                 log.append((namespace, "stopped the others"))
 
             @on_socketio_event("disconnect")
@@ -281,13 +281,14 @@ async def test_a_handler_that_outlives_the_grace_is_cancelled() -> None:
     assert h.of("teardown") == [("/", "teardown"), ("/admin", "teardown")]
 
 
-async def test_a_handler_may_close_the_other_connections() -> None:
+@pytest.mark.parametrize("trigger", ["close_websockets", "close_connections"])
+async def test_a_handler_may_close_the_other_connections(trigger: str) -> None:
     """As for any gateway, the connection whose handler asks is not waited for."""
     h = Harness()
     h.create(h.gateway("/"), h.gateway("/admin"))
     async with h.connected("40") as other:
         other_task = h.task
-        async with h.connected("40/admin,", '42/admin,["stop"]') as own:
+        async with h.connected("40/admin,", f'42/admin,["stop","{trigger}"]') as own:
             async with asyncio.timeout(3):  # the default grace is longer
                 while ("/admin", "stopped the others") not in h.log:
                     await asyncio.sleep(0)

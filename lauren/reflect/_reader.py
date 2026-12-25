@@ -279,6 +279,7 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
                     on_disconnect=getattr(rm, "on_disconnect", None)
                     or getattr(ctrl_meta, "on_disconnect", None),
                     timeout=_declared_timeout(rm, ctrl_meta),
+                    on_shutdown=getattr(rm, "on_shutdown", None),
                 )
             )
     return tuple(result)

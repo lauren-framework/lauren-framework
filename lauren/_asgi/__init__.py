@@ -8,7 +8,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
@@ -28,6 +28,7 @@ from .._discovery import DiscoveryIndex, build_discovery_index, registered_marke
 from .._events import EventBus, compile_events, install_events
 from .._http._early_hints import EXTENSION as _EARLY_HINTS, track_hints as _track_hints
 from .._http._file import FileResponse
+from .._http._file_body import OpenFile
 from .._http._policy import (
     compile_http_policies,
     finalize_response as _finalize_http,
@@ -50,13 +51,16 @@ from .._optional import (
     prepare_scheduling,
     resolve_pagination as _resolve_pagination,
 )
+from .._encoders._models import model_json, models_json
 from ..serialization import (
     _ACTIVE_FALLBACK,
     JSON_FALLBACK_POLICIES,
     JSONEncoder,
     StdlibJSONEncoder,
     _FallbackPolicy,
+    dataclass_dict,
     get_active_encoder,
+    writes_plain_json,
 )
 from ..signals import (
     AppLifecycleState,
@@ -186,6 +190,7 @@ from ..types import (
     DebugConfig,
     ExecutionContext,
     Headers,
+    MutableHeaders,
     Request,
     Response,
     ServerInfo,
@@ -203,6 +208,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
@@ -212,6 +218,7 @@ from ._lifetime import (
     compile_policy,
     deadline_of as _deadline_of,
     is_client_gone as _is_client_gone,
+    close_unread_stream as _close_unread_stream,
     send_stream as _send_stream,
 )
 from .._deadline import Deadline as _DeadlineType
@@ -1270,6 +1277,8 @@ class LaurenApp:
         self._in_flight: set[asyncio.Task[Any]] = set()
         #: The open WebSocket connections and how they end at shutdown (``ws_shutdown=``).
         self._ws_open = OpenConnections()
+        #: The event streams being sent and how they end at shutdown (``stream_shutdown=``).
+        self._streams_open = OpenStreams()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
@@ -1319,10 +1328,7 @@ class LaurenApp:
             self._signals = SignalBus(logger=self._logger)
             # Copy listeners from the default bus so module-level
             # ``@on`` decorators take effect.
-            default = get_default_bus()
-            for evt_type, fns in default._listeners.items():  # noqa: SLF001
-                for fn in fns:
-                    self._signals.on(evt_type)(fn)
+            self._signals._copy_from(get_default_bus())
         # Error envelope format. ``"default"`` emits lauren's classic
         # ``{"error": {"code", "message", "detail"}}`` shape; ``"rfc9457"``
         # emits RFC 9457 Problem Details and ``"rfc7807"`` the legacy
@@ -1341,6 +1347,8 @@ class LaurenApp:
         self._problem_type_base: str | None = problem_type_base
         #: Development error pages; ``None`` when debug is off (the default).
         self._debug: DebugConfig | None = debug
+        if debug is not None:
+            self._streams_open.hinted = set()
         #: Guard class → its compiled denial (an ``HTTPError`` subclass or a
         #: zero-argument factory), read from ``deny_error`` at startup.
         self._guard_denials: dict[type, Any] = dict(guard_denials or {})
@@ -1552,6 +1560,40 @@ class LaurenApp:
         self._signals.emit_sync(self._set_lifecycle_state(AppLifecycleState.DRAINING, reason))
         return True
 
+    async def close_connections(self, *, timeout: float | None = None) -> None:
+        """End what would keep a server from stopping: WebSocket connections and event streams.
+
+        WebSockets end as in :meth:`close_websockets`. The streams that
+        ``on_shutdown="end"`` or ``StreamShutdown(event_streams="end")`` covers, and
+        those of :mod:`lauren.channels`, end between two events: the producer is
+        closed and the response completed, so that ``EventSource`` clients
+        reconnect. Returns when these are gone; ``timeout`` bounds the whole. The
+        app is ``DRAINING``; such a stream ends at once if it starts from now on.
+
+        Streams that may finish are neither ended nor waited for. A server such as
+        uvicorn then waits for them itself, without a limit unless its
+        ``timeout_graceful_shutdown`` is set.
+
+        :meth:`shutdown` does this itself. Call it earlier when the server waits
+        for its connections before it sends ``lifespan.shutdown``, as uvicorn and
+        hypercorn do. A WebSocket handler or stream producer that awaits this is
+        left out: it would wait for itself. Lauren apps mounted in this one are
+        included.
+        """
+        self.begin_draining(reason="closing connections")
+        caller = asyncio.current_task()  # ``gather`` runs each of these in a task of its own
+        await asyncio.gather(
+            self._close_websockets(timeout, caller),
+            *(app._close_streams(timeout, caller) for app in self._with_mounted()),
+        )
+
+    async def _close_streams(self, timeout: float | None, caller: asyncio.Task[Any] | None) -> None:
+        def told() -> None:
+            if self._channels is not None:
+                self._channels._end_streams()  # those read by a producer of the app's own
+
+        await self._streams_open.close_all(timeout=timeout, caller=caller, told=told)
+
     async def close_websockets(self, *, timeout: float | None = None) -> None:
         """End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
 
@@ -1561,12 +1603,14 @@ class LaurenApp:
         ``spread + grace`` seconds and a moment for the cancelled ones; ``timeout``
         shortens that. HTTP requests are still served; the app is ``DRAINING``.
 
-        :meth:`shutdown` does this itself. Call it earlier when the server cuts
-        WebSocket connections before it sends ``lifespan.shutdown``, as uvicorn
-        does. Lauren apps mounted in this one are included, each with its own settings.
+        :meth:`shutdown` does this itself, and :meth:`close_connections` does it
+        together with event streams: call that one before the server stops. Lauren
+        apps mounted in this one are included, each with its own settings.
         """
         self.begin_draining(reason="closing WebSocket connections")
-        caller = asyncio.current_task()
+        await self._close_websockets(timeout, asyncio.current_task())
+
+    async def _close_websockets(self, timeout: float | None, caller: asyncio.Task[Any] | None) -> None:
         await asyncio.gather(
             *(app._ws_open.close_all(timeout=timeout, caller=caller) for app in self._with_mounted())
         )
@@ -1897,7 +1941,7 @@ class LaurenApp:
         1. Mark the app not-running — no new request scheduling — and move
            ``READY → DRAINING`` (a no-op after :meth:`begin_draining`); the
            scheduler stops firing (hosted services keep running).
-        2. Close WebSocket connections as ``ws_shutdown=`` says (:meth:`close_websockets`)
+        2. End WebSocket connections and event streams (:meth:`close_connections`)
            and drain in-flight requests, together up to ``drain_timeout`` seconds.
         3. Await in-flight scheduled runs (``ScheduleModule`` ``job_drain_timeout``,
            default what is left of ``drain_timeout``), then cancel them.
@@ -1905,7 +1949,7 @@ class LaurenApp:
         5. Await running ``@on_event`` handler tasks with what is left of the
            budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
            after jobs and services, so events they emit while stopping run.
-        6. Await async signal listeners started without waiting (``emit_sync``)
+        6. Await signal listeners nobody waits for (``background=True``, ``emit_sync``)
            with what is left of the budget, then cancel them.
         7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
         8. Run ``@pre_destruct`` hooks in reverse topological order.
@@ -1932,16 +1976,18 @@ class LaurenApp:
         await self._signals.emit(ShutdownBegin(app=self))
         if self._scheduling is not None:
             self._scheduling.stop_firing()
-        if self._channels is not None:
-            self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
-        # 1. Drain in-flight requests; WebSocket connections are among them, and are told to end.
+        # 1. Drain in-flight requests; WebSocket connections and event streams are among them, and
+        # are told to end.
         draining: list[asyncio.Future[Any]] = list(self._in_flight)
-        for app in self._with_mounted():
-            app._ws_open.closing = True
+        apps = self._with_mounted()
+        for app in apps:
+            app._ws_open.closing = app._streams_open.closing = True
             app._ws_open.forget_clients()
-        if any(len(app._ws_open) for app in self._with_mounted()):
-            draining.append(asyncio.ensure_future(self.close_websockets(timeout=drain_timeout)))
+        if draining or any(app._in_flight for app in apps):
+            draining.append(asyncio.ensure_future(self.close_connections(timeout=drain_timeout)))
+        elif self._channels is not None:
+            self._channels._end_streams()
         if draining:
             self._logger.log(
                 f"Draining {len(self._in_flight)} in-flight request(s)",
@@ -2008,9 +2054,13 @@ class LaurenApp:
         await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
+            # Background listeners of that last event.
+            await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         for app in self._with_mounted():
             app._ws_open.forget_clients()  # those that left while the app was stopping
-            app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
+            app._ws_open.closing = app._streams_open.closing = (
+                False  # a stopped app answers whoever still calls it, as for HTTP
+            )
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")
         self._shutdown_complete.set()
 
@@ -2991,6 +3041,8 @@ class LaurenApp:
                                     adapter=compiled.streaming_adapter,
                                     plan=_plan,
                                     on_violation=self._log_contract_violation,
+                                    streams=self._streams_open,
+                                    on_shutdown=compiled.route_meta.on_shutdown,
                                 )
                             if _negotiation is not None and _produces_structured(raw):
                                 return self._negotiated_response(
@@ -3010,8 +3062,12 @@ class LaurenApp:
                         invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
+                        on_shutdown = compiled.route_meta.on_shutdown
                         if not effective_interceptors:
-                            return _finalize_http(req2, await invoke(), compiled.http_policy)
+                            result = await invoke()
+                            if on_shutdown is not None and result._on_shutdown is None:
+                                result._on_shutdown = on_shutdown
+                            return _finalize_http(req2, result, compiled.http_policy)
                         call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
@@ -3029,6 +3085,8 @@ class LaurenApp:
                             result = _coerce_to_response(
                                 result, encoder=effective_encoder, pagination=self._pagination
                             )
+                        if on_shutdown is not None and result._on_shutdown is None:
+                            result._on_shutdown = on_shutdown
                         # Cache-Control / auto ETag, 304 / 412, byte ranges (GET / HEAD).
                         return _finalize_http(req2, result, compiled.http_policy)
 
@@ -3363,14 +3421,27 @@ class LaurenApp:
                 _cancel_background_tasks(request)
                 return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
+            pathsend = "http.response.pathsend" in (scope.get("extensions") or ())
+            _file: OpenFile | None = None
             try:
                 _t_send = time.perf_counter() if _tm is not None else 0.0
+                if (
+                    isinstance(response, FileResponse)
+                    and not head
+                    and not (pathsend and response.pathsend_path() is not None)
+                ):
+                    # Before anything is sent, so that a changed or unreadable file still
+                    # gets headers of its own.
+                    response = await self._open_file(request, response, _ctx)
+                    if isinstance(response.stream_body, OpenFile):
+                        _file = response.stream_body
                 await _send_response(
                     response,
                     send,
                     head=head,
                     request=request,
-                    pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
+                    pathsend=pathsend,
+                    streams=self._streams_open,
                 )
                 if _tm is not None:
                     _tm["send"] = time.perf_counter() - _t_send
@@ -3387,6 +3458,9 @@ class LaurenApp:
                     path=request.path,
                 )
                 return
+            finally:
+                if _file is not None:
+                    await _close_unread_stream(_file)
             _response_sent = True
             _life = request._life
             if _life is not None:
@@ -3475,6 +3549,41 @@ class LaurenApp:
                 await _life.aclose()
                 if not _life.no_pool:  # an abandoned sync thread may still read it
                     self._arena.release_request(request)
+
+    async def _open_file(self, request: Request, response: FileResponse, ctx: Any) -> Response:
+        """``response`` with its file open, or the error response when it cannot be read.
+
+        The error is handled like one from a global middleware: logged, and offered to the
+        global exception handlers. Headers that do not describe the file, such as those of a
+        CORS middleware, are kept.
+        """
+        try:
+            return await response._open()
+        except Exception as exc:
+            ctx._error = exc
+            request_cache: dict[type, Any] = {}
+            try:
+                error = await self._render_outer_error(
+                    exc,
+                    request=request,
+                    request_cache=request_cache,
+                    framework_values={Request: request, type(request): request},
+                    origin="reading the file of a response",
+                )
+            finally:
+                if request_cache:
+                    await self._finalize_request_scope(request_cache)
+            if isinstance(error, FileResponse):  # an exception handler's error page
+                try:
+                    error = await error._open()
+                except Exception as page_exc:
+                    self._log_unhandled(page_exc, request, origin="reading the file of an error response")
+                    error = self._internal_error_response(page_exc, request=request)
+            headers = MutableHeaders._of(error.headers.raw())
+            for name, value in response._other_headers().raw():
+                if name not in error.headers:
+                    headers.append(name, value)
+            return error._clone(headers=headers)
 
     async def _start_lazily(self) -> None:
         """Run :meth:`startup` once for a driver that never sent lifespan events.
@@ -3780,21 +3889,23 @@ def _coerce_to_response(
     # serialized as strings automatically.
     if hasattr(value, "model_dump") and callable(getattr(value, "model_dump")):
         try:
+            if writes_plain_json(encoder) and (body := model_json(value)) is not None:
+                return Response(body, media_type="application/json")
             return Response.json(value.model_dump(mode="json"), encoder=encoder)
         except TypeError:
             pass  # fall through to generic JSON path
     # Sequence of Pydantic models (common: return list of DTOs).
     if isinstance(value, list) and value and all(hasattr(v, "model_dump") for v in value):
+        if writes_plain_json(encoder) and (body := models_json(value)) is not None:
+            return Response(body, media_type="application/json")
         return Response.json([v.model_dump(mode="json") for v in value], encoder=encoder)
     # Typed results are dataclasses: unwrap them before the dataclass branch.
     if isinstance(value, _RESULT_TYPES):
         return _coerce_result(value, encoder=encoder, coerce=_coerce_to_response)
     # Dataclass instance?
     try:
-        import dataclasses
-
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            return Response.json(dataclasses.asdict(value), encoder=encoder)
+        if hasattr(type(value), "__dataclass_fields__"):
+            return Response.json(dataclass_dict(value), encoder=encoder)
     except Exception:  # pragma: no cover - defensive
         pass
     if isinstance(value, (dict, list, int, float, bool)):
@@ -3816,6 +3927,8 @@ async def _coerce_streaming_response(
     adapter: Any = _BUILD_ADAPTER,
     plan: Any = None,
     on_violation: Callable[[ResponseContractViolation, Request], None] | None = None,
+    streams: OpenStreams | None = None,
+    on_shutdown: str | None = None,
 ) -> Response:
     """Serialize an async iterable of ``item_type`` as a typed stream.
 
@@ -3885,12 +3998,11 @@ async def _coerce_streaming_response(
     def _frame(item: Any) -> list[bytes]:
         body = _dump(item)
         if fmt == "sse":
-            out: list[bytes] = []
+            event = b"data: " + body + b"\n\n"
             kind = getattr(item, "kind", None)
             if isinstance(kind, str) and kind:
-                out.append(f"event: {kind}\n".encode("utf-8"))
-            out.append(b"data: " + body + b"\n\n")
-            return out
+                event = f"event: {kind}\n".encode("utf-8") + event
+            return [event]  # whole events only: the app may end the stream between two chunks
         return [body + b"\n"]
 
     iterator = iterable.__aiter__()
@@ -3898,15 +4010,20 @@ async def _coerce_streaming_response(
     # --- Priming step: pull the first item eagerly so any validation
     # error surfaces *before* response headers are committed. If the
     # stream is empty we still return a 200 with an empty body.
-    try:
-        first = await iterator.__anext__()
-        first_frames = _frame(first)
-        has_first = True
-    except StopAsyncIteration:
-        has_first = False
-        first_frames = []
+    if streams is not None and streams.ends(
+        on_shutdown, event_stream=fmt == "sse", endless=getattr(iterable, "_endless", False)
+    ):
+        first = await streams.first(iterator)  # the app may shut down before there is an item
+    else:
+        try:
+            with finishing(on_shutdown):
+                first = await iterator.__anext__()
+        except StopAsyncIteration:
+            first = NO_ITEM
+    has_first = first is not NO_ITEM
+    first_frames = _frame(first) if has_first else []
 
-    async def _produce() -> "Any":
+    async def _produce() -> AsyncGenerator[bytes, None]:
         if has_first:
             for frame in first_frames:
                 yield frame
@@ -3937,10 +4054,42 @@ async def _coerce_streaming_response(
                 yield b"data: " + payload + b"\n\n"
             else:
                 yield payload + b"\n"
+        finally:
+            await _close_iterator(iterator)
 
     headers = Headers([("cache-control", "no-cache")]) if fmt == "sse" else None
     status = plan.default_status if plan is not None else 200
-    return Response.stream(_produce(), status=status, media_type=media_type, headers=headers)
+    body = _TypedBody(_produce(), iterator)
+    response = Response.stream(body, status=status, media_type=media_type, headers=headers)
+    response._endless = getattr(iterable, "_endless", False)
+    return response
+
+
+async def _close_iterator(iterator: Any) -> None:
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is not None:
+        await aclose()
+
+
+class _TypedBody:
+    """The frames of a ``StreamingResponse[T]``.
+
+    Its first item was taken before the response started. The producer is therefore closed even
+    when the frames were never asked for (a ``HEAD`` request, a shutdown).
+    """
+
+    __slots__ = ("_frames", "_items")
+
+    def __init__(self, frames: AsyncGenerator[bytes, None], items: Any) -> None:
+        self._frames = frames
+        self._items = items
+
+    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        return self._frames
+
+    async def aclose(self) -> None:
+        await self._frames.aclose()
+        await _close_iterator(self._items)
 
 
 #: Registry mapping HTTP status codes to RFC 7807 type URIs.
@@ -4088,6 +4237,7 @@ async def _send_response(
     head: bool = False,
     request: Request | None = None,
     pathsend: bool = False,
+    streams: OpenStreams | None = None,
 ) -> None:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
@@ -4101,7 +4251,8 @@ async def _send_response(
     With ``pathsend=True`` (the server advertises the ASGI
     ``http.response.pathsend`` extension) an untouched full-file
     :class:`~lauren.http_caching.FileResponse` is handed to the server by path
-    instead of being streamed through Python.
+    instead of being streamed through Python. An event stream is entered in ``streams`` while
+    it is sent, for the app to end it at shutdown.
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -4147,7 +4298,14 @@ async def _send_response(
         #   connection when this coroutine returns without a more_body=False
         #   chunk, which is the correct signal for an interrupted stream.
         if request is not None:
-            await _send_stream(request, stream, send)
+            endable = streams if streams is not None and streams.ends_response(response) else None
+            try:
+                with finishing(response._on_shutdown):
+                    await _send_stream(request, stream, send, endable)
+            except asyncio.CancelledError:
+                if streams is not None and endable is None:
+                    streams.hint(f"{request.method} {request.get_route_template() or request.path}", response)
+                raise
             return
         try:
             async for chunk in stream:
@@ -4159,19 +4317,6 @@ async def _send_response(
             raise
         except Exception:
             pass  # client disconnected mid-stream; connection will be closed
-
-
-async def _close_unread_stream(stream: Any) -> None:
-    """``aclose()`` a streaming body that will never be iterated (HEAD); errors are logged."""
-    aclose = getattr(stream, "aclose", None)
-    if aclose is None:
-        return
-    try:
-        await aclose()
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.warning("closing an unread streaming body for a HEAD response failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4237,6 +4382,7 @@ class LaurenFactory:
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
         ws_shutdown: WsShutdown | None = None,
+        stream_shutdown: StreamShutdown | None = None,
         observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
@@ -4436,6 +4582,11 @@ class LaurenFactory:
             raise StartupError(
                 f"ws_shutdown= must be a WsShutdown, got {type(ws_shutdown).__name__}",
                 detail={"reason": "ws_shutdown", "got": type(ws_shutdown).__name__},
+            )
+        if stream_shutdown is not None and not isinstance(stream_shutdown, StreamShutdown):
+            raise StartupError(
+                f"stream_shutdown= must be a StreamShutdown, got {type(stream_shutdown).__name__}",
+                detail={"reason": "stream_shutdown", "got": type(stream_shutdown).__name__},
             )
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
@@ -5421,6 +5572,8 @@ class LaurenFactory:
         app._proxy = url_setup.proxy
         if ws_shutdown is not None:
             app._ws_open.policy = ws_shutdown
+        if stream_shutdown is not None:
+            app._streams_open.policy = stream_shutdown
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )

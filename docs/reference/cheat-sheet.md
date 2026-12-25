@@ -457,6 +457,11 @@ from lauren.signals import (
 def on_complete(event: RequestComplete) -> None:
     metrics.record("req.duration", event.duration_s, status=event.status)
 
+# Without holding up the response; cancelled after 5 s:
+@app.signals.on(RequestComplete, background=True, timeout=5)
+async def audit(event: RequestComplete) -> None:
+    await audit_api.send(event.request.path, event.status)
+
 # Unsubscribe:
 app.signals.off(RequestComplete, on_complete)
 

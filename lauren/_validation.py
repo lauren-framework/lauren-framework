@@ -20,6 +20,9 @@ import dataclasses
 import sys
 from typing import Any, Union, get_args, get_origin
 
+from ._json_rules import from_json, is_strict_model, validate_decoded
+from .serialization import dataclass_field_names
+
 __all__ = [
     "pydantic_installed",
     "is_pydantic_model",
@@ -131,6 +134,8 @@ def is_json_body_type(tp: Any) -> bool:
 
 def _validate_pydantic(tp: Any, data: dict[str, Any], field: str) -> Any:
     try:
+        if from_json.get() and is_strict_model(tp):
+            return validate_decoded(data, tp.model_validate, tp.model_validate_json)
         return tp.model_validate(data)
     except Exception as exc:
         try:
@@ -165,7 +170,7 @@ def _msgspec_passthrough(tp: Any, obj: Any) -> Any:
 
 def _validate_dataclass(tp: Any, data: dict[str, Any], field: str) -> Any:
     try:
-        fields = {f.name for f in dataclasses.fields(tp)}
+        fields = dataclass_field_names(tp)
         filtered = {k: v for k, v in data.items() if k in fields}
         return tp(**filtered)
     except (TypeError, ValueError) as exc:
@@ -180,6 +185,19 @@ def _validate_typeddict(tp: Any, data: dict[str, Any], field: str) -> Any:
     return data
 
 
+def validator_for(tp: Any) -> Any:
+    """The ``(tp, data, field)`` validator :func:`validate_as` runs for ``tp`` (already peeled), or ``None``."""
+    if is_pydantic_model(tp):
+        return _validate_pydantic
+    if is_msgspec_struct(tp):
+        return _validate_msgspec
+    if is_dataclass(tp):
+        return _validate_dataclass
+    if is_typeddict(tp):
+        return _validate_typeddict
+    return None
+
+
 def validate_as(tp: Any, data: dict[str, Any], *, field: str = "body", lax: bool = False) -> Any:
     """Validate *data* as *tp*, raising :class:`~lauren.exceptions.ExtractorError` on failure.
 
@@ -189,14 +207,11 @@ def validate_as(tp: Any, data: dict[str, Any], *, field: str = "body", lax: bool
     The configuration loader uses it after coercing raw strings itself.
     """
     tp = _peel_to_inner(tp)
-    if is_pydantic_model(tp):
-        return _validate_pydantic(tp, data, field)
-    if is_msgspec_struct(tp):
+    validate = validator_for(tp)
+    if validate is _validate_msgspec:
         return _validate_msgspec(tp, data, field, lax=lax)
-    if is_dataclass(tp):
-        return _validate_dataclass(tp, data, field)
-    if is_typeddict(tp):
-        return _validate_typeddict(tp, data, field)
+    if validate is not None:
+        return validate(tp, data, field)
     raise TypeError(f"Unsupported type for validation: {tp!r}")
 
 

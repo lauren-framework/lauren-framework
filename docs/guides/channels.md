@@ -215,7 +215,9 @@ buffer go by unread is disconnected and can resume.
 - **Failures.** While the backend is unreachable, `broadcast` raises after
   delivering locally (on a topic with history: before). Subscriptions are
   restored with backoff; messages of other nodes in between are lost.
-- **Shutdown.** Open streams end at once, so they do not use up the drain time.
+- **Shutdown.** Open streams end, at the pace `stream_shutdown=` sets, so they do not
+  use up the drain time. `on_shutdown="finish"` on the route or `EventStream` keeps one open
+  (see [Server-Sent Events](server-sent-events.md#when-the-app-shuts-down)).
   Rosters are cleaned before the backend is closed.
 
 ## Several workers

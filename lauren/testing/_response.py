@@ -293,7 +293,9 @@ class TestResponse:
         """Return ``self`` for a non-error response; raise :class:`HTTPStatusAssertionError` otherwise."""
         where = f" for {self.request.method} {self.request.url}" if self.request is not None else ""
         if self.aborted:
-            raise HTTPStatusAssertionError(f"request aborted by client{where}", response=self)
+            raise HTTPStatusAssertionError(
+                f"response aborted{where}: its body was not completed", response=self
+            )
         if self.is_error:
             raise HTTPStatusAssertionError(
                 f"{'Client' if self.is_client_error else 'Server'} error "

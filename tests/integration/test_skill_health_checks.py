@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 from lauren import LaurenFactory, Scope, controller, get, injectable, module
 from lauren.testing import TestClient
@@ -30,7 +31,7 @@ class HealthService:
         results: dict = {}
         for name, fn in self._checks.items():
             try:
-                ok = await fn() if asyncio.iscoroutinefunction(fn) else fn()
+                ok = await fn() if inspect.iscoroutinefunction(fn) else fn()
                 results[name] = {"status": "ok" if ok else "degraded"}
             except Exception as exc:
                 results[name] = {"status": "error", "error": str(exc)}

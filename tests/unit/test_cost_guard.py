@@ -31,7 +31,7 @@ THIRD_PARTY = {"anyio", "exceptiongroup", "idna", "sniffio", "typing_extensions"
 MAX_CALLS = {
     "plain": (66, 20),  # 59, 9
     "item": (96, 30),  # 86, 19
-    "create": (112, 42),  # 100, 31
+    "create": (92, 27),  # 79, 16 on 3.11 and 3.13; 3 more in lauren are allowed for the other versions
     "guarded": (73, 22),  # 65, 11
     "stream": (130, None),  # 113
 }

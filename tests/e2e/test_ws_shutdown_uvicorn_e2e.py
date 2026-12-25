@@ -115,9 +115,11 @@ async def stop_with_clients(process: subprocess.Popen[bytes], port: int) -> list
 
 
 @contextmanager
-def uvicorn_running(tmp_path: Path, handlers: str) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+def uvicorn_running(
+    tmp_path: Path, handlers: str, source: str = APP_SOURCE
+) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     """uvicorn on a free port; it writes to ``output`` and the app to ``log`` in ``tmp_path``."""
-    (tmp_path / "ws_shutdown_app.py").write_text(APP_SOURCE, encoding="utf-8")
+    (tmp_path / "ws_shutdown_app.py").write_text(source, encoding="utf-8")
     output, port = tmp_path / "output", free_port()
     env = {
         **os.environ,

@@ -172,7 +172,7 @@ def test_raise_for_status_on_errors(status: int, word: str) -> None:
 
 
 def test_raise_for_status_on_an_aborted_response() -> None:
-    with pytest.raises(HTTPStatusAssertionError, match="aborted by client"):
+    with pytest.raises(HTTPStatusAssertionError, match="response aborted"):
         _response(None, aborted=True).raise_for_status()
 
 
