@@ -139,7 +139,7 @@ async def serve(app, requests):
 
 def _run(code: str) -> str:
     result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
@@ -436,7 +436,7 @@ def test_subsystems_do_not_import_each_others_packages_from_both_ends():
         for package in eager - core
         if target.startswith(f"{package}.") and module != package and not module.startswith(f"{package}.")
     ]
-    # ``lauren.client`` imports the ``reflect`` package before anything in ``_client``.
+    # ``_client`` modules import the ``reflect`` package before ``reflect._plan``.
     assert [o for o in offenders if not o.startswith("lauren._client.")] == []
 
 

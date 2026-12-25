@@ -33,7 +33,7 @@ from ..exceptions import (
 from ._model import DEPRECATION_META, VERSION_META, Deprecation, _utcnow, natural_key
 
 if TYPE_CHECKING:
-    from ._strategies import Versioning, WireVersion
+    from ._strategies import WireVersion
 
 #: Placeholder of per-version document URLs (``openapi_url="/openapi/{version}.json"``).
 VERSION_PLACEHOLDER = "{version}"

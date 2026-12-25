@@ -12,25 +12,15 @@ uses was imported by the module that uses it, before ``create`` ran.
 
 from __future__ import annotations
 
-import importlib
-import sys
 from typing import TYPE_CHECKING, Any
+
+from ._loaded import loaded
 
 if TYPE_CHECKING:
     from ._channels._hub import Channels
     from ._config._module import PendingConfig
     from ._health._runtime import HealthRuntime
     from ._scheduling._module import CompiledScheduling, PreparedScheduling
-
-
-def loaded(name: str) -> Any | None:
-    """``lauren.<name>`` when something has imported it, else ``None``.
-
-    Goes through :func:`importlib.import_module` so that a module another thread is still
-    importing is waited for rather than returned half-initialised.
-    """
-    full_name = f"{__package__}.{name}"
-    return importlib.import_module(full_name) if full_name in sys.modules else None
 
 
 #: The built-in pagination defaults, as every reader of ``LaurenApp._pagination`` accepts them.
@@ -194,7 +184,6 @@ __all__ = [
     "install_health",
     "install_stores",
     "is_paging_annotation",
-    "loaded",
     "page_type",
     "prepare_scheduling",
     "resolve_pagination",

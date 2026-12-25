@@ -124,6 +124,7 @@ on decorators.
 | Path                              | Contract                                     |
 | --------------------------------- | -------------------------------------------- |
 | `lauren/__init__.py`              | Public API surface + `__all__`               |
+| `lauren/_loaded.py`               | `loaded(name)`: the module of an optional subsystem when something imported it, else `None`; a leaf without lauren imports |
 | `lauren/_optional.py`             | Factory hooks of the optional subsystems (channels, scheduling, health, cache, stores, config, commands, gateways, pagination): "nothing declared" while the subsystem is not imported, the real hook otherwise |
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |

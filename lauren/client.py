@@ -19,8 +19,6 @@ The route plan behind a call is :func:`lauren.reflect.get_route_plan`.
 
 from __future__ import annotations
 
-# The package before the submodules ``_client`` uses: one import-lock order for every thread.
-from . import reflect as _reflect  # noqa: F401
 from ._client._client import ApiClient, SyncApiClient
 from ._client._codegen import ClientDrift, GeneratedClient, generate_python_client
 from ._client._contract import ClientContract, build_contract

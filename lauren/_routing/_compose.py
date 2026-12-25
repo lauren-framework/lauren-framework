@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from .._optional import loaded
+from .._loaded import loaded
 from ..exceptions import RouterConflictError, StartupError
 
 

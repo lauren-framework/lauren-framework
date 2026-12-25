@@ -3,6 +3,7 @@
 * ``_context`` — ``CommandContext`` and ``CommandResult``.
 * ``_meta`` — ``@command``, ``Opt`` and the discovery marker registration.
 * ``_registry`` — ``CommandRegistry``, the per-app command table.
+* ``_types`` — ``CompiledCommand``, ``PreparedCommand`` and ``CommandOutcome``.
 * ``_compile`` — Phase 6a compilation (argument specs, ``argparse`` parsers)
   and command execution in an ``OperationScope``.
 * ``_runner`` — ``python -m lauren``: target resolution, ``exec``,

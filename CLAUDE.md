@@ -110,6 +110,7 @@ lauren/                      — framework package
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
+├── _loaded.py               — `loaded("_channels._hub")`: an optional subsystem's module if something imported it (a leaf: no lauren imports)
 ├── _optional.py             — factory hooks of optional subsystems, skipped until the subsystem is imported (keeps `import lauren` cheap; see `_LAZY_MODULES` in `__init__.py`)
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
 ├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics

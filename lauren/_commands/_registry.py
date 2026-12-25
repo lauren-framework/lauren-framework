@@ -10,10 +10,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, TextIO
 
+from ._context import _write
+from ._types import CommandOutcome
+
 if TYPE_CHECKING:
     from .._asgi import LaurenApp
-    from ._compile import CommandOutcome, CompiledCommand, PreparedCommand
     from ._context import CommandInfo
+    from ._types import CompiledCommand, PreparedCommand
 
 
 class CommandRegistry:
@@ -66,13 +69,12 @@ class CommandRegistry:
         usage error (2, usage on ``stderr``). ``--yes`` / ``--verbose`` in
         ``argv`` are runner flags unless the command declares those options.
         """
-        from ._compile import CommandOutcome, prepare_command
-        from ._context import _write
-
         command = self.lookup(name)
         if command is None:
             _write(stderr, self.unknown(name) + "\n")
             return CommandOutcome(2)
+        from ._compile import prepare_command
+
         return prepare_command(command, argv, stdout=stdout, stderr=stderr)
 
     async def execute(
@@ -119,8 +121,6 @@ class CommandRegistry:
         verbose: bool = False,
     ) -> CommandOutcome:
         """:meth:`prepare` then :meth:`execute`."""
-        from ._compile import CommandOutcome
-
         prepared = self.prepare(name, argv, stdout=stdout, stderr=stderr)
         if isinstance(prepared, CommandOutcome):
             return prepared
