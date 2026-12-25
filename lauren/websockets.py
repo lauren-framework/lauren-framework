@@ -69,6 +69,7 @@ from .exceptions import (
 )
 from ._http._fields import check_field
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
+from ._eager import start_task
 from ._wsproto import (
     DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
     EMPTY_EMITS,
@@ -960,7 +961,11 @@ class WebSocket(UrlAccess):
             if not task.cancelled():
                 task.exception()  # retrieved here in case the caller was cancelled
 
-        sending = asyncio.create_task(send_all())
+        sending = start_task(send_all())
+        if sending.done():  # the server took everything at once
+            lock.release()
+            sending.result()
+            return
         sending.add_done_callback(finished)
         await asyncio.shield(sending)
 

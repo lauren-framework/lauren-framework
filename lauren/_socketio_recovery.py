@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ._eager import start_task
 from ._wsproto import BinaryPacket
 from .exceptions import DecoratorUsageError
 
@@ -222,7 +223,9 @@ class Recovery:
         if not attachments:
             await self._write_frames(transport, text, attachments)
             return
-        writing = asyncio.create_task(self._write_frames(transport, text, attachments))
+        writing = start_task(self._write_frames(transport, text, attachments))
+        if writing.done():  # the server took everything at once
+            return
         try:
             await asyncio.shield(writing)
         except asyncio.CancelledError:
