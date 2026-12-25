@@ -239,6 +239,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - Apps without `msgspec` read a `Decimal` sent as a JSON number like apps with it: `1.0` becomes `Decimal("1")`,
     not `Decimal("1.0")`, and validators see `info.mode == "json"`.
   - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
+- Strict Pydantic models take the JSON form of dates, UUIDs, enums, sets, ... from WebSocket messages too, also inside
+  unions, lists and dataclasses. Such messages were refused before, whatever was installed.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
