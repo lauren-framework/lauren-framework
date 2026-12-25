@@ -41,6 +41,7 @@ from ._backends import (
     has_strict_model,
     translate_pydantic,
 )
+from ._lenient import LenientNode
 from ._model_parts import holds_model
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
 from ._fits import Fits, compile_fits
@@ -958,9 +959,10 @@ def build_param_plan(
         node = _compile_node(runtime, _target_with(inner, extra), _json_flavor(runtime), where)
         equivalent = node is not None and _is_backend_node(node)
         strategy = runtime.strategy(node, equivalent=equivalent)
+        converts = False
         if strategy == WARN and node is not None and holds_model(node):
-            strategy = ENFORCE  # models are validated by their library in every mode but "legacy"
-        return JsonPlan(
+            strategy, converts = ENFORCE, True  # their library validates models in every mode but "legacy"
+        json_plan = JsonPlan(
             runtime,
             node,
             strategy,
@@ -970,6 +972,9 @@ def build_param_plan(
             inner=inner,
             **common,
         )
+        if converts:
+            json_plan.node = LenientNode(node)  # type: ignore[arg-type]
+        return json_plan
 
     if source == "merge_patch":
         from ._merge_patch import build_merge_patch_plan
@@ -1110,7 +1115,9 @@ def build_item_plan(
     if strategy == WARN and not getattr(legacy_adapter, "by_pydantic", False):
         # Pydantic converts and refuses items in warn mode too. Where it is missing, or does not handle
         # the type, the native validator does: the other adapters are shallow.
-        strategy, legacy_adapter = ENFORCE, None
+        plan = ItemPlan(runtime, node, ENFORCE, None, route, inner)
+        plan.node = LenientNode(node)  # type: ignore[arg-type]
+        return plan
     return ItemPlan(runtime, node, strategy, legacy_adapter, route, inner)
 
 

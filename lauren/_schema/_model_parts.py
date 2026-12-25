@@ -1,8 +1,8 @@
 """Does a type hold a Pydantic model or ``msgspec.Struct``? (private)
 
 ``ValidationPolicy(stdlib_models="warn")`` is for stdlib types. A body with a model anywhere in its type
-(``list[Model]``, ``Model | None``, a field of a dataclass) is validated and converted as under ``"enforce"``, like a
-body that is the model itself.
+(``list[Model]``, ``Model | None``, a field of a dataclass) is validated and converted, like a body that is the model
+itself. Unlike ``"enforce"``, it also takes the scalars Pydantic accepts (:mod:`lauren._schema._lenient`).
 """
 
 from __future__ import annotations

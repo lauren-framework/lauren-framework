@@ -318,7 +318,25 @@ validated by their own library in every mode, also inside another type
 (`Json[list[Model]]`, `Json[Model | None]`, a dataclass field): an invalid one is
 refused with a 422, a valid one is a model instance. The rest of such a body is
 validated and converted with it, under `"warn"` as under `"enforce"`. `"legacy"`
-checks only a body that is itself a model. Structured `issues`, collect-all
+checks only a body that is itself a model.
+
+Where the default policy converts, it is as generous as pydantic with stdlib
+types, whether pydantic is installed or not. `"enforce"` keeps to the
+[native rules](#supported-types-and-coercion):
+
+| JSON value | Default policy | `"enforce"` |
+|---|---|---|
+| `1700000000` or `"1700000000"` for a `datetime`, `0` for a `date` | converted (UTC; above 2e10: milliseconds) | 422 |
+| `"2024-01-02T00:00:00"` for a `date` | converted, only at midnight | 422 |
+| `36000` for a `time` | seconds since midnight, UTC | 422 |
+| `"10:00"` for a `timedelta` | 10 hours | 422 |
+| `true` or `"1.0"` for an `int`, `true` for a `float` | `1`, `1.0` | 422 |
+| `1.0`, `"t"`, `"f"`, `"y"` or `"n"` for a `bool` | converted | 422 |
+| `true` or `"1.0"` for an `IntEnum` | the member with value 1 | 422 |
+
+This is about bodies with a pydantic model or `msgspec.Struct` in their type, and
+about WebSocket payloads and stream items. In JSON bodies of stdlib types only, the
+default policy converts nothing inside. Structured `issues`, collect-all
 and WebSocket/HTTP parity also
 apply in every mode, because they only change requests that already fail.
 Under `"warn"`, `__post_init__` of a dataclass body may run twice per request

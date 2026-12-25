@@ -18,6 +18,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       `Item(**item)` becomes `item`. A `TypedDict` is still a dict, with converted values.
     - A handler that needs the dict calls `item.model_dump()`, `msgspec.to_builtins(item)` or `dataclasses.asdict(item)`.
     - Fields arrive in their declared type: a `date` field is a `datetime.date`, not a string.
+    - Values that only Pydantic accepts are converted by its rules: a Unix timestamp becomes a `datetime`, `true` an `int`
+      (table in `docs/guides/validation.md`). `stdlib_models="enforce"` still refuses them.
     - The whole body is validated: a wrong value beside the model (`{"item": {...}, "count": "x"}` with `count: int`)
       is a `422`. Before, it was logged.
     - Until a handler is adapted, `body: Json[list[dict]]` gives it unvalidated dicts. `stdlib_models="legacy"` turns the
@@ -40,9 +42,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
-  handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
-  `datetime`, `true` is not an `int`. The same goes, with Pydantic installed too, for `Discriminated[A | B, "key"]`
-  payloads and items, where only the tag was checked, and for types that Pydantic cannot handle.
+  handler as before, unconverted. What Pydantic accepts is not refused: a Unix timestamp for a `datetime`, `true` for
+  an `int`. The same goes, with Pydantic installed too, for `Discriminated[A | B, "key"]` payloads and items, where only
+  the tag was checked, and for types that Pydantic cannot handle.
   `stdlib_models="legacy"` keeps the old behaviour.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
