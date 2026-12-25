@@ -12,10 +12,10 @@ take over the component naming without touching the callers.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Any, get_args, get_origin
+from typing import Any
 
 from ._config import ResolvedPagination
-from ._page import LINK_RELATIONS, CursorPage, Page, schema_name
+from ._page import LINK_RELATIONS, CursorPage, page_type, schema_name
 
 _INT: dict[str, Any] = {"type": "integer"}
 _NULLABLE_INT: dict[str, Any] = {"type": ["integer", "null"]}
@@ -29,17 +29,6 @@ _CAMEL: dict[str, str] = {
     "next_cursor": "nextCursor",
     "prev_cursor": "prevCursor",
 }
-
-
-def page_type(annotation: Any) -> tuple[type, Any] | None:
-    """``Page[T]`` → ``(Page, T)``; ``CursorPage`` → ``(CursorPage, None)``; else ``None``."""
-    origin = get_origin(annotation)
-    if origin in (Page, CursorPage):
-        args = get_args(annotation)
-        return origin, args[0] if args else None
-    if annotation in (Page, CursorPage):
-        return annotation, None
-    return None
 
 
 def parameters(plan: Any) -> list[dict[str, Any]]:

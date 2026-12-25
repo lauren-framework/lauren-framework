@@ -124,6 +124,8 @@ on decorators.
 | Path                              | Contract                                     |
 | --------------------------------- | -------------------------------------------- |
 | `lauren/__init__.py`              | Public API surface + `__all__`               |
+| `lauren/_loaded.py`               | `loaded(name)`: the module of an optional subsystem when something imported it, else `None`; a leaf without lauren imports |
+| `lauren/_optional.py`             | Factory hooks of the optional subsystems (channels, scheduling, health, cache, stores, config, commands, gateways, pagination): "nothing declared" while the subsystem is not imported, the real hook otherwise |
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
@@ -132,6 +134,7 @@ on decorators.
 | `lauren/_eager.py`                | `start_task`: eager tasks on Python 3.12+, scheduled ones on 3.11; used by the channel outbox and concurrent WebSocket frames |
 | `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
 | `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
+| `lauren/_http/_early_hints.py`     | `103 Early Hints`: `Link`, `@early_hints` and the `send` behind `request.send_early_hints(...)` |
 | `lauren/_http/`                   | Validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` (`_conditional`), per-route policy + the post-handler dispatch step (`_policy`) |
 | `lauren/_staticfiles.py`          | `StaticFilesModule`: stat-based streamed delivery, index / SPA fallback / precompressed / immutable, dotfile + symlink policy |
 | `lauren/_di/__init__.py`          | DI container, provider graph, cycles; `_GeneratorContextWrapper` for generator provider lifecycle |
@@ -171,7 +174,7 @@ on decorators.
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
-| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
+| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + pydantic error translation), `_msgspec_errors`, `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
@@ -256,6 +259,14 @@ headers, host allow-list, ...) and the log pipeline are part of the framework:
 `lauren.middlewares` and `lauren.logging`. Do not hand-roll them in examples or
 skills. They add no required dependency, and `import lauren` does not load them;
 keep it that way (`tests/unit/test_builtin_packages.py`).
+
+The same goes for the optional subsystems. A public name of one (`Channels`, `cron`, `reflect_routes`, ...) is
+listed twice in `lauren/__init__.py`, in the `TYPE_CHECKING` block and in `_LAZY_MODULES`, and loads on first
+use. Core modules never import such a subsystem at module level: a factory hook goes through
+`lauren/_optional.py`, which skips it when nothing imported the subsystem. Whatever an app uses must be loaded
+before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgspec
+follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
+them only to build something for a type of theirs.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one

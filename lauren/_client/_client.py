@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, TypeVar, overload
 
-from ..reflect._plan import RoutePlan, compiled_app, plan_from_handler, resolve_route
+# The package before its submodule: one import-lock order for every thread.
+from ..reflect import RoutePlan
+from ..reflect._plan import compiled_app, plan_from_handler, resolve_route
 from ._contract import ClientContract
 from ._decode import ApiStream, ResponseDecoder, SyncApiStream, error_registry
 from ._encode import Wire, build_request

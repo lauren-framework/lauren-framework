@@ -42,15 +42,11 @@ from typing import (
 
 from .exceptions import ExtractorError
 from .extractors import ExtractionMarker
+from ._validation import pydantic_installed
 
 
-# Computed once at startup; kept as a patchable module-level flag for tests.
-try:
-    import pydantic as _pydantic_mod  # noqa: F401
-
-    _PYDANTIC_AVAILABLE = True
-except ImportError:
-    _PYDANTIC_AVAILABLE = False
+# Computed once, without importing pydantic; kept as a patchable module-level flag for tests.
+_PYDANTIC_AVAILABLE = pydantic_installed()
 
 
 def _pydantic_available() -> bool:

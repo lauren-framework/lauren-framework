@@ -49,6 +49,7 @@ from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_level
 from ._routing import RouteEntry, Router, raw_routing_path
 from ._routing._compose import describe_conflict
 from ._routing._converters import is_builtin_converter
+from ._modules._routing import register_policy_providers
 from .decorators import (
     USE_ENCODER,
     USE_EXCEPTION_HANDLERS,
@@ -633,7 +634,7 @@ def compile_gateways(
         policy_classes = list(class_guards + class_interceptors + connect_guards + connect_interceptors)
         for compiled_message in messages.values():
             policy_classes.extend(compiled_message.guards + compiled_message.interceptors)
-        _register_policy_providers(container, policy_classes)
+        register_policy_providers(container, policy_classes)
 
         compiled = CompiledGateway(
             controller_cls=cls,
@@ -817,24 +818,6 @@ def _denial_reason(app: Any, guard_cls: type) -> str:
             "deny_error of WebSocket guard %s failed; closing without a reason", guard_cls.__name__
         )
         return ""
-
-
-def _register_policy_providers(container: DIContainer, classes: Iterable[type]) -> None:
-    """Register guard and interceptor classes with the container.
-
-    A class named in ``@use_guards`` / ``@use_interceptors`` is auto-marked
-    ``@injectable`` (singleton) and registered without an owning module —
-    exactly what the HTTP compiler does for route guards.
-    """
-    from ._asgi import _ensure_injectable as _ensure_policy_injectable  # noqa: PLC0415
-
-    registered = {p.cls for p in container.all_providers()}
-    for policy_cls in classes:
-        if policy_cls in registered:
-            continue
-        _ensure_policy_injectable(policy_cls)
-        container.register(policy_cls)
-        registered.add(policy_cls)
 
 
 def _iter_ws_controllers(module_graph: Any) -> Iterable[type]:
@@ -1616,11 +1599,27 @@ async def handle_websocket(
     # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
     accepted = ws_ctx is not None and ws.connected
     signals = ws_ctx._obs.signals if ws_ctx is not None else None
+
+    def _closed_event(close_code: int | None) -> WebSocketClosed | None:
+        """The event that ends the connection, or ``None`` when nobody is to be told."""
+        if not accepted or signals is None or not signals.wants(WebSocketClosed):
+            return None
+        assert ws_ctx is not None
+        duration = _time.perf_counter() - ws_ctx.started_at
+        return WebSocketClosed(context=ws_ctx, close_code=close_code, duration_s=duration)
+
     if accepted and signals is not None and signals.wants(WebSocketConnected):
         try:
-            await signals.emit(WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol))
+            await signals._emit_to_all(
+                WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol)
+            )
         except asyncio.CancelledError:  # the frame loop's cleanup is not armed yet
-            await _release_connection(ws, container, request_cache)
+            try:
+                await _release_connection(ws, container, request_cache)
+            finally:
+                event = _closed_event(ws.close_code or _CANCELLED_CLOSE_CODE)
+                if event is not None:
+                    signals.emit_sync(event)
             raise
 
     # ---- Message dispatch loop ----
@@ -1681,6 +1680,7 @@ async def handle_websocket(
             )
 
     disconnect_reason: WebSocketDisconnect | None = None
+    cancelled = False
     limits = gateway.limits
     limiter = (
         RateLimiter(limits.messages_per_second, limits.bucket_capacity)
@@ -1754,53 +1754,64 @@ async def handle_websocket(
                     await _on_frame_error(exc)
                 finally:
                     ws._busy = False
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
         try:
-            # The heartbeat and the reader's stop watcher end with the loop.
-            if reader is not None:
-                reader.close()
-            if heartbeat_task is not None:
-                heartbeat_task.cancel()
-                await asyncio.gather(heartbeat_task, return_exceptions=True)
-            # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
-            if runner is not None:
-                await runner.close()
-            # ---- @on_disconnect + scope cleanup ----
             try:
-                if gateway.on_disconnect is not None:
-                    await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
-            except Exception:
-                import logging as _logging
-
-                _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
-            # If the loop exited without peer disconnect, ensure we emitted
-            # a close frame so the client doesn't hang.
-            if ws.connected:
+                # The heartbeat and the reader's stop watcher end with the loop.
+                if reader is not None:
+                    reader.close()
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
+                # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
+                if runner is not None:
+                    await runner.close()
+                # ---- @on_disconnect + scope cleanup ----
                 try:
-                    await ws.close(code=1000)
+                    if gateway.on_disconnect is not None:
+                        await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
                 except Exception:
-                    pass
+                    import logging as _logging
+
+                    _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
+                # If the loop exited without peer disconnect, ensure we emitted
+                # a close frame so the client doesn't hang.
+                if ws.connected:
+                    try:
+                        await ws.close(code=_CANCELLED_CLOSE_CODE if cancelled else 1000)
+                    except Exception:
+                        pass
+            finally:
+                await _release_connection(ws, container, request_cache)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await _release_connection(ws, container, request_cache)
-
-        # Publish the disconnect code on the app logger for observability.
-        close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
-        logger.log(
-            f"WebSocket closed {path} code={close_code}",
-            context="WebSocket",
-            path=path,
-            code=close_code,
-        )
-        if accepted and signals is not None and signals.wants(WebSocketClosed):
-            assert ws_ctx is not None
-            await signals.emit(
-                WebSocketClosed(
-                    context=ws_ctx,
-                    close_code=close_code,
-                    duration_s=_time.perf_counter() - ws_ctx.started_at,
-                )
+            # Reached even when the cleanup itself was cancelled.
+            close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
+            if close_code is None and cancelled:
+                close_code = _CANCELLED_CLOSE_CODE
+            # Publish the disconnect code on the app logger for observability.
+            logger.log(
+                f"WebSocket closed {path} code={close_code}",
+                context="WebSocket",
+                path=path,
+                code=close_code,
             )
+            closed = _closed_event(close_code)
+            if closed is not None:
+                assert signals is not None
+                if cancelled:
+                    signals.emit_sync(closed)  # a listener must not hold up the cancellation
+                else:
+                    await signals._emit_to_all(closed)
 
+
+#: The close code of a connection whose task was cancelled: "going away" (RFC 6455 §7.4.1).
+_CANCELLED_CLOSE_CODE = 1001
 
 #: ``_Reader.next`` result: no frame arrived within ``idle_timeout``.
 _IDLE: Any = object()

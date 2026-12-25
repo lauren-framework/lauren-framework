@@ -1,7 +1,7 @@
 """An ``@auth(*roles)`` composite across controllers and routes (F23 §13).
 
 One reusable decorator built with ``compose`` attaches an authentication
-guard, a roles guard and typed roles; ``IsPublic`` exempts routes; the
+guard, a roles guard and typed roles; ``is_public`` exempts routes; the
 principal travels from the guard to handlers through a ``StateKey`` with no
 string literals at the call sites.
 """
@@ -34,8 +34,8 @@ from lauren.reflect import reflect_composed
 from lauren.testing import TestClient
 from lauren.types import ExecutionContext
 
-Roles = MetadataSetKey[str]("e2e.roles")
-IsPublic = MetadataKey[bool]("e2e.is_public", default=False)
+required_roles = MetadataSetKey[str]("e2e.roles")
+is_public = MetadataKey[bool]("e2e.is_public", default=False)
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ class TokenGuard:
     deny_error = UnauthorizedError
 
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IsPublic):
+        if ctx.get_metadata(is_public):
             return True
         principal = _TOKENS.get(ctx.request.headers.get("authorization", "").removeprefix("Bearer "))
         if principal is None:
@@ -71,9 +71,9 @@ class TokenGuard:
 @injectable()
 class RolesGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IsPublic):
+        if ctx.get_metadata(is_public):
             return True
-        required = ctx.get_metadata(Roles)
+        required = ctx.get_metadata(required_roles)
         principal = ctx.request.state.get(CurrentUser)
         return principal is not None and set(required) <= principal.roles
 
@@ -81,10 +81,10 @@ class RolesGuard:
 def auth(*roles: str) -> Any:
     """Require a token and every listed role."""
     reject_bare_usage("auth", roles[0] if roles else None)
-    return compose(use_guards(TokenGuard, RolesGuard), Roles(*roles), name=f"auth{roles!r}")
+    return compose(use_guards(TokenGuard, RolesGuard), required_roles(*roles), name=f"auth{roles!r}")
 
 
-public = compose(IsPublic(True), name="public")
+public = compose(is_public(True), name="public")
 
 
 @auth("auditor")
@@ -95,7 +95,7 @@ class ReportsController:
         return {"viewer": user.name}
 
     @post("/purge")
-    @Roles("admin")
+    @required_roles("admin")
     async def purge(self, user: User) -> dict:
         return {"purged_by": user.name}
 

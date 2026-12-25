@@ -484,11 +484,18 @@ class WebSocketMessageHandled(LifecycleEvent):
 
 @dataclass
 class WebSocketClosed(LifecycleEvent):
-    """Emitted after a connection's ``@on_disconnect`` hook ran and its scope was finalised."""
+    """Emitted once for every :class:`WebSocketConnected`, however the connection ended.
+
+    That is after the ``@on_disconnect`` hook ran and the connection's scope was
+    finalised. When the connection's task is cancelled (a server shutting down),
+    that cleanup may be cut short; the event follows it all the same, and async
+    listeners run as tasks of their own so that they do not delay the cancellation.
+    """
 
     #: The connection's :class:`~lauren.RequestContext`.
     context: Any = None
-    #: The close code (``None`` when it never became known).
+    #: The code the client or the server closed with. ``1001`` (going away) when the task was
+    #: cancelled first, even if no close frame could be sent; ``None`` when no code became known.
     close_code: int | None = None
     #: Seconds from the upgrade to this event.
     duration_s: float = 0.0
@@ -683,6 +690,25 @@ class SignalBus:
                 # silently lost.
                 self._log_listener_error(fn, event, exc)
 
+    async def _emit_to_all(self, event: LifecycleEvent) -> None:
+        """:meth:`emit`, but a cancellation does not skip the listeners still to be called.
+
+        For events that come in pairs: whoever saw the first must see the second.
+        When the task is cancelled while a listener runs, the later ones are
+        called as :meth:`emit_sync` does, and the cancellation propagates.
+        """
+        listeners = self._listeners_for(event)
+        for index, fn in enumerate(listeners):
+            try:
+                result = fn(event)
+                if _inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                self._call_now(listeners[index + 1 :], event)
+                raise
+            except Exception as exc:
+                self._log_listener_error(fn, event, exc)
+
     def emit_sync(self, event: LifecycleEvent) -> None:
         """Synchronous variant of :meth:`emit`.
 
@@ -693,8 +719,15 @@ class SignalBus:
         loop just to run a listener, because doing so would subtly
         break applications that rely on a specific loop policy.
         """
-        if not self._listeners:
-            return
+        if self._listeners:
+            self._call_now(self._listeners_for(event), event)
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _listeners_for(self, event: LifecycleEvent) -> list[Listener]:
+        """A snapshot of the listeners ``event`` reaches, in the order :meth:`emit` calls them."""
         listeners: list[Listener] = []
         for base in type(event).__mro__:
             registered = self._listeners.get(base)
@@ -702,6 +735,10 @@ class SignalBus:
                 listeners.extend(registered)
             if base is LifecycleEvent:
                 break
+        return listeners
+
+    def _call_now(self, listeners: list[Listener], event: LifecycleEvent) -> None:
+        """Call sync listeners inline and start async ones as tasks; awaits nothing."""
         for fn in listeners:
             try:
                 result = fn(event)
@@ -718,10 +755,6 @@ class SignalBus:
                             result.close()
             except Exception as exc:
                 self._log_listener_error(fn, event, exc)
-
-    # ------------------------------------------------------------------
-    # Internals
-    # ------------------------------------------------------------------
 
     def _log_listener_error(self, fn: Listener, event: LifecycleEvent, exc: BaseException) -> None:
         """Record a listener failure without escalating it."""

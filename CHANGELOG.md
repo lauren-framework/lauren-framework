@@ -34,6 +34,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
   and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
   imported.
+- `103 Early Hints`: `await request.send_early_hints(Link.preload("/app.css", as_="style"))` tells the browser what to
+  load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
+  needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
+  `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
 
 ### Changed
 
@@ -85,11 +89,33 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   their first wait instead of on the event loop's next turn. A handler that never waits has therefore answered before
   the next frame is read, so a `$cancel` sent right behind such a frame finds nothing to cancel. Order, limits,
   `send_timeout`, slow-consumer handling and shutdown are unchanged, and an idle connection still holds no writer task.
+- `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
+  stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
+  static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
+  an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
+  modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
+  the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
+  once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
+  the option types passed as `localns`.
+- `import lauren` no longer loads an installed pydantic. It loads when the app first needs it (its own models, a
+  streamed response or `PydanticEncoder()`), and by the end of startup. With pydantic installed, `import lauren` goes
+  from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
+  without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
+  now loads the form parser at startup instead of on its first request.
 
 ### Fixed
 
 - `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
   `asyncio.eager_task_factory`.
+- `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
+  cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
+  cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
+  `WebSocketClosed` listener no longer holds up the cancellation: async listeners then run as tasks of their own.
+- `@app.get` and the other route decorators of `Lauren` no longer modify a function whose first parameter is `self`. It
+  was renamed and given the route's metadata, and registering it on two routes failed at startup with
+  `RouterConflictError`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

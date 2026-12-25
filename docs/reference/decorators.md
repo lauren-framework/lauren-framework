@@ -126,6 +126,12 @@ Guide: [Conditional Requests & Cache-Control](../guides/conditional-requests.md)
 
 ::: lauren.IfMatch
 
+## Early hints
+
+Guide: [103 Early Hints](../guides/early-hints.md).
+
+::: lauren.early_hints
+
 ## Lifecycle
 
 ::: lauren.post_construct

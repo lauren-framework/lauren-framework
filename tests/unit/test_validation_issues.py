@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from lauren._schema._backends import msgspec_loc, translate_msgspec, translate_pydantic
+from lauren._schema._backends import translate_pydantic
 from lauren._schema._issues import (
     MAX_MESSAGE_LENGTH,
     MISSING,
@@ -16,6 +16,7 @@ from lauren._schema._issues import (
     jsonable,
     make_issue,
 )
+from lauren._schema._msgspec_errors import msgspec_loc, translate_msgspec
 from lauren._schema._params import param_loc_root, synthesize_issues
 from lauren.exceptions import ExtractorError, ExtractorFieldError
 from lauren.extractors import Extraction, FieldDescriptor
