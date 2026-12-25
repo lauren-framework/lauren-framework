@@ -70,6 +70,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `UploadFile` for single and multi-file multipart uploads, mixed forms with `Form[T]`, optional files, Unicode filenames.
 
+-   :material-file-edit-outline: [__Partial Updates (JSON Merge Patch)__](merge-patch.md)
+
+    ---
+    `MergePatch[Model]` applies a `PATCH` body to the current instance and validates the result; absent and `null` stay distinct.
+
 -   :material-file-download-outline: [__File Responses & XML__](file-responses.md)
 
     ---
@@ -149,6 +154,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     `current_context()` and the injectable `RequestContext` (request id, route template, trace, baggage), `ObservabilityConfig`, `RequestRouted` / `RequestFinished` and WebSocket events, W3C trace propagation, phase timings and `Server-Timing`.
+
+-   :material-chart-line: [__Prometheus Metrics__](metrics.md)
+
+    ---
+    `MetricsModule.for_root()` from `lauren.metrics`: request count, latency, size and in-flight by route template, a scrape endpoint, and an injectable registry with bounded cardinality. No dependency.
 
 -   :material-signal: [__Signals & Lifecycle Events__](signals.md)
 

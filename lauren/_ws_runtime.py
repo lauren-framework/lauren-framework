@@ -1099,6 +1099,12 @@ def _compile_ws_signature(
             continue
 
         # Rule 4: declared extractor marker — trust the parser.
+        if source == "merge_patch":
+            raise UnresolvableParameterError(
+                f"parameter {name!r} of {controller_cls.__name__}.{fn.__name__}: MergePatch reads an HTTP "
+                "request body; a WebSocket handler takes Json[...]",
+                detail={"class": controller_cls.__name__, "handler": fn.__name__, "param": name},
+            )
         if source is not None:
             marker_ext = Extraction(
                 name=name,

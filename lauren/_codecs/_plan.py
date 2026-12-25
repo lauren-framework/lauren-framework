@@ -46,8 +46,11 @@ FORM_MEDIA_TYPES: tuple[str, ...] = ("application/x-www-form-urlencoded", "multi
 MULTIPART_MEDIA_TYPES: tuple[str, ...] = ("multipart/form-data",)
 #: ``ContentConfig(malformed_body_status=...)`` values.
 MALFORMED_BODY_STATUSES: tuple[int, ...] = (422, 400)
+#: What a ``MergePatch[Model]`` parameter accepts: RFC 7396's type, and plain JSON for
+#: clients that cannot set another one.
+MERGE_PATCH_MEDIA_TYPES: tuple[str, ...] = ("application/merge-patch+json", "application/json")
 #: Extraction sources that read the request body.
-_BODY_SOURCES = frozenset({"json", "form", "bytes", "byte_stream", "upload_file", "stream"})
+_BODY_SOURCES = frozenset({"json", "merge_patch", "form", "bytes", "byte_stream", "upload_file", "stream"})
 
 
 def _invalid(message: str, **detail: Any) -> StartupError:
@@ -517,6 +520,14 @@ def compile_route_content(
             detail={"reason": "invalid_form_consumes", "route": route, "handler": handler},
         )
 
+    decoded = not sources.isdisjoint(("json", "merge_patch"))
+    if "merge_patch" in sources and declared and not all(is_json_media(media) for media in declared):
+        raise StartupError(
+            f"{route} ({handler}) takes a MergePatch but consumes={tuple(declared)!r} "
+            "names a media type that is not JSON",
+            detail={"reason": "invalid_merge_patch_consumes", "route": route, "handler": handler},
+        )
+
     # --- consumes + gate ---
     gate: ContentGate | None = None
     if "upload_file" in sources or (form_plan is not None and form_plan.requires_multipart):
@@ -544,7 +555,16 @@ def compile_route_content(
             strict=True,
             label=label,
             method=method,
-            registry=registry if "json" in sources else None,
+            registry=registry if decoded else None,
+        )
+    elif "merge_patch" in sources:
+        consumes = MERGE_PATCH_MEDIA_TYPES
+        gate = ContentGate(
+            consumes,
+            strict=True,
+            label="a JSON merge patch (application/merge-patch+json)",
+            method=method,
+            registry=registry,
         )
     elif form_plan is not None and not form_plan.legacy_urlencoded:
         consumes = FORM_MEDIA_TYPES
@@ -574,11 +594,11 @@ def compile_route_content(
             )
 
     # --- decoding of JSON-body parameters ---
-    if "json" in sources:
+    if decoded:
         decoding = _compile_decoding(runtime, declared, route=route, handler=handler)
         for ext in extractions:
             plan = getattr(ext, "compiled", None)
-            if ext.source == "json" and plan is not None and hasattr(plan, "decoding"):
+            if ext.source in ("json", "merge_patch") and plan is not None and hasattr(plan, "decoding"):
                 plan.decoding = decoding
 
     # --- produces + negotiation ---
@@ -650,6 +670,7 @@ __all__ = [
     "FORM_MEDIA_TYPES",
     "JSON_MEDIA_TYPES",
     "MALFORMED_BODY_STATUSES",
+    "MERGE_PATCH_MEDIA_TYPES",
     "MULTIPART_MEDIA_TYPES",
     "BodyDecoding",
     "CodecEncoder",

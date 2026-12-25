@@ -9,6 +9,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
+  `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
+  from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
+  `application/merge-patch+json` and `application/json`, and OpenAPI describes a `<Model>Patch` body.
 - `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
   `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
   flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
@@ -25,8 +29,30 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
+- `lauren.metrics` (`docs/guides/metrics.md`): `MetricsModule.for_root()` records request count, duration, response size
+  and requests in flight, plus WebSocket connections, labelled by method, route template and status, and serves them at
+  `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
+  and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
+  imported.
 
 ### Changed
+
+- The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
+  (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
+
+  | Route | Before | After | Change |
+  |---|---|---|---|
+  | plain `GET` returning a dict | 26.2 | 16.9 | -36 % |
+  | path parameter and an injected singleton | 32.3 | 21.9 | -32 % |
+  | JSON body `POST` (Pydantic model) | 36.8 | 26.6 | -28 % |
+  | route guard and global middleware | 34.8 | 23.1 | -34 % |
+
+  Function calls per request, which do not depend on machine load, went from 201 to 151, 231 to 179, 255 to 203 and
+  256 to 185.
+
+  The DI container picks the provider of a token once per module instead of on every resolution, the stdlib JSON
+  encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
+  unchanged.
 
 - WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
   message, median of 12 interleaved runs, Python 3.12):

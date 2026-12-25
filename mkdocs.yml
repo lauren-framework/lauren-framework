@@ -180,6 +180,7 @@ nav:
     - Pipes: guides/pipes.md
     - File Uploads: guides/file-uploads.md
     - Content Negotiation & Body Limits: guides/content-negotiation.md
+    - Partial Updates (JSON Merge Patch): guides/merge-patch.md
     - File Responses & XML: guides/file-responses.md
     - Conditional Requests & Cache-Control: guides/conditional-requests.md
     - Custom Responses: guides/custom-responses.md
@@ -198,6 +199,7 @@ nav:
     - Typed Streaming: guides/typed-streaming.md
     - Request Deadlines & Client Disconnects: guides/request-deadlines.md
     - Request Context & Observability: guides/observability.md
+    - Prometheus Metrics: guides/metrics.md
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md
@@ -256,6 +258,7 @@ nav:
     - Logging: reference/logging.md
     - Middlewares: reference/middlewares.md
     - Health: reference/health.md
+    - Metrics: reference/metrics.md
     - Events: reference/events.md
     - Testing: reference/testing.md
     - Client: reference/client.md
