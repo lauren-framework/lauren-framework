@@ -23,13 +23,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
-  handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
-  `datetime`, `true` is not an `int`. With Pydantic installed too, these rules now apply to payloads and items that
-  Pydantic does not check:
+  handler as before, unconverted. What Pydantic accepts is not refused, such as a Unix timestamp for a `datetime` or
+  `true` for an `int`. With Pydantic installed too, this check now applies to payloads and items that Pydantic does not
+  validate:
     - `Discriminated[A | B, "key"]`, where only the tag was checked.
     - Types that contain a `msgspec.Struct`, in all their fields. For a dataclass with a Struct and a field
-      `when: datetime`, `"when": 1700000000` reached the handler and is now refused. Send an ISO 8601 string.
-    - Other types that Pydantic cannot handle.
+      `when: datetime`, `"when": "tomorrow"` reached the handler and is now refused.
+    - Other types that Pydantic cannot handle and lauren can.
 
   `stdlib_models="legacy"` keeps the old behaviour. Affected: 1.0.0 to 1.16.1, `Discriminated` since 1.5.0, which added
   it. Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under
