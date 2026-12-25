@@ -13,6 +13,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
   characters.
+- Finding the mounted application for a request takes the same work for one mount and for a hundred. Before, every
+  request tried each mount in turn. The same mount is chosen as before.
 
 ## [1.16.0] - 2026-12-25
 

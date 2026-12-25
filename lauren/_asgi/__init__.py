@@ -1365,6 +1365,9 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # What a request reads: the application of each prefix, the length of the shortest prefix
+        # and the one after the longest.
+        self._mount_index: tuple[dict[str, Any], int, int] = ({}, 0, 1)
         # The same mounts in registration order (with their lifespan flag) and
         # the sub-applications this app started — see ``_mounts.py``.
         self._mount_log: list[tuple[str, Any, bool]] = []
@@ -1742,6 +1745,9 @@ class LaurenApp:
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
         self._mounts.sort(key=lambda t: len(t[0]), reverse=True)
+        table = self._mount_index[0]
+        table.setdefault(path, app)  # of two mounts at one prefix, the first gets the requests
+        self._mount_index = (table, len(self._mounts[-1][0]), len(self._mounts[0][0]) + 1)
 
     @property
     def mounts(self) -> list[tuple[str, Any]]:
@@ -3333,13 +3339,18 @@ class LaurenApp:
             # Match mounts against the app-relative path, not an unstripped
             # ``root_path=``. The public root is inherited by the child.
             raw, mount_root = self._split_root(scope)
-            original_root = scope.get("root_path") or ""
-            own_prefix = (
-                mount_root[len(original_root) :] if mount_root.startswith(original_root) else mount_root
-            )
-            for prefix, sub in self._mounts:
-                if raw == prefix or raw.startswith(prefix + "/"):
-                    stripped = raw[len(prefix) :] or "/"
+            # A mount serves its prefix and what follows it after a slash. Look up the path itself,
+            # then the path up to each slash, from the longest prefix any mount has to the shortest.
+            table, shortest, limit = self._mount_index
+            end = len(raw)
+            if end >= limit:
+                end = raw.rfind("/", 0, limit)
+            while end >= shortest:
+                prefix = raw[:end]
+                sub = table.get(prefix)
+                if sub is not None:
+                    own_prefix = mount_root.removeprefix(scope.get("root_path") or "")
+                    stripped = raw[end:] or "/"
                     # A trusted proxy's view travels to the sub-app in its scope.
                     child_scope = dict(self._forwarded_scope(scope, self._proxy) if self._proxy else scope)
                     child_scope["path"] = stripped
@@ -3352,6 +3363,7 @@ class LaurenApp:
                     finally:
                         _observe.exit_mount(_mount_token)
                     return
+                end = raw.rfind("/", 0, end)
         if scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
             return
