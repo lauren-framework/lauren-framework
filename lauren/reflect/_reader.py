@@ -287,11 +287,14 @@ def reflect_routes(cls: type) -> tuple[ReflectedRoute, ...]:
 def reflect_ws_messages(cls: type) -> tuple[ReflectedWsMessage, ...]:
     """Return all ``@on_message`` declarations on *cls*.
 
-    Reads only from ``cls.__dict__`` — inherited messages are NOT included.
+    Reads only what *cls* itself declares — inherited messages are NOT included.
+    A ``@socketio_controller`` class reports the framework's ``"*"`` handler.
     Returns an empty tuple when *cls* has no ``@on_message`` methods.
     """
+    from ..websockets import own_gateway_members  # noqa: PLC0415
+
     result: list[ReflectedWsMessage] = []
-    for val in cls.__dict__.values():
+    for val in own_gateway_members(cls).values():
         msg_metas: list[Any] | None = getattr(val, _WS_ON_MESSAGE, None)
         if not msg_metas:
             continue

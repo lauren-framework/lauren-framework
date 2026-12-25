@@ -370,17 +370,17 @@ This is :func:`@ws_controller <lauren.ws_controller>` with
 
 1. discovers every method marked with :func:`on_socketio_event` and reads
    each handler's arity once,
-2. attaches ``@on_connect`` / ``@on_message("*")`` / ``@on_disconnect``
-   methods that translate the protocol's connection lifecycle and Socket.IO
-   packets into calls of those handlers,
+2. attaches the resulting event table to the class as metadata,
 3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
    WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
    like any hand-written gateway.
 
-The synthesised hooks live on the class's own ``__dict__``, never on a
-parent class, so the framework rule "inheritance does NOT propagate
-metadata" is preserved. The runtime holds no Socket.IO special case: the
-wire format arrives entirely through the protocol.
+The class gains metadata only, no methods. At startup the framework reads the
+event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
+``@on_disconnect`` hooks that translate the protocol's connection lifecycle
+and Socket.IO packets into calls of those handlers. A subclass must be
+decorated itself to be a gateway. The runtime holds no Socket.IO special
+case: the wire format arrives entirely through the protocol.
 
 ### `on_socketio_event`
 

@@ -108,6 +108,9 @@ WS_ON_CONNECT = "__lauren_ws_on_connect__"
 WS_ON_DISCONNECT = "__lauren_ws_on_disconnect__"
 WS_ON_MESSAGE = "__lauren_ws_on_message__"
 WS_ON_ERROR = "__lauren_ws_on_error__"
+#: Class metadata whose ``hooks`` mapping (name to hook function) the framework adds to the
+#: gateway's own hooks, so a decorator can supply dispatch without adding methods to the class.
+WS_HOOK_PROVIDER = "__lauren_ws_hook_provider__"
 
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1223,18 @@ def own_ws_controller_meta(cls: type) -> WsControllerMeta:
     )
 
 
+def own_gateway_members(cls: type) -> dict[str, Any]:
+    """Return ``cls``'s own attributes plus the hooks its :data:`WS_HOOK_PROVIDER` supplies.
+
+    Startup and introspection only; the class itself is not modified.
+    """
+    members = dict(cls.__dict__)
+    provider = members.get(WS_HOOK_PROVIDER)
+    if provider is not None:
+        members.update(provider.hooks)
+    return members
+
+
 def discover_ws_hooks(cls: type) -> dict[str, Any]:
     """Walk a gateway class and collect its connect/message/disconnect hooks.
 
@@ -1248,7 +1263,7 @@ def discover_ws_hooks(cls: type) -> dict[str, Any]:
     # Values: (unwrapped_fn, binding_tag, raw_descriptor)
     resolved: dict[str, tuple[Any, str, Any]] = {}
     for klass in cls.__mro__:
-        for attr_name, raw in klass.__dict__.items():
+        for attr_name, raw in own_gateway_members(klass).items():
             if attr_name in resolved:
                 continue
             fn, binding = _unwrap_handler_descriptor(raw)
