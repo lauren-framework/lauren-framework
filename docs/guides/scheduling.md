@@ -213,7 +213,7 @@ Decorators:
 
 | Decorator | Semantics |
 |---|---|
-| `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)` | `"fixed_rate"` fires on a grid anchored at startup (`READY`) plus `initial_delay` — the first run is `initial_delay` seconds after startup; `"fixed_delay"` waits `seconds` after each run completes |
+| `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)` | `"fixed_rate"` fires on a grid anchored at startup (`READY`) plus `initial_delay` — the first run is `initial_delay` seconds after startup; `"fixed_delay"` waits `seconds` after each run completes. Exclusive jobs on a shared lock [fire at fixed times](#exclusive-intervals) |
 | `@cron(expression, *, tz=None, ...)` | Next fire computed in `tz` (default: the `ScheduleModule` time zone) |
 | `@run_once(delay=0, ...)` | Fires once, `delay` seconds after `READY` |
 
@@ -228,7 +228,7 @@ Common options (all three decorators):
 | `jitter` | `0` | A uniform random `0..jitter` second delay per fire (spreads multi-worker load; the grid does not drift) |
 | `misfire` | `"coalesce"` | If the scheduler wakes more than `misfire_grace` late: `"coalesce"` runs once now for the latest missed fire; `"skip"` waits for the next fire (`JobSkipped(reason="misfire")`) |
 | `misfire_grace` | `min(60 s, period)` | Lateness that still counts as on time |
-| `exclusive` | `False` | Take the `SchedulerLock` for each fire so one worker runs it |
+| `exclusive` | `False` | Take the `SchedulerLock` for each fire so one worker runs it ([several workers](#multiple-workers)) |
 | `enabled` | `True` | Static switch |
 
 Seconds-valued options also accept a `datetime.timedelta`. Stacking
@@ -397,36 +397,91 @@ readiness signal for a service whose restarts are exhausted.
 * **`exclusive=True` with a shared lock.** For each fire the scheduler calls
   `lock.acquire("lauren:job:{name}:{fire_time_iso}", ttl=...)` and skips the
   run (`JobSkipped(reason="locked")`) when another worker holds it. The key
-  names one fire time and is held until the TTL (the job's `timeout`, else
-  `min(period, 1 h)`) runs out, so a worker that wakes late cannot re-run it
-  and a crashed holder blocks nothing for long. The default
+  names one fire time and is held until after the next fire, for at least an
+  hour, so a worker that gets to a fire late does not run it again. It blocks
+  no other fire ([what is guaranteed](#what-exclusive-guarantees)). The default
   `InMemorySchedulerLock` is per process — the app logs one INFO line at
-  startup saying so. Cron jobs suit this best; interval grids differ per
-  worker.
+  startup saying so.
 * **A dedicated process**: serve HTTP with `ScheduleModule.for_root(enabled=False)`
   (or `LaurenFactory.create(..., scheduler=False, hosted_services=False)`) and
   run one scheduler process.
 * **An external scheduler** (a Kubernetes `CronJob`) running a one-off command
   for heavy or critical work.
 
-A shared lock needs only two methods. A Redis sketch until a store-backed lock
-ships:
+### What `exclusive` guarantees
+
+While all workers reach the same lock, one fire of a `@cron` or `@interval` job runs at most once. That holds with any
+`jitter` and `timeout`, for a worker whose event loop was blocked or whose machine was suspended, after a restart, and
+for clocks up to five minutes apart. It does not hold in these cases:
+
+* The shared store loses the claim, for example because it was restarted without its data or evicted the key.
+* The clocks of two workers differ by more than five minutes.
+* `@run_once` jobs and intervals with `mode="fixed_delay"` count from the start or the last run of each worker, so every
+  worker has its own fires.
+
+At most once also means that a fire is lost when its worker crashes after claiming it; the next fire runs as usual. A
+fire that waited so long that its claim may have run out is skipped with `JobSkipped(reason="misfire")`. This happens
+with `overlap="queue"`, when the run before takes more than an hour (for intervals under two seconds: 1,000 fires) and
+longer than the time to the next fire, to a `@run_once` job that is a week late, and once after a machine slept through
+more than 10,000 fires.
+
+### Exclusive intervals
+
+An ordinary `@interval` job counts from the start of its worker. With `exclusive=True` and a shared lock, that would give
+every worker its own fires. Such a job therefore fires at fixed times: the multiples of its interval since 1970-01-01
+UTC. `seconds=60` fires at second 0 of every minute, `seconds=86400` at 00:00 UTC.
+
+* It does not run when a worker starts, but at the next of these times, at least `initial_delay` seconds later. A deploy
+  therefore causes no extra run. For work at the start of each worker, use a `@run_once` job.
+* An interval that does not divide a day, such as seven hours, keeps its length across midnight, so its times of day
+  shift. Use `@cron` for fixed times of day.
+* All exclusive jobs with the same interval fire together. Spread them with `jitter`.
+* When a deploy changes the interval, old workers keep the old times until they stop, and times that both have run once.
+  The first new fire can come sooner after the last old one than either interval.
+* With the default `InMemorySchedulerLock` there is no other worker to agree with, so the job counts from the start as
+  usual. The first run can thus come at another time in development than in production.
+
+### A lock over a `Store`
+
+`StoreSchedulerLock` is a shared lock over any [`Store`](caching.md). Give the same store to `StoresModule`, which
+starts and closes it:
 
 <!-- docs-contract: fragment -->
 ```python
-class RedisSchedulerLock:
-    def __init__(self, redis) -> None:
-        self._redis = redis
+from lauren.scheduling import ScheduleModule, StoreSchedulerLock
+from lauren.stores import StoresModule
 
-    async def acquire(self, key: str, *, ttl: float) -> bool:
-        return bool(await self._redis.set(key, "1", nx=True, px=int(ttl * 1000)))
+redis_store = RedisStore("redis://redis:6379/0")     # any Store that all workers share
 
-    async def release(self, key: str) -> None:
-        await self._redis.delete(key)
-
-
-ScheduleModule.for_root(lock=RedisSchedulerLock(redis))
+@module(
+    imports=[
+        StoresModule.for_root(default=redis_store),
+        ScheduleModule.for_root(lock=StoreSchedulerLock(redis_store)),
+    ],
+    providers=[Maintenance],
+)
+class AppModule: ...
 ```
+
+### Jobs that run longer than their interval
+
+While an exclusive job runs, `StoreSchedulerLock` also keeps the other workers from starting its next fire. A job with
+`overlap="skip"` or `"queue"` then behaves across workers as it does in one:
+
+* `"skip"`: the fire is skipped with `JobSkipped(reason="overlap")`.
+* `"queue"`: the worker that is busy runs the fire when it is done.
+* With `max_instances` above 1, as with `overlap="allow"`, runs may overlap, and only the claim on each fire counts.
+
+The lock is renewed for as long as the job runs. After a crash it is free within the TTL. If it is lost, because the
+store was unreachable or the event loop blocked for that long, the job still runs to its end, and a warning says that
+another worker may have started it. Give jobs a `timeout`: a job that hangs keeps its lock.
+
+### Your own lock
+
+A `SchedulerLock` needs only `acquire(key, *, ttl)` and `release(key)`. With these two, one worker runs each fire, but
+the next fire may start on another worker while a long run is still going. To prevent that, add
+`hold_running(key, *, ttl)`. It returns `None` when another run holds the key, and otherwise an object with
+`async release()` and a `lost` attribute, such as a [`Lock(..., renew=True)`](caching.md#locks).
 
 ---
 
