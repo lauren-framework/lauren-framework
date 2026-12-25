@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and
+  `_sio_on_disconnect` methods to the decorated class; the framework now supplies that dispatch when it compiles the
+  gateway at startup. Socket.IO behaviour is unchanged.
+
 ## [1.15.2] - 2026-12-23
 
 ### Changed
