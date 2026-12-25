@@ -408,6 +408,62 @@ BROADCAST_CLIENT = textwrap.dedent(
 )
 
 
+ARGUMENTS_SERVER = textwrap.dedent(
+    """
+    import dataclasses
+    import sys
+
+    import uvicorn
+
+    from lauren import Json, LaurenFactory, module
+    from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+
+
+    @dataclasses.dataclass
+    class File:
+        name: str
+        size: int
+
+
+    @socketio_controller("/socket.io/")
+    class Gateway:
+        @on_socketio_event("upload")
+        async def upload(
+            self, conn: SocketIOConnection, file: Json[File], data: Json[bytes], note: Json[str] | None
+        ) -> str:
+            return f"{type(file).__name__} {file.name} {file.size == len(data)} {note}"
+
+
+    @module(controllers=[Gateway])
+    class AppModule: ...
+
+
+    uvicorn.run(LaurenFactory.create(AppModule), host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+    """
+)
+
+#: Ends by itself; the time limit it is given is for a server that does not answer.
+ARGUMENTS_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const socket = io(`http://127.0.0.1:${process.argv[2]}`, { transports: ["websocket"], reconnection: false });
+    const answers = [], errors = [];
+    socket.on("error", (error) => errors.push(error));
+    socket.on("connect", async () => {
+      const data = Buffer.from([1, 2, 255]);
+      const upload = (...args) => socket.timeout(20000).emitWithAck("upload", ...args);
+      answers.push(await upload({ name: "a", size: 3 }, data));
+      answers.push(await upload({ name: "a", size: "x" }, data));
+      answers.push(await upload({ name: "a", size: 3 }));
+      socket.emit("upload");  // without a callback
+      answers.push(await upload({ name: "a", size: 3 }, data, "note", "surplus"));
+      console.log(JSON.stringify({ connected: socket.connected, answers, errors }));
+      process.exit(0);
+    });
+    """
+)
+
+
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -535,6 +591,30 @@ def test_the_official_client_multiplexes_namespaces_over_one_connection(
         "nope:refused:Invalid namespace:undefined",
         "root:ack:/ root",
     ]
+
+
+def test_the_official_client_learns_why_its_arguments_were_refused(
+    node_modules: Path, tmp_path: Path
+) -> None:
+    outcome = _outcome(node_modules, tmp_path, ARGUMENTS_SERVER, ARGUMENTS_CLIENT)
+
+    def refused(answer: dict[str, Any]) -> list[tuple[Any, ...]]:
+        assert answer["code"] == "websocket_validation_error"
+        return [(*issue["loc"], issue["type"]) for issue in answer["detail"]["issues"]]
+
+    good, bad_type, missing, with_note = outcome["answers"]
+    assert good == "File a True None"
+    assert bad_type["error"] == "validation error"
+    assert refused(bad_type) == [("args", 0, "size", "int_parsing")]
+    assert refused(missing) == [("args", 1, "missing")]
+    assert with_note == "File a True note"
+    # Every refusal is an ``error`` event too, for an emit without a callback the only sign of it.
+    assert [refused(error) for error in outcome["errors"]] == [
+        refused(bad_type),
+        refused(missing),
+        [("args", 0, "missing"), ("args", 1, "missing")],
+    ]
+    assert outcome["connected"] is True
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")

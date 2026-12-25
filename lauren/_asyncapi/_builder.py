@@ -181,6 +181,17 @@ class _AsyncAPIBuilder:
         payload: dict[str, Any] = {"type": "object", "required": required, "properties": properties}
         return payload, "application/json"
 
+    def _event_array(self, event: str, arguments: Any) -> dict[str, Any]:
+        """The ``[event, *arguments]`` array of a Socket.IO event."""
+        items: list[dict[str, Any]] = [{"const": event}]
+        needed = 1
+        for index, argument in enumerate(arguments):
+            typed = argument.plan is not None
+            items.append(self.schema(argument.type, location=f"event {event}.{index}") if typed else {})
+            if argument.required:
+                needed = index + 2
+        return {"type": "array", "prefixItems": items, "minItems": needed}
+
     # -- security ---------------------------------------------------------------
 
     def _security(self, guards: tuple[type, ...]) -> list[dict[str, Any]] | None:
@@ -353,6 +364,28 @@ class _AsyncAPIBuilder:
                         "channel": {"$ref": channel_ref},
                         "messages": [{"$ref": f"{channel_ref}/messages/{reply_key}"}],
                     }
+                operations[_unique(f"{channel_key}.{_key(event)}", used_operations)] = operation
+
+            for event, marked in sorted((gateway.event_arguments or {}).items()):
+                self.where = {"route": address, "method": "WEBSOCKET", "location": f"event {event}"}
+                message_key = _unique(_key(event), used_messages)
+                messages[message_key] = message = {
+                    "name": event,
+                    "contentType": "application/json",
+                    "payload": self._event_array(event, marked.arguments),
+                }
+                operation = {
+                    "action": "receive",
+                    "channel": {"$ref": channel_ref},
+                    "messages": [{"$ref": f"{channel_ref}/messages/{message_key}"}],
+                }
+                if marked.summary:
+                    message["summary"] = operation["summary"] = marked.summary
+                if meta.tags:
+                    operation["tags"] = _tags(meta.tags)
+                security = self._security(connection_guards)
+                if security:
+                    operation["security"] = security
                 operations[_unique(f"{channel_key}.{_key(event)}", used_operations)] = operation
 
             outbound_security = self._security(connection_guards)

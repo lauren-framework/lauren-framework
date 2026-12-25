@@ -104,7 +104,7 @@ from collections import deque
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Callable, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
 from ._metadata import StateKey
@@ -131,12 +131,16 @@ from .websockets import (
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
+    WebSocketValidationError,
     on_connect,
     on_disconnect,
     on_message,
     ws_controller,
 )
 
+
+if TYPE_CHECKING:
+    from ._socketio_args import EventArguments
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -1479,7 +1483,9 @@ def on_socketio_event(
     * ``conn: SocketIOConnection`` -- the per-connection facade.
     * **Positional payload args** -- the JSON args the client sent,
       in order, with binary values as ``bytes``. ``async def chat(self, conn, payload)`` matches a
-      ``socket.emit("chat", {...})`` call from JS.
+      ``socket.emit("chat", {...})`` call from JS. A parameter annotated ``Json[ChatIn]`` is
+      validated first, as in a plain gateway: a refused event does not reach the handler. Any
+      other annotation is documentation only.
     * **Return value** -- if the client supplied an ack callback, the
       handler's return value is forwarded as the ack args. Returning
       a tuple sends multiple ack args; returning a single value sends
@@ -1539,6 +1545,38 @@ class _SocketIODispatch:
     def hooks(self) -> dict[str, Callable[..., Any]]:
         """The WebSocket hooks that dispatch to :attr:`events`, built once on first use."""
         return _dispatch_hooks(self.events)
+
+    def compile_arguments(
+        self, cls: type, *, route: str, validation: Any
+    ) -> dict[str, EventArguments] | None:
+        """The events with ``Json[...]`` parameters (``None``: there are none). Belongs to one app."""
+        from ._socketio_args import EventArguments, compile_event_arguments  # noqa: PLC0415 - import cycle
+
+        # Not the policy's "warn" / "legacy": they keep what older apps accept, and depend on whether
+        # Pydantic is installed.
+        validation = validation.enforcing()
+        found: dict[str, EventArguments] = {}
+        for event, handler in self.events.items():
+            arguments = compile_event_arguments(
+                handler.fn,
+                event=event,
+                owner=cls.__name__,
+                route=f"{route} #{event}",
+                runtime=validation,
+                reserved=event in RESERVED_EVENT_NAMES,
+            )
+            if arguments is not None:
+                summary = getattr(handler.fn, SOCKETIO_EVENT_META).summary
+                found[event] = EventArguments(event, arguments, validation, summary)
+        return found or None
+
+
+def _refusal(exc: Exception) -> dict[str, Any]:
+    """The acknowledgement of an event whose arguments were refused, or whose validator broke."""
+    if not isinstance(exc, WebSocketValidationError):
+        return {"error": "internal error"}
+    error = exc.to_payload()["error"]
+    return {"error": error["message"], "code": error["code"], "detail": error["detail"]}
 
 
 def _client_left(exc: Exception, conn: SocketIOConnection) -> bool:
@@ -1649,6 +1687,14 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
                 # frame would surprise the JS client which treats
                 # unknown events as no-ops by design.
                 return
+            marked = ws._event_arguments
+            if marked is not None and event_name in marked:
+                try:
+                    args = marked[event_name].validate(args)
+                except Exception as exc:
+                    if pkt.ack_id is not None:
+                        await conn.send_ack(pkt.ack_id, _refusal(exc))
+                    raise
             try:
                 result = await _invoke_user_event_hook(self, handler, conn, args)
             except Exception as exc:

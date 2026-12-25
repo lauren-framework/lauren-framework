@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Socket.IO event handlers can have their arguments validated: mark a parameter with `Json[...]`, as in a plain gateway
+  (`docs/guides/socketio.md`). A refused event does not reach the handler. The client gets the issues in its
+  acknowledgement and in an `error` event, and AsyncAPI lists the event with its types. Marked arguments are always
+  enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
+  as before. `Json[...]` had no effect there until now, so a handler that already uses it
+  starts to validate.
+
 ### Changed
 
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small

@@ -6524,6 +6524,16 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
 
+Event arguments are validated only where the parameter is marked: `body: Json[ChatIn]`
+(also `Json[T] | None`, defaults, several arguments, `Json[bytes]`). Any other annotation
+checks nothing: the handler gets what the client sent. Marked ones are always enforced,
+whatever `ValidationPolicy(stdlib_models=...)` says. A refused event does not reach the
+handler; the ack gets `{"error": "validation error", "code": "websocket_validation_error",
+"detail": {"event", "issues", "errors"}}` with `loc` `["args", index, ...]`, and an `error`
+event follows, with or without an ack. Missing arguments are refused unless they have a
+default or allow `None`; surplus ones are dropped. `Json[...]` on `"connect"` /
+`"disconnect"` handlers fails startup.
+
 `await conn.call(event, *args, timeout=10.0)` emits and returns what the client passes
 to the event's callback: `None` for nothing, the value for one argument, a `tuple` for
 several. It works in any handler (the ack is read past the running handler; the
