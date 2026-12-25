@@ -273,7 +273,10 @@ async def logout(self, session: Session) -> dict:
 
     The same holds when a handler empties the session, with `session.clear()` or by
     deleting the last key: the browser is told to drop the cookie, but a copy of it
-    keeps working. Use `invalidate()` to log somebody out.
+    keeps working. Use `invalidate()` to log somebody out. With a `revocation_store`,
+    `clear()` refuses the copy too, but only if the session is still empty at the end of
+    the request: after `session.clear()` and a new flash message, a copy of the old
+    cookie keeps working.
 
 ---
 
@@ -303,9 +306,9 @@ app = LaurenFactory.create(
 Two mechanisms come on together:
 
 **Per-session deny-list (automatic).** `session.invalidate()` (logout),
-`session.regenerate_id()` (login) and, with the cookie store, emptying the session
-record the prior cookie's token id; a replayed
-cookie carrying it is rejected on load. This is the cookie store's equivalent of
+`session.regenerate_id()` (login) and, with the cookie store, emptying a session
+(`session.clear()`, or deleting the last key while a user is logged in) record the prior
+cookie's token id; a replayed cookie carrying it is rejected on load. This is the cookie store's equivalent of
 deleting a server-side row — logout now truly revokes.
 
 **Per-user "log out everywhere" (you call it).** Inject the store and stamp a
@@ -323,15 +326,36 @@ async def logout_everywhere(self, session: Session, revocation: RevocationStore)
     return {"ok": True}
 ```
 
-`regenerate_id()` starts the session anew at the moment of the call: a `revoke_user()` before it no longer ends this
-session, one after it does. The session does not last longer than before. If another request revokes the
-user while this one is running, the session ends with all others. With a revocation store you wrote yourself, lauren
-cannot tell which request set the cutoff, so the example logs out this device as well. Pass a
-[`Store`](#any-store) as `revocation_store=` to avoid that.
+**This device stays logged in only with `InMemoryRevocationStore`.** A `revoke_user()` before `regenerate_id()` no
+longer ends this session there, one after it does. The session does not last longer than before. If another request
+revokes the user while this one is running, the session ends with all others.
 
-Ids are compared as text, so `42` and `"42"` are the same user. `revoke_user(None)` raises a
-`TypeError`. In a store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`:
-lauren asks for `str(session["user_id"])`.
+With a shared [`Store`](#any-store) such as Redis, or a revocation store you wrote yourself, the example logs out
+**this device as well**: lauren cannot tell reliably which request set the cutoff. Say so to the user, end the session
+and send them to the login page. The new login works at once:
+
+```python
+from lauren import RevocationStore
+from lauren.types import Response
+
+@post("/logout-everywhere")
+async def logout_everywhere(self, session: Session, revocation: RevocationStore) -> Response:
+    await revocation.revoke_user(session["user_id"])   # revokes ALL sessions
+    session.invalidate()                               # and drops this cookie
+    return Response.redirect("/login", status=303)
+```
+
+A login must call `session.regenerate_id()`, as [above](#login-logout-and-session-fixation). Without it, a login in a
+browser that still has a session from before the last `revoke_user()` has no effect: the session keeps its old start
+time.
+
+Cookies that the `SignedCookieSessionStore` issued before you set `revocation_store` cannot be revoked, neither by
+`revoke_user()` nor by `invalidate()`: they carry no token id and no start time. They work until they expire. To end
+them at once, change the `secret`; that logs out everybody.
+
+Ids are compared as text, so `42` and `"42"` are the same user. A member of an enum counts as its `value`.
+`revoke_user(None)` raises a `TypeError`. In a store of your own, convert the id with `str()` in `revoke_user` and
+`user_cutoff`: lauren asks for `str(session["user_id"])`. Pass the `value` of an enum to such a store, not the member.
 
 The default `InMemoryRevocationStore` is dev/single-worker: TTL-pruned and
 bounded by `max_entries` (default 100 000). An entry evicted to make room is no

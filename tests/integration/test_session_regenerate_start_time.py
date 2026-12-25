@@ -1,4 +1,7 @@
-"""``regenerate_id()`` starts the session anew, so "log out everywhere" can spare this device.
+"""What ``regenerate_id()`` does for "log out everywhere".
+
+With ``InMemoryRevocationStore`` it can spare this device. With every other revocation store,
+``revoke_user()`` ends the session of the calling request too.
 
 The clock stands still unless a test moves it: a login and a revocation within one tick
 would otherwise make the tests depend on the resolution of the system clock.
@@ -6,6 +9,7 @@ would otherwise make the tests depend on the resolution of the system clock.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
@@ -51,6 +55,8 @@ class App:
 
     def __init__(self, clock: Clock, session_store: Any, revocation: Any, user_id: Any = "u1", **config: Any):
         self.clock = clock
+        self.revocation = revocation
+        self.spares = isinstance(revocation, InMemoryRevocationStore)
         self.reached: list[str] = []
         self.steps: Callable[[Session, Any], Awaitable[None]] | None = None
         app = self
@@ -140,12 +146,27 @@ def test_the_example_of_the_guide(clock: Clock, session_store: Any, revocation: 
     phone, laptop = app.send("/s/login"), app.send("/s/login")
     clock.now += 10
     new = app.send("/s/logout-everywhere", phone)
-    assert app.user(new) == user_id
+    assert app.user(new) == (user_id if app.spares else None)
     assert app.user(laptop) is None
     assert app.user(phone) is None, "the old cookie of this device"
+    new = app.send("/s/login", new)
+    assert app.user(new) == user_id, "a new login in the same browser"
     clock.now += 10
     again = app.send("/s/logout-everywhere", new)
-    assert app.user(again) == user_id
+    assert app.user(again) == (user_id if app.spares else None)
+
+
+def test_the_example_of_the_guide_for_a_shared_store(app: App, clock: Clock) -> None:
+    async def steps(session: Session, revocation: Any) -> None:
+        await revocation.revoke_user(session["user_id"])
+        session.invalidate()
+
+    app.steps = steps
+    phone, laptop = app.send("/s/login"), app.send("/s/login")
+    clock.now += 10
+    new = app.send("/s/steps", phone)
+    assert [app.user(cookie) for cookie in (new, phone, laptop)] == [None] * 3
+    assert app.user(app.send("/s/login", new)) == "u1", "at the same moment, in the same browser"
 
 
 def test_a_login_in_a_browser_with_an_older_anonymous_session(app: App, clock: Clock) -> None:
@@ -169,7 +190,7 @@ def test_a_change_of_id_before_the_revocation(app: App, clock: Clock, pause: int
     clock.now += 10
     new = app.send("/s/steps", phone)
     assert app.user(laptop) is None
-    assert app.user(new) == (None if pause else "u1")
+    assert app.user(new) == ("u1" if app.spares and not pause else None)
 
 
 def test_another_request_revokes_after_the_change_of_id(app: App, clock: Clock) -> None:
@@ -199,7 +220,7 @@ def test_another_request_revokes_before_the_change_of_id(app: App, clock: Clock)
     app.steps = steps
     clock.now += 10
     assert app.user(app.send("/s/steps", thief)) is None
-    assert app.user(kept[0]) == "u1"
+    assert app.user(kept[0]) == ("u1" if app.spares else None)
 
 
 @pytest.mark.parametrize("own_first", [False, True])
@@ -242,15 +263,21 @@ def test_the_revocation_and_the_change_of_id_in_one_tick(app: App, clock: Clock)
     phone, laptop = app.send("/s/login"), app.send("/s/login")
     clock.now += 0.001
     new = app.send("/s/logout-everywhere", phone)  # the clock stands still in there
-    assert app.user(new) == "u1"
+    assert app.user(new) == ("u1" if app.spares else None)
     assert app.user(laptop) is None
 
 
 def test_the_session_does_not_last_longer(clock: Clock, session_store: Any, revocation: Any) -> None:
+    async def steps(session: Session, revocation: Any) -> None:
+        if app.spares:
+            await revocation.revoke_user("u1")
+        session.regenerate_id()
+
     app = App(clock, session_store, revocation, max_age=100)
+    app.steps = steps
     phone = app.send("/s/login")
     clock.now += 60
-    new = app.send("/s/logout-everywhere", phone)
+    new = app.send("/s/steps", phone)
     assert _envelope(new)["x"] == _envelope(phone)["x"]
     clock.now += 39
     assert app.user(new) == "u1"
@@ -268,7 +295,20 @@ def test_the_last_change_of_id_counts(app: App, clock: Clock) -> None:
     app.steps = steps
     phone = app.send("/s/login")
     clock.now += 1
-    assert app.user(app.send("/s/steps", phone)) == "u1"
+    assert app.user(app.send("/s/steps", phone)) == ("u1" if app.spares else None)
+
+
+def test_a_login_as_somebody_else_in_an_older_session(app: App, clock: Clock) -> None:
+    async def steps(session: Session, revocation: Any) -> None:
+        session.regenerate_id()
+        session["user_id"] = "u2"
+
+    app.steps = steps
+    phone = app.send("/s/login")
+    clock.now += 10
+    asyncio.run(app.revocation.revoke_user("u2"))
+    clock.now += 10
+    assert app.user(app.send("/s/steps", phone)) == "u2"
 
 
 def test_another_request_revokes_between_two_revocations_of_its_own(app: App, clock: Clock) -> None:
@@ -297,7 +337,7 @@ def test_two_revocations_of_its_own(app: App, clock: Clock) -> None:
     app.steps = steps
     phone = app.send("/s/login")
     clock.now += 1
-    assert app.user(app.send("/s/steps", phone)) == "u1"
+    assert app.user(app.send("/s/steps", phone)) == ("u1" if app.spares else None)
 
 
 class CustomRevocationStore:

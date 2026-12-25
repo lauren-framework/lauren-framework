@@ -21,11 +21,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
   refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`. Affected: 1.8.0
   to 1.16.1, without `rolling=True`. Not affected: `session.invalidate()` and server-side stores.
+  Use `session.invalidate()` for a logout: after `session.clear()` and a new flash message, a copy of the old cookie
+  works until it expires, also with a `revocation_store`.
 - `revoke_user()` ("log out everywhere") had no effect for some user ids, and gave no error: **the user's other sessions
   stayed logged in.** This concerned ids that are not strings, such as `42`, with the default `InMemoryRevocationStore`,
-  and the id `0` with every revocation store. Ids are now compared as text. `revoke_user(None)` raises a `TypeError`. If
-  you wrote a revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`. Affected:
-  1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on a `Store` such as Redis.
+  the id `0` with every revocation store, and members of a `str` enum with every revocation store. Ids are now compared
+  as text, and a member of an enum counts as its `value`. `revoke_user(None)` raises a `TypeError`. If you wrote a
+  revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`, and pass it the `value`
+  of an enum. Affected: 1.8.1 to 1.16.1. Not affected: plain string ids and, except for `0` and enums, revocation on a
+  `Store` such as Redis. Cookies of the `SignedCookieSessionStore` from before you set a `revocation_store` still cannot
+  be revoked; they work until they expire.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
   their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`
@@ -46,10 +51,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
-- With a revocation store, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the guide for
-  "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
-  the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
-  revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
+- With `InMemoryRevocationStore`, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the
+  guide for "log out everywhere" says. Before, this device was logged out too. With a shared `Store` such as Redis, or a
+  revocation store class of your own, `revoke_user()` still logs out this device; the guide now says so and shows how to
+  send the user to the login (`docs/guides/sessions.md`).
+- With a revocation store, a login in a browser with an anonymous session from before the user's last `revoke_user()`
+  works if it calls `session.regenerate_id()`; it had no effect. Without that call it still has none.
+- `InMemoryRevocationStore`: a second `revoke_user()` for the same user never moves the cutoff back or ends it sooner.
 - `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
     - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
       Before, the handler ran again.

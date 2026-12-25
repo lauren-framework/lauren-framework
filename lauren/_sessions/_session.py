@@ -37,6 +37,7 @@ class Session(MutableMapping[str, Any]):
         "_modified",
         "_invalidated",
         "_regenerated",
+        "_cleared",
         "_started_at",
         "_new_id_factory",
     )
@@ -57,6 +58,8 @@ class Session(MutableMapping[str, Any]):
         #: Set by ``regenerate_id()`` so the engine can revoke the prior
         #: cookie token (deny-list) when revocation is enabled.
         self._regenerated = False
+        #: Set by ``clear()``: it can be a logout, so a copy of the cookie is revoked.
+        self._cleared = False
         #: When ``regenerate_id()`` was called: a user cutoff before it does not count.
         self._started_at = 0.0
         self._new_id_factory = new_id_factory or (lambda: "")
@@ -143,6 +146,7 @@ class Session(MutableMapping[str, Any]):
     def clear(self) -> None:
         if self._data:
             self._modified = True
+            self._cleared = True
         self._data.clear()
 
     # -- lifecycle -----------------------------------------------------
@@ -153,8 +157,10 @@ class Session(MutableMapping[str, Any]):
         The canonical session-fixation defence: call this whenever the
         trust level of the session changes (e.g. right after a successful
         login). The engine deletes the old server-side row and re-sends
-        the cookie with the new id. A ``revoke_user()`` before this call no
-        longer ends the session. It does not last longer than before.
+        the cookie with the new id. The session does not last longer than
+        before. With ``InMemoryRevocationStore``, a ``revoke_user()`` of this
+        request before the call spares the session; with any other
+        revocation store it ends this session too.
         """
         self._id = self._new_id_factory()
         self._is_new = False

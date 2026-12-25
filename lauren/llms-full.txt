@@ -6770,17 +6770,24 @@ Two mechanisms, both automatic once enabled:
 
 - **Per-session deny-list** — `session.invalidate()` (logout),
   `session.regenerate_id()` (login) and, with the cookie store, emptying the
-  session (`clear()`, deleting the last key) deny-list the prior cookie's token id,
-  so a replayed cookie is rejected. The cookie store's equivalent of
+  session (`clear()`, or deleting the last key of a user's session) deny-list the
+  prior cookie's token id, so a replayed cookie is rejected. After `clear()` and a
+  new key (a flash message), a copy of the old cookie keeps working: use `invalidate()`. The cookie store's equivalent of
   deleting a server-side row.
 - **Per-user cutoff** — inject `revocation: RevocationStore` and call
   `await revocation.revoke_user(user_id)` for "log out everywhere" /
   force-logout-on-password-change. Any session minted before the cutoff is
   rejected (works for the cookie store *and* server-side stores). Ids are compared
-  as text (`42` and `"42"` are the same user); `None` raises `TypeError`. A store of
-  your own must convert ids with `str()` in `revoke_user` and `user_cutoff`.
-  To keep this device logged in, call `session.regenerate_id()` after
-  `revoke_user()` (not with a revocation store of your own class: pass a `Store`).
+  as text (`42` and `"42"` are the same user, an enum member is its `value`); `None`
+  raises `TypeError`. A store of your own must convert ids with `str()` in
+  `revoke_user` and `user_cutoff`; pass it the `value` of an enum.
+  `revoke_user()` ends this device's session too. Only with `InMemoryRevocationStore`,
+  `session.regenerate_id()` after it keeps this device logged in; with a `Store` or a
+  class of your own, call `session.invalidate()` and redirect to the login.
+- **Login needs `session.regenerate_id()`**: without it, a login in a browser with a
+  session from before the last `revoke_user()` has no effect.
+- Cookies issued by `SignedCookieSessionStore` before `revocation_store` was set
+  cannot be revoked; they work until they expire.
 
 `InMemoryRevocationStore(*, max_entries=100_000, sweep_interval=60.0, clock=None)`
 is the dev default: TTL-pruned and bounded (an entry evicted beyond

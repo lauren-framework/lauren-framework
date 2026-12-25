@@ -32,7 +32,7 @@ from typing import Any, Awaitable, Callable
 from .._metadata import StateKey, provides_state
 from ..types import Request, Response
 from ._config import ResolvedSessionConfig
-from ._revocation import own_cutoffs
+from ._revocation import own_cutoffs, user_key
 from ._session import Session
 
 #: The state slot the engine fills (``request.state.session``). Declared with
@@ -207,7 +207,7 @@ class _SessionEngine:
         # Per-user cutoff — "log out everywhere" / force-logout-on-change.
         uid = candidate.get(self.user_id_key)
         if uid not in (None, "") and iat is not None:  # 0 is an id too
-            inbound.user = str(uid)
+            inbound.user = user_key(uid)
             cutoff = await self.revocation.user_cutoff(inbound.user)
             if cutoff is not None and iat < cutoff:
                 return {}, True
@@ -284,9 +284,12 @@ class _SessionEngine:
 
         # On id rotation, deny-list the prior cookie lineage so a replayed
         # pre-login cookie cannot be reused (cookie-store fixation defence).
-        # Emptying the session ends the lineage as well: the cookie is dropped.
+        # Emptying the session drops the cookie. That ends the lineage as well if it may be a logout,
+        # but not when an anonymous session loses its last key (a flash message that was shown): a
+        # login running at the same time goes on with that lineage.
         emptied = self.client_side and session.is_modified and not session
-        if (session._regenerated or emptied) and inbound.original_jti:
+        logged_out = emptied and (inbound.user is not None or session._cleared)
+        if (session._regenerated or logged_out) and inbound.original_jti:
             await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
         if emptied:
             return self._drop_emptied(response, inbound)
@@ -341,11 +344,15 @@ class _SessionEngine:
         if not session._regenerated:
             return _now() if original is None else original
         if original is not None and inbound.user is not None:
-            # Another request may have revoked the user while this one was running. Then the session
-            # is over: a stolen one must not wait in a slow request and start anew afterwards.
+            # Another request may have revoked the user while this one was running, or be about to
+            # write its cutoff. Then the session is over: a stolen one must not start anew.
             assert self.revocation is not None
+            noted = (inbound.own_cutoffs or {}).get(inbound.user)
+            uid = session.get(self.user_id_key)
+            if noted is None and uid is not None and user_key(uid) == inbound.user:
+                return original
             cutoff = await self.revocation.user_cutoff(inbound.user)
-            before, own = (inbound.own_cutoffs or {}).get(inbound.user, (None, original))
+            before, own = noted or (None, original)
             if (before is not None and before > original) or (cutoff is not None and cutoff > own):
                 return original
         return session._started_at
