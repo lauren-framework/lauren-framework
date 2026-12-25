@@ -7,8 +7,9 @@ import gzip as _gzip
 import pytest
 
 from lauren import LaurenFactory, Response, controller, etag, get, module
-from lauren.middlewares import compression
+from lauren.middlewares import compression, gzip
 from lauren.testing import TestClient
+from tests.byteranges import parse_byteranges
 
 ITEMS = [f"item-{n}" for n in range(200)]
 GZIP = {"accept-encoding": "gzip"}
@@ -101,3 +102,29 @@ def test_files_keep_their_ranges(client):
     part = client.get("/file", headers={**GZIP, "range": "bytes=2-5"})
     assert part.status_code == 206 and part.body == b"2345"
     assert part.header("content-encoding") is None
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [compression(minimum_size=1, compressible_types=("text/", "multipart/")), gzip(minimum_size=1)],
+    ids=["compression", "gzip"],
+)
+def test_several_ranges_are_not_compressed(tmp_path, configured):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"0123456789" * 200)
+
+    @controller("/file")
+    class Files:
+        @get("/")
+        async def file(self) -> Response:
+            return await Response.file(path)
+
+    @module(controllers=[Files])
+    class App: ...
+
+    client = TestClient(LaurenFactory.create(App, global_middlewares=[configured]))
+    response = client.get("/file", headers={**GZIP, "range": "bytes=0-9,100-104"})
+    assert response.status_code == 206 and response.header("content-encoding") is None
+    assert int(response.header("content-length")) == len(response.body)
+    parts = parse_byteranges(response.header("content-type"), response.body)
+    assert [data for _, data in parts] == [b"0123456789", b"01234"]

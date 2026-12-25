@@ -30,6 +30,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
   and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
   imported.
+- Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
+  instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
+  would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
 
 ### Changed
 

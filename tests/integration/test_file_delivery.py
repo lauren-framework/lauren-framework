@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import anyio
 import pytest
 
 from lauren import (
@@ -23,6 +24,7 @@ from lauren import (
 )
 from lauren.testing import TestClient
 from lauren.types import Headers, Request
+from tests.byteranges import parse_byteranges
 
 CONTENT = bytes(range(256)) * 4  # 1024 bytes, every byte value
 
@@ -283,13 +285,73 @@ def test_an_unsatisfiable_range_is_a_416(tmp_path: Path, header: str) -> None:
 
 @pytest.mark.parametrize(
     "header",
-    ["bytes=0-4,10-14", "items=0-4", "bytes=a-b", "garbage", "bytes=9-3"],
+    ["items=0-4", "items=0-4,10-14", "bytes=0-4,a-b", "bytes=a-b", "garbage", "bytes=9-3"],
 )
 def test_a_range_that_cannot_be_served_falls_back_to_the_full_file(tmp_path: Path, header: str) -> None:
     response = _client(tmp_path).get("/f/data", headers={"range": header})
 
     assert response.status_code == 200
     assert response.body == CONTENT
+
+
+def test_several_ranges_are_a_multipart_206(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    whole = client.get("/f/data")
+    response = client.get("/f/data", headers={"range": "bytes=-3, 0-4, 100-109, 5000-"})
+
+    assert response.status_code == 206
+    assert response.header("content-range") is None
+    assert response.header("content-length") == str(len(response.body))
+    for name in ("etag", "last-modified", "accept-ranges"):
+        assert response.header(name) == whole.header(name)
+    content_type = response.header("content-type") or ""
+    boundary = content_type.rpartition("=")[2].encode()
+    assert response.body == (
+        b"--%b\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 1021-1023/1024\r\n\r\n%b\r\n"
+        b"--%b\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-4/1024\r\n\r\n%b\r\n"
+        b"--%b\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 100-109/1024\r\n\r\n%b\r\n"
+        b"--%b--\r\n" % (boundary, CONTENT[-3:], boundary, CONTENT[:5], boundary, CONTENT[100:110], boundary)
+    )
+    assert len(parse_byteranges(content_type, response.body)) == 3
+
+
+def test_the_boundary_is_new_for_every_response(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    types = {
+        client.get("/f/data", headers={"range": "bytes=0-4,10-14"}).header("content-type") for _ in "123"
+    }
+    assert len(types) == 3
+
+
+@pytest.mark.parametrize(
+    "header,status,content_range",
+    [
+        ("bytes=0-4,5-8", 206, "bytes 0-8/1024"),
+        ("bytes=0-4,5000-6000", 206, "bytes 0-4/1024"),
+        ("bytes=0-,0-,0-", 206, "bytes 0-1023/1024"),
+        ("bytes=2000-,5000-6000", 416, "bytes */1024"),
+        ("bytes=0-499,501-1023", 200, None),  # with the part headers this is more than the file
+        ("bytes=" + ",".join(f"{n * 2}-{n * 2}" for n in range(12)), 200, None),
+        ("bytes=" + "0-0," * 5000, 200, None),
+    ],
+)
+def test_several_ranges_that_need_no_multipart(
+    tmp_path: Path, header: str, status: int, content_range: str | None
+) -> None:
+    response = _client(tmp_path).get("/f/data", headers={"range": header})
+    assert (response.status_code, response.header("content-range")) == (status, content_range)
+    assert len(response.body) <= len(CONTENT)
+
+
+def test_conditions_and_head_come_before_several_ranges(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    etag = client.get("/f/data").header("etag") or ""
+    several = {"range": "bytes=0-4,10-14"}
+    assert client.get("/f/data", headers={**several, "if-none-match": etag}).status_code == 304
+    assert client.get("/f/data", headers={**several, "if-range": '"old"'}).body == CONTENT
+    assert client.get("/f/data", headers={**several, "if-range": etag}).status_code == 206
+    head = client.head("/f/data", headers=several)
+    assert head.status_code == 200 and head.header("content-length") == str(len(CONTENT))
 
 
 def test_ranges_can_be_switched_off(tmp_path: Path) -> None:
@@ -473,6 +535,7 @@ def test_without_the_extension_the_file_is_streamed(tmp_path: Path) -> None:
     "method,headers,status",
     [
         ("GET", {"range": "bytes=0-9"}, 206),  # a slice is streamed through Python
+        ("GET", {"range": "bytes=0-9,20-29"}, 206),
         ("HEAD", {}, 200),
         ("GET", {"if-none-match": "*"}, 304),
     ],
@@ -537,6 +600,54 @@ def test_a_narrowed_response_keeps_its_slice_through_further_builders(tmp_path: 
     assert _read(narrowed.with_header("x-a", "1")) == b"234567"
     assert narrowed.headers.get("content-length") == "6"
     assert narrowed.pathsend_path() is None
+
+
+def test_several_ranges_open_the_file_once_and_read_only_their_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = os.urandom(100_000)
+    (tmp_path / "x.bin").write_bytes(content)
+    opened: list[Any] = []
+    real = anyio.open_file
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        opened.append(args)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr("anyio.open_file", spy)
+    response = _build_response(tmp_path / "x.bin", chunk_size=1000).negotiate_range(
+        Headers([("range", "bytes=50000-59999,0-2499")])
+    )
+    response = response.with_header("x-a", "1")
+    assert response.pathsend_path() is None and response.with_status(200).pathsend_path() is None  # type: ignore[attr-defined]
+    assert opened == []
+
+    chunks: list[bytes] = []
+
+    async def read() -> None:
+        async for chunk in response.stream_body or ():  # type: ignore[union-attr]
+            chunks.append(chunk)
+
+    asyncio.run(read())
+    assert len(opened) == 1
+    assert max(map(len, chunks)) == 1000
+    parts = parse_byteranges(response.headers["content-type"], b"".join(chunks))
+    assert [data for _, data in parts] == [content[50000:60000], content[:2500]]
+
+
+def test_a_file_that_shrank_ends_the_multipart_body_early(tmp_path: Path) -> None:
+    path = tmp_path / "x.bin"
+    path.write_bytes(bytes(5000))
+    response = _build_response(path).negotiate_range(Headers([("range", "bytes=0-9,2000-2999")]))
+    path.write_bytes(bytes(2500))
+    body = _read(response)
+    assert len(body) < int(response.headers["content-length"]) and not body.endswith(b"--\r\n")
+
+
+def test_a_media_type_with_a_line_break_is_not_written_into_the_parts(tmp_path: Path) -> None:
+    (tmp_path / "x.bin").write_bytes(bytes(5000))
+    response = _build_response(tmp_path / "x.bin", media_type="text/plain\r\nx-evil: 1")
+    assert response.negotiate_range(Headers([("range", "bytes=0-9,20-29")])) is response
 
 
 def test_an_untouched_response_exposes_its_path_for_pathsend(tmp_path: Path) -> None:
