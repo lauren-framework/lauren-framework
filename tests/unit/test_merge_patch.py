@@ -15,6 +15,7 @@ import typing_extensions
 
 from lauren import Discriminated, ExtractorError, MergePatch
 from lauren._schema._compiler import CompileError, TypeCompiler
+from lauren._schema._jsonschema import SchemaContext
 from lauren._schema._merge_patch import MAX_PATCH_DEPTH, PatchCompiler, exceeds_depth, merge_patch
 from lauren.validation import Alias, Ge, ValidationPolicy, validation_config
 
@@ -620,3 +621,41 @@ def test_new_types_fixed_tuples_and_mixed_unions() -> None:
     assert (new.owner, new.pair, new.either) == (7, current.pair, current.either)
     new = _patch(Mixed, {"either": {"home": {"zip": "3"}}}).apply(current)
     assert new.either == {"home": DcAddress("Rome", "3")}
+
+
+class StrictInner(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    on: datetime.date
+    n: int = 0
+
+
+class StrictOuter(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    inner: StrictInner | None = None
+    only: StrictInner
+
+
+def test_a_strict_model_takes_new_nested_models_in_their_json_form() -> None:
+    day = datetime.date(2026, 1, 2)
+    current = StrictOuter(only=StrictInner(on=day))
+    new = _patch(StrictOuter, {"inner": {"on": "2026-01-03"}, "only": {"n": 2}}).apply(current)
+    assert new.inner == StrictInner(on=datetime.date(2026, 1, 3))
+    assert new.only == StrictInner(on=day, n=2)
+
+
+@dataclasses.dataclass
+class Directory:
+    people: dict[str, DcAddress]
+
+
+def test_the_schema_of_a_mapping_lets_null_remove_an_entry() -> None:
+    _, node = PatchCompiler(TypeCompiler(ValidationPolicy())).target(Directory)
+    context = SchemaContext("#/$defs/{model}")
+    node.schema(context)
+    people = context.defs["DirectoryPatch"]["properties"]["people"]
+    (values,) = [
+        option["additionalProperties"]
+        for option in people.get("anyOf", [people])
+        if "additionalProperties" in option
+    ]
+    assert values == {"anyOf": [{"$ref": "#/$defs/DcAddressPatch"}, {"type": "null"}]}

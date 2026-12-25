@@ -199,6 +199,7 @@ nav:
     - Typed Streaming: guides/typed-streaming.md
     - Request Deadlines & Client Disconnects: guides/request-deadlines.md
     - Request Context & Observability: guides/observability.md
+    - Prometheus Metrics: guides/metrics.md
     - Signals & Lifecycle Events: guides/signals.md
     - Health & Readiness Probes: guides/health-checks.md
     - Application Events: guides/events.md
@@ -257,6 +258,7 @@ nav:
     - Logging: reference/logging.md
     - Middlewares: reference/middlewares.md
     - Health: reference/health.md
+    - Metrics: reference/metrics.md
     - Events: reference/events.md
     - Testing: reference/testing.md
     - Client: reference/client.md

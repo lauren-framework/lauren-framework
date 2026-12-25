@@ -421,6 +421,16 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.channels.PresenceEntry",
         "lauren.channels.InMemoryPresenceStore",
     ],
+    "metrics.md": [
+        ("# Metrics\n\nPrometheus metrics (`lauren.metrics`).", ""),
+        ("## Module", ""),
+        "lauren.metrics.MetricsModule",
+        ("## Registry", ""),
+        "lauren.metrics.MetricsRegistry",
+        "lauren.metrics.Counter",
+        "lauren.metrics.Gauge",
+        "lauren.metrics.Histogram",
+    ],
     "logging.md": [
         ("# Logging\n\nThe framework loggers and the logging pipeline for application code.", ""),
         ("## Levels", ""),

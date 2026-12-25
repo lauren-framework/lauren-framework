@@ -352,6 +352,9 @@ core ideas:
   public `app.lifecycle_state` and `@health_check` methods on your singletons:
   per-check timeouts, concurrency, single-flight and caching, details hidden by
   default, and `app.begin_draining()` to fail readiness before the socket closes.
+* **Prometheus metrics** — `MetricsModule.for_root()` from `lauren.metrics` serves
+  request count, latency, size and in-flight by route *template* at `/metrics`, and
+  injects a registry with bounded cardinality for your own metrics. No extra dependency.
 * **Lifecycle signals** — `SignalBus` with `StartupBegin`, `StartupComplete`,
   `ShutdownBegin`, `RequestReceived`, `RequestRouted`, `RequestComplete`,
   `RequestFinished`, `LifecycleStateChanged`, and more.

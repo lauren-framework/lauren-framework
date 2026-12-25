@@ -29,6 +29,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
+- `lauren.metrics` (`docs/guides/metrics.md`): `MetricsModule.for_root()` records request count, duration, response size
+  and requests in flight, plus WebSocket connections, labelled by method, route template and status, and serves them at
+  `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
+  and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
+  imported.
 
 ### Changed
 
