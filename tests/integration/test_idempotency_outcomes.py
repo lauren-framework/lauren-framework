@@ -34,11 +34,11 @@ class FaultyStore(MemoryStore):
             raise ConnectionError("store is down")
         await super().set(key, value, ttl=ttl)
 
-    async def expire(self, key: str, ttl: float) -> bool:
+    async def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool:
         self.renewals += 1
         if "expire" in self.failing:
             raise ConnectionError("store is down")
-        return await super().expire(key, ttl)
+        return await super().expire_if_equal(key, expected, ttl)
 
     async def delete_if_equal(self, key: str, expected: bytes) -> bool:
         if "delete" in self.failing:
@@ -138,14 +138,14 @@ async def test_a_large_response_is_replayed_in_full() -> None:
 
 async def test_a_handler_longer_than_the_lease_keeps_its_key() -> None:
     store = FaultyStore()
-    handler = Counter(seconds=1.5)
-    async with app_for(handler, store, lock_ttl=0.6) as client:
+    handler = Counter(seconds=2.4)
+    async with app_for(handler, store, lock_ttl=1.5) as client:
         first = asyncio.ensure_future(client.post("/x/", headers=KEY))
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(1.8)
         during = await client.post("/x/", headers=KEY)
         assert (await first).json() == {"run": 1}
         renewals = store.renewals
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.7)
         assert (await client.post("/x/", headers=KEY)).json() == {"run": 1}
     assert during.status_code == 409
     assert handler.runs == 1

@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+
 ### Changed
 
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
