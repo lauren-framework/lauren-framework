@@ -82,7 +82,10 @@ The same key while the first request still runs answers ``409``
 (``ConflictError``, ``Retry-After: 1``); with a different payload,
 ``422`` (``code="idempotency_key_mismatch"``). A missing header answers
 ``400`` when ``required``. A handler that raises stores nothing, so the
-retry runs again. ``scope(ctx)`` partitions keys (per user / tenant);
+retry runs again. ``scope(ctx)`` partitions keys (per user / tenant).
+Without it, or when it returns ``None``, the ``Authorization`` header, an
+API-key header and the session tell callers apart; a retry whose cookies
+changed is refused with ``422`` (``code="idempotency_caller_mismatch"``).
 ``lock_ttl`` bounds how long an in-flight request holds its key. Needs
 ``CacheModule`` (or a ``Cache`` provider) — checked at startup.
 

@@ -196,6 +196,7 @@ def compile_cache_routes(
     """Phase 5: validate cache / idempotency policies and attach their interceptors."""
     cached: dict[Callable[..., Any], CachePolicy] = {}
     idempotent: dict[Callable[..., Any], IdempotencyPolicy] = {}
+    guarded: set[Callable[..., Any]] = set()
     shared_unkeyed: list[str] = []
     for (method, path), ch in compiled_handlers.items():
         policy: CachePolicy | None = getattr(ch.handler_fn, CACHE_RESPONSE_META, None)
@@ -222,6 +223,8 @@ def compile_cache_routes(
                 shared_unkeyed.append(f"{method} {path}")
         if idem is not None:
             idempotent[ch.handler_fn] = idem
+            if ch.guards:
+                guarded.add(ch.handler_fn)
             ch.interceptors = (*ch.interceptors, IdempotencyInterceptor)
     if cached:
         container.register_custom(
@@ -237,7 +240,7 @@ def compile_cache_routes(
         container.register_custom(
             use_factory(
                 provide=IdempotencyInterceptor,
-                factory=lambda cache: IdempotencyInterceptor(cache, idempotent),
+                factory=lambda cache: IdempotencyInterceptor(cache, idempotent, guarded),
                 injects=(Cache,),
             ),
             owning_module=None,

@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from typing import Any
 
 import pytest
 
-from lauren import LaurenFactory, Response, StartupError, controller, injectable, module, post, put
+from lauren import (
+    InMemorySessionStore,
+    LaurenFactory,
+    Response,
+    Session,
+    SessionConfig,
+    StartupError,
+    controller,
+    injectable,
+    module,
+    post,
+    put,
+    use_guards,
+)
 from lauren.cache import CacheModule, idempotent
 from lauren.testing import AsyncTestClient, TestClient
 
@@ -141,6 +155,140 @@ def test_scope_partitions_keys_and_the_header_name_is_configurable(client: TestC
     assert (a, b, a_again) == ({"run": 1}, {"run": 2}, {"run": 1})
 
 
+# -- without scope=: whose response is it? ---------------------------------------------
+
+
+def _pay(client: TestClient, **headers: str) -> Any:
+    names = {name.replace("_", "-"): value for name, value in headers.items()}
+    return client.post("/pay/optional", headers={"Idempotency-Key": "same", **names}, json={"amount": 5})
+
+
+@pytest.mark.parametrize("header", ["Authorization", "X_API_Key", "X_Auth_Token"])
+def test_two_callers_with_the_same_key_never_share_a_response(client: TestClient, header: str) -> None:
+    alice, bob = (_pay(client, **{header: f"Bearer {name}"}) for name in ("alice", "bob"))
+    assert (alice.json(), bob.json()) == ({"run": 1}, {"run": 2})
+    assert "idempotent-replayed" not in bob.headers
+    retry = _pay(client, **{header: "Bearer alice"})
+    assert retry.json() == {"run": 1}
+    assert retry.headers["idempotent-replayed"] == "true"
+
+
+@pytest.mark.parametrize("cookie", ["user=bob", ""])
+def test_a_response_is_not_replayed_to_other_cookies(client: TestClient, cookie: str) -> None:
+    assert _pay(client, Cookie="user=alice").json() == {"run": 1}
+    refused = _pay(client, **({"Cookie": cookie} if cookie else {}))
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "idempotency_caller_mismatch"
+    assert "scope=" not in refused.text  # advice for the developer, not for the client
+    assert _pay(client, Cookie="user=alice").json() == {"run": 1}
+    assert runs(client) == 1
+
+
+def test_cookies_do_not_matter_next_to_a_bearer_token(client: TestClient) -> None:
+    _pay(client, Authorization="Bearer alice", Cookie="_ga=1")
+    assert _pay(client, Authorization="Bearer alice", Cookie="_ga=2").json() == {"run": 1}
+
+
+def test_a_shared_basic_login_does_not_hide_different_cookies(client: TestClient) -> None:
+    _pay(client, Authorization="Basic c3RhZ2luZw==", Cookie="user=alice")
+    assert _pay(client, Authorization="Basic c3RhZ2luZw==", Cookie="user=bob").status_code == 422
+
+
+def test_a_session_identifies_the_caller() -> None:
+    @controller("/s")
+    class Shop:
+        def __init__(self, ledger: Ledger) -> None:
+            self.ledger = ledger
+
+        @post("/login/{name}")
+        async def login(self, name: str, session: Session) -> dict:
+            session["name"] = name
+            return {}
+
+        @post("/buy")
+        @idempotent()
+        async def buy(self, session: Session) -> dict:
+            self.ledger.runs += 1
+            return {"buyer": session["name"]}
+
+    @module(imports=[CacheModule.for_root()], providers=[Ledger], controllers=[Shop])
+    class ShopModule: ...
+
+    sessions = SessionConfig(secret="s" * 32, store=InMemorySessionStore(), secure=False)
+    app = LaurenFactory.create(ShopModule, sessions=sessions)
+    with TestClient(app) as client:
+        jars = {}
+        for name in ("alice", "bob"):
+            login = client.post(f"/s/login/{name}", headers={"Cookie": "x=1"})
+            jars[name] = login.headers["set-cookie"].partition(";")[0]
+            client.cookies.clear()
+
+        def buy(name: str, extra: str) -> Any:
+            response = client.post(
+                "/s/buy", headers={"Idempotency-Key": "same", "Cookie": f"{jars[name]}; ga={extra}"}
+            )
+            client.cookies.clear()
+            return response
+
+        assert buy("alice", "1").json() == {"buyer": "alice"}
+        assert buy("bob", "1").json() == {"buyer": "bob"}
+        assert buy("alice", "2").json() == {"buyer": "alice"}
+        assert runs(client) == 2
+
+
+def test_a_scope_that_returns_none_falls_back_to_the_credentials(client: TestClient) -> None:
+    def put(**headers: str) -> Any:
+        return client.put("/pay/tenant", headers={"X-Request-Key": "k", **headers}).json()
+
+    assert put(Authorization="Bearer alice") == {"run": 1}
+    assert put(Authorization="Bearer bob") == {"run": 2}
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer alice"}, {"Cookie": "user=alice"}])
+def test_a_response_stored_before_callers_were_recorded_is_neither_replayed_nor_repeated(
+    client: TestClient, headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lauren._cache import _idempotency
+
+    encode = _idempotency.encode_response
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _idempotency,
+            "encode_response",
+            lambda response, *, extra: encode(response, extra={"f": extra["f"]}),
+        )
+        assert _pay(client).json() == {"run": 1}
+    refused = _pay(client, **headers)
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "idempotency_caller_mismatch"
+    assert runs(client) == 1
+
+
+def test_a_guarded_route_without_a_visible_caller_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    @injectable()
+    class MutualTls:
+        async def can_activate(self, ctx: Any) -> bool:
+            return True
+
+    @controller("/g")
+    class Guarded:
+        @post("/")
+        @use_guards(MutualTls)
+        @idempotent()
+        async def guarded(self) -> dict:
+            return {}
+
+    @module(imports=[CacheModule.for_root()], providers=[MutualTls], controllers=[Guarded])
+    class GuardedModule: ...
+
+    with TestClient(LaurenFactory.create(GuardedModule)) as client:
+        client.post("/g/", headers={"Idempotency-Key": "a", "Authorization": "Bearer alice"})
+        assert "scope=" not in caplog.text
+        for key in ("b", "c"):
+            client.post("/g/", headers={"Idempotency-Key": key})
+    assert caplog.text.count("scope=") == 1
+
+
 async def test_the_same_key_while_in_flight_answers_409() -> None:
     gate = asyncio.Event()
     started = asyncio.Event()
@@ -217,8 +365,6 @@ def test_a_request_finishing_between_the_check_and_the_lease_is_replayed(client:
         # Simulate the concurrent first request storing its response just now.
         record = await real.get(f"rec:{other_digest}")
         await real.set(f"rec:{digest}", record)
-
-    import hashlib
 
     other_digest = hashlib.sha256("\0other".encode()).hexdigest()
     interceptor._store = _RacingStore(real, finish)

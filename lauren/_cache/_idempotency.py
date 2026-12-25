@@ -12,16 +12,20 @@ the cache's store; ``D = sha256(scope, K)``):
    streamed, release the lease with ``delete_if_equal``.
 
 A handler that raises stores nothing, so a retry runs again.
+
+Without ``scope=`` the scope is the :class:`Caller` the request's credentials show.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
-from collections.abc import Mapping
-from typing import Any, Callable
+from collections.abc import Iterable, Mapping
+from typing import Any, Callable, NamedTuple
 
+from .._sessions._session import Session
 from ..exceptions import BadRequestError, ConflictError, HTTPError
 from ..types import CallHandler, ExecutionContext, Request, Response
 from ._policy import IdempotencyPolicy
@@ -32,6 +36,8 @@ from ._service import Cache
 MAX_KEY_LENGTH = 255
 #: Header added to a replayed response.
 REPLAYED_HEADER = "idempotent-replayed"
+#: Request headers whose value tells callers apart.
+CREDENTIAL_HEADERS = ("authorization", "x-api-key", "api-key", "x-auth-token", "x-access-token")
 
 
 def request_fingerprint(request: Request, route_template: str, body: bytes) -> str:
@@ -47,12 +53,46 @@ def request_fingerprint(request: Request, route_template: str, body: bytes) -> s
     return hashlib.sha256(head.encode("utf-8") + b"\0" + body).hexdigest()
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class Caller(NamedTuple):
+    """Who sent a request to a route without ``scope=``, as far as the request shows it."""
+
+    #: Digest of the credential headers and the session id; ``""`` when there are none.
+    identity: str
+    #: Digest of the ``Cookie`` header; ``""`` when there is none or ``identity`` is one caller's
+    #: own (a bearer token or a session). Cookies may be a login or an analytics counter, so they
+    #: are not part of the key: a retry with other cookies is refused, neither replayed nor run.
+    cookies: str
+
+
+def caller_of(request: Request) -> Caller:
+    headers = request.headers
+    material: list[object] = [[name, headers.getall(name)] for name in CREDENTIAL_HEADERS if name in headers]
+    personal = (headers.get("authorization") or "")[:7].lower() == "bearer "
+    session = request.state.get("session")
+    if isinstance(session, Session) and not session.is_new and session.id:
+        material.append(["session", session.id])
+        personal = True
+    cookies = "" if personal else "; ".join(headers.getall("cookie"))
+    return Caller(_sha256(json.dumps(material)) if material else "", _sha256(cookies) if cookies else "")
+
+
 class IdempotencyInterceptor:
     """Serves ``@idempotent`` routes; the factory makes it the route's innermost interceptor."""
 
-    def __init__(self, cache: Cache, policies: Mapping[Callable[..., Any], IdempotencyPolicy]) -> None:
+    def __init__(
+        self,
+        cache: Cache,
+        policies: Mapping[Callable[..., Any], IdempotencyPolicy],
+        guarded: Iterable[Callable[..., Any]] = (),
+    ) -> None:
         self._store = cache.store.namespace("idem")
         self._policies = dict(policies)
+        #: Handlers with guards, until the warning about unknown callers was logged for them.
+        self._guarded = set(guarded)
 
     async def intercept(self, context: ExecutionContext, call_handler: CallHandler) -> Response:
         policy = self._policies.get(context.handler_func)  # type: ignore[arg-type]
@@ -75,15 +115,26 @@ class IdempotencyInterceptor:
                 detail={"header": policy.header, "max_length": MAX_KEY_LENGTH},
             )
         scope = policy.scope(context) if policy.scope is not None else None
-        digest = hashlib.sha256(f"{'' if scope is None else scope}\0{raw_key}".encode()).hexdigest()
+        caller: Caller | None = None
+        shared_digest = _sha256(f"\0{raw_key}")
+        if scope is not None:
+            digest = _sha256(f"{scope}\0{raw_key}")
+        else:
+            caller = caller_of(request)
+            # A header value has no NUL, so this is never the digest of an anonymous caller's key.
+            digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}") if caller.identity else shared_digest
+            if caller == ("", "") and context.handler_func in self._guarded:
+                self._warn_unknown_caller(context)
         record_key, lock_key = f"rec:{digest}", f"lock:{digest}"
         fingerprint = request_fingerprint(
             request, context.route_template or request.path, await request.body()
         )
 
-        replay = await self._replay(record_key, fingerprint, policy)
+        replay = await self._replay(record_key, fingerprint, policy, caller)
         if replay is not None:
             return replay
+        if caller is not None and caller.identity:
+            await self._refuse_unknown_owner(f"rec:{shared_digest}", fingerprint, policy)
         token = secrets.token_hex(16).encode("ascii")
         if not await self._store.set_if_absent(lock_key, token, ttl=policy.lock_ttl):
             raise ConflictError(
@@ -93,19 +144,47 @@ class IdempotencyInterceptor:
                 headers={"retry-after": "1"},
             )
         try:
-            replay = await self._replay(record_key, fingerprint, policy)
+            replay = await self._replay(record_key, fingerprint, policy, caller)
             if replay is not None:
                 return replay
             response = await call_handler.handle()
             if response.status < 500 and response.stream_body is None:
-                await self._store.set(
-                    record_key, encode_response(response, extra={"f": fingerprint}), ttl=policy.ttl
-                )
+                extra = {"f": fingerprint}
+                if caller is not None:
+                    extra["c"] = caller.cookies
+                await self._store.set(record_key, encode_response(response, extra=extra), ttl=policy.ttl)
             return response
         finally:
             await self._store.delete_if_equal(lock_key, token)
 
-    async def _replay(self, record_key: str, fingerprint: str, policy: IdempotencyPolicy) -> Response | None:
+    def _warn_unknown_caller(self, context: ExecutionContext) -> None:
+        handler: Any = context.handler_func
+        self._guarded.discard(handler)
+        logging.getLogger("lauren").warning(
+            "@idempotent on %s: the route has guards, but a request shows no credentials lauren knows "
+            "(%s, a session or cookies). Callers who send the same key and payload share one stored "
+            "response; pass scope=lambda ctx: ... with the id of the user",
+            handler.__qualname__,
+            ", ".join(CREDENTIAL_HEADERS),
+        )
+
+    async def _refuse_unknown_owner(
+        self, record_key: str, fingerprint: str, policy: IdempotencyPolicy
+    ) -> None:
+        """Refuse a retry whose response lauren 1.16 or older stored, without recording the caller.
+
+        It may be this caller's, so the handler must not run again, or another's, so it
+        must not be replayed.
+        """
+        raw = await self._store.get(record_key)
+        if raw is not None:
+            _, header = decode_response(raw)
+            if "c" not in header and header.get("f") == fingerprint:
+                raise _caller_mismatch(policy)
+
+    async def _replay(
+        self, record_key: str, fingerprint: str, policy: IdempotencyPolicy, caller: Caller | None
+    ) -> Response | None:
         raw = await self._store.get(record_key)
         if raw is None:
             return None
@@ -117,8 +196,23 @@ class IdempotencyInterceptor:
                 code="idempotency_key_mismatch",
                 detail={"header": policy.header},
             )
+        if caller is not None:
+            # ``None``: stored by lauren 1.16 or older, nobody knows for whom.
+            owner = header.get("c")
+            if owner is None or (owner and owner != caller.cookies):
+                raise _caller_mismatch(policy)
         response.headers.set(REPLAYED_HEADER, "true")
         return response
+
+
+def _caller_mismatch(policy: IdempotencyPolicy) -> HTTPError:
+    return HTTPError(
+        f"this {policy.header} was already used, and this request does not show that it comes from the "
+        "same caller",
+        status_code=422,
+        code="idempotency_caller_mismatch",
+        detail={"header": policy.header},
+    )
 
 
 __all__ = ["IdempotencyInterceptor", "MAX_KEY_LENGTH", "REPLAYED_HEADER", "request_fingerprint"]
