@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-25
+
 ### Changed
 
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
@@ -27,7 +29,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
     - `scope=` functions that return `None` or an empty string are treated the same way. Before, all their callers shared
       one set of keys.
-    - While workers with 1.16.0 and this version share a store, routes without `scope=` behave like this. A 1.16.0
+    - While workers with 1.16.0 and 1.16.1 share a store, routes without `scope=` behave like this. A 1.16.0
       worker never sees what the new version stored: a retry that reaches it runs the handler again, and nobody gets
       another caller's response from there. The same goes for a rollback. A new worker answers a retry of a request that a
       1.16.0 worker finished with the `422` above. If the first request is still running on a worker with the other
@@ -43,6 +45,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
 
 ## [1.16.0] - 2026-12-25
 
@@ -1923,7 +1928,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
