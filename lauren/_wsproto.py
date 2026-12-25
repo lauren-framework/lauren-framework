@@ -69,6 +69,9 @@ class BinaryPacket:
 Frame = str | bytes | BinaryPacket
 
 
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
 def encode_args(args: tuple[Any, ...], encode: Encode) -> tuple[str, tuple[bytes, ...]]:
     """Encode an event's arguments once for a whole group: their JSON list, and the binary values.
 
@@ -78,12 +81,14 @@ def encode_args(args: tuple[Any, ...], encode: Encode) -> tuple[str, tuple[bytes
     attachments: list[bytes] = []
 
     def take(value: Any) -> Any:
+        if type(value) in _SCALARS:
+            return value
         if isinstance(value, (bytes, bytearray, memoryview)):
             attachments.append(bytes(value))
             return {"_placeholder": True, "num": len(attachments) - 1}
-        if type(value) is dict:
+        if isinstance(value, dict):
             return {key: take(item) for key, item in value.items()}
-        if type(value) in (list, tuple):
+        if isinstance(value, (list, tuple)):
             return [take(item) for item in value]
         return value
 

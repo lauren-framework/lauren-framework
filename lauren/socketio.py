@@ -378,10 +378,9 @@ class SocketIOConnection:
         """Emit a Socket.IO event to this client.
 
         ``args`` are sent as positional payload elements, mirroring the
-        JS client's ``socket.emit(event, ...args)`` signature. Any
-        JSON-able value is acceptable: lauren's permissive default
-        handler turns Pydantic models, dataclasses, datetimes, etc.
-        into wire-friendly JSON. ``bytes``, ``bytearray`` and
+        JS client's ``socket.emit(event, ...args)`` signature. Values
+        plain JSON does not know (Pydantic models, dataclasses,
+        datetimes, ...) are encoded by the app's JSON encoder. ``bytes``, ``bytearray`` and
         ``memoryview`` values, at any depth, are sent as binary
         attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
 
@@ -451,8 +450,8 @@ class SocketIOConnection:
         Most user code doesn't call this directly: returning a value
         from an event handler triggers an automatic ACK reply. Exposed
         for cases where the ack must be sent asynchronously (e.g.
-        after kicking off a background task). Binary values are sent
-        as attachments, as in :meth:`emit`.
+        after kicking off a background task). The values may be the
+        same as in :meth:`emit`.
         """
         self._ensure_open("send_ack")
         packet = _proto.SocketIOPacket(
@@ -542,8 +541,11 @@ class SocketIOConnection:
         if self._inbox is not None:
             await self._inbox.close()
 
+    def _encode(self, data: Any) -> str:
+        return self._ws._encode_json(data)
+
     async def _send_packet(self, packet: _proto.SocketIOPacket) -> None:
-        text, attachments = _proto.encode_frames(packet)
+        text, attachments = _proto.encode_frames(packet, self._encode)
         recovery = self._member.recovery if self._member is not None else None
         if recovery is not None and recovery.is_event(text, attachments):
             await recovery.send(text, tuple(attachments))

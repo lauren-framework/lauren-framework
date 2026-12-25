@@ -5673,9 +5673,12 @@ injectable.
 | `await group.subscribe(name, ws)`          | Add ``ws`` to ``name``. Idempotent.             |
 | `await group.unsubscribe(name, ws)`        | Remove. Safe to call if not a member.           |
 | `await group.unsubscribe_all(ws)`          | Leave every group. Runs by itself after `@on_disconnect`. |
-| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets. |
+| `await group.broadcast(name, msg, *, as_bytes=False, exclude=None)` | Send to every subscriber; returns number sent. Detects and prunes dead sockets; a message that cannot be encoded raises. |
 | `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
+
+A member that subscribed before `accept()` stays a member and gets what is sent after it
+(with `ChannelsModule`, earlier messages wait for it).
 
 Groups live in one process. With `ChannelsModule` imported (see
 [Real-Time Channels](#real-time-channels)) the injected `BroadcastGroup` reaches
@@ -6535,8 +6538,8 @@ app = LaurenFactory.create(AppModule)
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
 
-**Rooms.** `await rooms.subscribe(room, conn.websocket)` and
-`await rooms.emit(room, event, *args, exclude=conn.websocket)` on the injected
+**Rooms.** `await rooms.subscribe(room, conn)` and
+`await rooms.emit(room, event, *args, exclude=conn)` on the injected
 `BroadcastGroup`: any number of arguments, `bytes` at any depth as binary, each member in
 its own namespace, kept for clients that `recovery=` may restore, and on every worker with
 `ChannelsModule`. Plain WebSocket members get `{"event", "data"}` (several arguments as a

@@ -405,6 +405,9 @@ await conn.emit("notification", {"type": "mention", "user": "ada"})
 await conn.emit("batch", item1, item2, item3)   # multiple args
 ```
 
+Values that plain JSON does not know, such as Pydantic models, dataclasses and datetimes, are encoded by the app's
+JSON encoder. That also holds for `call`, `send_ack` and the acknowledgement a handler returns.
+
 Outbound emits go through a per-connection `asyncio.Lock` so concurrent calls from
 different coroutines never interleave frames. A binary packet and its attachments are
 always sent together, with no other frame in between.
@@ -518,7 +521,7 @@ class AppModule: pass
 ## Broadcasting with `BroadcastGroup`
 
 Rooms are [`BroadcastGroup`](websockets.md#broadcasting-and-rooms) groups, shared with plain WebSocket gateways. Inject
-the group via the constructor, subscribe `conn.websocket`, and `emit` to the room. A connection leaves its rooms when it
+the group via the constructor, subscribe `conn`, and `emit` to the room. A connection leaves its rooms when it
 ends.
 
 <!-- docs-contract: run -->
@@ -536,8 +539,8 @@ class ChatGateway:
 
     @on_socketio_event("join")
     async def join_room(self, conn: SocketIOConnection, room: str) -> None:
-        await self._rooms.subscribe(room, conn.websocket)
-        await self._rooms.emit(room, "joined", {"sid": conn.sid}, exclude=conn.websocket)
+        await self._rooms.subscribe(room, conn)
+        await self._rooms.emit(room, "joined", {"sid": conn.sid}, exclude=conn)
 
     @on_socketio_event("say")
     async def say(self, conn: SocketIOConnection, room: str, text: str) -> None:
@@ -567,7 +570,7 @@ socket.on("said", (text, { by }) => console.log(by, text));
 
 * It takes any number of arguments, like `conn.emit`. `bytes`, `bytearray` and `memoryview` values, also inside lists and
   dicts, arrive as binary data.
-* Each member gets it in the namespace it subscribed from. `exclude` is the `conn.websocket` of the one to skip.
+* Each member gets it in the namespace it subscribed from. `exclude` is the connection to skip.
 * The arguments are encoded once for the whole room.
 * With [`recovery=`](#connection-state-recovery), a client that is away gets the event when it is back.
 * With [`ChannelsModule`](channels.md), a room is a topic: the event reaches the members on every worker, and
