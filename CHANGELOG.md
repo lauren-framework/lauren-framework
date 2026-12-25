@@ -55,17 +55,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   unchanged.
 
 - WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
-  message, median of 12 interleaved runs, Python 3.12):
+  message, median of 12 interleaved runs on a busy machine, Python 3.12):
 
   | Message | Before | After | Throughput |
   |---|---|---|---|
-  | JSON envelope, `dict` payload, reply | 9.6 us | 7.9 us | +20% |
-  | Pydantic payload, reply | 9.3 us | 7.5 us | +23% |
-  | msgspec payload, reply | 8.9 us | 7.3 us | +22% |
-  | `dict` payload, per-message guard, reply | 12.5 us | 9.2 us | +36% |
-  | `ws.emit` from a handler | 9.3 us | 7.3 us | +27% |
-  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 16.7 us | 14.8 us | +12% |
-  | `Channels.broadcast` to 100 connections, per delivered frame | 4.7 us | 2.9 us | +62% |
+  | JSON envelope, `dict` payload, reply | 11.0 us | 9.5 us | +16% |
+  | Pydantic payload, reply | 10.3 us | 8.6 us | +20% |
+  | msgspec payload, reply | 10.0 us | 8.3 us | +20% |
+  | `dict` payload, per-message guard, reply | 13.9 us | 11.0 us | +26% |
+  | `ws.emit` from a handler | 10.1 us | 8.8 us | +15% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 19.8 us | 18.8 us | +5%, within noise |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 6.1 us | 4.3 us | +44% |
 
   Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
@@ -75,8 +75,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
   static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
   an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
-  goes from 425 to 306 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
-  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 430 to 311
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
   modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
   the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
   once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
