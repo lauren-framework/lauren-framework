@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json as _jsonlib
 import logging
+import sys
 import types
 from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
@@ -35,7 +36,6 @@ from ._backends import (
     MsgspecStructNode,
     PydanticAdapterNode,
     PydanticModelNode,
-    translate_msgspec,
     translate_pydantic,
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
@@ -69,6 +69,9 @@ class ValidationRuntime:
         self.max_issues = compiler.max_issues
         self._logger = logger
         self._warned: set[tuple[str, str]] = set()
+        if sys.modules.get("msgspec") is not None:
+            # ``issues_from_exception`` may meet a msgspec error raised by the app's own code.
+            from . import _msgspec_errors  # noqa: F401
 
     def warn(self, route: str, issues: list[ValidationIssue]) -> None:
         """Log issues the native validator would have rejected (warn mode), once per route and type."""
@@ -126,6 +129,8 @@ def issues_from_exception(exc: BaseException | None) -> list[ValidationIssue] | 
         ):
             return translate_pydantic(exc)
         if type(exc).__name__ == "ValidationError" and type(exc).__module__.startswith("msgspec"):
+            from ._msgspec_errors import translate_msgspec
+
             return translate_msgspec(str(exc))
         exc = exc.__cause__ or exc.__context__
         seen += 1

@@ -631,6 +631,9 @@ def build_form_plan(
             rules[field.wire] = rule
     if not bindings:
         return None
+    # The parser is only needed by apps with forms: load it now rather than on the first request.
+    from . import _runtime  # noqa: F401
+
     plan = RouteFormPlan(
         MappingProxyType(rules),
         takes_all,

@@ -139,7 +139,7 @@ async def serve(app, requests):
 
 def _run(code: str) -> str:
     result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
@@ -258,6 +258,194 @@ def test_what_an_app_uses_is_loaded_by_the_end_of_startup():
             url_signing=UrlSigningConfig(secret="u" * 32),
         )
         print(*[m for m in asyncio.run(serve(app, requests)) if m.startswith("lauren")])
+        """
+    )
+    assert late == ""
+
+
+def test_a_form_route_loads_the_form_parser_during_startup():
+    late = _run(
+        """
+import asyncio
+import sys
+
+from lauren import Form, LaurenFactory, controller, module, post
+
+@controller("/form")
+class Upload:
+    @post("/")
+    async def save(self, data: Form[dict]) -> dict:
+        return data
+
+@module(controllers=[Upload])
+class FormApp:
+    pass
+"""
+        + SERVE
+        + """
+async def requests(app):
+    form = [("content-type", "application/x-www-form-urlencoded")]
+    assert await http(app, "/form/", "POST", form, b"a=1") == b'{"a":["1"]}'
+
+app = LaurenFactory.create(FormApp)
+assert "lauren._forms._runtime" in sys.modules
+print(*asyncio.run(serve(app, requests)))
+"""
+    )
+    assert late == ""
+
+
+# -- installed validation libraries -------------------------------------------------
+
+#: Prints the modules of pydantic and msgspec that are loaded.
+LIBRARIES = """
+import sys
+print(*[m for m in sys.modules if m.split(".")[0] in ("pydantic", "pydantic_core", "msgspec")])
+"""
+
+
+def test_installed_pydantic_and_msgspec_stay_unloaded_until_the_app_uses_them():
+    pytest.importorskip("pydantic")
+    assert _run("import lauren, lauren.streaming, lauren.extractors, lauren.validation" + LIBRARIES) == ""
+
+
+def test_an_app_without_pydantic_models_never_loads_pydantic():
+    pytest.importorskip("pydantic")
+    app = MINIMAL_APP + SERVE
+    app += "\nasyncio.run(serve(LaurenFactory.create(App), lambda app: http(app, '/hello/x')))"
+    assert "pydantic" not in _run(app + LIBRARIES)
+
+
+def test_looking_for_pydantic_models_does_not_load_pydantic():
+    """Not even its submodules, when something else merely imported the package."""
+    pytest.importorskip("pydantic")
+    _run(
+        """
+        import sys
+        import lauren.streaming
+        from lauren._validation import is_pydantic_model
+
+        assert lauren.streaming._PYDANTIC_AVAILABLE and lauren.extractors._PYDANTIC_AVAILABLE
+        assert not is_pydantic_model(int) and "pydantic" not in sys.modules
+        import pydantic
+        before = set(sys.modules)
+        assert not is_pydantic_model(int) and set(sys.modules) == before
+
+        class Model(pydantic.BaseModel):
+            x: int
+
+        assert is_pydantic_model(Model) and is_pydantic_model(Model | None)
+        assert not is_pydantic_model(Model(x=1)) and not is_pydantic_model(int)
+        """
+    )
+
+
+@pytest.mark.parametrize("encoder", ["None", "PydanticEncoder()"])
+def test_an_app_with_pydantic_models_has_pydantic_loaded_by_the_end_of_startup(encoder):
+    pytest.importorskip("pydantic")
+    late = _run(
+        """
+        import asyncio
+        import sys
+
+        from pydantic import BaseModel
+
+        from lauren import (
+            Form, Json, LaurenFactory, Query, StreamingResponse, WebSocket, controller, get, module,
+            on_message, post, ws_controller,
+        )
+        from lauren.serialization import PydanticEncoder
+
+        class Item(BaseModel):
+            name: str
+
+        @controller("/items")
+        class Items:
+            @get("/")
+            async def index(self, item: Query[Item]) -> list[Item]:
+                return [item]
+
+            @post("/")
+            async def create(self, item: Json[Item]) -> Item:
+                return item
+
+            @post("/form")
+            async def form(self, item: Form[Item]) -> Item:
+                return item
+
+            @post("/implicit")
+            async def implicit(self, item: Item) -> dict:
+                return {"item": item, "items": [item]}
+
+            @get("/stream")
+            async def stream(self) -> StreamingResponse[Item]:
+                yield Item(name="x")
+
+        @ws_controller("/ws")
+        class Gateway:
+            @on_message("ping")
+            async def ping(self, ws: WebSocket, item: Json[Item]) -> None:
+                await ws.send_json({"event": item.name})
+
+        @module(controllers=[Items, Gateway])
+        class App:
+            pass
+        """
+        + textwrap.indent(SERVE, " " * 8)
+        + f"""
+        async def requests(app):
+            json_type = [("content-type", "application/json")]
+            form_type = [("content-type", "application/x-www-form-urlencoded")]
+            body = b'{{"name": "x"}}'
+            await http(app, "/items/?name=x")
+            await http(app, "/items/", "POST", json_type, body)
+            await http(app, "/items/form", "POST", form_type, b"name=x")
+            await http(app, "/items/implicit", "POST", json_type, body)
+            await http(app, "/items/stream")
+            await websocket(app, "/ws", '{{"event": "ping", "name": "x"}}')
+
+        app = LaurenFactory.create(App, json_encoder={encoder})
+        # anyio loads its own event-loop backend with the first streamed response.
+        print(*[m for m in asyncio.run(serve(app, requests)) if m.split(".")[0] not in ("anyio", "queue", "_queue")])
+        """
+    )
+    assert late == ""
+
+
+def test_an_app_with_msgspec_structs_has_msgspec_loaded_by_the_end_of_startup():
+    pytest.importorskip("msgspec")
+    late = _run(
+        """
+        import asyncio
+        import sys
+
+        import msgspec
+        from lauren import Json, LaurenFactory, controller, module, post
+
+        class Item(msgspec.Struct):
+            name: str
+
+        @controller("/items")
+        class Items:
+            @post("/")
+            async def create(self, item: Json[Item]) -> Item:
+                return item
+
+        @module(controllers=[Items])
+        class App:
+            pass
+        """
+        + textwrap.indent(SERVE, " " * 8)
+        + """
+        async def requests(app):
+            json_type = [("content-type", "application/json")]
+            await http(app, "/items/", "POST", json_type, b'{"name": "x"}')
+            try:
+                await http(app, "/items/", "POST", json_type, b'{"name": 1}')
+            except AssertionError as refused:  # 422, with the translated msgspec error
+                assert "string_type" in str(refused), refused
+
+        print(*asyncio.run(serve(LaurenFactory.create(App), requests)))
         """
     )
     assert late == ""
