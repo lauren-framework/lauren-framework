@@ -15,6 +15,17 @@ updates:
       - "dependencies"
       - "ci"
 
+  # The official Socket.IO client that the end-to-end tests run.
+  - package-ecosystem: "npm"
+    directory: "/tests/e2e/socketio_js"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "deps"
+    labels:
+      - "dependencies"
+
   # Python runtime + dev dependencies declared in pyproject.toml.
   - package-ecosystem: "pip"
     directory: "/"
