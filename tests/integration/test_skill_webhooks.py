@@ -239,12 +239,14 @@ def build_app() -> TestClient:
 
 
 class TestWebhookSignature:
-    async def test_a_receiver_accepts_what_the_dispatcher_sends(self) -> None:
+    def test_a_receiver_accepts_what_the_dispatcher_sends(self) -> None:
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.post = AsyncMock(return_value=MagicMock(status_code=200))
         with patch("httpx.AsyncClient", return_value=mock_client):
-            delivery = await WebhookDispatcher(secret=SECRET).dispatch("https://x.test", "order.paid", {})
+            delivery = asyncio.run(
+                WebhookDispatcher(secret=SECRET).dispatch("https://x.test", "order.paid", {})
+            )
         sent = mock_client.post.call_args.kwargs
 
         @controller("/hooks")
