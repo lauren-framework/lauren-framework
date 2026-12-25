@@ -46,6 +46,9 @@ jobs:
       - name: Install nox
         run: pip install nox
       - name: Run unit tests
+        # Without the variable the session runs on 3.12, whatever the job is called.
+        env:
+          LAUREN_PRIMARY_PYTHON: ${{ matrix.python }}
         run: nox -s tests_unit -- -q
 
   integration:
@@ -74,7 +77,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install nox
-      - run: nox -s tests_integration -- -q
+      - name: Run integration tests
+        env:
+          LAUREN_PRIMARY_PYTHON: ${{ matrix.python }}
+        run: nox -s tests_integration -- -q
 
   coverage:
     # Informational, never a gate: no coverage threshold is configured here, in
@@ -139,7 +145,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install nox
-      - run: nox -s tests_e2e -- -q
+      - name: Run e2e tests
+        env:
+          LAUREN_PRIMARY_PYTHON: ${{ matrix.python }}
+        run: nox -s tests_e2e -- -q
 
   property:
     name: property tests
