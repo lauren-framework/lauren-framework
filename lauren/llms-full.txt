@@ -4264,6 +4264,13 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
   close frame; earlier frames can still be received), and after `response.read()`
   `response.aborted` is `False` for a stream that was completed, `True` for one
   `drain_timeout` cut off. `AsyncTestClient`: the same, awaited.
+  `client.shutdown(server="uvicorn")` imitates uvicorn without
+  `install_signal_handlers(hand_over=True)`: every WebSocket is closed with `1012`
+  first (a handler that still sends gets `OSError`), open responses may finish for
+  `drain_timeout` seconds, and the app hears of the shutdown last.
+- **Incomplete responses**: `response.aborted` is `True` whenever the body was not
+  completed, also when the producer failed midway or sent less than its
+  `Content-Length`; the status stays `200`. `raise_for_status()` raises for it.
 - **Diagnostics**: `raise_server_exceptions=True` re-raises errors that became a
   500 (not `HTTPError`s) via a `lauren.testing` scope extension
   (`request.extensions`); `with client.capture(RequestComplete) as events:`

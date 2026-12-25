@@ -61,6 +61,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
   streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
   `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `client.shutdown(server="uvicorn")` imitates uvicorn without `install_signal_handlers(hand_over=True)`: it closes every
+  WebSocket with `1012` and waits for open responses before the app hears of the shutdown.
 - `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
   wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
   `install_signal_handlers(app, hand_over=True)` calls it.
@@ -74,6 +76,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
+  midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
   them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
   built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up

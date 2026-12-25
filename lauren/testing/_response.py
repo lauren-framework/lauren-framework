@@ -294,7 +294,7 @@ class TestResponse:
         where = f" for {self.request.method} {self.request.url}" if self.request is not None else ""
         if self.aborted:
             raise HTTPStatusAssertionError(
-                f"response aborted{where}: the client disconnected or the app shut down", response=self
+                f"response aborted{where}: its body was not completed", response=self
             )
         if self.is_error:
             raise HTTPStatusAssertionError(
