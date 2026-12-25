@@ -208,7 +208,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import PATH_SAFE, URL, parse_authority as _parse_authority, same_site_location
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
-from .._sse_wire import data_lines, event_line
+from .._sse_wire import data_lines, event_line, json_line
 from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
@@ -4012,7 +4012,7 @@ async def _coerce_streaming_response(
             if isinstance(kind, str) and kind:
                 event = f"{event_line(kind)}\n".encode("utf-8") + event
             return [event]  # whole events only: the app may end the stream between two chunks
-        return [body + b"\n"]
+        return [json_line(body) + b"\n"]
 
     iterator = iterable.__aiter__()
 
@@ -4050,7 +4050,7 @@ async def _coerce_streaming_response(
                 yield b"event: error\n"
                 yield data_lines(payload) + b"\n\n"
             else:
-                yield payload + b"\n"
+                yield json_line(payload) + b"\n"
         except ResponseContractViolation as violation:
             # Same shape as a post-header HTTPError: log, one error frame, end.
             if on_violation is not None:
@@ -4062,7 +4062,7 @@ async def _coerce_streaming_response(
                 yield b"event: error\n"
                 yield data_lines(payload) + b"\n\n"
             else:
-                yield payload + b"\n"
+                yield json_line(payload) + b"\n"
         finally:
             await _close_iterator(iterator)
 

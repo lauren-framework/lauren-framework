@@ -332,7 +332,7 @@ def _host(value: str | None) -> str | None:
 def _port(value: str | None) -> int | None:
     if value is None:
         return None
-    if len(value) > 5 or not value.isdigit() or not 0 < int(value) < 65536:
+    if len(value) > 5 or not (value.isascii() and value.isdigit()) or not 0 < int(value) < 65536:
         logger.debug("ignored forwarded port %r", value)
         return None
     return int(value)

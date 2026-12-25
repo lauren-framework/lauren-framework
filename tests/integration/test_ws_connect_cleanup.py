@@ -316,6 +316,24 @@ async def test_the_connection_is_interrupted_in_on_connect(how: str) -> None:
     assert driver.log == ["setup", "teardown"]
 
 
+@pytest.mark.parametrize("steps", range(8))
+async def test_a_cancellation_during_the_cleanup_leaves_nobody_in_presence(steps: int) -> None:
+    driver = Driver()
+    await driver.start("/joins")
+    await driver.joined()
+    for _ in range(20):  # into the message loop
+        await asyncio.sleep(0)
+    driver.inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    driver.task.cancel()
+    await asyncio.wait({driver.task}, timeout=5)
+    async with asyncio.timeout(5):
+        while await driver.hub.presence.list("room"):
+            await asyncio.sleep(0.01)
+    assert driver.hub._connections == {} and driver.hub.local_topics() == []
+
+
 async def test_the_plain_group_lets_go_too() -> None:
     @ws_controller("/ws")
     class Room:

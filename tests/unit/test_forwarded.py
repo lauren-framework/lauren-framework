@@ -366,3 +366,11 @@ def test_a_malformed_forwarded_header_does_not_fall_back_to_other_headers() -> N
 def test_unix_peer_string_is_trusted_only_when_explicitly_configured() -> None:
     assert compile_proxy(ProxyConfig(trusted=["unix"])).is_trusted("unix")
     assert not compile_proxy(ProxyConfig(trusted=["10.0.0.0/8"])).is_trusted("unix")
+
+
+@pytest.mark.parametrize("port", ["\u00b2", "\u0663", "8\u00b2"])
+def test_a_port_that_is_no_ascii_number_is_ignored(port: str) -> None:
+    proxy = compile_proxy(ProxyConfig(trusted=["10.0.0.0/8"], trust_port=True))
+    headers = Headers([("x-forwarded-for", f"1.2.3.4:{port}"), ("x-forwarded-port", port)])
+    result = resolve_forwarded(proxy, "10.0.0.1", headers)
+    assert result is not None and result.client == ("1.2.3.4", None) and result.port is None

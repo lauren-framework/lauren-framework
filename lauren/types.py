@@ -47,7 +47,7 @@ from ._http._validators import (
     to_utc_seconds,
 )
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
-from ._sse_wire import event_line, id_line, value_lines
+from ._sse_wire import event_line, id_line, json_line, value_lines
 from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
 from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
 
@@ -1694,7 +1694,7 @@ class Response:
                         parts.append(id_line(event["id"]))
                     payload = event.get("data", "")
                     if not isinstance(payload, str):
-                        payload = _enc.encode_compact(payload).decode("utf-8")
+                        payload = json_line(_enc.encode_compact(payload)).decode("utf-8")
                 parts.extend(value_lines("data", payload))
                 yield ("\n".join(parts) + "\n\n").encode("utf-8")
 

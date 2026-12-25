@@ -189,7 +189,7 @@ class URL(str):
             host, colon, port_text = netloc.partition(":")
             rest = colon + port_text
         port_text = rest[1:]
-        return host, int(port_text) if port_text.isdigit() else None
+        return host, int(port_text) if port_text.isascii() and port_text.isdigit() else None
 
     def with_query(self, params: Any = None, /, **kwargs: Any) -> URL:
         """Set query parameters: a mapping / pairs and/or keyword arguments.

@@ -903,7 +903,9 @@ class _Render:
     def _stream_body(self, op: _Op, is_async: bool, call: str) -> list[str]:
         a, aw = ("async ", "await ") if is_async else ("", "")
         loop = (
-            "async for line in response.aiter_lines():" if is_async else "for line in response.iter_lines():"
+            "async for line in _rt.aiter_lines(response):"
+            if is_async
+            else "for line in _rt.iter_lines(response):"
         )
         close = "await response.aclose()" if is_async else "response.close()"
         lines = [

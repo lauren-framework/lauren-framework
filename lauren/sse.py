@@ -55,7 +55,7 @@ from typing import (
     Union,
 )
 
-from ._sse_wire import event_line, id_line, value_lines
+from ._sse_wire import event_line, id_line, json_line, value_lines
 from ._stream_shutdown import fetching
 from .types import Headers, Response
 
@@ -231,7 +231,7 @@ def _encode_data(data: Any, *, encoder: Any = None) -> str | None:
     from .serialization import get_active_encoder  # noqa: PLC0415
 
     _enc = encoder or get_active_encoder()
-    return _enc.encode_compact(data).decode("utf-8")
+    return json_line(_enc.encode_compact(data)).decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
