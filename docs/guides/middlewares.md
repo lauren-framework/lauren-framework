@@ -393,8 +393,10 @@ levels (`br_level` from 9, `zstd_level` from 13) that starts at 4 KB.
 - **Server-sent events are not compressed.** Every open connection would keep a compressor in
   memory, between 75 KB (gzip) and 800 KB (Zstandard). To compress them anyway, add
   `"text/event-stream"` to `compressible_types`.
-- **Files are not compressed**: `Response.file` and static files keep byte ranges. Use
-  [`precompressed=`](proxy-and-static-files.md) for static files.
+- **Files are not compressed**, unless they are in a
+  [`StaticFileCache`](proxy-and-static-files.md#compressing-cached-files): `Response.file` and
+  other static files keep byte ranges. For those,
+  [`precompressed=`](proxy-and-static-files.md) serves files compressed at build time.
 - **ETags become weak.** `If-None-Match` still works. `If-Match` needs a strong tag, so send
   `Cache-Control: no-transform` on resources where clients use it. Such responses are not
   compressed.

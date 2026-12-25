@@ -225,7 +225,7 @@ coercion.
 #### `WebSocket.send_frame`
 
 ```python
-def send_frame(self, frame: str | bytes) -> None
+def send_frame(self, frame: str | bytes | BinaryPacket) -> None
 ```
 
 Send an encoded protocol frame: text as a text frame, bytes as a binary one.
@@ -254,7 +254,8 @@ def close(self, code: int = 1000, reason: str = '') -> None
 Initiate a server-side close.
 
 Idempotent: calling :meth:`close` after the connection has
-already terminated is a no-op. The close code / reason are
+already terminated is a no-op, also when the client left and the
+server has yet to read that. The close code / reason are
 preserved on the instance for ``@on_disconnect`` hooks.
 
 ## Broadcast
@@ -295,15 +296,19 @@ to the code using it; slow clients then no longer hold up a broadcast.
 #### `BroadcastGroup.subscribe`
 
 ```python
-def subscribe(self, group: str, ws: WebSocket) -> None
+def subscribe(self, group: str, ws: AnyWebSocket) -> None
 ```
 
 Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected.
 
+Here and in the other methods, ``ws`` may be a ``SocketIOConnection``.
+
+A member may subscribe before it is accepted. It gets what is sent after ``accept()``.
+
 #### `BroadcastGroup.unsubscribe`
 
 ```python
-def unsubscribe(self, group: str, ws: WebSocket) -> None
+def unsubscribe(self, group: str, ws: AnyWebSocket) -> None
 ```
 
 Remove ``ws`` from ``group``. Safe to call if not a member.
@@ -311,7 +316,7 @@ Remove ``ws`` from ``group``. Safe to call if not a member.
 #### `BroadcastGroup.unsubscribe_all`
 
 ```python
-def unsubscribe_all(self, ws: WebSocket) -> None
+def unsubscribe_all(self, ws: AnyWebSocket) -> None
 ```
 
 Remove ``ws`` from every group it's a member of.
@@ -323,19 +328,42 @@ the remaining members from ``@on_disconnect``.
 #### `BroadcastGroup.broadcast`
 
 ```python
-def broadcast(self, group: str, message: Any, as_bytes: bool = False, exclude: WebSocket | None = None) -> int
+def broadcast(self, group: str, message: Any, as_bytes: bool = False, exclude: AnyWebSocket | None = None) -> int
 ```
 
 Deliver ``message`` to every subscriber of ``group``.
 
 Returns the count of frames actually sent — callers can use it
-for basic observability. Dead connections (those whose
-:meth:`WebSocket.send_json` raises) are detected and removed
-from the group automatically so broadcast storms don't repeat
-doomed sends.
+for basic observability. Dead connections (those whose send
+raises) are detected and removed from the group automatically
+so broadcast storms don't repeat doomed sends.
+
+A message that cannot be encoded raises before anybody gets it,
+and nobody leaves the group.
 
 ``exclude`` lets a broadcaster skip echoing the message back to
 the original sender, the common pattern for chat UIs.
+
+A Socket.IO member receives ``message`` as the argument of a ``"message"``
+event; :meth:`emit` names the event. Text that already is a Socket.IO packet
+(``'42["news",1]'``) is sent as it is.
+
+#### `BroadcastGroup.emit`
+
+```python
+def emit(self, group: str, event: str, args: Any = (), exclude: AnyWebSocket | None = None) -> int
+```
+
+Send ``event`` with ``args`` to every subscriber of ``group``; returns how many got it.
+
+Each member receives it in the format of its own gateway. A Socket.IO client's
+``socket.on(event, (...args) => ...)`` is called, in the namespace the member is in;
+``bytes``, ``bytearray`` and ``memoryview`` values, at any depth, arrive as binary.
+A plain WebSocket gets what ``ws.emit(event, data)`` sends, with several arguments as
+a list. JSON cannot carry binary values, so such an event raises
+:class:`WebSocketError` before anybody gets it when the group has a plain member.
+
+The arguments are encoded once, whatever the number of members.
 
 #### `BroadcastGroup.groups`
 
@@ -360,7 +388,7 @@ def member_count(self, group: str) -> int
 ### `socketio_controller`
 
 ```python
-def socketio_controller(path: str, namespace: str = _proto.DEFAULT_NAMESPACE, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10) -> Callable[[type], type]
+def socketio_controller(path: str, namespace: str = _proto.DEFAULT_NAMESPACE, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10, recovery: SocketIORecovery | None = None) -> Callable[[type], type]
 ```
 
 Mount a class as a Socket.IO endpoint at ``path``.
@@ -384,6 +412,10 @@ connection, and each stay in a namespace has its own ``sid``, guards, DI scope a
 ``connect`` / ``disconnect`` events. They must agree on the options below, which
 belong to the connection. Two controllers with the same path and namespace fail
 startup with :class:`~lauren.exceptions.RouterConflictError`.
+
+``recovery=SocketIORecovery()`` restores a client that lost its connection for a short
+time: its ``sid``, ``ws.state``, rooms, and the events it missed (Socket.IO's connection
+state recovery). ``conn.recovered`` tells the ``"connect"`` handler.
 
 The class gains metadata only, no methods. At startup the framework reads the
 event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -475,12 +507,13 @@ def emit(self, event: str, args: Any = ()) -> None
 Emit a Socket.IO event to this client.
 
 ``args`` are sent as positional payload elements, mirroring the
-JS client's ``socket.emit(event, ...args)`` signature. Any
-JSON-able value is acceptable: lauren's permissive default
-handler turns Pydantic models, dataclasses, datetimes, etc.
-into wire-friendly JSON. ``bytes``, ``bytearray`` and
+JS client's ``socket.emit(event, ...args)`` signature. Values
+plain JSON does not know (Pydantic models, dataclasses,
+datetimes, ...) are encoded by the app's JSON encoder. ``bytes``, ``bytearray`` and
 ``memoryview`` values, at any depth, are sent as binary
 attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
+
+With ``recovery=``, a client that lost its connection gets the event when it is back.
 
 #### `SocketIOConnection.call`
 
@@ -515,8 +548,8 @@ Send an ACK packet for an event the client previously emitted.
 Most user code doesn't call this directly: returning a value
 from an event handler triggers an automatic ACK reply. Exposed
 for cases where the ack must be sent asynchronously (e.g.
-after kicking off a background task). Binary values are sent
-as attachments, as in :meth:`emit`.
+after kicking off a background task). The values may be the
+same as in :meth:`emit`.
 
 #### `SocketIOConnection.disconnect`
 

@@ -8,6 +8,8 @@
 * **Converters** — ``matches(to_url(v))`` and ``to_python(to_url(v)) == v``.
 * **Raw paths** — percent-encoding segments and routing with
   ``match_raw_path=True`` gives back the original segments.
+* **Hosts** — finding parameterized host patterns by their literal labels gives
+  the outcome of trying every pattern in turn.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from hypothesis import strategies as st  # noqa: E402
 
 from lauren import RoutingConfig  # noqa: E402
 from lauren._routing import Router  # noqa: E402
-from lauren._routing._converters import build_converter  # noqa: E402
+from lauren._routing._converters import build_converter, normalize_host  # noqa: E402
 from lauren.exceptions import MethodNotAllowedError, RouteNotFoundError, RouterConflictError  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -183,6 +185,81 @@ def test_positional_matcher_agrees_with_the_old_router(
             with pytest.raises(MethodNotAllowedError) as exc_info:
                 new.find(method, path)
             assert [m for m in exc_info.value.allow if m != "HEAD"] == value
+
+
+# ---------------------------------------------------------------------------
+# Host patterns
+# ---------------------------------------------------------------------------
+
+
+class _ScanningRouter(Router):
+    """Tries every parameterized host pattern: fewer parameters first, then declaration order."""
+
+    def _candidates(self, host: str | None) -> list[tuple[Router, dict[str, str]]]:
+        found: list[tuple[Router, dict[str, str]]] = []
+        if host:
+            name = normalize_host(host)
+            if name in self._exact_hosts:
+                found.append((self._exact_hosts[name], {}))
+            patterns = [item for item in self._host_routers.values() if not item[0].is_exact]
+            for pattern, sub in sorted(patterns, key=lambda item: len(item[0].param_names)):
+                params = pattern.match(name.split("."))
+                if params is not None:
+                    found.append((sub, params))
+        return [*found, (self, {})]
+
+
+_LABEL = st.sampled_from(["{%s}", "{%s:int}", "a", "b", "com"])
+
+
+@st.composite
+def _host(draw: Any) -> str:
+    # Names differ by position and declaration, so equal shapes with other names occur too.
+    tag = draw(st.sampled_from(["h", "k"]))
+    labels = draw(st.lists(_LABEL, min_size=1, max_size=4))
+    return ".".join(label % f"{tag}{i}" if "%" in label else label for i, label in enumerate(labels))
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    routes=st.lists(
+        st.tuples(_METHODS, st.sampled_from(["/", "/a", "/{p}", "/a/{*rest}"]), st.none() | _host()),
+        min_size=1,
+        max_size=20,
+    ),
+    requests=st.lists(
+        st.tuples(
+            _METHODS,
+            st.sampled_from(["/", "/a", "/b", "/a/b"]),
+            st.lists(st.sampled_from(["a", "B", "com", "7", "-bad"]), max_size=4).map(".".join),
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+)
+def test_indexed_hosts_agree_with_trying_every_pattern(
+    routes: list[tuple[str, str, str | None]], requests: list[tuple[str, str, str]]
+) -> None:
+    routers = (Router(), _ScanningRouter())
+    for router in routers:
+        for number, (method, path, host) in enumerate(routes):
+            try:
+                router.add_route(method, path, lambda: None, host=host, metadata={"number": number})
+            except RouterConflictError:
+                continue
+        router.freeze()
+
+    def outcome(router: Router, request: tuple[str, str, str]) -> Any:
+        try:
+            entry, params, host_params = router.find_host(*request)
+        except RouteNotFoundError as exc:
+            return "404", str(exc)
+        except MethodNotAllowedError as exc:
+            return "405", exc.allow, str(exc)
+        return entry.metadata["number"], params, host_params
+
+    for request in requests:
+        assert outcome(routers[0], request) == outcome(routers[1], request)
 
 
 # ---------------------------------------------------------------------------

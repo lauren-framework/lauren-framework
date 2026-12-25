@@ -162,6 +162,21 @@ class PydanticAdapterNode(Node):
         return _pydantic_schema(self._adapter.core_schema, self._adapter.json_schema, ctx, root=self._cls)
 
 
+class _KeepNames:
+    """Pydantic's definitions remapping (its interface since 2.0), changing nothing."""
+
+    __slots__ = ()
+
+    def remap_defs_ref(self, ref: str) -> str:
+        return ref
+
+    def remap_json_ref(self, ref: str) -> str:
+        return ref
+
+    def remap_json_schema(self, schema: Any) -> Any:
+        return schema
+
+
 def _pydantic_schema(
     core_schema: Any,
     generate: Callable[..., dict[str, Any]],
@@ -178,6 +193,9 @@ def _pydantic_schema(
     """
     from pydantic.json_schema import GenerateJsonSchema
 
+    # The default remapping copies every definition to look for shorter names. Here each
+    # name has one choice, itself, so there is nothing to look for.
+    keep_names: Any = _KeepNames()
     classes: dict[str, Any] = {}
     seen: set[int] = set()
 
@@ -208,6 +226,17 @@ def _pydantic_schema(
                 raise TypeError(f"cannot identify Pydantic schema definition {core_mode_ref[0]!r}")
             owners[name] = owner
             return name
+
+        def _build_definitions_remapping(self) -> Any:
+            return keep_names
+
+        def encode_default(self, dft: Any) -> Any:
+            # Pydantic compiles a serializer per default. These values need none.
+            if dft is None or type(dft) in (str, bool, int):
+                return dft
+            if type(dft) in (list, dict) and not dft:
+                return type(dft)()
+            return super().encode_default(dft)
 
     raw = generate(ref_template="#/$defs/{model}", schema_generator=_IdentityGenerator, mode=ctx.mode)
     return ctx.import_schema(raw, owners, root=root)

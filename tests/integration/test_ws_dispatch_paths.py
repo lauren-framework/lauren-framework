@@ -113,6 +113,7 @@ async def test_a_handler_with_only_frame_arguments_answers_like_one_with_extract
 def test_a_validator_that_breaks_is_not_reported_as_a_validation_error() -> None:
     class Broken:
         strategy = "native"
+        has_strict_model = False
 
         def validate(self, payload: Any) -> Any:
             raise RuntimeError("bug in the validator")

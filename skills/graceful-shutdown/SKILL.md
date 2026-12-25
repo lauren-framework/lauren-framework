@@ -102,6 +102,28 @@ app.on_shutdown(flush_analytics)        # async callbacks supported
 app.on_shutdown(lambda: print("bye"))   # sync lambdas too
 ```
 
+## Long work that ends itself
+
+`ctx.stopping` turns `True` when the app is about to stop (`app.begin_draining()` or `app.shutdown()`). A long
+stream, handler or background task checks it between two steps, or awaits `ctx.wait_stopping()`:
+
+```python
+from lauren import EventStream, RequestContext, ServerSentEvent, controller, get
+
+@controller("/exports")
+class ExportController:
+    @get("/")
+    async def export(self, ctx: RequestContext) -> EventStream:
+        async def rows():
+            for number in range(100_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"row {number}"
+
+        return EventStream(rows())
+```
+
 ## Triggering shutdown in tests
 
 Call `asyncio.run(app.shutdown())` directly — or use `TestClient` which triggers startup when constructed:

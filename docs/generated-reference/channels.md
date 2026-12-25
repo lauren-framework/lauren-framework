@@ -66,7 +66,7 @@ order between broadcasts and frames sent directly with ``ws.send_*``.
 #### `Channels.join`
 
 ```python
-def join(self, ws: WebSocket, topic: str) -> None
+def join(self, ws: AnyWebSocket, topic: str) -> None
 ```
 
 Subscribe a WebSocket to ``topic``. Idempotent; undone automatically on disconnect.
@@ -80,7 +80,7 @@ connection's own always need a policy.
 #### `Channels.leave`
 
 ```python
-def leave(self, ws: WebSocket, topic: str) -> None
+def leave(self, ws: AnyWebSocket, topic: str) -> None
 ```
 
 Unsubscribe from ``topic`` and drop the connection from its roster. Idempotent.
@@ -88,7 +88,7 @@ Unsubscribe from ``topic`` and drop the connection from its roster. Idempotent.
 #### `Channels.leave_all`
 
 ```python
-def leave_all(self, ws: WebSocket) -> None
+def leave_all(self, ws: AnyWebSocket) -> None
 ```
 
 Leave every topic. Runs by itself after ``@on_disconnect``.
@@ -96,7 +96,7 @@ Leave every topic. Runs by itself after ``@on_disconnect``.
 #### `Channels.identify`
 
 ```python
-def identify(self, ws: WebSocket, user_id: Any) -> None
+def identify(self, ws: AnyWebSocket, user_id: Any) -> None
 ```
 
 Record who the connection belongs to and join its ``user:{user_id}`` topic.
@@ -107,7 +107,7 @@ policy. Identifying as somebody else leaves the previous user's topic.
 #### `Channels.broadcast`
 
 ```python
-def broadcast(self, topic: str, data: Any, event: str | None = None, exclude: WebSocket | str | Iterable[WebSocket | str] | None = None, authorize: bool = True) -> int
+def broadcast(self, topic: str, data: Any, event: str | None = None, exclude: AnyWebSocket | str | Iterable[AnyWebSocket | str] | None = None, authorize: bool = True) -> int
 ```
 
 Send ``data`` as ``event`` (default ``"message"``) to every subscriber of ``topic``, on every node.
@@ -200,7 +200,7 @@ A connection is untracked when it leaves the topic or disconnects.
 #### `Presence.track`
 
 ```python
-def track(self, ws: WebSocket, topic: str, key: Any, meta: Mapping[str, Any] | None = None) -> None
+def track(self, ws: AnyWebSocket, topic: str, key: Any, meta: Mapping[str, Any] | None = None) -> None
 ```
 
 List ``ws`` on ``topic`` (which it must have joined) under ``key``, usually the user id.
@@ -211,7 +211,7 @@ tracked connection replaces its entry.
 #### `Presence.update`
 
 ```python
-def update(self, ws: WebSocket, topic: str, meta: Mapping[str, Any]) -> None
+def update(self, ws: AnyWebSocket, topic: str, meta: Mapping[str, Any]) -> None
 ```
 
 Merge ``meta`` into the connection's entry and tell the topic.
@@ -219,7 +219,7 @@ Merge ``meta`` into the connection's entry and tell the topic.
 #### `Presence.untrack`
 
 ```python
-def untrack(self, ws: WebSocket, topic: str) -> None
+def untrack(self, ws: AnyWebSocket, topic: str) -> None
 ```
 
 Remove the connection from the topic's roster. A no-op when it is not tracked.
@@ -402,13 +402,14 @@ def aclose(self) -> None
 ### `ChannelMessage`
 
 ```python
-class ChannelMessage(topic: str, event: str | None, data: bytes, id: str | None = None, origin_node: str = '', exclude: frozenset[str] = frozenset(), headers: Mapping[str, str] = dict(), format: PayloadFormat = 'json')
+class ChannelMessage(topic: str, event: str | None, data: bytes, id: str | None = None, origin_node: str = '', exclude: frozenset[str] = frozenset(), headers: Mapping[str, str] = dict(), format: PayloadFormat = 'json', attachments: tuple[bytes, ...] = ())
 ```
 
 One message on a topic, as it travels through a :class:`PubSub` backend.
 
 ``data`` was encoded once, by the publisher; ``format`` says how to read it
-(``"json"`` text, plain ``"text"`` or raw ``"bytes"``). ``event`` is the name
+(``"json"`` text, plain ``"text"``, raw ``"bytes"``, or ``"args"``: the JSON list of
+an event's arguments, whose binary values are the ``attachments``). ``event`` is the name
 clients receive; ``None`` marks a raw frame sent without an envelope (what
 ``BroadcastGroup.broadcast`` publishes). ``origin_node`` is the publishing
 node, which already delivered the message to its own members; ``exclude``
