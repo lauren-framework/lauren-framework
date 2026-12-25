@@ -9,6 +9,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Assign the value afterwards to save it: `session["cart"] = session["cart"]`. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
@@ -43,6 +48,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
+- The Redis session store and the Redis scheduler lock in the guides and skills had the same problem. If you copied
+  one, replace `redis.from_url(url)` with `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
 
 ## [1.16.0] - 2026-12-25
 

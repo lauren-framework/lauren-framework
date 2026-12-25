@@ -24,6 +24,7 @@ Without a revocation store the cookie format and behaviour are unchanged
 from __future__ import annotations
 
 import base64
+import logging
 import secrets
 import time
 from dataclasses import dataclass
@@ -38,6 +39,10 @@ from ._session import Session
 #: ``@provides_state`` so a ``StateKey("session", require_provider=True)``
 #: parameter passes the factory's provenance check when sessions are on.
 SESSION_STATE: StateKey[Session] = StateKey("session")
+
+
+#: The warning about changes in place names at most this many keys: clients may choose the names.
+_MAX_NAMED = 100
 
 
 def _now() -> float:
@@ -89,6 +94,7 @@ class _SessionEngine:
         "max_cookie_bytes",
         "revocation",
         "user_id_key",
+        "_named",
     )
 
     def __init__(self, resolved: ResolvedSessionConfig) -> None:
@@ -109,6 +115,7 @@ class _SessionEngine:
         self.max_cookie_bytes = resolved.max_cookie_bytes
         self.revocation = resolved.revocation
         self.user_id_key = resolved.user_id_key
+        self._named: set[str] = set()
 
     # -- middleware entry point ---------------------------------------
 
@@ -119,8 +126,27 @@ class _SessionEngine:
     ) -> Response:
         session, inbound = await self._load(request)
         request.state.session = session
+        if not self.rolling and not session.is_new:
+            session._handed_out = {}
         response = await call_next(request)
+        if session._handed_out:
+            self._warn_of_lost_changes(session)
         return await self._persist(response, session, inbound)
+
+    def _warn_of_lost_changes(self, session: Session) -> None:
+        for key in session._lost_changes():
+            if key in self._named or len(self._named) >= _MAX_NAMED:
+                continue
+            self._named.add(key)
+            name = repr(key)[:100]
+            logging.getLogger("lauren").warning(
+                "session value %s was changed in place, which does not save it: the change is lost. "
+                "Assign the value again to save it: session[%s] = session[%s]. "
+                "(Logged once per name.)",
+                name,
+                name,
+                name,
+            )
 
     # -- load ----------------------------------------------------------
 

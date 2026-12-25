@@ -20,6 +20,7 @@ import threading
 from typing import Any, Callable, ClassVar, Protocol, runtime_checkable
 
 from .._stores._memory import DEFAULT_MAX_ENTRIES, TTLMap
+from ._session import copy_data
 
 
 @runtime_checkable
@@ -61,8 +62,10 @@ class InMemorySessionStore:
     that is written once and never revisited does not linger), and at most
     ``max_entries`` sessions are kept — the least recently used are dropped
     first. ``clock`` (seconds, ``time.monotonic`` by default) exists for
-    tests. Values are kept as Python objects (copied on save and load), so
-    they need not be JSON-serialisable.
+    tests. Values are kept as Python objects, so they need not be
+    JSON-serialisable. Plain dicts, lists, tuples and sets are copied on save
+    and load, nested ones too, so changing one in place does not change the
+    stored session; other objects are shared.
 
     Multi-worker production swaps in a shared backend: pass any
     :class:`~lauren.stores.Store` (e.g. a Redis store) as
@@ -93,13 +96,13 @@ class InMemorySessionStore:
             if entry is None:
                 return None
             self._entries.touch(session_id)
-            return dict(entry[0])
+            return copy_data(entry[0])
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
         with self._lock:
             now = self._entries.clock()
             self._entries.maybe_sweep(now)
-            self._entries.put(session_id, dict(data), (now + max_age) if max_age else None, now)
+            self._entries.put(session_id, copy_data(data), (now + max_age) if max_age else None, now)
 
     async def delete(self, session_id: str) -> None:
         with self._lock:

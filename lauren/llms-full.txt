@@ -6696,6 +6696,9 @@ class AccountController:
 - **Dirty-tracked persistence:** the session is written back and the cookie
   re-sent only when new-with-content, modified, regenerated, invalidated, or
   (under `rolling`) refreshed — a pure read touches neither store nor cookie.
+  Changing a value in place (`session["cart"].append(x)`) is not a modification: the
+  change is lost and a warning is logged. Assign the value afterwards:
+  `session["cart"] = session["cart"]`.
 - `regenerate_id()` rotates the id (deletes the old server row, re-issues the
   cookie); `invalidate()` clears the session and expires the cookie.
 
