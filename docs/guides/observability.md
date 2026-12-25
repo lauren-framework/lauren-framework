@@ -220,7 +220,7 @@ service, and persist it with a job (`app.context_scope(..., traceparent=...)` co
 | `BackgroundTaskStarted/Complete/Failed` | around each background task | `task_id`, `func`, `context` (the child) |
 | `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | after each frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | after `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | once per `WebSocketConnected`, after `@on_disconnect` and scope teardown; `close_code` is `1001` when the connection's task was cancelled | `context`, `close_code`, `duration_s` |
 
 !!! warning "`RequestComplete` is not 'sent'"
     `RequestComplete` fires when the pipeline has *produced* the response, before anything is

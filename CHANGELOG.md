@@ -47,6 +47,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
+  cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
+  cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
+  `WebSocketClosed` listener no longer holds up the cancellation: async listeners then run as tasks of their own.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

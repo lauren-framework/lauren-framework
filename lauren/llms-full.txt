@@ -6064,7 +6064,7 @@ an outgoing call or a persisted job. Core never creates spans (use the OpenTelem
 | `BackgroundTaskStarted` / `Complete` / `Failed` | around a task | `task_id`, `func`, `context` (a `"background"` child of the request's) |
 | `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | after each inbound frame | `context` (a child with `baggage["event"]`), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | after `@on_disconnect` and teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | once per `WebSocketConnected`, after `@on_disconnect` and teardown; `close_code` is `1001` when the connection's task was cancelled | `context`, `close_code`, `duration_s` |
 
 `RequestFinished.status` follows request deadlines: `499` (never sent) with `client_disconnected=True` when the client left
 before the response started; the status already sent with `client_disconnected=True` when it left mid-stream; `504` with
