@@ -19,6 +19,28 @@ from typing import Any, Callable, Iterator, MutableMapping
 _SENTINEL: Any = object()
 
 
+#: The types ``_copy`` copies: values of these can change without the session noticing.
+_CONTAINERS = frozenset({dict, list, tuple, set})
+
+
+def _copy(value: Any) -> Any:
+    """Copy plain containers, however deep, and keep every other object as it is."""
+    kind = type(value)
+    if kind is dict:
+        return {key: _copy(item) if type(item) in _CONTAINERS else item for key, item in value.items()}
+    if kind is list or kind is tuple:
+        return kind([_copy(item) if type(item) in _CONTAINERS else item for item in value])
+    return set(value) if kind is set else value
+
+
+def copy_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Copy session data so that a change in place does not reach the original."""
+    try:
+        return {key: _copy(value) for key, value in data.items()}
+    except RecursionError:  # a value that contains itself
+        return dict(data)
+
+
 class Session(MutableMapping[str, Any]):
     """A mutable, dirty-tracked, per-request session mapping.
 
@@ -37,6 +59,7 @@ class Session(MutableMapping[str, Any]):
         "_invalidated",
         "_regenerated",
         "_new_id_factory",
+        "_handed_out",
     )
 
     def __init__(
@@ -56,6 +79,9 @@ class Session(MutableMapping[str, Any]):
         #: cookie token (deny-list) when revocation is enabled.
         self._regenerated = False
         self._new_id_factory = new_id_factory or (lambda: "")
+        #: Copies of the containers the handler has seen, to notice changes in place.
+        #: ``None``: not needed (the engine sets it when such a change would be lost).
+        self._handed_out: dict[str, Any] | None = None
 
     # -- identity ------------------------------------------------------
 
@@ -83,7 +109,32 @@ class Session(MutableMapping[str, Any]):
     # -- mapping surface (writes are dirty-tracked) --------------------
 
     def __getitem__(self, key: str) -> Any:
-        return self._data[key]
+        value = self._data[key]
+        if self._handed_out is not None and type(value) in _CONTAINERS:
+            self._remember(key, value)
+        return value
+
+    def _remember(self, key: str, value: Any) -> None:
+        seen = self._handed_out
+        if seen is None or self._modified or key in seen:
+            return
+        try:
+            seen[key] = _copy(value)
+        except RecursionError:  # a value that contains itself
+            pass
+
+    def _lost_changes(self) -> list[str]:
+        """The keys whose value changed in place and will not be saved."""
+        if self._modified or not self._handed_out:
+            return []
+        lost = []
+        for key, before in self._handed_out.items():
+            try:
+                if not before == self._data[key]:
+                    lost.append(key)
+            except Exception:  # values that cannot be compared, such as arrays
+                continue
+        return lost
 
     def __setitem__(self, key: str, value: Any) -> None:
         self._data[key] = value
@@ -113,13 +164,13 @@ class Session(MutableMapping[str, Any]):
         return f"Session(id={self._id!r}, keys={list(self._data)}, {' '.join(flags) or 'clean'})"
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self._data.get(key, default)
+        return self[key] if key in self._data else default
 
     def setdefault(self, key: str, default: Any = None) -> Any:
         if key not in self._data:
             self._data[key] = default
             self._modified = True
-        return self._data[key]
+        return self[key]
 
     def pop(self, key: str, default: Any = _SENTINEL) -> Any:
         if key in self._data:
@@ -167,4 +218,8 @@ class Session(MutableMapping[str, Any]):
 
     def as_dict(self) -> dict[str, Any]:
         """Return a shallow copy of the session data."""
+        if self._handed_out is not None:
+            for key, value in self._data.items():
+                if type(value) in _CONTAINERS:
+                    self._remember(key, value)
         return dict(self._data)

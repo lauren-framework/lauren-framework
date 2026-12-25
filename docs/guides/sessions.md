@@ -113,6 +113,19 @@ async def whoami(self, session: Session) -> dict:
     return {"user": session.get("user_id")}   # pure read → no Set-Cookie
 ```
 
+Changing a value **in place** does not count as a modification, so it is lost, whatever the store.
+Assign the value again to save it:
+
+<!-- docs-contract: fragment -->
+```python
+session["cart"].append(item)          # not saved on its own
+session["cart"] = session["cart"]     # saved
+```
+
+When a request loses such a change, lauren logs a warning, once per name. It names the key, never the
+value. It notices changes in plain dicts, lists, tuples and sets, not in your own objects.
+With `rolling=True` every request saves the session, so nothing is lost.
+
 ---
 
 ## Stores

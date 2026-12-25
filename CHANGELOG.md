@@ -9,6 +9,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Assign the value afterwards to save it: `session["cart"] = session["cart"]`. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256

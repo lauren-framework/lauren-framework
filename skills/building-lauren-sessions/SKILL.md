@@ -71,6 +71,9 @@ The session is written back and the cookie re-issued **only** when it is
 new-with-content, modified, regenerated, invalidated, or (under `rolling=True`)
 refreshed. A pure read costs no store write and no `Set-Cookie`.
 
+Changing a value in place is not a modification: `session["cart"].append(x)` alone is lost,
+and a warning is logged. Assign the value afterwards: `session["cart"] = session["cart"]`.
+
 ## Choose a store
 
 | Store | Use |
