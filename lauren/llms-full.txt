@@ -5759,7 +5759,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/", recovery=None)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6417,6 +6417,22 @@ app = LaurenFactory.create(AppModule)
   handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
+
+**Connection state recovery.** `@socketio_controller(path, recovery=SocketIORecovery())`
+(from `lauren.socketio`; off by default; per namespace) restores a client that lost its
+connection: `sid`, `conn.websocket.state`, Channels topics (policies are asked again),
+`BroadcastGroup` groups and the missed events, in order. `conn.recovered` is then `True`
+in the `connect` handler, which runs either way, like the client's `socket.recovered`.
+
+* Limits: `max_disconnection=120.0` seconds, `max_events=500` and `max_bytes=256_000` per
+  client (kept for connected clients too), `max_sessions=10_000` absent clients.
+* A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
+  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
+  handle `conn.recovered == False`.
+* Guards run again. Presence is not restored: track it in `connect`.
+* Events without an acknowledgement carry an offset as an extra last argument. `pid` and
+  `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
+* A path that serves only `/` then waits for the client's `CONNECT`.
 
 JS client::
 

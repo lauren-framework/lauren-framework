@@ -1939,6 +1939,7 @@ class LaurenApp:
         draining: list[asyncio.Future[Any]] = list(self._in_flight)
         for app in self._with_mounted():
             app._ws_open.closing = True
+            app._ws_open.forget_clients()
         if any(len(app._ws_open) for app in self._with_mounted()):
             draining.append(asyncio.ensure_future(self.close_websockets(timeout=drain_timeout)))
         if draining:
@@ -2008,6 +2009,7 @@ class LaurenApp:
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
         for app in self._with_mounted():
+            app._ws_open.forget_clients()  # those that left while the app was stopping
             app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")
         self._shutdown_complete.set()
