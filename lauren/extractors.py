@@ -61,6 +61,7 @@ from typing import (
     overload,
 )
 
+from ._json_rules import from_json
 from ._metadata import StateKey
 from .exceptions import ExtractorError, ExtractorFieldError, MissingProviderError
 from .types import ByteStream as RequestByteStream
@@ -1765,7 +1766,11 @@ async def _extract_raw(
                 raise ExtractorError(
                     f"invalid JSON: {e}", detail={"field": extraction.name, "reason": "malformed_body"}
                 ) from e
-            return _validate_json(data, inner, extraction.name)
+            token = from_json.set(True)
+            try:
+                return _validate_json(data, inner, extraction.name)
+            finally:
+                from_json.reset(token)
 
         if source == "form":
             from ._forms._runtime import read_form_data
