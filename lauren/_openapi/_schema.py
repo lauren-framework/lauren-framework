@@ -123,12 +123,14 @@ class _SchemaRegistry:
         self._where: dict[Any, Mapping[str, Any]] = {}
         self._current_where: Mapping[str, Any] = {}
         self._roots: list[dict[str, Any]] = []
+        generated: dict[int, Any] = {}
         self._contexts = {
             mode: _DocumentContext(
                 "#/components/schemas/{model}",
                 self._definitions,
                 mode=mode,
                 name_of=partial(self._token, mode=mode),
+                generated=generated,
             )
             for mode in ("validation", "serialization")
         }

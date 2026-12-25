@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .._json_rules import JsonRulesError, from_json, has_strict_part, is_strict_model, validate_decoded
+from ._modeless import inspect_core_schema, is_pydantics_own
 from ._issues import MISSING, ValidationIssue, _Invalid, jsonable
 from ._nodes import Field, Node
 
@@ -193,27 +194,17 @@ def _pydantic_schema(
     """
     from pydantic.json_schema import GenerateJsonSchema
 
+    if ctx.generated:
+        same = ctx.generated.pop(id(core_schema), None)
+        if same is not None:
+            _, raw, owners = same
+            return ctx.import_schema(raw, owners, root=root)
+
     # The default remapping copies every definition to look for shorter names. Here each
     # name has one choice, itself, so there is nothing to look for.
     keep_names: Any = _KeepNames()
-    classes: dict[str, Any] = {}
-    seen: set[int] = set()
-
-    def collect(value: Any) -> None:
-        if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
-            return
-        seen.add(id(value))
-        if isinstance(value, dict):
-            if isinstance(value.get("cls"), type) and isinstance(value.get("ref"), str):
-                classes[value["ref"]] = value["cls"]
-            for item in value.values():
-                collect(item)
-        else:
-            for item in value:
-                collect(item)
-
-    collect(core_schema)
-    owners: dict[str, Any] = {}
+    classes, modeless = inspect_core_schema(core_schema)
+    owners = {}
 
     class _IdentityGenerator(GenerateJsonSchema):
         def get_defs_ref(self, core_mode_ref: Any) -> Any:
@@ -239,6 +230,8 @@ def _pydantic_schema(
             return super().encode_default(dft)
 
     raw = generate(ref_template="#/$defs/{model}", schema_generator=_IdentityGenerator, mode=ctx.mode)
+    if modeless and ctx.generated is not None and is_pydantics_own(generate):
+        ctx.generated[id(core_schema)] = core_schema, raw, owners  # the schema keeps its ``id`` taken
     return ctx.import_schema(raw, owners, root=root)
 
 

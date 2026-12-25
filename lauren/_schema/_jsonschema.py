@@ -83,11 +83,15 @@ class SchemaContext:
         *,
         mode: str = "validation",
         name_of: Callable[[Any], str] | None = None,
+        generated: dict[int, Any] | None = None,
     ) -> None:
         self.ref_template = ref_template
         self.defs: dict[str, Any] = defs if defs is not None else {}
         self.mode = mode
         self._name_of = name_of
+        #: Shared by the contexts of both modes: what the first one had a backend generate
+        #: and the other can use too, by the ``id`` of the backend's schema.
+        self.generated = generated
         self._names: dict[Any, str] = {}
         self._owned: dict[str, Any] = {}
 
