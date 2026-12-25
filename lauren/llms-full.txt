@@ -6768,8 +6768,9 @@ class RevocationStore(Protocol):
 
 Two mechanisms, both automatic once enabled:
 
-- **Per-session deny-list** — `session.invalidate()` (logout) and
-  `session.regenerate_id()` (login) deny-list the prior cookie's token id,
+- **Per-session deny-list** — `session.invalidate()` (logout),
+  `session.regenerate_id()` (login) and, with the cookie store, emptying the
+  session (`clear()`, deleting the last key) deny-list the prior cookie's token id,
   so a replayed cookie is rejected. The cookie store's equivalent of
   deleting a server-side row.
 - **Per-user cutoff** — inject `revocation: RevocationStore` and call

@@ -16,6 +16,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Security
 
+- Emptying a session of the `SignedCookieSessionStore`, with `session.clear()` or by deleting its last key, had no
+  effect: the browser kept its cookie, and the next request had the old data again. **An app that logs users out this way
+  did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
+  refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`. Affected: 1.8.0
+  to 1.16.1, without `rolling=True`. Not affected: `session.invalidate()` and server-side stores.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
   their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`

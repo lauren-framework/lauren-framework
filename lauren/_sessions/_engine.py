@@ -65,6 +65,7 @@ class _Inbound:
     original_jti: str | None = None  # cookie token id (revocation)
     original_iat: float | None = None  # issued-at stamp (revocation)
     loaded_expiry: float | None = None  # the inbound cookie's expiry
+    valid: bool = False  # the request came with a session that still counts
 
 
 @provides_state(SESSION_STATE)
@@ -138,6 +139,7 @@ class _SessionEngine:
                 else:
                     data, is_new = await self._load_revocable(unsigned, inbound)
 
+        inbound.valid = not is_new
         session = Session(
             data=data,
             id=inbound.original_id or "",
@@ -216,6 +218,8 @@ class _SessionEngine:
                 await self.store.delete(inbound.original_id)
             return self._expire_cookie(response)
         if self.client_side:
+            if session.is_modified and not session:
+                return self._drop_emptied(response, inbound)
             return self._persist_cookie_store(response, session, inbound.loaded_expiry)
         return await self._persist_server_store(response, session, inbound.original_id)
 
@@ -268,8 +272,12 @@ class _SessionEngine:
 
         # On id rotation, deny-list the prior cookie lineage so a replayed
         # pre-login cookie cannot be reused (cookie-store fixation defence).
-        if session._regenerated and inbound.original_jti:
+        # Emptying the session ends the lineage as well: the cookie is dropped.
+        emptied = self.client_side and session.is_modified and not session
+        if (session._regenerated or emptied) and inbound.original_jti:
             await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
+        if emptied:
+            return self._drop_emptied(response, inbound)
 
         iat = inbound.original_iat if inbound.original_iat is not None else _now()
         jti = inbound.original_jti
@@ -310,6 +318,10 @@ class _SessionEngine:
                 envelope["x"] = expiry
             return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=False))
         return response
+
+    def _drop_emptied(self, response: Response, inbound: _Inbound) -> Response:
+        """The data was in the cookie: without a new header the browser would keep sending it."""
+        return self._expire_cookie(response) if inbound.valid else response
 
     # -- helpers -------------------------------------------------------
 

@@ -271,6 +271,10 @@ async def logout(self, session: Session) -> dict:
     cookie still validates until it expires. To make the cookie store revocable,
     add a [`revocation_store`](#revocation).
 
+    The same holds when a handler empties the session, with `session.clear()` or by
+    deleting the last key: the browser is told to drop the cookie, but a copy of it
+    keeps working. Use `invalidate()` to log somebody out.
+
 ---
 
 ## Revocation
@@ -298,8 +302,9 @@ app = LaurenFactory.create(
 
 Two mechanisms come on together:
 
-**Per-session deny-list (automatic).** `session.invalidate()` (logout) and
-`session.regenerate_id()` (login) record the prior cookie's token id; a replayed
+**Per-session deny-list (automatic).** `session.invalidate()` (logout),
+`session.regenerate_id()` (login) and, with the cookie store, emptying the session
+record the prior cookie's token id; a replayed
 cookie carrying it is rejected on load. This is the cookie store's equivalent of
 deleting a server-side row — logout now truly revokes.
 
