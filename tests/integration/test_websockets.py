@@ -28,7 +28,6 @@ import asyncio
 from typing import Annotated, Literal, Union
 
 import pytest
-from pydantic import BaseModel, Field
 
 from lauren import (
     BroadcastGroup,
@@ -50,6 +49,7 @@ from lauren import (
     ws_controller,
 )
 from lauren.testing import TestClient, WsTestClient
+from tests.fixtures.optional import BaseModel, Field
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +124,7 @@ def _basic_app():
 
 
 class TestHandshakeAndDispatch:
+    @pytest.mark.pydantic
     def test_connect_accept_and_echo(self):
         app = _basic_app()
 
@@ -141,6 +142,7 @@ class TestHandshakeAndDispatch:
 
         asyncio.run(run())
 
+    @pytest.mark.pydantic
     def test_typing_variant_dispatched(self):
         app = _basic_app()
 
@@ -340,6 +342,7 @@ class TestDiscriminatedUnionPayloads:
 
         return LaurenFactory.create(M)
 
+    @pytest.mark.pydantic
     def test_image_variant(self):
         app = self._build_app()
 
@@ -358,6 +361,7 @@ class TestDiscriminatedUnionPayloads:
 
         asyncio.run(run())
 
+    @pytest.mark.pydantic
     def test_text_variant(self):
         app = self._build_app()
 
@@ -373,6 +377,7 @@ class TestDiscriminatedUnionPayloads:
 
         asyncio.run(run())
 
+    @pytest.mark.pydantic
     def test_unknown_variant_tag_yields_error_frame(self):
         app = self._build_app()
 
@@ -704,6 +709,7 @@ class TestBroadcastRoom:
 
         return LaurenFactory.create(M)
 
+    @pytest.mark.pydantic
     def test_message_fans_out_to_all_subscribers(self):
         app = self._build_app()
 
@@ -732,6 +738,7 @@ class TestBroadcastRoom:
 
         asyncio.run(run())
 
+    @pytest.mark.pydantic
     def test_rooms_are_isolated(self):
         app = self._build_app()
 

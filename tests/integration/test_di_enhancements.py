@@ -22,7 +22,7 @@ codebase ends up with.
 from __future__ import annotations
 
 
-from pydantic import BaseModel
+import pytest
 
 from lauren import (
     Depends,
@@ -36,6 +36,7 @@ from lauren import (
     post,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +327,7 @@ class TestStaticAndClassmethodRoutes:
         r = TestClient(app).get("/api/items/21")
         assert r.json() == {"id": 21, "doubled": 42}
 
+    @pytest.mark.pydantic
     def test_classmethod_with_json_body(self):
         from lauren import Json
 

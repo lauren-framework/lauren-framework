@@ -6,6 +6,9 @@ and that job results are observable via the singleton JobService.
 
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import (

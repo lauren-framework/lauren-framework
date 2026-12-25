@@ -8,6 +8,9 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import (

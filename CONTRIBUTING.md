@@ -53,6 +53,10 @@ passes tests.
 - Never run the full suite locally. Run the tests that cover your change, merge
   to `dev`, and let GitHub Actions run the full suite there. `dev` is merged to
   `main` only when it is green (`AGENTS.md` § Test Policy).
+- A test that needs pydantic or msgspec carries `@pytest.mark.pydantic` or
+  `@pytest.mark.msgspec`. To run your tests without both, as the `extras=` CI job
+  does: `uv venv /tmp/bare && uv pip install -p /tmp/bare pytest pytest-asyncio hypothesis httpx
+  python-multipart`, then `PYTHONPATH=. /tmp/bare/bin/python -m pytest <files>`.
 - Benchmarks go under `tests/benchmarks/` and are marked
   `@pytest.mark.benchmark`. They are excluded from the default run
   (see `nox -s benchmark`).

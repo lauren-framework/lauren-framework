@@ -25,7 +25,7 @@ references appear in lauren applications:
 from __future__ import annotations
 
 
-from pydantic import BaseModel
+import pytest
 
 from lauren import (
     Depends,
@@ -42,6 +42,7 @@ from lauren import (
 )
 from lauren.types import ExecutionContext
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +250,7 @@ class _GuardedModule:
     pass
 
 
+@pytest.mark.pydantic
 def test_guarded_controller_json_body_resolves_with_pep563() -> None:
     """``@use_guards`` on a PEP-563 controller must not break ``Json[T]``
     extractor resolution — guards do not wrap handler functions so the
@@ -303,6 +305,7 @@ class _MultiExtractorModule:
     pass
 
 
+@pytest.mark.pydantic
 def test_multiple_extractors_with_pep563() -> None:
     """Path, Query, and Json extractors in the same handler must all resolve
     correctly when their types are stringified by ``from __future__ import

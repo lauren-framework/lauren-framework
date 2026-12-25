@@ -212,9 +212,13 @@ jobs:
           else
             python -m pip install -e ".[${{ matrix.extras }},test,dev]"
           fi
-      - name: Verify pydantic absent (bare only)
-        if: matrix.extras == ''
-        run: python -c "import pydantic" 2>&1 | grep -q ModuleNotFoundError || true
+      - name: Remove pydantic, which the test and dev extras bring along
+        if: matrix.extras == '' || matrix.extras == 'msgspec'
+        run: |
+          python -m pip uninstall -y pydantic pydantic-core pydantic-settings sqlmodel \
+            openapi-spec-validator openapi-schema-validator
+      - name: Verify which optional validators are installed
+        run: python scripts/check_extras.py "${{ matrix.extras }}"
       - name: Run tests
         run: python -m pytest tests/unit tests/integration tests/e2e -q -m "not benchmark and not slow"
         env:

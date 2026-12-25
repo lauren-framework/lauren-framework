@@ -6,7 +6,6 @@
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     Cookie,
@@ -25,6 +24,7 @@ from lauren import (
     post,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +139,7 @@ class TestRichOpenAPI:
         assert ("header", "x-trace-id") in params  # kebab-case
         assert ("cookie", "session") in params
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_request_body_references_pydantic_model(self):
         app = LaurenFactory.create(PetModule)
@@ -151,6 +152,7 @@ class TestRichOpenAPI:
         assert ref in ("#/components/schemas/CreatePet", "#/components/schemas/CreatePet-Input")
         assert ref.rsplit("/", 1)[1] in schema["components"]["schemas"]
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_response_model_referenced_in_200(self):
         app = LaurenFactory.create(PetModule)
@@ -502,6 +504,7 @@ class TestApplyFieldDescriptor:
 
 
 class TestEnsureComponentWithDefs:
+    @pytest.mark.pydantic
     def test_pydantic_model_with_nested_defs(self):
         """$defs from a pydantic schema should be hoisted into components."""
         from lauren._asgi._openapi import _ensure_component
@@ -585,6 +588,7 @@ class TestOpenAPISchemaTypeVariants:
         assert op["responses"]["200"]["description"] == "OK custom"
         assert "400" in op["responses"]
 
+    @pytest.mark.pydantic
     def test_streaming_response_includes_x_streaming(self):
         """StreamingResponse[T] produces x-streaming in the OpenAPI output."""
         from pydantic import BaseModel

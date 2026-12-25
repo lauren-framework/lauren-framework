@@ -21,6 +21,9 @@ from lauren import (
 )
 from lauren import delete as http_delete
 from lauren.testing import TestClient
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 

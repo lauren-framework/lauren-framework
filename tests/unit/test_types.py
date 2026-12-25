@@ -201,6 +201,7 @@ class TestResponse:
         r = Response.json({}).delete_cookie("session")
         assert "Max-Age=0" in r.headers["set-cookie"]
 
+    @pytest.mark.pydantic
     def test_pydantic_serialization(self):
         from pydantic import BaseModel
 

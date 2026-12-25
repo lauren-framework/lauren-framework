@@ -18,6 +18,9 @@ from lauren import (
 )
 from lauren.exceptions import UnauthorizedError
 from lauren.testing import TestClient
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 SECRET = "refresh-secret-key"
