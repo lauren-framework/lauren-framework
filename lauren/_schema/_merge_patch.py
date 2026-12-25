@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any, Union, get_args, get_origin
 
 from ..exceptions import ExtractorError, UnresolvableParameterError
-from ._backends import MsgspecStructNode, translate_msgspec
+from ._backends import MsgspecStructNode
 from ._compiler import LAX, STRICT, CompileError, TypeCompiler, split_annotated, type_name
 from ._issues import MISSING, ValidationIssue, _Invalid, make_issue
 from ._jsonschema import SchemaContext
@@ -602,6 +602,8 @@ def _strict_parser(annotation: Any) -> Callable[[Any], Any]:
 def _msgspec_validator(node: MsgspecStructNode) -> Callable[[Any], Any]:
     """``msgspec.convert`` reading string keys like the JSON decoder (``{"5": 1}`` as ``dict[int, int]``)."""
     import msgspec
+
+    from ._msgspec_errors import translate_msgspec
 
     def validate(value: Any) -> Any:
         try:

@@ -43,6 +43,7 @@ def build_app() -> Any:
         on_connect,
         on_message,
         use_guards,
+        use_interceptors,
         ws_controller,
     )
     from lauren.channels import Channels, ChannelsModule
@@ -60,6 +61,10 @@ def build_app() -> Any:
     class Allow:
         async def can_activate(self, ctx: Any) -> bool:
             return ctx.event == "guarded"
+
+    class Pass:
+        async def intercept(self, ctx: Any, call_handler: Any) -> Any:
+            return await call_handler.handle()
 
     @ws_controller("/bench")
     class Bench:
@@ -80,6 +85,11 @@ def build_app() -> Any:
         async def guarded(self, body: Json[dict]) -> dict:
             return body
 
+        @on_message("intercepted")
+        @use_interceptors(Pass)
+        async def intercepted(self, body: Json[dict]) -> dict:
+            return body
+
         @on_message("emit")
         async def emit(self, ws: WebSocket, body: Json[dict]) -> None:
             await ws.emit("pushed", body)
@@ -88,6 +98,10 @@ def build_app() -> Any:
     class Lanes:
         @on_message("dict")
         async def plain(self, body: Json[dict]) -> dict:
+            return body
+
+        @on_message("free")
+        async def free(self, body: Json[dict]) -> dict:
             return body
 
     @ws_controller("/room")
@@ -222,8 +236,10 @@ async def run_all(rounds: int) -> dict[str, float]:
         "pydantic": lambda: _pipeline(app, "/bench", "pydantic"),
         "msgspec": lambda: _pipeline(app, "/bench", "msgspec"),
         "guarded": lambda: _pipeline(app, "/bench", "guarded"),
+        "intercepted": lambda: _pipeline(app, "/bench", "intercepted"),
         "emit": lambda: _pipeline(app, "/bench", "emit", ref=False),
         "lanes": lambda: _pipeline(app, "/lanes", "dict"),
+        "no-lane": lambda: _pipeline(app, "/lanes", "free"),
         "fan-out": lambda: _fan_out(app),
     }
     best: dict[str, float] = {}
@@ -250,13 +266,13 @@ def compare(base: str, changed: str, runs: int, rounds: int) -> None:
             report = json.loads(out.stdout)
             assert report["tree"] == os.path.realpath(tree), report["tree"]
             results[tree].append(report["seconds"])
-    print(f"{'scenario':<10} {'base us (min-max)':>24} {'changed us (min-max)':>24} {'throughput':>11}")
+    print(f"{'scenario':<12} {'base us (min-max)':>24} {'changed us (min-max)':>24} {'throughput':>11}")
     for name in results[base][0]:
         a = [run[name] * 1e6 for run in results[base]]
         b = [run[name] * 1e6 for run in results[changed]]
         ma, mb = statistics.median(a), statistics.median(b)
         print(
-            f"{name:<10} {f'{ma:.2f} ({min(a):.2f}-{max(a):.2f})':>24} "
+            f"{name:<12} {f'{ma:.2f} ({min(a):.2f}-{max(a):.2f})':>24} "
             f"{f'{mb:.2f} ({min(b):.2f}-{max(b):.2f})':>24} {(ma / mb - 1) * 100:>+10.0f}%"
         )
 
