@@ -21,6 +21,8 @@ from ..streaming import FORMAT_TO_MEDIA_TYPE
 from ._contracts import NO_BODY, OPAQUE, UNTYPED, describe_status
 
 DEFAULT_INFO: dict[str, Any] = {"title": "lauren application", "version": "1.0.0"}
+#: Keywords whose value maps names to schemas: the names are not keywords.
+_NAMED_SCHEMAS = frozenset({"properties", "patternProperties", "$defs", "dependentSchemas", "schemas"})
 _PARAM_LOCATIONS = {"path": "path", "query": "query", "header": "header", "cookie": "cookie"}
 
 
@@ -955,58 +957,55 @@ class _OpenAPIBuilder:
                         if location == "path" and parameter.get("required") is not True:
                             self.issue("invalid_parameter", message="path parameters must be required")
         active: set[int] = set()
+        resolved: set[str] = set()  # most references repeat: the error schemas are on every operation
 
-        def visit(value: Any, location: tuple[str, ...] = (), *, opaque: bool = False) -> None:
-            if not isinstance(value, (dict, list)):
-                return
+        def check_ref(ref: str) -> None:
+            target: Any = doc
+            for part in ref[2:].split("/"):
+                part = part.replace("~1", "/").replace("~0", "~")
+                if not isinstance(target, dict) or part not in target:
+                    self.issue("unresolved_reference", message=f"unresolved $ref {ref}")
+                    return
+                target = target[part]
+            resolved.add(ref)
+
+        # ``value`` is a dict or a list at ``.../parent/key``, ``depth`` keys below the document.
+        def visit(value: Any, parent: str, key: str, depth: int, in_schema: bool, opaque: bool) -> None:
             if id(value) in active:
                 self.issue("invalid_document", message="the document contains a cyclic JSON value")
                 return
             active.add(id(value))
+            in_schema = (
+                in_schema or key == "schema" or (depth == 2 and key == "schemas" and parent == "components")
+            )
             try:
-                if isinstance(value, dict):
-                    ref = value.get("$ref")
-                    if not opaque and isinstance(ref, str) and ref.startswith("#/"):
-                        target: Any = doc
-                        for part in ref[2:].split("/"):
-                            part = part.replace("~1", "/").replace("~0", "~")
-                            if not isinstance(target, dict) or part not in target:
-                                self.issue("unresolved_reference", message=f"unresolved $ref {ref}")
-                                break
-                            target = target[part]
-                    schema_location = "schema" in location or location[:2] == ("components", "schemas")
-                    named_map = bool(location) and location[-1] in (
-                        "properties",
-                        "patternProperties",
-                        "$defs",
-                        "dependentSchemas",
-                        "schemas",
-                    )
-                    if (
-                        not opaque
-                        and not named_map
-                        and schema_location
-                        and isinstance(value.get("nullable"), bool)
-                    ):
-                        self.issue("invalid_nullability", message="OpenAPI 3.1 uses null types, not nullable")
-                    for key, nested in value.items():
-                        payload = not named_map and (
-                            key in ("example", "default", "enum", "const")
-                            or key == "examples"
-                            and isinstance(nested, list)
-                            or key == "value"
-                            and len(location) > 1
-                            and location[-2] == "examples"
-                            or str(key).startswith("x-")
-                        )
-                        visit(nested, (*location, str(key)), opaque=opaque or payload)
-                else:
+                if isinstance(value, list):
                     for index, nested in enumerate(value):
-                        visit(nested, (*location, str(index)), opaque=opaque)
+                        if isinstance(nested, (dict, list)):
+                            visit(nested, key, str(index), depth + 1, in_schema, opaque)
+                    return
+                named_map = key in _NAMED_SCHEMAS
+                if not opaque:
+                    ref = value.get("$ref")
+                    if isinstance(ref, str) and ref not in resolved and ref.startswith("#/"):
+                        check_ref(ref)
+                    if in_schema and not named_map and isinstance(value.get("nullable"), bool):
+                        self.issue("invalid_nullability", message="OpenAPI 3.1 uses null types, not nullable")
+                for name, nested in value.items():
+                    if not isinstance(nested, (dict, list)):
+                        continue
+                    name = str(name)
+                    payload = not named_map and (
+                        name in ("example", "default", "enum", "const")
+                        or (name == "examples" and isinstance(nested, list))
+                        or (name == "value" and parent == "examples")
+                        or name.startswith("x-")
+                    )
+                    visit(nested, key, name, depth + 1, in_schema, opaque or payload)
             finally:
                 active.remove(id(value))
 
-        visit(doc)
+        visit(doc, "", "", 0, False, False)
 
 
 def generate_openapi(

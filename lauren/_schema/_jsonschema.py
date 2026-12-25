@@ -14,6 +14,26 @@ from typing import Any
 #: Supported ``dialect`` values.
 DIALECTS: tuple[str, ...] = ("2020-12", "openapi-3.1")
 
+#: Keywords whose value maps names to schemas: the names are not keywords.
+_NAMED_MAPS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "schemas",
+        "paths",
+        "webhooks",
+        "responses",
+        "content",
+        "headers",
+        "requestBodies",
+        "callbacks",
+        "pathItems",
+    }
+)
+
 
 def rewrite_refs(value: Any, refs: Mapping[str, str]) -> Any:
     """Copy a schema, rewriting references and discriminator mapping values.
@@ -22,30 +42,16 @@ def rewrite_refs(value: Any, refs: Mapping[str, str]) -> Any:
     enum value that happens to look like a reference is still application data.
     """
     if isinstance(value, list):
-        return [rewrite_refs(item, refs) for item in value]
+        return [rewrite_refs(item, refs) if isinstance(item, (dict, list)) else item for item in value]
     if not isinstance(value, dict):
         return value
     out: dict[str, Any] = {}
     for key, item in value.items():
-        if key in (
-            "properties",
-            "patternProperties",
-            "$defs",
-            "definitions",
-            "dependentSchemas",
-            "schemas",
-            "paths",
-            "webhooks",
-            "responses",
-            "content",
-            "headers",
-            "requestBodies",
-            "callbacks",
-            "pathItems",
-        ) and isinstance(item, dict):
+        if not isinstance(item, (dict, list)):
+            is_ref = key in ("$ref", "$dynamicRef") and isinstance(item, str)
+            out[key] = refs.get(item, item) if is_ref else item
+        elif key in _NAMED_MAPS and isinstance(item, dict):
             out[key] = {name: rewrite_refs(schema, refs) for name, schema in item.items()}
-        elif key in ("$ref", "$dynamicRef") and isinstance(item, str):
-            out[key] = refs.get(item, item)
         elif key == "discriminator" and isinstance(item, dict):
             out[key] = {
                 **item,

@@ -33,7 +33,9 @@ Host routing
 Routes registered with ``host=`` live in one sub-router per host pattern.
 :meth:`Router.find_host` tries the exact-host router, then the matching
 parameterized host routers (fewer parameters first), then the host-agnostic
-tree. A router without host routes never pays for the step.
+tree. Parameterized patterns are found by their literal labels, so the cost grows
+with the number of different *shapes* (which labels are literal), not of patterns.
+A router without host routes never pays for the step.
 
 Version routing
 ---------------
@@ -50,7 +52,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from operator import itemgetter
+from typing import Any, Callable, NamedTuple
 from urllib.parse import quote, unquote, unquote_to_bytes
 
 from ..exceptions import (
@@ -296,6 +299,20 @@ def raw_routing_path(raw_path: bytes | None, path: str) -> str:
 _EMPTY_PARAMS: dict[str, str] = {}
 
 
+def _no_literal(labels: list[str]) -> str:
+    """The key of a host pattern whose labels are all parameters."""
+    return ""
+
+
+class _HostShape(NamedTuple):
+    """The parameterized host patterns that have their literal labels at the same positions."""
+
+    literal: tuple[int, ...]
+    #: Labels of a host → the ones at ``literal``.
+    key: Callable[[list[str]], Any]
+    table: dict[Any, list[tuple[tuple[int, int], HostPattern, Router]]]
+
+
 class Router:
     """In-memory radix router with a static-path fast path.
 
@@ -340,7 +357,9 @@ class Router:
         # Host routing: one sub-router per host pattern.
         self._host_routers: dict[str, tuple[HostPattern, Router]] = {}
         self._exact_hosts: dict[str, Router] = {}
-        self._param_hosts: list[tuple[HostPattern, Router]] = []
+        # Parameterized hosts: number of labels → one table per set of literal positions,
+        # which maps the literal labels to ``(rank, pattern, router)``.
+        self._param_hosts: dict[int, list[_HostShape]] = {}
         # API versions that share their paths: one complete tree per version.
         self._version_routers: dict[str, Router] = {}
 
@@ -461,11 +480,20 @@ class Router:
         if pattern.is_exact:
             self._exact_hosts[pattern.canonical] = sub
         else:
-            self._param_hosts.append((pattern, sub))
-            # Fewer parameters first; ``sort`` is stable, so ties keep
-            # declaration order.
-            self._param_hosts.sort(key=lambda item: len(item[0].param_names))
+            self._index_param_host(pattern, sub)
         return sub
+
+    def _index_param_host(self, pattern: HostPattern, sub: Router) -> None:
+        literal = tuple(i for i, label in enumerate(pattern.labels) if label.kind == "static")
+        shapes = self._param_hosts.setdefault(len(pattern.labels), [])
+        shape = next((known for known in shapes if known.literal == literal), None)
+        if shape is None:
+            shape = _HostShape(literal, itemgetter(*literal) if literal else _no_literal, {})
+            shapes.append(shape)
+        # Fewer parameters first; ties keep declaration order.
+        rank = (len(pattern.param_names), len(self._host_routers))
+        labels = [label.text for label in pattern.labels]
+        shape.table.setdefault(shape.key(labels), []).append((rank, pattern, sub))
 
     def _insert(
         self,
@@ -690,10 +718,16 @@ class Router:
                 out.append((exact, _EMPTY_PARAMS))
             if self._param_hosts:
                 labels = name.split(".")
-                for pattern, sub in self._param_hosts:
-                    params = pattern.match(labels)
-                    if params is not None:
-                        out.append((sub, params))
+                found = []
+                for shape in self._param_hosts.get(len(labels), ()):
+                    for rank, pattern, sub in shape.table.get(shape.key(labels), ()):
+                        params = pattern.match(labels)
+                        if params is not None:
+                            found.append((rank, sub, params))
+                if len(found) > 1:
+                    found.sort(key=itemgetter(0))
+                for _, sub, params in found:
+                    out.append((sub, params))
         out.append((self, _EMPTY_PARAMS))
         return out
 

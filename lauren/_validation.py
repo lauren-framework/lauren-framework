@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import dataclasses
 import sys
-from typing import Any, Union, get_args, get_origin
+import types
+from typing import Annotated, Any, Union, get_args, get_origin
 
 from ._json_rules import from_json, is_strict_model, validate_decoded
 from .serialization import dataclass_field_names
@@ -42,21 +43,16 @@ __all__ = [
 
 def _peel_to_inner(tp: Any) -> Any:
     """Strip Optional[T] / Annotated[T, ...] wrappers, returning the inner type."""
-    import types as _types
-    import typing
-
     origin = get_origin(tp)
+    if origin is None:
+        return tp
 
     # Annotated[T, ...] -> T
-    if origin is typing.Annotated:
+    if origin is Annotated:
         return _peel_to_inner(get_args(tp)[0])
 
     # Optional[T] == Union[T, None] (typing.Union or PEP 604 types.UnionType)
-    _union_types = {Union}
-    _union_type = getattr(_types, "UnionType", None)
-    if _union_type is not None:
-        _union_types.add(_union_type)
-    if origin in _union_types:
+    if origin in (Union, types.UnionType):
         args = [a for a in get_args(tp) if a is not type(None)]
         if len(args) == 1:
             return _peel_to_inner(args[0])

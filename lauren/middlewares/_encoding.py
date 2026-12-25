@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
 from ..exceptions import MiddlewareOptionError
-from ..types import Response
+from ..types import Headers, MutableHeaders, Response
 from ._support import as_tuple
 
 _T = TypeVar("_T")
@@ -24,7 +24,7 @@ DEFAULT_COMPRESSIBLE = (
 )
 
 #: Digests of the bytes as sent; they would no longer match after compression.
-_DIGEST_HEADERS = ("content-digest", "repr-digest", "digest", "content-md5")
+_DIGEST_HEADERS = frozenset(("content-digest", "repr-digest", "digest", "content-md5"))
 
 #: From this many bytes on, compression takes milliseconds, so it leaves the event loop.
 OFFLOAD_BYTES = 128 * 1024
@@ -39,7 +39,7 @@ def may_compress(response: Response, types: tuple[str, ...]) -> bool:
         and not headers.get("content-range")
         and headers.get("content-type", "").lower().startswith(types)
         and not no_transform(response)
-        and not any(name in headers for name in _DIGEST_HEADERS)
+        and _DIGEST_HEADERS.isdisjoint([name for name, _ in headers.raw()])
     )
 
 
@@ -54,6 +54,25 @@ def weaken_etag(response: Response) -> Response:
     if tag and not tag.startswith("W/"):
         return response.with_header("etag", f"W/{tag}")
     return response
+
+
+def encoded_headers(headers: Headers, coding: str, length: int | None) -> MutableHeaders:
+    """The headers of the representation in ``coding``, with ``length`` bytes (``None``: not known), in one pass."""
+    items: list[tuple[str, str]] = []
+    vary: list[str] = []
+    for name, value in headers.raw():
+        if name == "vary":
+            vary += [part.strip() for part in value.split(",") if part.strip()]
+        elif name == "etag":
+            items.append((name, f"W/{value}" if value and not value.startswith("W/") else value))
+        elif name not in ("accept-ranges", "content-encoding", "content-length"):
+            items.append((name, value))
+    if "*" not in vary and "accept-encoding" not in [part.lower() for part in vary]:
+        vary.append("Accept-Encoding")
+    items += [("vary", ", ".join(vary)), ("content-encoding", coding)]
+    if length is not None:
+        items.append(("content-length", str(length)))
+    return MutableHeaders._of(items)
 
 
 def as_encoded(response: Response, coding: str) -> Response:

@@ -53,6 +53,75 @@ ErrorObject = Mapping[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# Events for groups
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryPacket:
+    """One message in several WebSocket frames: a text frame and the binary ones that must follow it."""
+
+    text: str
+    attachments: tuple[bytes, ...]
+
+
+#: What :meth:`~lauren.WebSocket.send_frame` sends.
+Frame = str | bytes | BinaryPacket
+
+
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def encode_args(args: tuple[Any, ...], encode: Encode) -> tuple[str, tuple[bytes, ...]]:
+    """Encode an event's arguments once for a whole group: their JSON list, and the binary values.
+
+    Each ``bytes`` / ``bytearray`` / ``memoryview`` in the arguments, at any depth of lists,
+    tuples and dicts, is replaced by Socket.IO's placeholder and listed as an attachment.
+    """
+    attachments: list[bytes] = []
+
+    def take(value: Any) -> Any:
+        if type(value) in _SCALARS:
+            return value
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            attachments.append(bytes(value))
+            return {"_placeholder": True, "num": len(attachments) - 1}
+        if isinstance(value, dict):
+            return {key: take(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [take(item) for item in value]
+        return value
+
+    return encode([take(value) for value in args]), tuple(attachments)
+
+
+def event_data(args_text: str) -> Any:
+    """The arguments of an event as the one value a protocol with ``{"event", "data"}`` frames has."""
+    args = _jsonlib.loads(args_text)
+    return args[0] if len(args) == 1 else args or None
+
+
+def takes_binary_args(protocol: Any) -> bool:
+    return hasattr(protocol, "encode_args_event")
+
+
+def encode_group_event(
+    protocol: Any, event: str, args_text: str, attachments: tuple[bytes, ...], encode: Encode
+) -> Frame | None:
+    """The frame of an event for one protocol's members; ``None`` when it cannot carry binary values.
+
+    A protocol whose events have an argument list has the extra method ``encode_args_event``.
+    """
+    if takes_binary_args(protocol):
+        frame: Frame = protocol.encode_args_event(event, args_text, attachments)
+        return frame
+    if attachments:
+        return None
+    encoded: str | bytes = protocol.encode_event(event, event_data(args_text), encode=encode)
+    return encoded
+
+
+# ---------------------------------------------------------------------------
 # Decoded frames
 # ---------------------------------------------------------------------------
 

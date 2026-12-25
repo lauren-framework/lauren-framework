@@ -29,7 +29,8 @@ APP_SOURCE = textwrap.dedent(
     import asyncio
     import os
 
-    from lauren import EventStream, LaurenFactory, Response, StreamShutdown, controller, get, module
+    from lauren import EventStream, LaurenFactory, RequestContext, Response, StreamShutdown
+    from lauren import controller, get, module
     from lauren.signals import ShutdownBegin, StartupComplete, install_signal_handlers
 
 
@@ -60,6 +61,16 @@ APP_SOURCE = textwrap.dedent(
                     await asyncio.sleep(0.1)
 
             return Response.stream(parts())
+
+
+        @get("/answer", on_shutdown="finish")
+        async def answer(self, ctx: RequestContext) -> EventStream:
+            async def words():
+                yield "hello"
+                await ctx.wait_stopping()
+                yield "resume later"
+
+            return EventStream(words())
 
 
     @module(controllers=[Streams])
@@ -100,6 +111,15 @@ def test_event_streams_end_and_downloads_finish(tmp_path: Path) -> None:
     assert rest == [b"\n", b"\n", b"part\n" * 9]
     output = (tmp_path / "output").read_text()
     assert (tmp_path / "log").read_text().splitlines() == ["cleaned up"] * 2 + ["lifespan.shutdown"], output
+
+
+def test_a_stream_that_ends_itself_sends_its_last_event(tmp_path: Path) -> None:
+    with uvicorn_running(tmp_path, "hand_over", APP_SOURCE) as (process, port):
+        client, response = open_stream(port, "/answer")
+        process.send_signal(signal.SIGTERM)
+        assert response.read() == b"\ndata: resume later\n\n"
+        client.close()
+        process.wait(timeout=30)
 
 
 def test_without_the_trigger_an_event_stream_keeps_uvicorn_running(tmp_path: Path) -> None:

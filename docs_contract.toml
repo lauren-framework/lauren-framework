@@ -80,6 +80,7 @@
 "lauren.RequestContext" = [
     "kind", "method", "path", "route", "handler", "controller", "module", "started_at", "parent", "baggage",
     "timings", "deadline", "client_disconnected", "request_id", "trace", "child",
+    "stopping", "wait_stopping",
 ]
 "lauren.TraceContext" = ["trace_id", "parent_id", "flags", "tracestate", "sampled", "parse", "child", "to_headers"]
 "lauren.ObservabilityConfig" = [

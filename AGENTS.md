@@ -272,8 +272,10 @@ before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgsp
 follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
 them only to build something for a type of theirs.
 
-`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads and the Python calls a request makes. If a
-change exceeds a limit, move the work to startup; raise the limit only when the request really needs it.
+`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads, the Python calls a request makes and those
+each route costs `LaurenFactory.create`, which must not grow with the size of the app. If a
+change exceeds a limit, move the work to startup or do it once; raise the limit only when the request or the route
+really needs it.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one

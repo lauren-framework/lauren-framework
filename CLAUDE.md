@@ -1194,6 +1194,7 @@ exit).
 - `lauren/_schema/` — the validation engine: `_compiler.py` (`TypeCompiler`,
   annotations → nodes), `_nodes.py` (validate / project / schema per type kind),
   `_params.py` (per-parameter plans, warn/enforce strategies, 422 aggregation),
+  `_fits.py` (warn mode's quick check that a value has no issues),
   `_backends.py` (pydantic / msgspec + error translation), `_jsonschema.py`.
 - `llms-full.txt` — machine-readable reference, the source of truth
   for what the public API is supposed to do.

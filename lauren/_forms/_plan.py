@@ -32,6 +32,8 @@ from ..types import Request, UploadFile
 from ._config import _PartSpec, _UploadSpec
 
 _UNIONS = (Union, types.UnionType)
+#: The types most parameters and fields have: no file in them, and no metadata on them.
+_PLAIN = (str, int, float, bool, bytes)
 _SNIFF_TYPES = frozenset(
     {
         "image/png",
@@ -149,6 +151,8 @@ def _forbid_extra(model: type, kind: str, runtime: ValidationRuntime) -> bool:
 
 def contains_upload(tp: Any, seen: set[Any] | None = None) -> bool:
     """Find file values through containers and every supported model backend, cycle-safely."""
+    if tp in _PLAIN:
+        return False
     seen = set() if seen is None else seen
     base, _, _ = _unwrap(tp)
     if _is_upload(base):
@@ -170,6 +174,8 @@ def contains_upload(tp: Any, seen: set[Any] | None = None) -> bool:
 
 
 def _contains_upload_descriptor(tp: Any, seen: set[type] | None = None) -> bool:
+    if tp in _PLAIN:
+        return False
     seen = set() if seen is None else seen
     base, metadata, _ = _unwrap(tp)
     if any(isinstance(item, UploadField) for item in metadata):
