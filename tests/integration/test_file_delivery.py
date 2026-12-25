@@ -644,10 +644,10 @@ def test_a_file_that_shrank_ends_the_multipart_body_early(tmp_path: Path) -> Non
     assert len(body) < int(response.headers["content-length"]) and not body.endswith(b"--\r\n")
 
 
-def test_a_media_type_with_a_line_break_is_not_written_into_the_parts(tmp_path: Path) -> None:
+def test_a_media_type_with_a_line_break_is_refused(tmp_path: Path) -> None:
     (tmp_path / "x.bin").write_bytes(bytes(5000))
-    response = _build_response(tmp_path / "x.bin", media_type="text/plain\r\nx-evil: 1")
-    assert response.negotiate_range(Headers([("range", "bytes=0-9,20-29")])) is response
+    with pytest.raises(ValueError, match="content-type"):
+        _build_response(tmp_path / "x.bin", media_type="text/plain\r\nx-evil: 1")
 
 
 def test_an_untouched_response_exposes_its_path_for_pathsend(tmp_path: Path) -> None:

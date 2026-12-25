@@ -251,7 +251,7 @@ class FileResponse(Response):
         if len(ranges) > 1:
             return self._multipart(ranges)
         chosen = ranges[0]
-        headers = MutableHeaders(self._headers.raw())
+        headers = MutableHeaders._of(self._headers.raw())
         headers.set("content-range", f"bytes {chosen.start}-{chosen.end}/{self._size}")
         headers.set("content-length", str(chosen.length))
         return self._clone(
@@ -267,21 +267,20 @@ class FileResponse(Response):
         for a file with a ``Content-Encoding``: the header would describe the
         multipart body too, and clients would try to decode it as a whole.
         """
-        media_type = self._headers.get("content-type")
-        if self._headers.get("content-encoding") or (media_type and not media_type.isprintable()):
+        if self._headers.get("content-encoding"):
             return self
         boundary = secrets.token_hex(16)  # random, so that no file can contain it on purpose
         body = _MultipartBody(
             self._path,
             ranges,
             size=self._size,
-            media_type=media_type,
+            media_type=self._headers.get("content-type"),
             boundary=boundary,
             chunk_size=self._chunk_size,
         )
         if body.length >= self._size:
             return self
-        headers = MutableHeaders(self._headers.raw())
+        headers = MutableHeaders._of(self._headers.raw())
         headers.set("content-type", f"multipart/byteranges; boundary={boundary}")
         headers.set("content-length", str(body.length))
         return self._clone(status=206, headers=headers, stream=body)

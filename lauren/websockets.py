@@ -66,6 +66,7 @@ from .exceptions import (
     MetadataInheritanceError,
     StartupError,
 )
+from ._http._fields import check_field
 from ._urls._url import DEFAULT_PORTS, UrlAccess, parse_authority
 from ._wsproto import (
     DEFAULT_PROTOCOL as _DEFAULT_PROTOCOL,
@@ -85,7 +86,7 @@ from ._wsproto import (
     emits,
 )
 from ._ws_shutdown import WsShutdown
-from .types import ClientInfo, Headers, State
+from .types import ClientInfo, Headers, MutableHeaders, State
 
 from ._validation import is_pydantic_model as _is_pydantic_model  # noqa: F401
 
@@ -769,11 +770,13 @@ class WebSocket(UrlAccess):
         msg: dict[str, Any] = {"type": "websocket.accept"}
         if subprotocol is None:
             subprotocol = self._negotiated_subprotocol
+        accept_headers = MutableHeaders(headers).raw() if headers else []
         if subprotocol is not None:
+            check_field("sec-websocket-protocol", subprotocol)
             msg["subprotocol"] = subprotocol
             self._selected_subprotocol = subprotocol
         if headers:
-            msg["headers"] = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+            msg["headers"] = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in accept_headers]
         await self._send(msg)
         # The first message from the peer after accept is the
         # ``websocket.connect`` frame, which our runtime has already
