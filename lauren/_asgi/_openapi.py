@@ -13,7 +13,7 @@ from .._routing import ANY_METHOD
 from .._routing._converters import is_builtin_converter
 from .._schema._compiler import TypeCompiler, split_annotated, type_name
 from .._schema._params import ModelPlan
-from ..decorators import CACHE_RESPONSE_META, OPENAPI_SECURITY_META
+from ..decorators import CACHE_RESPONSE_META, IDEMPOTENT_META, OPENAPI_SECURITY_META
 from ..exceptions import OpenAPISchemaError
 from ..openapi import OpenAPIConfig, OpenAPIContext, OpenAPIDocument, OpenAPIIssue, RouteInfo
 from ..sse import EventStream
@@ -367,6 +367,17 @@ class _OpenAPIBuilder:
                     "schema": {"type": "string"},
                 }
             )
+        idempotency = getattr(compiled.handler_fn, IDEMPOTENT_META, None) if compiled is not None else None
+        if idempotency is not None and ("header", idempotency.header.lower()) not in seen:
+            parameters.append(
+                {
+                    "name": idempotency.header,
+                    "in": "header",
+                    "required": idempotency.required,
+                    "description": "Unique per operation: a retry with the same key gets the first response.",
+                    "schema": {"type": "string", "minLength": 1, "maxLength": 255},
+                }
+            )
         version = getattr(compiled, "version", None)
         wire = self.versioning.wire_for(version) if self.versioning is not None else None
         if wire is not None and wire.location != "accept" and (wire.location, wire.name) not in seen:
@@ -566,6 +577,10 @@ class _OpenAPIBuilder:
             for ext in compiled.extractions
         ):
             statuses.add(422)
+        validates = 422 in statuses
+        idempotent = getattr(compiled.handler_fn, IDEMPOTENT_META, None) is not None
+        if idempotent:
+            statuses.update((400, 409, 422))
         guards = (*self.app._global_guards, *compiled.guards)
         if guards:
             statuses.add(403)
@@ -586,11 +601,14 @@ class _OpenAPIBuilder:
         if self.config.include_500:
             statuses.add(500)
         for status in sorted(statuses):
+            schema = self._error_schema(validation=status == 422 and validates)
+            if status == 422 and validates and idempotent:
+                schema = {"anyOf": [schema, self._error_schema()]}
             responses.setdefault(
                 str(status),
                 {
                     "description": describe_status(status),
-                    "content": {media: {"schema": self._error_schema(validation=status == 422)}},
+                    "content": {media: {"schema": schema}},
                 },
             )
 

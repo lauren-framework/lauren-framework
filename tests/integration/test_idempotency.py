@@ -236,9 +236,12 @@ def test_a_session_identifies_the_caller() -> None:
         assert runs(client) == 2
 
 
-def test_a_scope_that_returns_none_falls_back_to_the_credentials(client: TestClient) -> None:
+@pytest.mark.parametrize("tenant", [{}, {"X-Tenant": ""}], ids=["none", "empty"])
+def test_a_scope_that_names_nobody_falls_back_to_the_credentials(
+    client: TestClient, tenant: dict[str, str]
+) -> None:
     def put(**headers: str) -> Any:
-        return client.put("/pay/tenant", headers={"X-Request-Key": "k", **headers}).json()
+        return client.put("/pay/tenant", headers={"X-Request-Key": "k", **tenant, **headers}).json()
 
     assert put(Authorization="Bearer alice") == {"run": 1}
     assert put(Authorization="Bearer bob") == {"run": 2}

@@ -369,20 +369,45 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
 | Same `K`, same payload, not clearly the same caller | `422`, `code="idempotency_caller_mismatch"` |
-| Handler raised | Nothing stored — the retry runs the handler again |
+| Same `K`, finished, but the response was streamed or the store rejected it | `409`, `code="idempotency_response_not_stored"` |
+| Handler raised, answered 5xx or ran out of time | Nothing stored — the retry runs the handler again |
 
 - The payload fingerprint covers the method, route template, path, query and
   body; the body is read (within `max_body_size`) before the handler runs.
 - `scope(ctx)` partitions keys per user or tenant; see below for routes without it.
-- `Set-Cookie` is dropped from stored responses; streamed responses are not
-  stored.
-- `lock_ttl` (default 60 s) bounds how long an in-flight request holds its key.
+- `Set-Cookie` is dropped from stored responses, so a retry gets the body but no
+  cookie.
+- The OpenAPI document lists the header and the `400`, `409` and `422` answers.
+- After `ttl` (one day by default) the key is forgotten, and a request with it
+  runs the handler.
+- Several workers need a shared store. A `MemoryStore` belongs to one process
+  and evicts old entries when it is full.
+
+### When something goes wrong
+
+- **Streams** (`EventStream`, `Response.stream`, files) are not kept, but lauren
+  remembers that the handler ran. A retry gets a `409`
+  (`idempotency_response_not_stored`), also when the first stream broke off
+  half-way. Offer a `GET` route for the result if clients need it again.
+- **Big bodies** are stored whole, with no limit in lauren. When the store
+  rejects one, the client still gets its response and a retry gets the same
+  `409` as for a stream.
+- **Long handlers** keep their key: lauren renews the claim while the handler
+  runs. Only code that blocks the event loop for longer than `lock_ttl`
+  (default 60 s) prevents that.
+- **A process that dies** leaves the key claimed for at most `lock_ttl`. After
+  that a retry runs the handler again, since nobody knows how far it got; make
+  its steps safe to repeat, or commit them in one transaction.
+- **A store that fails before the handler** fails the request, because the
+  handler must not run without a claim. **After the handler** the client gets
+  its response and the error is logged. If nothing could be stored, retries get
+  a `409` until the claim expires, and then the handler runs again.
 
 ### Who is the caller?
 
 Callers that lauren can tell apart never get each other's response. Best is a `scope` that returns the id of the user
-or tenant: it stays the same when a token is renewed. Without `scope`, or when it returns `None`, the request itself
-has to show who sent it:
+or tenant: it stays the same when a token is renewed. Without `scope`, or when it returns `None` or an empty
+string, the request itself has to show who sent it:
 
 | The request carries | Same key, same payload |
 |---|---|

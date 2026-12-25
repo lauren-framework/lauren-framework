@@ -18,7 +18,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - Without a session or bearer token, a retry with other cookies gets a `422` (`idempotency_caller_mismatch`).
     - Responses stored before the upgrade do not say whose they are. A retry of such a request gets the same `422` until
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
-    - `scope=` functions that return `None` are treated the same way. Before, all their callers shared one set of keys.
+    - `scope=` functions that return `None` or an empty string are treated the same way. Before, all their callers shared
+      one set of keys.
+    - While workers with the old and the new version run side by side, a retry that reaches a worker with the other
+      version can run the handler twice.
+
+### Fixed
+
+- `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
+    - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
+      Before, the handler ran again.
+    - A handler that runs longer than `lock_ttl` keeps its key.
+    - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
+    - A time budget that runs out while the response is being stored no longer loses it.
+- OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
 
 ## [1.16.0] - 2026-12-25
 
