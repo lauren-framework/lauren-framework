@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from lauren import (
     on_message,
     ws_controller,
 )
+import lauren._ws_runtime as runtime
 from lauren.testing import WsReplyError, WsTestClient
 
 
@@ -659,6 +661,148 @@ async def test_a_handler_that_closes_the_connection_ends_the_others(task_start: 
 
     assert [m["code"] for m in peer.sent if m["type"] == "websocket.close"] == [4000]
     assert log[-1] == "disconnect" and set(log[:-1]) == {"cancelled"}
+
+
+# ---------------------------------------------------------------------------
+# What a client can make the runner remember
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def runners(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The frame runners of the connections opened by the test."""
+    made: list[Any] = []
+
+    class Recorded(runtime._FrameRunner):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            made.append(self)
+
+    monkeypatch.setattr(runtime, "_FrameRunner", Recorded)
+    return made
+
+
+def _by_name(limit: int) -> WsConcurrency:
+    return WsConcurrency(max_in_flight=limit, ordering_key=lambda event, data: data["name"][0])
+
+
+def _held(runner: Any) -> dict[str, int]:
+    return {
+        name: len(value)
+        for name, value in vars(runner).items()
+        if isinstance(value, (dict, set, deque)) and value
+    }
+
+
+async def test_a_lane_is_forgotten_once_no_frame_uses_it(task_start: str, runners: list[Any]) -> None:
+    probe = Probe()
+    concurrency = WsConcurrency(max_in_flight=4, ordering_key=lambda event, data: data["n"])
+    frames = [{"event": "quick", "ref": n, "data": {"n": n}} for n in range(300)]
+    # A cancel of a ref nobody uses must not be remembered either.
+    frames += [{"event": "$cancel", "ref": f"unknown-{n}"} for n in range(300)]
+    peer = Peer(frames)
+    connection = peer.connect(_app(_make(probe, concurrency)))
+    await _settle(3000)
+    held = _held(runners[0])
+    await _end(peer, connection)
+
+    assert len(peer.replies) == 300 and held == {}
+
+
+async def test_frames_that_fail_or_are_cancelled_while_waiting_leave_no_lane(
+    task_start: str, runners: list[Any]
+) -> None:
+    probe = Probe()
+    waiting = [f"a{n}" for n in range(1, 4)]
+    peer = Peer(
+        [_block("a0"), *map(_block, waiting), *({"event": "$cancel", "ref": name} for name in waiting)]
+    )
+    connection = peer.connect(_app(_make(probe, _by_name(5))))
+    await _settle()
+    assert [reply["error"]["code"] for reply in peer.replies] == ["cancelled"] * 3
+    assert probe.log == ["start:a0"] and len(runners[0]._lanes) == 1  # still held
+
+    peer.incoming.append(
+        {"type": "websocket.receive", "text": json.dumps({"event": "fail", "data": {"name": "b"}})}
+    )
+    probe.gate("a0").set()
+    peer.leave.set()
+    await asyncio.wait_for(connection, timeout=5)
+
+    assert runners[0]._lanes == {}
+
+
+async def test_a_frame_that_arrives_as_its_lane_empties_still_runs_after_the_last_one(
+    task_start: str, runners: list[Any]
+) -> None:
+    for turns in range(12):  # the next frame arrives a little later each time
+        probe = Probe()
+        async with WsTestClient(_app(_make(probe, _by_name(4)))).connect("/c") as ws:
+            await ws.send_event("block", {"name": "a0"}, ref="a0")
+            await ws.send_event("block", {"name": "a1"}, ref="a1")
+            await _settle()
+            probe.gate("a0").set()
+            probe.gate("a1").set()
+            await _settle(turns)
+            await ws.send_event("block", {"name": "a2"}, ref="a2")
+            await ws.send_event("block", {"name": "a3"}, ref="a3")
+            await _settle()
+            probe.gate("a2").set()
+            probe.gate("a3").set()
+            await _replies(ws, 4)
+            await _settle()
+            assert _held(runners[-1]) == {}
+
+        assert probe.peak == 1
+        assert probe.log[:-1] == [f"{what}:a{n}" for n in range(4) for what in ("start", "end")]
+
+
+async def test_cancelling_a_reused_ref_reaches_one_frame_and_every_frame_is_answered(
+    task_start: str, runners: list[Any]
+) -> None:
+    release = asyncio.Event()
+    log: list[str] = []
+
+    @ws_controller("/reuse", concurrency=WsConcurrency(max_in_flight=2))
+    class Gateway:
+        @on_message("slow")
+        async def slow(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()  # cleaning up takes a while
+                raise
+
+        @on_message("other")
+        async def other(self) -> None:
+            await other_done.wait()
+
+        @on_message("fast")
+        async def fast(self) -> str:
+            log.append("fast")
+            return "done"
+
+    other_done = asyncio.Event()
+    async with WsTestClient(_app(Gateway)).connect("/reuse") as ws:
+        await ws.send_event("slow", ref="x")
+        await ws.send_event("other", ref="o")
+        await ws.send_event("fast", ref="x")  # the same ref, waiting for a slot
+        await _settle()
+        await ws.cancel("x")
+        await _settle()
+        other_done.set()  # its slot goes to the waiting frame while the first ``x`` still cleans up
+        await _settle()
+        release.set()
+        replies = [await _frame(ws) for _ in range(3)]
+        await _settle()
+        held = _held(runners[0])
+
+    assert [(r["event"], r["ref"], r["ok"]) for r in replies] == [
+        ("other", "o", True),
+        ("fast", "x", True),
+        ("slow", "x", False),
+    ]
+    assert log == ["fast"] and held == {}
 
 
 # ---------------------------------------------------------------------------

@@ -181,7 +181,7 @@ match, as RFC 9110 requires) or `If-Modified-Since` back receive a **304 Not
 Modified** without the body and without the file being opened. `Range` and
 `If-Range` work too — `206`, `416` — so video seeking and resumable downloads
 just work, and `HEAD` returns the headers alone. The mechanics are shared with
-[`Response.file`](file-responses.md) and described in
+[`Response.file`](file-responses.md#byte-ranges), several ranges included, and described in
 [Conditional Requests](conditional-requests.md).
 
 ### Security

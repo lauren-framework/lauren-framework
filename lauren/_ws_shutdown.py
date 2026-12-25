@@ -12,12 +12,9 @@ import math
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from .exceptions import DecoratorUsageError
-
-if TYPE_CHECKING:
-    from .websockets import WebSocket
 
 T = TypeVar("T")
 
@@ -90,6 +87,12 @@ async def paced(items: Sequence[T], spread: float) -> AsyncIterator[T]:
         yield item
 
 
+class _Endable(Protocol):
+    """What this module needs of a ``WebSocket`` (importing it, even for typing, would be a cycle)."""
+
+    def _end(self, code: int, reason: str) -> None: ...
+
+
 def _invalid(field: str, message: str) -> DecoratorUsageError:
     return DecoratorUsageError(
         f"WsShutdown.{field} {message}", detail={"decorator": "WsShutdown", "field": field}
@@ -103,12 +106,12 @@ class OpenConnections:
         self.policy = WsShutdown()
         #: Set from the start of :meth:`close_all` until the app has stopped: upgrades are refused.
         self.closing = False
-        self._sockets: dict[asyncio.Task[Any], WebSocket] = {}
+        self._sockets: dict[asyncio.Task[Any], _Endable] = {}
 
     def __len__(self) -> int:
         return len(self._sockets)
 
-    def add(self, ws: WebSocket) -> None:
+    def add(self, ws: _Endable) -> None:
         task = asyncio.current_task()
         if task is not None:
             self._sockets[task] = ws
