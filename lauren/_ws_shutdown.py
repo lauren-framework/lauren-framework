@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from .exceptions import DecoratorUsageError
-
-if TYPE_CHECKING:
-    from .websockets import WebSocket
 
 #: Codes a server may close with to announce that it goes away; 3000-4999 are the application's.
 _CODES = frozenset({1000, 1001, 1012, 1013})
@@ -62,6 +61,12 @@ class WsShutdown:
                 raise _invalid(name, f"must be a number of seconds >= 0, got {value!r}")
 
 
+class _Endable(Protocol):
+    """What this module needs of a ``WebSocket`` (importing it, even for typing, would be a cycle)."""
+
+    def _end(self, code: int, reason: str) -> None: ...
+
+
 def _invalid(field: str, message: str) -> DecoratorUsageError:
     return DecoratorUsageError(
         f"WsShutdown.{field} {message}", detail={"decorator": "WsShutdown", "field": field}
@@ -75,26 +80,45 @@ class OpenConnections:
         self.policy = WsShutdown()
         #: Set from the start of :meth:`close_all` until the app has stopped: upgrades are refused.
         self.closing = False
-        self._sockets: dict[asyncio.Task[Any], WebSocket] = {}
+        self._sockets: dict[asyncio.Task[Any], _Endable] = {}
+        #: A task that serves one gateway of a shared connection -> the connection's own task.
+        self._carriers: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
 
     def __len__(self) -> int:
         return len(self._sockets)
 
-    def add(self, ws: WebSocket) -> None:
+    def add(self, ws: _Endable) -> None:
         task = asyncio.current_task()
         if task is not None:
             self._sockets[task] = ws
         if self.closing:  # the upgrade was already under way
             ws._end(self.policy.code, self.policy.reason)
 
+    @contextmanager
+    def carried_by(self, transport: asyncio.Task[Any] | None) -> Iterator[None]:
+        """The current task serves a part of the connection that ``transport`` serves."""
+        task = asyncio.current_task()
+        if task is None or transport is None:
+            yield
+            return
+        self._carriers[task] = transport
+        try:
+            yield
+        finally:
+            del self._carriers[task]
+
     def discard(self, task: asyncio.Task[Any] | None) -> None:
         if task is not None:
             self._sockets.pop(task, None)
 
-    async def close_all(self, *, timeout: float | None = None) -> None:
+    async def close_all(
+        self, *, timeout: float | None = None, caller: asyncio.Task[Any] | None = None
+    ) -> None:
         """Tell every connection to close and wait for them, at most ``timeout`` seconds in all.
 
         A ``timeout`` too short for the policy shortens the spread first, then the grace.
+        The connection whose handler runs in the task ``caller`` is left out: it would
+        have to wait for itself.
         """
         self.closing = True
         policy = self.policy
@@ -102,7 +126,7 @@ class OpenConnections:
         if timeout is not None:
             grace = min(grace, timeout)
             spread = min(spread, timeout - grace)
-        me = asyncio.current_task()
+        me = self._carriers.get(caller, caller) if caller is not None else None
         targets = [(task, ws) for task, ws in self._sockets.items() if task is not me]
         step = spread / len(targets) if targets else 0.0
         start = monotonic()

@@ -5755,7 +5755,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6355,9 +6355,55 @@ the attachments of one inbound packet; a packet over the size closes the
 connection with 1009, one with too many attachments or broken framing with 1003.
 
 The adapter implements the **WebSocket transport** subset (no
-long-polling, root namespace only). It layers
+long-polling, no dynamic namespaces). It layers
 on `@ws_controller` internally so DI, lifecycle, and middleware all
 work identically to a hand-written WS gateway.
+
+**Namespaces.** `@socketio_controller(path, namespace="/admin")`: controllers with
+the same path form one endpoint and serve one namespace each over one connection.
+Every joined namespace is a connection of its own for its controller: own `conn.sid`,
+`conn.auth` (a guard reads `ctx.request.state[SocketIOAuth]`), guards, interceptors, DI
+scope, `conn.websocket` and `connect` / `disconnect` events.
+
+```python run
+from lauren import LaurenFactory, module, use_guards
+from lauren.socketio import SocketIOAuth, SocketIOConnection, on_socketio_event, socketio_controller
+
+class AdminOnly:
+    async def can_activate(self, ctx) -> bool:
+        return ctx.request.state[SocketIOAuth].get("token") == "s3cret"
+
+@socketio_controller("/socket.io/")
+class Chat: ...
+
+@use_guards(AdminOnly)
+@socketio_controller("/socket.io/", namespace="/admin")
+class Admin:
+    @on_socketio_event("connect")
+    async def joined(self, conn: SocketIOConnection) -> None:
+        await conn.emit("hello", conn.namespace)
+
+@module(controllers=[Chat, Admin])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+```
+
+* An undeclared namespace or a refusing guard answers `CONNECT_ERROR` for that
+  namespace (`err.data.code` is the guard's close code); the others stay up.
+* `conn.disconnect()` and `conn.websocket.close()` leave one namespace; a closing
+  transport runs every joined namespace's `disconnect` handler once.
+* Same path and namespace twice: `RouterConflictError`. Different ping / payload /
+  attachment options or `WsLimits` on one path: `StartupError`
+  (`detail.reason="ws_shared_path_options"`).
+* A path that serves only `/` accepts the client at once, so its `connect` handler sees
+  an empty `conn.auth` and its guards run in the handshake, where `SocketIOAuth` is not
+  set. With any other namespace on the path the server waits for the client's `CONNECT`,
+  for `/` too; a client in no namespace for 45 seconds is closed with 1008.
+* At shutdown (`ws_shutdown=`) the transport is one connection: events already read are
+  handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
+  clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
+  one per joined namespace.
 
 JS client::
 

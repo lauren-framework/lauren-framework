@@ -239,6 +239,7 @@ async def test_a_handler_may_close_the_connections() -> None:
         @on_message("stop")
         async def stop(self) -> None:
             await app.close_websockets()
+            log.append("the others are closed")
 
     @module(controllers=[Room, Admin])
     class AdminModule: ...
@@ -247,6 +248,7 @@ async def test_a_handler_may_close_the_connections() -> None:
     async with connected(app, "/room", "/admin") as (room, admin):
         admin.event("stop")
         await settle()
+        assert "the others are closed" in log  # without waiting for the grace of its own connection
         assert len(closes(room)) == 1
         assert closes(admin) == []
         await app.shutdown()
