@@ -42,6 +42,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   how WebSocket connections end when the app shuts down. `app.close_websockets()` and
   `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
   (`docs/guides/websockets.md`).
+- Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
+  instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
+  would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
 
 ### Changed
 

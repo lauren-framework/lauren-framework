@@ -14,6 +14,7 @@ import pytest
 from lauren import LaurenFactory, StartupError, module
 from lauren.static_files import StaticFilesModule
 from lauren.testing import TestClient
+from tests.byteranges import parse_byteranges
 
 JS = b"console.log('app');"
 
@@ -150,6 +151,28 @@ def test_range_requests_are_206_and_416(tmp_path: Path) -> None:
 
     refused = client.get("/static/app.js", headers={"range": "bytes=999-"})
     assert refused.status_code == 416 and refused.header("content-range") == f"bytes */{len(JS)}"
+
+
+def test_several_ranges_of_a_plain_and_of_a_precompressed_file(tmp_path: Path) -> None:
+    site = _tree(tmp_path)
+    content = bytes(range(256)) * 8
+    (site / "big.js").write_bytes(content)
+    (site / "big.js.gz").write_bytes(content[::-1])  # stands in for the compressed bytes
+    client = _client(site, precompressed=("gzip",))
+    several = {"range": "bytes=0-9,100-109"}
+
+    plain = client.get("/static/big.js", headers=several)
+    assert plain.status_code == 206 and plain.header("vary") == "Accept-Encoding"
+    parts = parse_byteranges(plain.header("content-type") or "", plain.body)
+    assert [data for _, data in parts] == [content[:10], content[100:110]]
+    assert parts[0][0]["content-type"] == client.get("/static/big.js").header("content-type")
+
+    # Content-Encoding would describe the multipart body as well: the whole file is sent instead.
+    coded = client.get("/static/big.js", headers={**several, "accept-encoding": "gzip"})
+    assert (coded.status_code, coded.header("content-encoding")) == (200, "gzip")
+    assert coded.body == content[::-1]
+    one = client.get("/static/big.js", headers={"range": "bytes=0-9", "accept-encoding": "gzip"})
+    assert (one.status_code, one.header("content-encoding")) == (206, "gzip")
 
 
 def test_if_range_guards_a_resumed_download(tmp_path: Path) -> None:
