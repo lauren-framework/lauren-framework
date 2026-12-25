@@ -3,7 +3,7 @@
 Three feature areas under one app, one DI container and one OpenAPI document:
 
 * ``PublicModule`` — the home page and the login route, no module policy.
-* ``AdminModule`` — routed at ``/admin`` with ``AdminGuard`` (a typed ``IsPublic`` key opts a
+* ``AdminModule`` — routed at ``/admin`` with ``AdminGuard`` (a typed ``is_public`` key opts a
   route out), an audit interceptor and ``AdminErrors``; ``ReportsModule`` (``/reports``, its own
   guard and error handler) and ``BillingModule`` (``/billing``, prefix ``/v1``) are children of it.
 * ``ApiV1Module`` — ``prefix="/api/v1"`` behind an API-key guard.
@@ -35,7 +35,7 @@ from lauren import (
 )
 from lauren.testing import TestClient
 
-IsPublic = MetadataKey[bool]("e2e.layered.is_public", default=False)
+is_public = MetadataKey[bool]("e2e.layered.is_public", default=False)
 
 
 class DomainError(Exception):
@@ -82,7 +82,7 @@ class PublicModule: ...
 class AdminGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         record(ctx.request, "admin-guard")
-        if ctx.get_metadata(IsPublic):
+        if ctx.get_metadata(is_public):
             return True
         return ctx.request.headers.get("x-role") == "admin"
 
@@ -123,7 +123,7 @@ class AdminHomeController:
         return {"ok": True}
 
     @get("/public-status")
-    @IsPublic(True)
+    @is_public(True)
     async def public_status(self) -> dict:
         return {"ok": "public"}
 

@@ -777,36 +777,35 @@ def _build_app_controller(routes: list[_PendingRoute]) -> type:
 
 
 def _wrap_function_as_method(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Return a bound-method-compatible wrapper around ``fn``.
+    """Return a new function that works as a method and calls ``fn``, which is left as it is.
 
     Lauren's Phase 5 introspection skips the leading ``self`` parameter when
     compiling extractors. Plain functions registered via ``@app.get`` have
-    no ``self`` \u2014 so we wrap them to insert one while preserving the
+    no ``self`` \u2014 so the wrapper inserts one while preserving the
     original signature for type-hint discovery.
     """
     sig = inspect.signature(fn)
-    # Only wrap if the function does NOT already accept ``self`` as its
-    # first parameter (allows the user to declare methods on a class they
-    # then pass to @app.get if they prefer).
+    # A function that already takes ``self`` first (written like a method) gets
+    # the controller instance. It is wrapped too: the caller renames the result
+    # and attaches the route to it, and ``fn`` belongs to the user.
     params = list(sig.parameters.values())
-    already_has_self = bool(params) and params[0].name == "self"
-    if already_has_self:
-        return fn
+    takes_self = bool(params) and params[0].name == "self"
 
     if inspect.iscoroutinefunction(fn):
 
         async def method(self, *args: Any, **kwargs: Any):  # type: ignore[no-redef, misc]
-            return await fn(*args, **kwargs)
+            return await (fn(self, *args, **kwargs) if takes_self else fn(*args, **kwargs))
     else:
 
         def method(self, *args: Any, **kwargs: Any):  # type: ignore[no-redef, misc]
-            return fn(*args, **kwargs)
+            return fn(self, *args, **kwargs) if takes_self else fn(*args, **kwargs)
 
     # Forward annotations so ``_compile_handler_signature`` sees the real
     # parameter hints. ``__signature__`` is what ``inspect.signature`` uses.
-    new_params = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)] + params
+    if not takes_self:
+        params.insert(0, inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD))
     method.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
-        parameters=new_params, return_annotation=sig.return_annotation
+        parameters=params, return_annotation=sig.return_annotation
     )
     method.__annotations__ = dict(getattr(fn, "__annotations__", {}))
     method.__wrapped__ = fn  # type: ignore[attr-defined]

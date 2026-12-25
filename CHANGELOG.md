@@ -47,6 +47,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `@app.get` and the other route decorators of `Lauren` no longer modify a function whose first parameter is `self`. It
+  was renamed and given the route's metadata, and registering it on two routes failed at startup with
+  `RouterConflictError`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

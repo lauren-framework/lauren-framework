@@ -25,8 +25,8 @@ from lauren.cache import cache_response, idempotent
 from lauren.exceptions import NotFoundError
 from lauren.reflect import ReflectedComposition, reflect_composed
 
-Roles = MetadataSetKey[str]("test.roles")
-IsPublic = MetadataKey[bool]("test.public", default=False)
+roles = MetadataSetKey[str]("test.roles")
+is_public = MetadataKey[bool]("test.public", default=False)
 
 
 class GuardA:
@@ -71,8 +71,8 @@ def test_compose_applies_like_manual_stacking() -> None:
         get("/stats", status_code=201, response_headers={"X-Trace": "trace id"}),
         use_guards(GuardA, GuardB),
         use_interceptors(Timing),
-        Roles("admin"),
-        IsPublic(False),
+        roles("admin"),
+        is_public(False),
         raises(NotFoundError),
         cache_response(ttl=30),
     )
@@ -84,8 +84,8 @@ def test_compose_applies_like_manual_stacking() -> None:
     @get("/stats", status_code=201, response_headers={"X-Trace": "trace id"})
     @use_guards(GuardA, GuardB)
     @use_interceptors(Timing)
-    @Roles("admin")
-    @IsPublic(False)
+    @roles("admin")
+    @is_public(False)
     @raises(NotFoundError)
     @cache_response(ttl=30)
     async def stacked() -> dict:
@@ -112,7 +112,7 @@ def test_compose_preserves_idempotent_metadata_like_manual_stacking() -> None:
 def test_compose_returns_the_same_object() -> None:
     def handler() -> None: ...
 
-    assert compose(Roles("a"))(handler) is handler
+    assert compose(roles("a"))(handler) is handler
 
 
 def test_compose_applies_in_written_order() -> None:
@@ -140,7 +140,7 @@ def test_wrapping_decorator_is_rejected_with_its_name() -> None:
 
     with pytest.raises(DecoratorUsageError) as info:
 
-        @compose(Roles("a"), logged, name="bad")
+        @compose(roles("a"), logged, name="bad")
         def handler() -> None: ...
 
     assert info.value.detail["reason"] == "decorator_replaced_target"
@@ -168,7 +168,7 @@ def test_uncalled_decorator_factory_is_rejected() -> None:
     [
         ((), {}, "empty_composition"),
         ((42,), {}, "not_a_decorator"),
-        ((Roles("a"),), {"name": 3}, "invalid_name"),
+        ((roles("a"),), {"name": 3}, "invalid_name"),
     ],
 )
 def test_invalid_compose_arguments(args: tuple[Any, ...], kwargs: dict[str, Any], reason: str) -> None:
@@ -179,7 +179,7 @@ def test_invalid_compose_arguments(args: tuple[Any, ...], kwargs: dict[str, Any]
 
 
 def test_provenance_is_recorded_on_functions() -> None:
-    admin = compose(use_guards(GuardA), Roles("admin"), name="admin")
+    admin = compose(use_guards(GuardA), roles("admin"), name="admin")
 
     @admin
     def handler() -> None: ...
@@ -204,8 +204,8 @@ def test_provenance_on_classes_follows_the_own_class_rule() -> None:
 
 
 def test_nested_compositions_record_inner_first() -> None:
-    inner = compose(Roles("a"), name="inner")
-    outer = compose(inner, IsPublic(True), name="outer")
+    inner = compose(roles("a"), name="inner")
+    outer = compose(inner, is_public(True), name="outer")
 
     @outer
     def handler() -> None: ...
@@ -216,12 +216,12 @@ def test_nested_compositions_record_inner_first() -> None:
 
 
 def test_repr_lists_the_decorators() -> None:
-    assert repr(compose(Roles("a"), name="x")) == "compose(test.roles('a'), name='x')"
-    assert repr(compose(IsPublic(True))) == "compose(test.public(True))"
+    assert repr(compose(roles("a"), name="x")) == "compose(test.roles('a'), name='x')"
+    assert repr(compose(is_public(True))) == "compose(test.public(True))"
 
 
 def test_unnamed_nested_composition_is_described_by_its_repr() -> None:
-    inner = compose(Roles("a"))
+    inner = compose(roles("a"))
 
     @compose(inner)
     def handler() -> None: ...
@@ -237,9 +237,9 @@ def test_sub_decorator_errors_surface_unchanged() -> None:
 
 
 def test_reject_bare_usage_is_public() -> None:
-    def auth(*roles: str) -> Any:
-        reject_bare_usage("auth", roles[0] if roles else None)
-        return compose(use_guards(GuardA), Roles(*roles), name="auth")
+    def auth(*names: str) -> Any:
+        reject_bare_usage("auth", names[0] if names else None)
+        return compose(use_guards(GuardA), roles(*names), name="auth")
 
     with pytest.raises(DecoratorUsageError) as info:
 
