@@ -22,6 +22,8 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .._http._repeated import RepeatedChoice
+
 #: Media type name characters (RFC 9110 ``token`` without ``*``).
 _NAME = re.compile(r"^[!#$%&'+.^_`|~0-9a-z-]+$")
 #: RFC 9110 ``qvalue``: ``0`` / ``0.xyz`` / ``1`` / ``1.000``.
@@ -151,4 +153,7 @@ def negotiate(header: str | None, offers: Sequence[str], *, client_order: bool =
     return select(parse_accept(header), offers, client_order=client_order)
 
 
-__all__ = ["MediaRange", "negotiate", "parse_accept", "select"]
+#: :func:`negotiate` with ``offers`` as a tuple; repeated headers are parsed once.
+negotiate_repeated = RepeatedChoice(negotiate)
+
+__all__ = ["MediaRange", "negotiate", "negotiate_repeated", "parse_accept", "select"]
