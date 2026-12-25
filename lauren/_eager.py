@@ -6,12 +6,14 @@ import asyncio
 import contextvars
 import sys
 from collections.abc import Coroutine
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 
 def start_task(
-    coro: Coroutine[Any, Any, None], *, context: contextvars.Context | None = None
-) -> asyncio.Task[None]:
+    coro: Coroutine[Any, Any, T], *, context: contextvars.Context | None = None
+) -> asyncio.Task[T]:
     """Like ``create_task``, but on Python 3.12+ ``coro`` runs up to its first suspension right here.
 
     Work that never waits is over when this returns (``task.done()``) and costs no

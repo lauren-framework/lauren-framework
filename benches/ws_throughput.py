@@ -39,6 +39,7 @@ def build_app() -> Any:
         LaurenFactory,
         WebSocket,
         WsConcurrency,
+        WsLimits,
         module,
         on_connect,
         on_message,
@@ -104,6 +105,12 @@ def build_app() -> Any:
         async def free(self, body: Json[dict]) -> dict:
             return body
 
+    @ws_controller("/watched", limits=WsLimits(idle_timeout=60.0))
+    class Watched:
+        @on_message("dict")
+        async def plain(self, body: Json[dict]) -> dict:
+            return body
+
     @ws_controller("/room")
     class Room:
         def __init__(self, channels: Channels) -> None:
@@ -117,7 +124,7 @@ def build_app() -> Any:
         async def say(self, body: Json[dict]) -> None:
             await self._channels.broadcast("room", body, event="said")
 
-    @module(imports=[ChannelsModule.for_root()], controllers=[Bench, Lanes, Room])
+    @module(imports=[ChannelsModule.for_root()], controllers=[Bench, Lanes, Watched, Room])
     class App: ...
 
     return LaurenFactory.create(App)
@@ -137,8 +144,13 @@ def _scope(path: str) -> dict[str, Any]:
     }
 
 
-async def _pipeline(app: Any, path: str, event: str, *, ref: bool = True, count: int = MESSAGES) -> float:
-    """Seconds per message for one connection whose frames are all waiting to be read."""
+async def _pipeline(
+    app: Any, path: str, event: str, *, ref: bool = True, count: int = MESSAGES, paced: bool = False
+) -> float:
+    """Seconds per message for one connection whose frames are all waiting to be read.
+
+    With ``paced`` a frame arrives only while the server is waiting for one.
+    """
     data = {"room": "general", "text": "hello there, world", "n": 7}
     frames = [
         json.dumps({"event": event, "data": data, **({"ref": str(i)} if ref else {})}) for i in range(count)
@@ -159,6 +171,11 @@ async def _pipeline(app: Any, path: str, event: str, *, ref: bool = True, count:
         if message is None:
             await finished.wait()
             return {"type": "websocket.disconnect", "code": 1000}
+        if paced:
+            loop = asyncio.get_running_loop()
+            arrival: asyncio.Future[dict[str, Any]] = loop.create_future()
+            loop.call_soon(arrival.set_result, message)
+            return await arrival
         return message
 
     elapsed = 0.0
@@ -240,6 +257,9 @@ async def run_all(rounds: int) -> dict[str, float]:
         "emit": lambda: _pipeline(app, "/bench", "emit", ref=False),
         "lanes": lambda: _pipeline(app, "/lanes", "dict"),
         "no-lane": lambda: _pipeline(app, "/lanes", "free"),
+        "idle": lambda: _pipeline(app, "/watched", "dict"),
+        "idle-paced": lambda: _pipeline(app, "/watched", "dict", paced=True),
+        "dict-paced": lambda: _pipeline(app, "/bench", "dict", paced=True),
         "fan-out": lambda: _fan_out(app),
     }
     best: dict[str, float] = {}

@@ -118,6 +118,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
   now loads the form parser at startup instead of on its first request.
 
+- WebSocket connections with `WsLimits(idle_timeout=...)`, or whose protocol waits for heartbeat acknowledgements
+  (Socket.IO), cost less CPU per message: one timer and one future replace an `asyncio.wait` per frame. Median of 12
+  interleaved runs of `benches/ws_throughput.py` with an idle timeout, Python 3.13 (8 runs on 3.11):
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | the frame arrives while the server waits for it | 26.7 us | 17.4 us | -35% | 29.4 us | 18.7 us | -36% |
+  | the frame is already there | 23.0 us | 9.0 us | -61% | 24.7 us | 16.2 us | -34% |
+
 ### Fixed
 
 - Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
@@ -134,6 +143,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
   the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
   and when an interceptor failed after `@on_connect`.
+- A WebSocket frame that arrived at the very moment `idle_timeout` ran out was dropped and the connection closed. It
+  is now handled, and the connection stays open.
 - `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
   `asyncio.eager_task_factory`.
 - `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
