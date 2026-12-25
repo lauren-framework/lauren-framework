@@ -250,6 +250,42 @@ StaticFilesModule.for_root(
 - **`follow_symlinks=False`** — also refuse a symlink *inside* the tree (a link
   that leaves it is always a `403`). The default keeps today's behaviour.
 
+### Keeping small files in memory
+
+Every request looks at the disk in a worker thread, twice when a body is sent.
+For small files that are requested often, a cache avoids both:
+
+```python run
+from lauren import module
+from lauren.static_files import StaticFileCache, StaticFilesModule
+
+@module(
+    imports=[
+        StaticFilesModule.for_root(
+            "/assets",
+            directory="public",
+            check_dir=False,
+            cache=StaticFileCache(max_bytes=16 * 1024 * 1024, max_file_size=256 * 1024, check_interval=1.0),
+        )
+    ]
+)
+class CachedAssetsModule: ...
+```
+
+- **`check_interval`** — the longest time, in seconds, that a changed or deleted
+  file can still be served as it was. The first request after it looks at the
+  file again, and reads it only if it changed. `0` looks on every request, which
+  still saves the read.
+- **`max_bytes`** — memory for contents and bookkeeping, per process and per
+  `for_root`. The files used least recently make room for others.
+- **`max_file_size`** — larger files are read from disk as usual.
+
+The values above are the defaults, and `cache` is off unless you pass one.
+Headers, `304` answers and ranges are the same with and without it. A file that
+changed within the last three seconds is not kept yet, because two quick changes
+can have the same timestamp. Measured under Uvicorn, a cached 1 KB file takes
+about a third of the CPU time.
+
 ### Startup checks
 
 `for_root` validates what it can while the modules are declared. With

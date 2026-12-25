@@ -82,6 +82,8 @@ class FileResponse(Response):
         self._chunk_size = chunk_size
         self._accept_ranges = accept_ranges
         self._mtime_ns: int | None = None
+        #: The content, when it is in memory already.
+        self._content: bytes | None = None
         self._stream = self._body_of([(0, size)])
         self._headers.set("content-length", str(size))
         if accept_ranges:
@@ -152,7 +154,7 @@ class FileResponse(Response):
         replaced the body or a ``206`` slice must be streamed through Python.
         """
         body = self._stream
-        if isinstance(body, FileBody) and self._status == 200 and body.is_whole_file:
+        if isinstance(body, FileBody) and self._status == 200 and body.is_whole_file and body.content is None:
             return self._path
         return None
 
@@ -166,7 +168,13 @@ class FileResponse(Response):
             mtime_ns=self._mtime_ns,
             chunk_size=self._chunk_size,
             media_type=media_type,
+            content=self._content,
         )
+
+    def _hold(self, content: bytes) -> None:
+        """Send ``content``, which is that of the file the headers describe, instead of reading the file."""
+        self._content = content
+        self._stream = self._body_of([(0, self._size)])
 
     async def _open(self) -> Response:
         """The response to send, with the file open; the caller closes its ``stream_body``.
@@ -180,6 +188,11 @@ class FileResponse(Response):
         body = self._stream
         if not isinstance(body, FileBody):  # a middleware replaced it
             return self
+        content = body.from_memory()
+        if content is not None:
+            response = self._sent(self._status, self._headers, None)
+            response._body = content
+            return response
         try:
             opened = await body.open()
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError):  # as ``Response.file`` sees it
@@ -220,6 +233,7 @@ class FileResponse(Response):
         new._path = self._path
         new._size = self._size
         new._mtime_ns = self._mtime_ns
+        new._content = self._content
         new._chunk_size = self._chunk_size
         new._accept_ranges = self._accept_ranges
         return new

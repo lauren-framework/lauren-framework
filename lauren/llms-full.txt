@@ -7704,7 +7704,7 @@ from lauren.static_files import StaticFilesModule
 class AssetsModule: ...
 ```
 
-`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn")`.
+`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn", cache=None)`.
 Files are **streamed** (never read whole into memory) as a `FileResponse`
 (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)):
 `Content-Length`, a stat-based `ETag` and `Last-Modified`, `Accept-Ranges`,
@@ -7720,6 +7720,7 @@ or a `\` detour is judged like its `/` form); missing file → empty 404.
 - `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
 - `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
 - `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
+- `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. Same headers, `304` and ranges. Off by default.
 - `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
 
 **Dotfiles are not served by default:** any path segment starting with `.`
