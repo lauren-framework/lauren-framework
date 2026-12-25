@@ -13,6 +13,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
   characters.
+- Creating an instance of an injectable class no longer resolves its string annotations again. With
+  `from __future__ import annotations`, resolving a request-scoped class with one dependency takes about half the time.
+- `LaurenFactory.create` looks up string annotations by name instead of copying the variables of every calling
+  function. They resolve to the same types.
 
 ### Security
 
