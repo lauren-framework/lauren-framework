@@ -55,6 +55,7 @@ from typing import (
     Union,
 )
 
+from ._sse_wire import event_line, id_line, json_line, value_lines
 from ._stream_shutdown import fetching
 from .types import Headers, Response
 
@@ -162,10 +163,10 @@ def format_sse_event(
 
     Spec compliance notes (HTML Living Standard §9.2):
 
-    * Each ``\\n`` inside a ``data`` value MUST become its own
-      ``data: ...\\n`` line. We split on ``\\n`` and emit one line per
-      segment. Trailing ``\\n`` in the value produces an empty
-      ``data:`` line, which is still valid framing.
+    * Each line of a ``data`` or ``comment`` value MUST become a line of
+      its own. ``\\n``, ``\\r\\n`` and ``\\r`` all end one, so the client gets
+      each of them as ``\\n``. One at the end of the value produces an
+      empty ``data:`` line, which is still valid framing.
     * ``id`` MUST NOT contain a newline. We strip them; an alternative
       would be to raise, but silently scrubbing matches the behaviour
       of every server library I've measured (Starlette, Sanic, Flask).
@@ -177,14 +178,11 @@ def format_sse_event(
     """
     parts: list[str] = []
     if comment is not None:
-        for line in str(comment).split("\n"):
-            parts.append(f": {line}")
+        parts.extend(value_lines("", str(comment)))
     if event is not None:
-        ev = str(event).replace("\n", " ").replace("\r", " ")
-        parts.append(f"event: {ev}")
+        parts.append(event_line(event))
     if id is not None:
-        clean_id = str(id).replace("\n", "").replace("\r", "")
-        parts.append(f"id: {clean_id}")
+        parts.append(id_line(id))
     if retry is not None:
         if isinstance(retry, bool):
             # ``bool`` is an ``int`` subclass; explicitly reject it so
@@ -199,8 +197,7 @@ def format_sse_event(
     # ``data: \n`` line. ``_encode_data`` handles the distinction.
     encoded_data = _encode_data(data, encoder=encoder)
     if encoded_data is not None:
-        for line in encoded_data.split("\n"):
-            parts.append(f"data: {line}")
+        parts.extend(value_lines("data", encoded_data))
 
     if not parts:
         # Nothing to emit — yield a single newline so callers can use
@@ -234,7 +231,7 @@ def _encode_data(data: Any, *, encoder: Any = None) -> str | None:
     from .serialization import get_active_encoder  # noqa: PLC0415
 
     _enc = encoder or get_active_encoder()
-    return _enc.encode_compact(data).decode("utf-8")
+    return json_line(_enc.encode_compact(data)).decode("utf-8")
 
 
 # ---------------------------------------------------------------------------

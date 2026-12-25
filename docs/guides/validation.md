@@ -314,7 +314,19 @@ LaurenFactory.create(
 Typed `Form[T]` scalar/list/optional/model bindings always validate under
 `"legacy"`, `"warn"` and `"enforce"`; raw `Form[dict]` / bare `Form` retain
 their compatibility contract. Pydantic models and `msgspec.Struct` types are
-validated by their own library in every mode; structured `issues`, collect-all
+validated by their own library in every mode, also inside another type
+(`Json[list[Model]]`, `Json[Model | None]`, a dataclass field): an invalid one is
+refused with the same 422 as under `"enforce"`. Under `"warn"` a valid one inside
+another type reaches the handler as sent, a `dict`; `"enforce"` makes it a model
+instance. `"legacy"` checks only a body that is itself a model.
+
+A type that lauren cannot validate itself, such as `deque[Model]` or a generic
+dataclass `Page[Model]`, starts with the warning "is not validated natively".
+Models in it are still checked under `"warn"`, unless they are only in a
+container class lauren does not know (`MyBox[Model]`) or in a union with such a
+class (`Model | MyClass`).
+
+Structured `issues`, collect-all
 and WebSocket/HTTP parity also
 apply in every mode, because they only change requests that already fail.
 Under `"warn"`, `__post_init__` of a dataclass body may run twice per request
@@ -334,7 +346,12 @@ Typed [state keys](typed-metadata-and-state.md#state-keys) behave like
 
 A `@on_message` handler with `body: Json[T]` and a `Stream[T]` parameter use
 the same compiled validator as an HTTP body of type `T`, so one payload gives
-the same issues on every transport, with or without pydantic installed. A bad
+the same issues on every transport, with or without pydantic installed. Under
+`"warn"`, pydantic converts or refuses these payloads. Without it, and for
+`Discriminated[A | B, "key"]`, the native
+validator refuses the invalid ones, and valid ones arrive as sent: nested objects
+are dicts, dates are strings. `"enforce"` converts them in both cases. Under
+`"legacy"` without pydantic, hardly anything is checked. A bad
 frame answers with an error frame whose `detail` is
 `{"event", "issues", "errors"}` (locations rooted at `["frame", "data"]`);
 a bad stream item raises a 422 before the first byte is sent, or a trailing

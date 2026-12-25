@@ -7,6 +7,7 @@ per-process default.
 
 from __future__ import annotations
 
+import heapq
 from typing import Protocol, runtime_checkable
 
 from ._clock import Clock, SystemClock
@@ -20,9 +21,10 @@ class SchedulerLock(Protocol):
     before an exclusive run and skips the run (``JobSkipped(reason="locked")``)
     when it returns ``False``. The key names one fire time, so the claim is
     held until ``ttl`` runs out rather than released after the run: a worker
-    that wakes late must not run the same fire again. ``ttl`` is the job's
-    ``timeout``, else ``min(period, 3600)`` seconds, so a crashed holder blocks
-    nothing for long. ``release`` is called only when a claimed run never
+    that gets to a fire late must not run it again. ``ttl`` is therefore longer than
+    the time to the next fire, and at least an hour (for intervals under two
+    seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+    when its holder crashed. ``release`` is called only when a claimed run never
     started (the scheduler was stopping).
     """
 
@@ -44,19 +46,24 @@ class InMemorySchedulerLock:
     (the app's scheduler clock when the lock is created by ``ScheduleModule``).
     """
 
-    __slots__ = ("_clock", "_held")
+    __slots__ = ("_clock", "_expiry", "_held")
 
     def __init__(self, *, clock: Clock | None = None) -> None:
         self._clock: Clock = clock or SystemClock()
         self._held: dict[str, float] = {}
+        #: ``(expires, key)`` of every claim, the next to run out first.
+        self._expiry: list[tuple[float, str]] = []
 
     async def acquire(self, key: str, *, ttl: float) -> bool:
         now = self._clock.monotonic()
-        for stale in [k for k, expires in self._held.items() if expires <= now]:
-            del self._held[stale]
+        while self._expiry and self._expiry[0][0] <= now:
+            expires, stale = heapq.heappop(self._expiry)
+            if self._held.get(stale) == expires:  # else released, and perhaps claimed again
+                del self._held[stale]
         if key in self._held:
             return False
-        self._held[key] = now + max(0.0, ttl)
+        self._held[key] = expires = now + max(0.0, ttl)
+        heapq.heappush(self._expiry, (expires, key))
         return True
 
     async def release(self, key: str) -> None:

@@ -18,7 +18,7 @@ import decimal
 import enum
 import json
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from typing import Any
 from urllib.parse import quote
 
@@ -161,6 +161,50 @@ def union(value: Any, decoders: list[Callable[[Any], Any]]) -> Any:
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             last = exc
     raise ValueError(f"the value matches none of the declared types: {last}")
+
+
+class _Lines:
+    """Splits text at CR, LF and CRLF only; httpx also splits inside values, at U+2028 for example."""
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._cr = False
+
+    def feed(self, text: str) -> list[str]:
+        if self._cr and text:  # the CR that ended the last text: with an LF now, both are one line end
+            self._cr = False
+            if text[0] == "\\n":
+                text = text[1:]
+        self._cr = self._cr or text.endswith("\\r")
+        lines = text.replace("\\r\\n", "\\n").replace("\\r", "\\n").split("\\n")
+        self._parts.append(lines[0])
+        if len(lines) == 1:
+            return []
+        lines[0] = "".join(self._parts)
+        self._parts = [lines.pop()]
+        return lines
+
+    def rest(self) -> list[str]:
+        line = "".join(self._parts)
+        return [line] if line else []
+
+
+def iter_lines(response: httpx.Response) -> Iterator[str]:
+    """The lines of a streamed response."""
+    lines = _Lines()
+    for text in response.iter_text():
+        yield from lines.feed(text)
+    yield from lines.rest()
+
+
+async def aiter_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """The lines of a streamed response."""
+    lines = _Lines()
+    async for text in response.aiter_text():
+        for line in lines.feed(text):
+            yield line
+    for line in lines.rest():
+        yield line
 
 
 def ndjson_line(line: str) -> Any:

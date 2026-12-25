@@ -93,10 +93,12 @@ class TestMFATotp:
     def test_verify_valid_totp_code(self):
         svc = MFAService()
         secret = svc.generate_secret()
-        current_code = svc.current_code(secret)
-
         client = build_app()
-        r = client.post("/mfa/verify", json={"secret": secret, "token": current_code})
+        for _ in range(2):  # a new code begins every 30 seconds, perhaps in between
+            current_code = svc.current_code(secret)
+            r = client.post("/mfa/verify", json={"secret": secret, "token": current_code})
+            if svc.current_code(secret) == current_code:
+                break
         assert r.status_code == 200
         assert r.json()["valid"] is True
 

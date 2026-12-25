@@ -40,6 +40,10 @@ _MAX_SLEEP = 60.0
 #: Real seconds a cancelled run (or the cancelled loop task) gets to unwind.
 _CANCEL_GRACE = 1.0
 _MAX_LOCK_TTL = 3600.0
+#: How long the claim on a fire lasts at least, and for a ``@run_once`` job, which has no next fire.
+_MIN_CLAIM, _ONCE_CLAIM = 3600.0, 7 * 86_400.0
+#: The clocks of two workers may differ by this much without a fire running twice.
+_CLOCK_SKEW = 300.0
 _EPSILON = 1e-9
 _CATCH_UP_LIMIT = 10_000
 _UTC = timezone.utc
@@ -106,7 +110,7 @@ class JobRun:
 
     ``status`` is ``"completed"``, ``"failed"`` (``error`` holds the
     exception; a timeout is a ``TimeoutError``) or ``"skipped"`` (``reason``
-    is ``"overlap"``, ``"locked"`` or ``"disabled"``, or ``"stopping"`` when
+    is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``, or ``"stopping"`` when
     shutdown began right after an ``exclusive`` run won its lock).
     """
 
@@ -213,6 +217,25 @@ class Job:
         if self.meta.timeout is not None:
             return self.meta.timeout
         return min(self.period or _MAX_LOCK_TTL, _MAX_LOCK_TTL)
+
+    def latest_start(self, scheduled_at: datetime) -> float | None:
+        """Seconds after ``scheduled_at`` until which a worker may still run that fire.
+
+        Jitter, a late wake-up and a coalesced misfire end before the next fire; only a queued
+        run can take longer. The claim on the fire lasts as long, plus ``_CLOCK_SKEW``. ``None``
+        for intervals under two seconds: the claim's key has whole seconds, so their fires can
+        share one, and it lasts ``lock_ttl``.
+        """
+        if self.meta.kind == "once":
+            return _ONCE_CLAIM
+        if self.cron is not None:
+            # Timestamps: a difference within one time zone would ignore a DST change.
+            gap = self.cron.next_after(scheduled_at).timestamp() - scheduled_at.timestamp()
+        else:
+            gap = self.period or 0.0
+            if gap < 2.0:
+                return None
+        return max(_MIN_CLAIM, gap + self.meta.jitter + self.misfire_grace)
 
     def record(self, status: str, fired_at: datetime, duration: float, error: str | None) -> None:
         self.last_run_at = fired_at
@@ -631,8 +654,14 @@ class Scheduler:
         self._contexts[cast("asyncio.Task[Any]", asyncio.current_task())] = ctx
         if job.meta.exclusive:
             key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
+            latest_start = job.latest_start(scheduled_at)
+            if latest_start is not None and fired_at.timestamp() - scheduled_at.timestamp() > latest_start:
+                # The claim of a worker that ran this fire may be gone by now.
+                await self._skip(job, "misfire", scheduled_at)
+                return JobRun(job.name, "skipped", scheduled_at, reason="misfire")
+            claim_ttl = job.lock_ttl if latest_start is None else latest_start + _CLOCK_SKEW
             try:
-                won = await self._lock.acquire(key, ttl=job.lock_ttl)
+                won = await self._lock.acquire(key, ttl=claim_ttl)
             except Exception as exc:
                 self._logger.error(
                     f"scheduler lock failed for job {job.name!r}: {exc}; skipping this fire",

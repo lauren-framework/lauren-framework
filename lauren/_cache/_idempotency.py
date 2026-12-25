@@ -70,6 +70,9 @@ class Caller(NamedTuple):
     #: own (a bearer token or a session). Cookies may be a login or an analytics counter, so they
     #: are not part of the key: a retry with other cookies is refused, neither replayed nor run.
     cookies: str
+    #: Host and root path. They may name a tenant or be a second name of one service, so a retry at
+    #: another host is refused as well. Not the port: workers can be reached at ports of their own.
+    host: str
 
 
 def caller_of(request: Request) -> Caller:
@@ -81,7 +84,11 @@ def caller_of(request: Request) -> Caller:
         material.append(["session", session.id])
         personal = True
     cookies = "" if personal else "; ".join(headers.getall("cookie"))
-    return Caller(_sha256(json.dumps(material)) if material else "", _sha256(cookies) if cookies else "")
+    return Caller(
+        _sha256(json.dumps(material)) if material else "",
+        _sha256(cookies) if cookies else "",
+        request.host.lower() + request.root_path.rstrip("/"),
+    )
 
 
 class _Lease:
@@ -175,7 +182,7 @@ class IdempotencyInterceptor:
             # A header value has no NUL, so this is never the digest lauren 1.16 makes of a key. A
             # worker with that version would replay the record to anybody.
             digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}")
-            if caller == ("", "") and context.handler_func in self._guarded:
+            if not (caller.identity or caller.cookies) and context.handler_func in self._guarded:
                 self._warn_unknown_caller(context)
         record_key, lock_key = f"rec:{digest}", f"lock:{digest}"
         fingerprint = request_fingerprint(
@@ -200,6 +207,7 @@ class IdempotencyInterceptor:
         extra: dict[str, Any] = {"f": fingerprint}
         if caller is not None:
             extra["c"] = caller.cookies
+            extra["o"] = caller.host
         try:
             replay = await self._replay(record_key, fingerprint, policy, caller)
             if replay is not None:
@@ -279,8 +287,12 @@ class IdempotencyInterceptor:
                 code="idempotency_key_mismatch",
                 detail={"header": policy.header},
             )
-        if caller is not None and header["c"] and header["c"] != caller.cookies:
-            raise _caller_mismatch(policy)
+        if caller is not None:
+            if header["c"] and header["c"] != caller.cookies:
+                raise _caller_mismatch(policy)
+            # lauren 1.16.1 did not store the host. The response may be another tenant's.
+            if header.get("o") != caller.host:
+                raise _caller_mismatch(policy)
         if header.get("n"):
             raise ConflictError(
                 f"a request with this {policy.header} was already processed, and its response cannot be "

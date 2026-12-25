@@ -320,7 +320,7 @@ def _msgspec_schema_types(msgspec: Any, root: type) -> list[Any]:
 class MsgspecStructNode(Node):
     """A ``msgspec.Struct``: ``msgspec.convert`` (or one ``msgspec.json.decode`` for bodies)."""
 
-    __slots__ = ("struct", "strict", "_msgspec", "_translate")
+    __slots__ = ("struct", "strict", "_msgspec", "_translate", "_cls")
     KIND = "model"
 
     def __init__(self, struct: type, *, strict: bool) -> None:
@@ -333,10 +333,12 @@ class MsgspecStructNode(Node):
         self.strict = strict
         self._msgspec = msgspec
         self._translate = translate_msgspec
-        self.exact_types = (struct,)
+        #: ``struct`` can be ``Page[int]``, which ``isinstance`` does not take.
+        self._cls: type = getattr(struct, "__origin__", struct)
+        self.exact_types = (self._cls,)
 
     def validate(self, value: Any) -> Any:
-        if isinstance(value, self.struct):
+        if isinstance(value, self._cls):
             return value
         msgspec = self._msgspec
         try:
@@ -368,7 +370,7 @@ class MsgspecStructNode(Node):
         return self._msgspec.to_builtins(value)
 
     def is_instance(self, value: Any) -> bool:
-        return isinstance(value, self.struct)
+        return isinstance(value, self._cls)
 
     def schema(self, ctx: Any) -> dict[str, Any]:
         name = ctx.name_for(self.struct)

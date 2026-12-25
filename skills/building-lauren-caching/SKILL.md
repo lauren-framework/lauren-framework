@@ -100,6 +100,8 @@ with TestClient(LaurenFactory.create(SkillShopModule)) as client:
 - `max_entries` is shared by every namespace of a store: keep revocation,
   sessions and idempotency records out of a bounded store that also holds
   public response-cache entries.
+- Every host has its own `@cache_response` entries. `@idempotent(scope=...)` does not add the host: include
+  `ctx.request.host` when ids are only unique per tenant.
 - `@cache_response` stores only GET/HEAD, statuses 200/203/204/300/301/404/405/410
   that were *returned*, non-streamed bodies without `Set-Cookie`, without
   `Cache-Control: private|no-store|no-cache`, with `Vary` covered by `vary=`.

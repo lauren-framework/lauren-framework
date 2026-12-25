@@ -692,7 +692,8 @@ exit).
 - ❌ Parsing `X-Forwarded-For` / `-Proto` / `-Host` in your own middleware or
   guard — every package ends up with its own trust rules, and headers from an
   untrusted peer are client-controlled. Configure `ProxyConfig(trusted=[...])`
-  once and read `request.client` / `request.scheme` / `request.host`.
+  once and read `request.client` / `request.scheme` / `request.host`. Add
+  `trust_host=True` only if the proxy always overwrites `X-Forwarded-Host`.
 - ❌ Absolute links that leave the request (password-reset emails, webhooks,
   cached responses) built with `request.url_for` — without a trusted proxy the
   `Host` header is client-chosen. Use `UrlBuilder.url_for` with
@@ -1195,6 +1196,9 @@ exit).
   annotations → nodes), `_nodes.py` (validate / project / schema per type kind),
   `_params.py` (per-parameter plans, warn/enforce strategies, 422 aggregation),
   `_fits.py` (warn mode's quick check that a value has no issues),
+  `_model_parts.py` (warn mode: does a model inside another type refuse the value),
+  `_lenient.py` (warn mode: scalars that Pydantic accepts and the native validator does not),
+  `_tolerant.py` (warn mode: finds invalid models in types the compiler refuses),
   `_backends.py` (pydantic / msgspec + error translation), `_jsonschema.py`.
 - `llms-full.txt` — machine-readable reference, the source of truth
   for what the public API is supposed to do.

@@ -130,10 +130,10 @@ frames cheaply.
 
 Spec compliance notes (HTML Living Standard §9.2):
 
-* Each ``\n`` inside a ``data`` value MUST become its own
-  ``data: ...\n`` line. We split on ``\n`` and emit one line per
-  segment. Trailing ``\n`` in the value produces an empty
-  ``data:`` line, which is still valid framing.
+* Each line of a ``data`` or ``comment`` value MUST become a line of
+  its own. ``\n``, ``\r\n`` and ``\r`` all end one, so the client gets
+  each of them as ``\n``. One at the end of the value produces an
+  empty ``data:`` line, which is still valid framing.
 * ``id`` MUST NOT contain a newline. We strip them; an alternative
   would be to raise, but silently scrubbing matches the behaviour
   of every server library I've measured (Starlette, Sanic, Flask).
