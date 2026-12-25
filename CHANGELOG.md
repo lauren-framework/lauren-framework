@@ -54,6 +54,23 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
   unchanged.
 
+- WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
+  message, median of 12 interleaved runs on a busy machine, Python 3.12):
+
+  | Message | Before | After | Throughput |
+  |---|---|---|---|
+  | JSON envelope, `dict` payload, reply | 11.0 us | 9.5 us | +16% |
+  | Pydantic payload, reply | 10.3 us | 8.6 us | +20% |
+  | msgspec payload, reply | 10.0 us | 8.3 us | +20% |
+  | `dict` payload, per-message guard, reply | 13.9 us | 11.0 us | +26% |
+  | `ws.emit` from a handler | 10.1 us | 8.8 us | +15% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 19.8 us | 18.8 us | +5%, within noise |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 6.1 us | 4.3 us | +44% |
+
+  Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
+  connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
+  `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+
 ### Fixed
 
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
