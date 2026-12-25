@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- Many handlers with the same operation ID no longer take quadratic time at startup.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed
