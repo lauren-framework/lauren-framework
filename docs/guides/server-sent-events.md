@@ -212,6 +212,46 @@ yield ServerSentEvent(event="end", data={"final": True})
 
 …and have the client `es.close()` itself when it sees that event. The SSE spec has no formal "stream is done" frame; this is the idiomatic substitute.
 
+## When the app shuts down
+
+An event stream may never end by itself, so `app.shutdown()` ends it: between two events, the producer gets `CancelledError` where it waits, its `finally` runs, and the response is completed. The browser's `EventSource` sees a normal end and reconnects, to another instance by then.
+
+Every other streaming response counts as a download. It may finish, for at most `drain_timeout` seconds.
+
+| Response | At shutdown |
+|---|---|
+| `EventStream`, or any other `text/event-stream` body | ends |
+| `Response.stream(...)`, files, NDJSON and JSON Lines | may finish |
+| anything with a `Content-Length` | may finish |
+
+`on_shutdown=` overrides this for one response. Use `"finish"` for an event stream that ends by itself, such as one generated answer, and `"end"` for an endless stream of another type:
+
+<!-- docs-contract: fragment -->
+```python
+return EventStream(generate_answer(prompt), on_shutdown="finish")
+return Response.stream(camera_frames(), media_type="multipart/x-mixed-replace; boundary=f", on_shutdown="end")
+```
+
+`StreamingResponse[T]` follows the format the client asked for: it ends as SSE and may finish as NDJSON or JSON Lines. Return an `EventStream` or a `Response.stream` where you need the other behaviour. Its response starts with the first item: until then it is an ordinary request, which `drain_timeout` bounds and `close_connections()` does not end.
+
+`stream_shutdown=` sets the pace for the whole app:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren import LaurenFactory, StreamShutdown
+
+app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(grace=5, spread=10))
+```
+
+* `grace` (default `5.0`): seconds each stream has, once told to end, for its cleanup and the final chunk. Its request is cancelled afterwards.
+* `spread` (default `0.0`): tell the streams one after the other over this many seconds, so that the clients do not all reconnect at once.
+* `drain_timeout` bounds both; a longer spread is shortened first.
+
+A stream that starts during the shutdown ends at once with an empty `200`. `EventSource` retries after that, but gives up for good after an error status.
+
+!!! warning "The server waits for open streams"
+    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `await app.close_connections()` in hypercorn's `shutdown_trigger`. Both also close WebSockets. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
+
 ## Heterogeneous vs typed streams
 
 `EventStream` is **untyped** by design: it lets you mix event names freely, control the envelope explicitly, and stream JSON payloads of any shape. That's the right tool when the stream represents a *log* of events with varying types.

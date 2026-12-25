@@ -7,7 +7,7 @@ Server-Sent Events, typed streaming responses, and raw byte streams.
 ### `EventStream`
 
 ```python
-class EventStream(iterable: 'AsyncIterable[SSEItem] | Iterable[SSEItem]', status: int = 200, keep_alive: float | None = None, keep_alive_comment: str = DEFAULT_KEEPALIVE_COMMENT, extra_headers: 'Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None' = None, encoder: Any = None)
+class EventStream(iterable: 'AsyncIterable[SSEItem] | Iterable[SSEItem]', status: int = 200, keep_alive: float | None = None, keep_alive_comment: str = DEFAULT_KEEPALIVE_COMMENT, extra_headers: 'Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None' = None, encoder: Any = None, on_shutdown: str | None = None)
 ```
 
 A streaming HTTP response that frames events as Server-Sent Events.
@@ -40,6 +40,15 @@ frame every ``N`` seconds when the producer has nothing to send.
 Comment frames are spec-mandated to be ignored by the browser
 ``EventSource`` consumer, so they keep the connection live without
 polluting the application event stream.
+
+Shutdown
+--------
+
+When the app shuts down, the stream ends between two events: the producer
+gets ``CancelledError`` where it waits (its ``finally`` runs), the response
+is completed and a browser's ``EventSource`` reconnects. Pass
+``on_shutdown="finish"`` for a stream that ends by itself, such as one
+generated answer, to give it up to ``drain_timeout`` seconds instead.
 
 Headers
 -------

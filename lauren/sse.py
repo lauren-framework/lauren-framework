@@ -273,6 +273,15 @@ class EventStream(Response):
     ``EventSource`` consumer, so they keep the connection live without
     polluting the application event stream.
 
+    Shutdown
+    --------
+
+    When the app shuts down, the stream ends between two events: the producer
+    gets ``CancelledError`` where it waits (its ``finally`` runs), the response
+    is completed and a browser's ``EventSource`` reconnects. Pass
+    ``on_shutdown="finish"`` for a stream that ends by itself, such as one
+    generated answer, to give it up to ``drain_timeout`` seconds instead.
+
     Headers
     -------
 
@@ -297,6 +306,7 @@ class EventStream(Response):
         keep_alive_comment: str = DEFAULT_KEEPALIVE_COMMENT,
         extra_headers: "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None" = None,
         encoder: Any = None,
+        on_shutdown: str | None = None,
     ) -> None:
         if keep_alive is not None and keep_alive <= 0:
             raise ValueError(f"keep_alive must be positive when set, got {keep_alive!r}")
@@ -339,6 +349,7 @@ class EventStream(Response):
             media_type="text/event-stream",
             stream=framed,
         )
+        self._set_on_shutdown(on_shutdown)
 
     def _clone(self, **kwargs: Any) -> "EventStream":  # type: ignore[override]
         """Override to copy EventStream-specific attributes alongside Response state."""

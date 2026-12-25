@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ import anyio.to_thread
 from .._context import current_context
 from .._deadline import DEADLINE_HEADER, UNSET_TIMEOUT, Deadline, is_valid_timeout
 from .._disconnect import ensure_watcher, life_of
+from .._stream_shutdown import OpenStream, OpenStreams
 from ..decorators import ON_DISCONNECT_POLICIES
 from ..exceptions import RequestTimeoutError, StartupError
 from ..types import Request, Response
@@ -238,8 +240,12 @@ async def send_stream(
     request: Request,
     stream: Any,
     send: Callable[[dict[str, Any]], Awaitable[None]],
+    endable: OpenStreams | None = None,
 ) -> None:
     """Send a streaming response body, stopping as soon as the client disconnects.
+
+    With ``endable`` the app may also end it (``close_connections()``): the producer is
+    closed the same way, but the body is completed, so the client sees a normal end.
 
     The body loop runs under a cancel scope the request's disconnect watcher
     cancels, so a producer blocked in ``await`` gets ``CancelledError`` (its
@@ -250,18 +256,22 @@ async def send_stream(
     body silently and the server closes the connection.
     """
     watcher = ensure_watcher(request)
+    opened = endable.add() if endable is not None else None
     finished = False
     sending = False  # inside ``send()``: an OSError there is the connection, not the producer
     try:
         with anyio.CancelScope() as scope:
             watcher.on_fire(scope.cancel)
             try:
-                async for chunk in stream:
-                    if isinstance(chunk, str):
-                        chunk = chunk.encode("utf-8")
-                    sending = True
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                    sending = False
+                if opened is not None:
+                    await _send_until_ended(stream, send, opened)
+                else:
+                    async for chunk in stream:
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8")
+                        sending = True
+                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        sending = False
                 # Servers answer ``receive()`` with ``http.disconnect`` once a response
                 # completes: stop watching before the last chunk so that is not
                 # mistaken for a client that left.
@@ -273,17 +283,63 @@ async def send_stream(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if opened is not None:
+                    sending = sending or not opened.waiting
                 if sending and isinstance(exc, OSError):
                     request._note_disconnect()
             finally:
                 watcher.discard(scope.cancel)
     finally:
-        if not finished:
-            # The loop stopped early (disconnect, failed send, producer error, server
-            # shutdown): a producer suspended at a ``yield`` still has its ``finally`` to run.
-            from . import _close_unread_stream
+        try:
+            if not finished:
+                # The loop stopped early (disconnect, failed send, producer error, server
+                # shutdown): a producer suspended at a ``yield`` still has its ``finally`` to run.
+                from . import _close_unread_stream
 
-            await _close_unread_stream(stream)
+                await _close_unread_stream(stream)
+        finally:
+            if endable is not None and opened is not None:
+                endable.discard(opened)
+
+
+async def _send_until_ended(
+    stream: Any, send: Callable[[dict[str, Any]], Awaitable[None]], opened: OpenStream
+) -> None:
+    """Send the chunks of ``stream`` until it is exhausted or ``opened`` is told to end.
+
+    Everything but the final empty chunk is sent: the producer is closed here when it was ended,
+    and a compressed body gets its trailer.
+    """
+    if not opened.ended:
+        try:
+            opened.waiting = True
+            async for chunk in stream:
+                opened.waiting = False
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if opened.ended:
+                    break
+                opened.waiting = True
+        except asyncio.CancelledError:
+            if not opened.absorb():
+                raise
+        except Exception:
+            if not opened.absorb():
+                raise
+            # The producer was interrupted and its cleanup failed: the body is complete all the same.
+            logging.getLogger("lauren").exception("a stream failed while it was ended for the shutdown")
+        else:
+            opened.absorb()  # a producer that returned instead of raising ``CancelledError``
+        opened.waiting = False
+    if opened.ended:
+        from . import _close_unread_stream
+
+        trailer = getattr(stream, "_trailer", None)
+        tail = trailer() if trailer is not None else b""
+        await _close_unread_stream(stream)
+        if tail:
+            await send({"type": "http.response.body", "body": tail, "more_body": True})
 
 
 __all__ = [

@@ -42,9 +42,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   how WebSocket connections end when the app shuts down. `app.close_websockets()` and
   `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
   (`docs/guides/websockets.md`).
+- `app.close_connections()` ends WebSocket connections and event streams before the server stops. uvicorn and hypercorn
+  wait for open responses before they send `lifespan.shutdown`, so one open event stream kept them running.
+  `install_signal_handlers(app, hand_over=True)` calls it. `stream_shutdown=StreamShutdown(grace=5.0, spread=0.0)` sets
+  the pace, and `on_shutdown="finish"` or `"end"` on `EventStream` and `Response.stream` decides for one response
+  (`docs/guides/server-sent-events.md`).
 
 ### Changed
 
+- `app.shutdown()` ends `text/event-stream` responses right away: the producer is closed and the response completed, so
+  `EventSource` clients reconnect. They used to run on until `drain_timeout` and were then cut off. An event stream that
+  ends by itself, such as a generated answer, needs `on_shutdown="finish"` to keep that time. Other streaming responses
+  may still finish.
 - `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
   used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request

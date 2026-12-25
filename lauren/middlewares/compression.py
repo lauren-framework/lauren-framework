@@ -129,6 +129,7 @@ class _CompressedStream:
         self._iterator: Any = None
         self._add: Callable[[bytes], bytes] | None = None
         self._end: Callable[[], bytes] | None = None
+        self._compressing = False
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self
@@ -146,9 +147,20 @@ class _CompressedStream:
                 break
             data = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
             if data:
-                return await self._codec.run(self._add, data)
+                self._compressing = True
+                compressed = await self._codec.run(self._add, data)
+                self._compressing = False
+                return compressed
         end, self._add, self._end = self._end, None, None
         assert end is not None
+        return end()
+
+    def _trailer(self) -> bytes:
+        """The end of the compressed data, when the app ends the body early (at its shutdown)."""
+        # A worker thread may still be compressing the chunk the shutdown interrupted.
+        if self._end is None or self._compressing:
+            return b""
+        end, self._add, self._end = self._end, None, None
         return end()
 
     async def aclose(self) -> None:

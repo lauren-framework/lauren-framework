@@ -203,6 +203,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._stream_shutdown import OpenStreams, StreamShutdown, ends_at_shutdown
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
@@ -1270,6 +1271,8 @@ class LaurenApp:
         self._in_flight: set[asyncio.Task[Any]] = set()
         #: The open WebSocket connections and how they end at shutdown (``ws_shutdown=``).
         self._ws_open = OpenConnections()
+        #: The event streams being sent and how they end at shutdown (``stream_shutdown=``).
+        self._streams_open = OpenStreams()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
@@ -1552,6 +1555,33 @@ class LaurenApp:
         self._signals.emit_sync(self._set_lifecycle_state(AppLifecycleState.DRAINING, reason))
         return True
 
+    async def close_connections(self, *, timeout: float | None = None) -> None:
+        """End what would keep a server from stopping: WebSocket connections and event streams.
+
+        WebSockets end as in :meth:`close_websockets`. An event stream ends between
+        two events as ``stream_shutdown=`` says: its producer is closed and the
+        response completed, so that ``EventSource`` clients reconnect. Downloads
+        (any other response) are left alone. Returns when all are gone; ``timeout``
+        bounds the whole. The app is ``DRAINING``; a stream that starts from now on
+        ends at once.
+
+        :meth:`shutdown` does this itself. Call it earlier when the server waits
+        for its connections before it sends ``lifespan.shutdown``, as uvicorn and
+        hypercorn do. Lauren apps mounted in this one are included.
+        """
+        self.begin_draining(reason="closing connections")
+        await asyncio.gather(
+            self.close_websockets(timeout=timeout),
+            *(app._close_streams(timeout) for app in self._with_mounted()),
+        )
+
+    async def _close_streams(self, timeout: float | None) -> None:
+        def told() -> None:
+            if self._channels is not None:
+                self._channels._end_streams()  # those read outside an event stream
+
+        await self._streams_open.close_all(timeout=timeout, told=told)
+
     async def close_websockets(self, *, timeout: float | None = None) -> None:
         """End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
 
@@ -1561,9 +1591,9 @@ class LaurenApp:
         ``spread + grace`` seconds and a moment for the cancelled ones; ``timeout``
         shortens that. HTTP requests are still served; the app is ``DRAINING``.
 
-        :meth:`shutdown` does this itself. Call it earlier when the server cuts
-        WebSocket connections before it sends ``lifespan.shutdown``, as uvicorn
-        does. Lauren apps mounted in this one are included, each with its own settings.
+        :meth:`shutdown` does this itself, and :meth:`close_connections` does it
+        together with event streams: call that one before the server stops. Lauren
+        apps mounted in this one are included, each with its own settings.
         """
         self.begin_draining(reason="closing WebSocket connections")
         await asyncio.gather(*(app._ws_open.close_all(timeout=timeout) for app in self._with_mounted()))
@@ -1891,7 +1921,7 @@ class LaurenApp:
         1. Mark the app not-running — no new request scheduling — and move
            ``READY → DRAINING`` (a no-op after :meth:`begin_draining`); the
            scheduler stops firing (hosted services keep running).
-        2. Close WebSocket connections as ``ws_shutdown=`` says (:meth:`close_websockets`)
+        2. End WebSocket connections and event streams (:meth:`close_connections`)
            and drain in-flight requests, together up to ``drain_timeout`` seconds.
         3. Await in-flight scheduled runs (``ScheduleModule`` ``job_drain_timeout``,
            default what is left of ``drain_timeout``), then cancel them.
@@ -1924,15 +1954,17 @@ class LaurenApp:
         await self._signals.emit(ShutdownBegin(app=self))
         if self._scheduling is not None:
             self._scheduling.stop_firing()
-        if self._channels is not None:
-            self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
-        # 1. Drain in-flight requests; WebSocket connections are among them, and are told to end.
+        # 1. Drain in-flight requests; WebSocket connections and event streams are among them, and
+        # are told to end.
         draining: list[asyncio.Future[Any]] = list(self._in_flight)
-        for app in self._with_mounted():
-            app._ws_open.closing = True
-        if any(len(app._ws_open) for app in self._with_mounted()):
-            draining.append(asyncio.ensure_future(self.close_websockets(timeout=drain_timeout)))
+        apps = self._with_mounted()
+        for app in apps:
+            app._ws_open.closing = app._streams_open.closing = True
+        if draining or any(app._in_flight for app in apps):
+            draining.append(asyncio.ensure_future(self.close_connections(timeout=drain_timeout)))
+        elif self._channels is not None:
+            self._channels._end_streams()
         if draining:
             self._logger.log(
                 f"Draining {len(self._in_flight)} in-flight request(s)",
@@ -1996,7 +2028,9 @@ class LaurenApp:
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
         for app in self._with_mounted():
-            app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
+            app._ws_open.closing = app._streams_open.closing = (
+                False  # a stopped app answers whoever still calls it, as for HTTP
+            )
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")
         self._shutdown_complete.set()
 
@@ -3357,6 +3391,7 @@ class LaurenApp:
                     head=head,
                     request=request,
                     pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
+                    streams=self._streams_open,
                 )
                 if _tm is not None:
                     _tm["send"] = time.perf_counter() - _t_send
@@ -4074,6 +4109,7 @@ async def _send_response(
     head: bool = False,
     request: Request | None = None,
     pathsend: bool = False,
+    streams: OpenStreams | None = None,
 ) -> None:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
@@ -4087,7 +4123,8 @@ async def _send_response(
     With ``pathsend=True`` (the server advertises the ASGI
     ``http.response.pathsend`` extension) an untouched full-file
     :class:`~lauren.http_caching.FileResponse` is handed to the server by path
-    instead of being streamed through Python.
+    instead of being streamed through Python. An event stream is entered in ``streams`` while
+    it is sent, for the app to end it at shutdown.
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -4133,7 +4170,8 @@ async def _send_response(
         #   connection when this coroutine returns without a more_body=False
         #   chunk, which is the correct signal for an interrupted stream.
         if request is not None:
-            await _send_stream(request, stream, send)
+            endable = streams if streams is not None and ends_at_shutdown(response) else None
+            await _send_stream(request, stream, send, endable)
             return
         try:
             async for chunk in stream:
@@ -4223,6 +4261,7 @@ class LaurenFactory:
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
         ws_shutdown: WsShutdown | None = None,
+        stream_shutdown: StreamShutdown | None = None,
         observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
@@ -4422,6 +4461,11 @@ class LaurenFactory:
             raise StartupError(
                 f"ws_shutdown= must be a WsShutdown, got {type(ws_shutdown).__name__}",
                 detail={"reason": "ws_shutdown", "got": type(ws_shutdown).__name__},
+            )
+        if stream_shutdown is not None and not isinstance(stream_shutdown, StreamShutdown):
+            raise StartupError(
+                f"stream_shutdown= must be a StreamShutdown, got {type(stream_shutdown).__name__}",
+                detail={"reason": "stream_shutdown", "got": type(stream_shutdown).__name__},
             )
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
@@ -5407,6 +5451,8 @@ class LaurenFactory:
         app._proxy = url_setup.proxy
         if ws_shutdown is not None:
             app._ws_open.policy = ws_shutdown
+        if stream_shutdown is not None:
+            app._streams_open.policy = stream_shutdown
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )

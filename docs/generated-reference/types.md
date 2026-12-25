@@ -250,8 +250,16 @@ def redirect(cls, location: str, status: int = 307) -> 'Response'
 #### `Response.stream`
 
 ```python
-def stream(cls, iterable: AsyncIterable[bytes], status: int = 200, media_type: str = 'application/octet-stream', headers: Headers | None = None) -> 'Response'
+def stream(cls, iterable: AsyncIterable[bytes], status: int = 200, media_type: str = 'application/octet-stream', headers: Headers | None = None, on_shutdown: str | None = None) -> 'Response'
 ```
+
+Stream the chunks of ``iterable``.
+
+``on_shutdown`` says what happens when the app shuts down meanwhile:
+``"finish"`` lets the stream run on (at most ``drain_timeout`` seconds),
+``"end"`` closes the iterable and completes the body, for a stream that
+never ends by itself. Default: ``"end"`` for ``text/event-stream``, else
+``"finish"``. A body with a ``Content-Length`` always finishes.
 
 #### `Response.file`
 

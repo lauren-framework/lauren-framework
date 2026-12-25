@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .._urls._forwarded import ProxyConfig
     from .._urls._signing import UrlSigningConfig
     from .._wsproto import WsLimits
+    from .._stream_shutdown import StreamShutdown
     from .._ws_shutdown import WsShutdown
     from ..asyncapi import AsyncAPIConfig
     from ..logging import Logger
@@ -127,6 +128,7 @@ class AppOptions:
     auto_etag: bool = False
     ws_limits: WsLimits | None = None
     ws_shutdown: WsShutdown | None = None
+    stream_shutdown: StreamShutdown | None = None
     observability: ObservabilityConfig | None = None
     global_prefix: str | None = None
     global_prefix_exclude: Iterable[Any] | None = None
