@@ -70,6 +70,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `UploadFile` for single and multi-file multipart uploads, mixed forms with `Form[T]`, optional files, Unicode filenames.
 
+-   :material-file-edit-outline: [__Partial Updates (JSON Merge Patch)__](merge-patch.md)
+
+    ---
+    `MergePatch[Model]` applies a `PATCH` body to the current instance and validates the result; absent and `null` stay distinct.
+
 -   :material-file-download-outline: [__File Responses & XML__](file-responses.md)
 
     ---

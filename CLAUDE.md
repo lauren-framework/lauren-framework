@@ -110,6 +110,7 @@ lauren/                      — framework package
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
+├── _loaded.py               — `loaded("_channels._hub")`: an optional subsystem's module if something imported it (a leaf: no lauren imports)
 ├── _optional.py             — factory hooks of optional subsystems, skipped until the subsystem is imported (keeps `import lauren` cheap; see `_LAZY_MODULES` in `__init__.py`)
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
 ├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics
@@ -145,7 +146,7 @@ lauren/                      — framework package
 ├── exceptions.py            — the closed error catalog (docstrings feed docs/reference/errors.md)
 ├── extractors.py            — Path/Query/Json/Depends + pipes + custom extractors
 ├── logging/                 — `__init__.py`: built-in NestJS-style loggers + `LogLevel`; submodules (lazy): `LoggingModule` pipeline, backends/, processors/, context binding, request_logging
-├── middlewares/             — built-in middlewares (cors, rate_limit, gzip, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
+├── middlewares/             — built-in middlewares (cors, rate_limit, concurrency_limit, compression, gzip, decompression, security_headers, request_id, trusted_hosts, request_log, https_redirect, body_size_limit, timeout); not imported by `lauren`
 ├── serialization.py         — JSON encoders (stdlib, orjson, msgspec, pydantic)
 ├── background.py            — BackgroundTasks, TaskHandle (fire-and-forget after response)
 ├── context.py               — ApplicationContext (create_context) + OperationScope (app.scope())
@@ -298,8 +299,8 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | A dependency that may not exist | `sms: SmsGateway \| None` (constructor, function provider, field, handler) |
 | Several implementations behind one token, by name | `@injectable(provides=[T], key="k")` + `Annotated[T, Keyed("k")]` / `dict[str, T]` |
 | Pass typed data from a guard to a handler | `StateKey[T]("app.user")` + `Annotated[T, Key]`; opt into startup provenance with `require_provider=True` and `@provides_state(Key)` |
-| Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(Key)` |
-| CORS, rate limits, gzip, security headers, access log | `from lauren.middlewares import cors, ...` in `global_middlewares=[...]`; never hand-rolled |
+| Attach typed policy to a route / controller | `MetadataKey[T]` (scalar) or `MetadataSetKey[T]` (ordered union); read with `ctx.get_metadata(key)` |
+| CORS, rate limits, compression, security headers, access log | `from lauren.middlewares import cors, ...` in `global_middlewares=[...]`; never hand-rolled |
 | Structured application logs | `imports=[LoggingModule.for_root(LoggingConfig...)]`, inject `LoggingService` |
 | Install an extension package | `LaurenFactory.create(AppModule, plugins=[AuthPlugin(...)])`; write one as a `LaurenPlugin` with `on_app_init(self, app: AppBuilder)` |
 | Write a `for_root` / `for_root_async` module | `class MailerModule(ConfigurableModule[MailerOptions])` under `@module(...)`; import `MailerModule.for_root(opts)` (equal options = one module); never a hand-made `@module` per call |

@@ -124,6 +124,7 @@ on decorators.
 | Path                              | Contract                                     |
 | --------------------------------- | -------------------------------------------- |
 | `lauren/__init__.py`              | Public API surface + `__all__`               |
+| `lauren/_loaded.py`               | `loaded(name)`: the module of an optional subsystem when something imported it, else `None`; a leaf without lauren imports |
 | `lauren/_optional.py`             | Factory hooks of the optional subsystems (channels, scheduling, health, cache, stores, config, commands, gateways, pagination): "nothing declared" while the subsystem is not imported, the real hook otherwise |
 | `lauren/_app.py`                  | `Lauren` high-level class                    |
 | `lauren/_asgi/__init__.py`        | ASGI adapter, the runtime scheduler          |
@@ -169,7 +170,7 @@ on decorators.
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
-| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_scalars` (shared with `_config/_coerce`) |
+| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
@@ -213,7 +214,7 @@ on decorators.
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
 | `lauren/logging/__init__.py`      | NestJS-style framework loggers, `LogLevel`; lazy exports of the pipeline |
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
-| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
+| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, compression, gzip, decompression, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |

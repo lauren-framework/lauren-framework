@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO, TypeVar
 
 from ..exceptions import StartupError
-from ._compile import CommandOutcome
+from ._types import CommandOutcome
 
 if TYPE_CHECKING:
     from ..context import ApplicationContext

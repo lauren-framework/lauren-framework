@@ -1,4 +1,4 @@
-"""The official ``socket.io-client`` v4 against a real uvicorn server: the heartbeat keeps it connected.
+"""The official ``socket.io-client`` v4 against a real uvicorn server: heartbeat and binary round trip.
 
 Engine.IO v4 has the **server** send ``PING`` every ``pingInterval``; a client that sees none within
 ``pingInterval + pingTimeout`` disconnects ("ping timeout"). This is the end-to-end check of that
@@ -40,6 +40,12 @@ SERVER = textwrap.dedent(
         async def hello(self, conn: SocketIOConnection, name: str) -> dict:
             return {"hello": name}
 
+        @on_socketio_event("binary")
+        async def binary(self, conn: SocketIOConnection, body: dict, tail: bytes) -> dict:
+            assert type(body["file"]) is bytes and type(tail) is bytes
+            await conn.emit("binary-push", {"parts": [body["file"], bytearray(tail)]}, body["name"])
+            return {"joined": body["file"] + tail}
+
 
     @module(controllers=[Gateway])
     class AppModule: ...
@@ -59,6 +65,13 @@ CLIENT = textwrap.dedent(
       log.push("connect");
       socket.timeout(2000).emit("hello", "amy", (err, ack) => log.push(err ? "ack-error" : "ack:" + ack.hello));
     });
+    socket.on("connect", () => {
+      const body = { name: "f", file: Buffer.from([0, 1, 254, 255]) };
+      socket.timeout(2000).emit("binary", body, new Uint8Array([7, 8]), (err, ack) =>
+        log.push(err ? "binary-ack-error" : "binary-ack:" + Buffer.from(ack.joined).toString("hex")));
+    });
+    socket.on("binary-push", (body, name) =>
+      log.push(`binary-push:${name}:` + body.parts.map((part) => Buffer.from(part).toString("hex")).join()));
     socket.on("disconnect", (reason) => log.push("disconnect:" + reason));
     socket.on("connect_error", (err) => log.push("connect_error:" + err.message));
     setTimeout(() => {
@@ -90,7 +103,7 @@ def node_modules() -> Path:
     return Path(directory)
 
 
-def test_the_official_client_stays_connected_past_ping_interval_plus_timeout(
+def test_the_official_client_stays_connected_and_exchanges_binary_data(
     node_modules: Path, tmp_path: Path
 ) -> None:
     server_script = tmp_path / "serve.py"
@@ -131,4 +144,7 @@ def test_the_official_client_stays_connected_past_ping_interval_plus_timeout(
 
     assert outcome["connected"] is True
     assert "ack:amy" in outcome["log"]
+    # A binary event with two attachments, answered by a binary event and a binary ack.
+    assert "binary-push:f:0001feff,0708" in outcome["log"]
+    assert "binary-ack:0001feff0708" in outcome["log"]
     assert not any(entry.startswith("disconnect") for entry in outcome["log"])

@@ -116,11 +116,11 @@ class ExecutionContext:
 from typing import Annotated
 from lauren import MetadataKey, MetadataSetKey, StateKey, compose, provides_state, reject_bare_usage
 
-IS_PUBLIC = MetadataKey[bool]("app.is_public", default=False)
-ROLES = MetadataSetKey[str]("app.roles")
+is_public = MetadataKey[bool]("app.is_public", default=False)
+roles = MetadataSetKey[str]("app.roles")
 CURRENT_USER = StateKey[AuthUser]("app.user", on_missing=UnauthorizedError, require_provider=True)
 
-@IS_PUBLIC(True)
+@is_public(True)
 @get("/health")
 async def health(self) -> dict:
     return {"ok": True}
@@ -128,16 +128,16 @@ async def health(self) -> dict:
 @provides_state(CURRENT_USER)
 class TokenGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IS_PUBLIC):
+        if ctx.get_metadata(is_public):
             return True
         ctx.request.state[CURRENT_USER] = await verify_token(ctx.request.headers)
         return True
 
 # Handler injection: user: Annotated[AuthUser, CURRENT_USER]
 # Reusable policy bundle; the target must never be wrapped or replaced.
-def auth(*roles: str):
-    reject_bare_usage("auth", roles[0] if roles else None)
-    return compose(use_guards(TokenGuard, RolesGuard), ROLES(*roles), name="auth")
+def auth(*role_names: str):
+    reject_bare_usage("auth", role_names[0] if role_names else None)
+    return compose(use_guards(TokenGuard, RolesGuard), roles(*role_names), name="auth")
 ```
 
 Collection keys union controller and route values (outer first), scalar keys

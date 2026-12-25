@@ -31,8 +31,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from .._arena import LEASE_ATTR
 from .._di.custom import OptionalDep
-from .._optional import loaded
+from .._loaded import loaded
 from ..background import _BG_TASKS_ATTR, BackgroundTasks
 from ..decorators import module
 from ..exceptions import (
@@ -54,10 +55,6 @@ if TYPE_CHECKING:
     from .._discovery import DiscoveryIndex
     from ..websockets import WebSocket
 
-#: Attribute ``LaurenApp.handle`` sets on each ``Request``: the arena lease
-#: holding the request's DI cache and framework values. ``Request.reset``
-#: clears it with the rest of ``__dict__`` when the object is reused.
-LEASE_ATTR = "_lauren_lease"
 #: Attribute the WebSocket runtime sets on each connection's ``WebSocket``:
 #: the connection's request-scoped DI cache.
 WS_CACHE_ATTR = "_lauren_request_cache"

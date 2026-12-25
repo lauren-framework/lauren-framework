@@ -69,6 +69,8 @@ class ValidationRuntime:
         self.max_issues = compiler.max_issues
         self._logger = logger
         self._warned: set[tuple[str, str]] = set()
+        #: The app's ``MergePatch[...]`` compiler (``PatchCompiler``), made on first use.
+        self.merge_patches: Any = None
         if sys.modules.get("msgspec") is not None:
             # ``issues_from_exception`` may meet a msgspec error raised by the app's own code.
             from . import _msgspec_errors  # noqa: F401
@@ -168,7 +170,7 @@ def param_loc_root(ext: Any) -> tuple[str | int, ...]:
         return ("header", alias or ext.name.replace("_", "-"))
     if source == "cookie":
         return ("cookie", alias or ext.name)
-    if source in ("json", "stream", "bytes", "byte_stream"):
+    if source in ("json", "merge_patch", "stream", "bytes", "byte_stream"):
         return ("body",)
     if source == "upload_file":
         return ("form", alias or ext.name)
@@ -924,6 +926,11 @@ def build_param_plan(
             inner=inner,
             **common,
         )
+
+    if source == "merge_patch":
+        from ._merge_patch import build_merge_patch_plan
+
+        return build_merge_patch_plan(runtime, _target_with(inner, extra), where, common)
 
     if source in ("form", "upload_file"):
         # The route planner receives extractions, not the original annotations.

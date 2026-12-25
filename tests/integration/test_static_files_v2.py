@@ -256,6 +256,12 @@ def test_a_precompressed_sibling_is_served_per_accept_encoding(tmp_path: Path) -
     assert client.get("/static/app.js").body == JS
 
 
+def test_a_refused_encoding_is_not_served_through_the_wildcard(tmp_path: Path) -> None:
+    client = _client(_tree(tmp_path), precompressed=("gzip",))
+    refused = client.get("/static/app.js", headers={"accept-encoding": "gzip;q=0, *"})
+    assert refused.body == JS and refused.header("content-encoding") is None
+
+
 def test_precompressed_responses_vary_and_have_their_own_etag(tmp_path: Path) -> None:
     client = _client(_tree(tmp_path), precompressed=("br", "gzip"))
     brotli = client.get("/static/app.js", headers={"accept-encoding": "br"})

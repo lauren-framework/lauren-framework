@@ -24,6 +24,7 @@ import argparse
 import datetime
 import decimal
 import enum
+import functools
 import inspect
 import os
 import pathlib
@@ -35,12 +36,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, TextIO, Union, get_args, get_origin
 
 from .._config._coerce import CoercionError, coerce, type_name
-from .._discovery import ARGUMENT, DiscoveredMethod, DiscoveryIndex, PlanParam
+from .._discovery import ARGUMENT, DiscoveryIndex, PlanParam
 from .._scheduling._context import bound_logger
 from ..exceptions import DecoratorUsageError, DuplicateBindingError, UnresolvableParameterError
 from ._context import CommandContext, CommandInfo, CommandParameter, _write
 from ._meta import COMMAND_META, CommandMeta, Opt
 from ._registry import CommandRegistry
+from ._types import CommandOutcome, CompiledCommand, PreparedCommand
 
 if TYPE_CHECKING:
     from .._asgi import LaurenApp
@@ -465,45 +467,6 @@ def _parse(parser: _Parser, specs: tuple[_ArgSpec, ...], argv: Sequence[str]) ->
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class CompiledCommand:
-    """One command: metadata, discovered method, argument specs and parser."""
-
-    meta: CommandMeta
-    entry: DiscoveredMethod
-    specs: tuple[_ArgSpec, ...]
-    parser: _Parser
-    info: CommandInfo
-    option_strings: frozenset[str]
-
-    def parse(self, argv: Sequence[str]) -> dict[str, Any]:
-        """Parse ``argv``; raises ``_HelpRequested`` / ``_UsageError``."""
-        return _parse(self.parser, self.specs, argv)
-
-    def format_help(self) -> str:
-        return self.parser.format_help()
-
-
-@dataclass(frozen=True, slots=True)
-class CommandOutcome:
-    """What :meth:`CommandRegistry.run` reports back to a runner."""
-
-    exit_code: int
-    value: Any = None
-    exception: BaseException | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedCommand:
-    """A command whose ``argv`` parsed cleanly (``CommandRegistry.prepare``)."""
-
-    command: CompiledCommand
-    argv: tuple[str, ...]
-    arguments: dict[str, Any]
-    assume_yes: bool
-    verbose: bool
-
-
 def _split_runner_flags(command: CompiledCommand, argv: Sequence[str]) -> tuple[list[str], bool, bool]:
     args: list[str] = []
     assume_yes = verbose = False
@@ -670,8 +633,8 @@ def compile_commands(discovery: DiscoveryIndex) -> CommandRegistry:
             commands[meta.name] = CompiledCommand(
                 meta=meta,
                 entry=entry,
-                specs=specs,
                 parser=parser,
+                parse=functools.partial(_parse, parser, specs),
                 info=CommandInfo(
                     name=meta.name,
                     aliases=meta.aliases,
