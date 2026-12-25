@@ -14,6 +14,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
   `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
   deletion, ids and parallel use.
+- `InMemorySessionStore(strict=True)` treats session data like the shared stores and the cookie store: a `date` in the
+  session is an error, a tuple comes back as a list. Use it in development and tests to notice this before production.
+- When a session holds a value that JSON cannot store, the error names its place, such as `session['user']['born'] is a
+  date`. It does not show the value.
 
 ### Changed
 

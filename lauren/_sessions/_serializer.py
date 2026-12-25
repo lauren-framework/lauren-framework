@@ -30,6 +30,33 @@ class SessionSerializer(Protocol):
     def loads(self, raw: bytes) -> dict[str, Any]: ...
 
 
+def _problem(value: Any, path: str, seen: set[int]) -> str | None:
+    """Say where in the session the value is that JSON cannot store: its name and type, never the value."""
+    if value is None or isinstance(value, (str, int, float)) or id(value) in seen:
+        return None
+    seen.add(id(value))
+    items: Any
+    if isinstance(value, dict):
+        for key in value:
+            if key is not None and not isinstance(key, (str, int, float)):
+                return f"{path} has a key that is a {type(key).__name__}; use strings"
+        try:
+            sorted(value)
+        except TypeError:
+            kinds = ", ".join(sorted({type(key).__name__ for key in value}))
+            return f"{path} has keys of different types ({kinds}); use only strings"
+        items = value.items()
+    elif isinstance(value, (list, tuple)):
+        items = enumerate(value)
+    else:
+        return f"{path} is a {type(value).__name__}, which JSON cannot store; convert it first"
+    for key, item in items:
+        found = _problem(item, f"{path}[{key!r}]", seen)
+        if found is not None:
+            return found
+    return None
+
+
 class JSONSessionSerializer:
     """Compact-JSON serialiser — the default backend.
 
@@ -38,7 +65,14 @@ class JSONSessionSerializer:
     """
 
     def dumps(self, data: dict[str, Any]) -> bytes:
-        return _json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        try:
+            text = _json.dumps(data, separators=(",", ":"), sort_keys=True)
+        except TypeError as exc:
+            problem = _problem(data, "session", set())
+            if problem is None:
+                raise
+            raise TypeError(problem) from exc
+        return text.encode("utf-8")
 
     def loads(self, raw: bytes) -> dict[str, Any]:
         out = _json.loads(raw.decode("utf-8"))

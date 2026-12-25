@@ -6719,7 +6719,9 @@ class SessionStore(Protocol):
     def new_id(self) -> str: ...
 ```
 
-- `InMemorySessionStore(*, max_entries=100_000, sweep_interval=60.0, clock=None)`
+- `InMemorySessionStore(*, max_entries=100_000, sweep_interval=60.0, clock=None, strict=False)`
+  (`strict=True`: serializes like every other store, so a `date` is a `TypeError` and a
+  tuple comes back as a list; use it in development and tests when production has another store)
   — process-local and bounded: sessions expire after `max_age` (checked on
   load and swept proactively, so write-once sessions do not linger) and the
   least recently used are evicted beyond `max_entries`. Values are kept as
