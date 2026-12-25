@@ -44,7 +44,9 @@ Routes registered with ``version_tree=True`` share their path with other API
 versions and live in one sub-router per version (:meth:`Router.version_tree`).
 :meth:`Router.freeze` completes each of them with the version-neutral routes,
 so one lookup in one tree has the usual semantics — priorities, 405, HEAD —
-for that version. The main tree keeps the neutral routes only.
+for that version. The main tree keeps the neutral routes only. Refusals need the
+methods of *every* version: the version trees are also folded into one index, so
+:meth:`Router.version_nodes` answers that in one walk however many versions exist.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import count
 from operator import itemgetter
 from typing import Any, Callable, NamedTuple
 from urllib.parse import quote, unquote, unquote_to_bytes
@@ -74,6 +77,7 @@ from ._converters import (
     parse_host,
     parse_template,
 )
+from ._versions import VersionNode
 
 #: ``RouteEntry.method`` of a method-agnostic route (``@any_method``).
 ANY_METHOD = "*"
@@ -362,6 +366,8 @@ class Router:
         self._param_hosts: dict[int, list[_HostShape]] = {}
         # API versions that share their paths: one complete tree per version.
         self._version_routers: dict[str, Router] = {}
+        # ... and those trees folded into one, for refusals. Built at :meth:`freeze`.
+        self._version_root: VersionNode | None = None
 
     # -- Configuration -------------------------------------------------------
 
@@ -621,7 +627,36 @@ class Router:
         for tree in self._version_routers.values():
             tree._adopt_neutral(neutral)
             tree.freeze()
+        self._fold_versions()
         self._frozen = True
+
+    def _fold_versions(self) -> None:
+        """Index every version's routes in one tree per host pattern (see :meth:`version_nodes`)."""
+        shared: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+        def allow(node: _Node) -> tuple[str, ...]:
+            methods = tuple(self._allow(node))
+            return shared.setdefault(methods, methods)
+
+        for version, tree in self._version_routers.items():
+            pairs = [(self, tree)]
+            pairs += [(self._host_routers[name][1], sub) for name, (_, sub) in tree._host_routers.items()]
+            for owner, source in pairs:
+                if owner._version_root is None:
+                    owner._version_root = VersionNode()
+                owner._version_root.add(version, source._root, allow, count())
+
+    def version_nodes(self, path: str, host: str | None) -> tuple[VersionNode, ...]:
+        """Every template of any API version ``path`` reaches; ``()`` when no version has the path."""
+        try:
+            segments = self._request_segments(path)
+        except BadRequestError:
+            return ()
+        out: list[VersionNode] = []
+        for tree, _ in self._candidates(host):
+            if tree._version_root is not None:
+                tree._version_root.collect(segments, 0, out)
+        return tuple(out)
 
     def _collect_static_routes(
         self,

@@ -118,7 +118,7 @@ lauren/                      — framework package
 ├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
 ├── _metadata.py             — typed metadata / state keys, merge policy, decorator composition, provenance checks (private)
 ├── _pagination/             — pagination: PaginationConfig resolution, paging plans ("pagination" source), cursor codec, Link URLs, Page rendering, OpenAPI contribution
-├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details
+├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details, `_versions.py` = one index over all API version trees for refusals
 ├── _scheduling/             — hosted-service supervisor, scheduler, cron parser, clocks, ScheduleModule (private)
 ├── _signing.py              — the shared HMAC signer (key rotation, constant-time verify, namespaces): sessions, cursors, signed URLs
 ├── _schema/                 — native validation engine: type compiler, validator nodes, issues,

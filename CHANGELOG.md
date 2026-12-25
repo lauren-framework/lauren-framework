@@ -13,6 +13,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
   characters.
+- With `versioning=` by header, query parameter, media type or a custom function, a refused request (404, 405, an
+  unsupported version, a CORS preflight) no longer tries every API version. Its cost used to grow with the number of
+  versions, up to about three times for 20 of them, and now stays the same. Responses are unchanged.
 
 ## [1.16.0] - 2026-12-25
 

@@ -6,12 +6,17 @@ import contextlib
 import functools
 import sys
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from lauren import Versioning
 from lauren._routing import Router
+from lauren._versioning import _runtime
+from lauren._versioning._runtime import VersionRuntime
 from lauren.exceptions import HTTPError
+from lauren.types import Headers
 
 
 def _bytecodes(call: Callable[[], object]) -> int:
@@ -99,3 +104,72 @@ def test_a_lookup_takes_the_same_work_for_10_and_1000_hosts(pattern: str, host: 
     )
 
     assert 0 < small == large
+
+
+@functools.cache
+def _versions(count: int) -> VersionRuntime:
+    names = tuple(str(i) for i in range(1, count + 1))
+    router = Router()
+    for name in names:
+        for method, path in (("GET", "/users"), ("GET", "/users/{id:int}"), ("GET", f"/only{name}")):
+            router.add_route(method, path, _handler, version=name, version_tree=True)
+    router.add_route("GET", "/ping", _handler)
+    runtime = VersionRuntime(Versioning.header("v", supported=names), logger=None)
+    runtime._router, runtime.versions = router, names
+    router.freeze()
+    return runtime
+
+
+def _refusal(runtime: VersionRuntime, method: str, path: str, asked: str | None) -> HTTPError:
+    request: Any = SimpleNamespace(
+        method=method, headers=Headers([("v", asked)] if asked else []), _api_version=None
+    )
+    with pytest.raises(HTTPError) as caught:
+        runtime.find(request, path)
+    return caught.value
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "asked", "status"),
+    [
+        ("GET", "/nothing", "1", 404),
+        ("GET", "/users/x", "1", 404),
+        ("GET", "/nothing", None, 404),
+        ("GET", "/users/7", "unknown", 400),
+        ("GET", "/users", None, 400),
+        ("DELETE", "/users/7", "1", 405),
+        ("DELETE", "/ping", None, 405),
+        ("OPTIONS", "/users/7", None, 405),
+    ],
+)
+def test_a_refusal_takes_the_same_work_for_2_and_50_versions(
+    method: str, path: str, asked: str | None, status: int
+) -> None:
+    few, many = _versions(2), _versions(50)
+    # The first refusal at a route works out which versions have it, and remembers.
+    assert _refusal(few, method, path, asked).status_code == status
+    assert _refusal(many, method, path, asked).status_code == status
+
+    def work(runtime: VersionRuntime) -> int:
+        request: Any = SimpleNamespace(
+            method=method, headers=Headers([("v", asked)] if asked else []), _api_version=None
+        )
+        return _bytecodes(lambda: runtime.find(request, path))
+
+    assert 0 < work(few) == work(many)
+
+
+def test_remembered_refusals_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_runtime, "_MAX_SERVED", 1)
+    runtime = _versions.__wrapped__(3)
+    for _ in range(2):
+        assert _refusal(runtime, "GET", "/users", None).detail["supported"] == ["1", "2", "3"]
+        assert _refusal(runtime, "GET", "/only2", "1").detail["supported"] == ["2"]
+        assert _refusal(runtime, "GET", "/nothing", "1").status_code == 404
+    assert len(runtime._served_at) == 1
+
+
+def test_a_changed_error_detail_does_not_reach_the_next_refusal() -> None:
+    runtime = _versions.__wrapped__(3)
+    _refusal(runtime, "GET", "/users", None).detail["supported"].clear()
+    assert _refusal(runtime, "GET", "/users", None).detail["supported"] == ["1", "2", "3"]

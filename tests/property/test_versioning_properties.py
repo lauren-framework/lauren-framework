@@ -11,11 +11,17 @@ pytest.importorskip("hypothesis")
 
 from hypothesis import given, settings, strategies as st  # noqa: E402
 
-from lauren import Versioning  # noqa: E402
+from lauren import RoutingConfig, Versioning  # noqa: E402
 from lauren._routing import Router  # noqa: E402
 from lauren._versioning._model import is_version, natural_key  # noqa: E402
 from lauren._versioning._runtime import VersionRuntime  # noqa: E402
-from lauren.exceptions import HTTPError, MethodNotAllowedError, RouteNotFoundError  # noqa: E402
+from lauren.exceptions import (  # noqa: E402
+    HTTPError,
+    MethodNotAllowedError,
+    RouteNotFoundError,
+    RouterConflictError,
+)
+from lauren.routing import PathConverter  # noqa: E402
 from lauren.types import Headers  # noqa: E402
 
 VERSIONS = ("1", "2", "3")
@@ -89,6 +95,79 @@ def test_selection_matches_a_router_per_version(
     else:
         assert (entry.version, entry.method, entry.path_template, params) == wanted
         assert request._api_version == (effective if effective in VERSIONS else None)
+
+
+class _Has(PathConverter):
+    """Two of these are equally specific and overlap, so declaration order decides."""
+
+    python_type = str
+
+    def __init__(self, char: str) -> None:
+        self.char = char
+
+    def matches(self, segment: str) -> bool:
+        return self.char in segment
+
+
+INDEX_TEMPLATES = (*TEMPLATES, "/", "/a/{x:has2}", "/a/{x:has7}", "/a/{x}/b", "/a/{*rest}", "/a/b/", "/{x}")
+INDEX_PATHS = (*PATHS, "/", "", "a", "/a/", "/a/b/", "//a", "/a/27", "/a/7/b", "/a/%zz", "/a%2Fb", "/a/b/c")
+HOSTS = ("api.x.com", "{t}.x.com", "{t}.{u}.com")
+
+
+@settings(max_examples=400, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from((*VERSIONS, None)),
+            st.sampled_from((*METHODS, "*")),
+            st.sampled_from(INDEX_TEMPLATES),
+            st.sampled_from((None, None, *HOSTS)),
+        ),
+        max_size=14,
+    ),
+    st.sampled_from(("ignore", "strict", "redirect")),
+    st.booleans(),
+    st.sampled_from((None, "api.x.com", "t.x.com", "q.r.com", "other")),
+)
+def test_the_version_index_agrees_with_every_version_tree(
+    table: list[Any], slash: str, flag: bool, host: str | None
+) -> None:
+    config = RoutingConfig(
+        trailing_slash=slash,
+        match_raw_path=flag,
+        auto_options=flag,
+        converters={"has2": _Has("2"), "has7": _Has("7")},
+    )
+    router = Router(config)
+    for v, method, template, pattern in table:
+        try:
+            router.add_route(
+                method, template, lambda: None, version=v, version_tree=v is not None, host=pattern
+            )
+        except RouterConflictError:
+            continue
+    runtime = VersionRuntime(Versioning.header("v", supported=VERSIONS), logger=None)
+    runtime._router, runtime.versions = router, VERSIONS
+    for v in VERSIONS:
+        router.add_version(v)
+    router.freeze()
+    for path in INDEX_PATHS:
+        expected: dict[str, set[str]] = {}
+        for v in VERSIONS:
+            tree = router.version_tree(v)
+            assert tree is not None
+            methods = {m for sub, _ in tree._candidates(host) for m in sub.allowed_methods(path)}
+            if methods:
+                expected[v] = methods
+        for _ in range(2):  # worked out, then remembered
+            served = runtime._served(path, host)
+            if served is None:
+                assert not expected
+                continue
+            assert served.versions == tuple(expected)
+            assert served.by_method == {
+                m: tuple(v for v in expected if m in expected[v]) for m in set().union(*expected.values())
+            }
 
 
 @settings(max_examples=300, deadline=None)
