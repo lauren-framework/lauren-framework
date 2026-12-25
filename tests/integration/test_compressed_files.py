@@ -219,7 +219,8 @@ def _gz(content: bytes) -> bytes:
     return zlib.compress(content)
 
 
-def test_compressed_forms_count_against_max_bytes() -> None:
+def test_compressed_forms_count_against_max_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_static_cache, "_REQUESTS_PER_COMPRESSION", 1)  # no limit
     store = _static_cache.FileStore(StaticFileCache(max_bytes=10_000))
     files = [_stored(store, name, os.urandom(1000) + bytes(1000)) for name in "abcde"]
     for file in files:
@@ -232,12 +233,13 @@ def test_compressed_forms_go_with_the_file() -> None:
     store = _static_cache.FileStore(StaticFileCache())
     response = _staticfiles.FileResponse(__file__, size=len(TEXT))
     for name in ("old", "other"):
-        store.put((name, 0), response, (name, 1), 0.0, key_size=3)
+        store.put((name, 0), response, TEXT, (name, 1), 0.0, key_size=3)
         _stored(store, name, TEXT).compress("gzip", 6, _gz)
     assert store.confirm(("old", 0), ("old", 2), 1.0) is None
     assert _stored(store, "old", TEXT).compressed("gzip", 6) is None
     assert _stored(store, "other", TEXT).compressed("gzip", 6)
-    assert store.used == sum(entry.cost for entry in store._entries.values())
+    held = sum(len(content.data) for content in store._contents.values())
+    assert store.used == held + sum(entry.cost for entry in store._entries.values())
 
 
 def test_concurrent_requests_compress_once() -> None:

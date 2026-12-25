@@ -280,6 +280,12 @@ class CachedAssetsModule: ...
   `for_root`. The files used least recently make room for others.
 - **`max_file_size`** — larger files are read from disk as usual.
 
+With `spa_fallback`, deep links such as `/orders/1` are answered from memory too. The
+cache remembers for `check_interval` that `/orders` does not exist, and a file created
+there shows after that time at most. Paths without a file have room of their own, about
+1 MB, so made-up ones push out no real file. Unusual spellings such as `a//b` are served
+but not kept.
+
 The values above are the defaults, and `cache` is off unless you pass one.
 Headers, `304` answers and ranges are the same with and without it. A file that
 changed within the last three seconds is not kept yet, because two quick changes
@@ -296,6 +302,8 @@ compressed, which static files otherwise are not:
 - Since it is sent often, the level is at least 9 for `zstd` and 8 for `br`. That takes
   about 5 ms for 200 KB. A higher `zstd_level` or `br_level` of yours is used instead.
 - A file that shrinks by less than 5 % is remembered and sent as it is.
+- If `max_bytes` is too small for your files and their compressed forms, most answers are
+  sent uncompressed rather than compressed again for every request.
 - The compressed response has a weak `ETag` and no `Accept-Ranges`. A `Range` request
   still gets a part of the uncompressed file.
 
