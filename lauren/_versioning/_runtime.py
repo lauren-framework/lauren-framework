@@ -20,7 +20,7 @@ import dataclasses
 import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import (
     GoneError,
@@ -30,15 +30,10 @@ from ..exceptions import (
     RouteNotFoundError,
     StartupError,
 )
-from ._model import DEPRECATION_META, VERSION_META, Deprecation, natural_key
-from ._strategies import (
-    UNSUPPORTED_ERRORS,
-    UriStrategy,
-    VendorStrategy,
-    Versioning,
-    WireVersion,
-    _utcnow,
-)
+from ._model import DEPRECATION_META, VERSION_META, Deprecation, _utcnow, natural_key
+
+if TYPE_CHECKING:
+    from ._strategies import WireVersion
 
 #: Placeholder of per-version document URLs (``openapi_url="/openapi/{version}.json"``).
 VERSION_PLACEHOLDER = "{version}"
@@ -155,11 +150,17 @@ class VersionRuntime:
     """The ``versioning=`` option of one app, compiled."""
 
     def __init__(self, config: Any, *, logger: Any) -> None:
-        if config is not None and not isinstance(config, Versioning):
-            raise StartupError(
-                f"versioning= expects Versioning.uri() or another strategy, got {config!r}",
-                detail={"reason": "invalid_versioning", "got": repr(config)},
-            )
+        #: Strategies whose vendor media types :meth:`plain_accept` translates.
+        self._vendors: tuple[Any, ...] = ()
+        if config is not None:
+            from ._strategies import VendorStrategy, Versioning
+
+            if not isinstance(config, Versioning):
+                raise StartupError(
+                    f"versioning= expects Versioning.uri() or another strategy, got {config!r}",
+                    detail={"reason": "invalid_versioning", "got": repr(config)},
+                )
+            self._vendors = tuple(s for s in config.strategies if isinstance(s, VendorStrategy))
         self.config: Versioning | None = config
         #: Versions share their path (every strategy but ``uri``): the router keeps one tree each.
         self.same_path = config is not None and not config.is_uri
@@ -215,6 +216,8 @@ class VersionRuntime:
         """The path piece of ``version`` (``""`` unless versions are path segments)."""
         if version is None or self.config is None:
             return ""
+        from ._strategies import UriStrategy
+
         strategy = self.config.strategies[0]
         return strategy.segment(version) if isinstance(strategy, UriStrategy) else ""
 
@@ -564,6 +567,8 @@ class VersionRuntime:
             if requested is not None
             else "this request needs an API version"
         )
+        from ._strategies import UNSUPPORTED_ERRORS  # loaded with the ``Versioning`` in ``config``
+
         error = UNSUPPORTED_ERRORS[self.config.on_unsupported or strategy.status]
         return error(
             f"{message}; supported: {', '.join(supported)}",
@@ -573,10 +578,9 @@ class VersionRuntime:
 
     def plain_accept(self, header: str | None) -> str | None:
         """``Accept`` for response negotiation: vendor version types read as what they stand for."""
-        if header and self.config is not None:
-            for strategy in self.config.strategies:
-                if isinstance(strategy, VendorStrategy):
-                    header = strategy.plain_accept(header)
+        if header:
+            for strategy in self._vendors:
+                header = strategy.plain_accept(header)
         return header
 
     # -- documents ------------------------------------------------------------------

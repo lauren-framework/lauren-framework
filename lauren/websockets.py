@@ -59,6 +59,7 @@ from typing import (
     TypeVar,
 )
 
+from .decorators import WS_CONTROLLER_META
 from .exceptions import (
     DecoratorUsageError,
     LaurenError,
@@ -102,7 +103,6 @@ _NO_DATA: Any = object()
 # ---------------------------------------------------------------------------
 
 
-WS_CONTROLLER_META = "__lauren_ws_controller__"
 WS_ROUTE_META = "__lauren_ws_route__"
 WS_ON_CONNECT = "__lauren_ws_on_connect__"
 WS_ON_DISCONNECT = "__lauren_ws_on_disconnect__"

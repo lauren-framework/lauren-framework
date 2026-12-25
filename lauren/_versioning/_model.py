@@ -76,6 +76,10 @@ def natural_key(version: str) -> tuple[tuple[tuple[int, int, str], ...], str]:
     return parts, version
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _instant(value: date | datetime) -> datetime:
     """``value`` as an aware UTC datetime (a plain date is its midnight UTC)."""
     if isinstance(value, datetime):

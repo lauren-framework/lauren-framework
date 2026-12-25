@@ -21,7 +21,6 @@ from typing import Any
 from ..exceptions import StartupError
 from ._forwarded import CompiledProxy, compile_proxy
 from ._registry import RouteSpec, RouteTable, UrlBuilder, split_base_url
-from ._signing import UrlSigner
 
 #: Class attribute marking ``Lauren``'s synthetic controller: its routes'
 #: derived names are the bare function names (FastAPI style).
@@ -61,11 +60,11 @@ def prepare_urls(
                 f"public_base_url={public_base_url!r} is invalid: {exc}",
                 detail={"reason": "invalid_public_base_url", "got": repr(public_base_url)},
             ) from None
-    signer = (
-        UrlSigner(url_signing, has_origin=bool(public_base_url), raw_path=raw_path)
-        if url_signing is not None
-        else None
-    )
+    signer = None
+    if url_signing is not None:
+        from ._signing import UrlSigner
+
+        signer = UrlSigner(url_signing, has_origin=bool(public_base_url), raw_path=raw_path)
     builder = UrlBuilder(public_base_url=public_base_url or None, root_path=root_path, signer=signer)
     return UrlSetup(builder=builder, proxy=compiled, signing=signer is not None)
 
@@ -120,8 +119,7 @@ def build_route_table(
 
     ``version_query(version)`` returns the query parameters that select an API version, if any.
     """
-    from ..decorators import CONTROLLER_META, MODULE_META
-    from ..websockets import WS_CONTROLLER_META
+    from ..decorators import CONTROLLER_META, MODULE_META, WS_CONTROLLER_META
 
     http_entry_map = {entry.handler_key: entry for entry in http_entries}
     ws_entry_map = {entry.handler_key[1]: entry for entry in ws_entries}

@@ -77,6 +77,10 @@ RAISES_META = "__lauren_raises__"
 CACHE_CONTROL_META = "__lauren_cache_control__"
 ETAG_META = "__lauren_etag__"
 REQUIRE_IF_MATCH_META = "__lauren_require_if_match__"
+# Markers of optional subsystems that the core has to recognise without importing them.
+WS_CONTROLLER_META = "__lauren_ws_controller__"
+#: Holds a ``lauren._cache._policy.CachePolicy`` on a handler function.
+CACHE_RESPONSE_META = "__lauren_cache_response__"
 
 #: Well-known ``@set_metadata`` key marking a route or controller as public.
 #: Guards that honour it (``ctx.get_metadata(PUBLIC_METADATA_KEY, False)``)

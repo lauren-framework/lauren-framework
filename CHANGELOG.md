@@ -71,6 +71,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
   `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
 
+- `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
+  stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
+  static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
+  an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
+  modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
+  the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
+  once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
+  the option types passed as `localns`.
+
 ### Fixed
 
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
