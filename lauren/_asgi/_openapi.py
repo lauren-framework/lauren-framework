@@ -171,6 +171,8 @@ class _OpenAPIBuilder:
         self.components = self.registry.schemas
         self.routes: list[RouteInfo] = []
         self.operation_ids: set[str] = set()
+        #: The next suffix to try per duplicated ID. IDs are never given back, so lower ones stay taken.
+        self.operation_suffixes: dict[str, int] = {}
         self.where: dict[str, Any] = {}
         versions = getattr(app, "_versions", None)
         #: The app's compiled ``versioning=``, or ``None`` for an app without it.
@@ -271,10 +273,11 @@ class _OpenAPIBuilder:
             value = f"operation_{len(self.operation_ids) + 1}"
         if value in self.operation_ids:
             self.issue("duplicate_operation_id", info.handler, message=f"duplicate operationId {value!r}")
-            base, suffix = value, 2
+            base, suffix = value, self.operation_suffixes.get(value, 2)
             while value in self.operation_ids:
                 value = f"{base}_{suffix}"
                 suffix += 1
+            self.operation_suffixes[base] = suffix
         self.operation_ids.add(value)
         return value
 
