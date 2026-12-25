@@ -74,6 +74,7 @@ TestClient(
 | Member | Description |
 |---|---|
 | `close()` | Shut down (owning client), cancel leftover tasks with a `RuntimeWarning` naming them, stop the loop |
+| `shutdown(*, drain_timeout=10.0)` | Shut the app down while WebSockets and streams are open, to test what their clients see ([guide](../guides/testing.md#shutting-down-with-open-connections)) |
 | `new_session(*, headers=None, cookies=None)` | Same app and loop, empty cookie jar, own default headers; the parent keeps the lifecycle |
 | `resolve(token)` | Resolve a DI token from the app's container on the client's loop |
 | `capture(*events)` | Context manager collecting the app's lifecycle events (all when none named) |
@@ -91,7 +92,8 @@ The same keywords (minus `backend*`) and methods, awaited, on the caller's
 event loop: `async with AsyncTestClient(app) as client`, `await client.get(...)`,
 `async with client.stream(...)`, `async with client.websocket_connect(...)`,
 `await client.resolve(token)`, `await client.set_session(data)`,
-`client.capture(...)`, `client.new_session()`, `await client.aclose()`. Without
+`client.capture(...)`, `client.new_session()`, `await client.shutdown()`,
+`await client.aclose()`. Without
 `async with`, the app starts on the first request.
 
 ## TestResponse
@@ -110,7 +112,7 @@ event loop: `async with AsyncTestClient(app) as client`, `await client.get(...)`
 | `cookies` | `dict[str, str]` | Cookies set by this response |
 | `is_success` / `is_redirect` / `is_client_error` / `is_server_error` / `is_error` / `is_informational` | `bool` | Status class checks |
 | `reason_phrase` / `http_version` | `str` | `"Not Found"`, `"HTTP/1.1"` |
-| `aborted` | `bool` | The client simulated a disconnect before the response completed |
+| `aborted` | `bool` | The response was not completed: the client simulated a disconnect, or a shutdown cut it off |
 | `raise_for_status()` | `TestResponse` | Raise `HTTPStatusAssertionError` for 4xx / 5xx / aborted |
 | `url` | `str` | URL that produced the response |
 | `request` | `SentRequest` | `method`, `url`, `headers`, `content` actually sent |
@@ -216,6 +218,7 @@ async with client.connect("/chat/42") as ws:
 | `receive` / `receive_text` / `receive_bytes` / `receive_json` | | Receive the next frame |
 | `receive_event` | `receive_event() -> dict` | Receive the next JSON object frame |
 | `close` | `close(code=1000)` | Initiate the close handshake |
+| `wait_closed` | `wait_closed(*, timeout=None) -> int` | Wait for the server to close; returns the close code |
 
 `WsTestClient.capture(*events)` collects the app's lifecycle events emitted inside the block
 (`WebSocketConnected`, `WebSocketMessageHandled`, `WebSocketClosed`, ...), like `TestClient.capture`.

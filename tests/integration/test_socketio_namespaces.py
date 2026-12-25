@@ -812,8 +812,8 @@ async def test_auth_on_a_root_only_endpoint_arrives_after_the_connect_handler() 
 
     async with _client(Root).connect("/sio/") as ws:
         await _text(ws)
-        sid = json.loads((await _text(ws))[2:])["sid"]
-        assert await _join(ws, "/", '{"token":"t"}') == sid
+        assert (await _text(ws)).startswith("40{")
+        await ws.send_text('40{"token":"t"}')  # answered already
         await ws.send_text('421["auth"]')
         assert await _text(ws) == '431[{"token":"t"}]'
     assert log == [{}]

@@ -55,6 +55,7 @@ from typing import (
     Union,
 )
 
+from ._stream_shutdown import fetching
 from .types import Headers, Response
 
 # ---------------------------------------------------------------------------
@@ -273,6 +274,17 @@ class EventStream(Response):
     ``EventSource`` consumer, so they keep the connection live without
     polluting the application event stream.
 
+    Shutdown
+    --------
+
+    When the app shuts down, the stream may finish for up to ``drain_timeout``
+    seconds and is then cut off. Pass ``on_shutdown="end"`` for an endless feed:
+    it ends between two events, the producer gets ``CancelledError`` where it
+    waits (its ``finally`` runs), the response is completed and a browser's
+    ``EventSource`` reconnects. A stream that would have finished by itself,
+    such as a generated answer, would be truncated without the client noticing.
+    A ``channels.stream()`` ends that way by default.
+
     Headers
     -------
 
@@ -297,6 +309,7 @@ class EventStream(Response):
         keep_alive_comment: str = DEFAULT_KEEPALIVE_COMMENT,
         extra_headers: "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None" = None,
         encoder: Any = None,
+        on_shutdown: str | None = None,
     ) -> None:
         if keep_alive is not None and keep_alive <= 0:
             raise ValueError(f"keep_alive must be positive when set, got {keep_alive!r}")
@@ -339,6 +352,9 @@ class EventStream(Response):
             media_type="text/event-stream",
             stream=framed,
         )
+        self._set_on_shutdown(on_shutdown)
+        if getattr(async_iter, "_endless", False):
+            self._endless = True
 
     def _clone(self, **kwargs: Any) -> "EventStream":  # type: ignore[override]
         """Override to copy EventStream-specific attributes alongside Response state."""
@@ -445,7 +461,7 @@ async def _frame_event_stream(
     # raises ``StopAsyncIteration``) do we move on to the next item.
     # Restarting ``__anext__`` after each heartbeat would leak the
     # previously-awaited task, which is the bug this refactor fixes.
-    pending: "asyncio.Task[Any] | None" = asyncio.ensure_future(iterator.__anext__())
+    pending: "asyncio.Task[Any] | None" = fetching(asyncio.ensure_future(iterator.__anext__()))
     try:
         while True:
             sleeper = asyncio.ensure_future(asyncio.sleep(keep_alive))
@@ -473,7 +489,7 @@ async def _frame_event_stream(
                 event = _coerce_to_event(raw)
                 yield event.encode(encoder=encoder)
                 # Schedule the next item read for the next race round.
-                pending = asyncio.ensure_future(iterator.__anext__())
+                pending = fetching(asyncio.ensure_future(iterator.__anext__()))
             else:
                 # Sleep finished first — emit a heartbeat. ``pending``
                 # is left in flight; the next loop turn races it again

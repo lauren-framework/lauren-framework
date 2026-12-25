@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- `await conn.call(event, *args, timeout=10.0)` on `SocketIOConnection` (`docs/guides/socketio.md`) emits a Socket.IO
+  event and returns the client's acknowledgement, binary values included. It works inside a handler, whose
+  connection otherwise handles one event at a time. `SocketIOCallTimeout` (a `TimeoutError`) is raised after
+  `timeout`, and `SocketIOCallError` at once when the client leaves, the app shuts down or too much is pending.
 - Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
   the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
   payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`
@@ -49,9 +53,24 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   how WebSocket connections end when the app shuts down. `app.close_websockets()` and
   `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
   (`docs/guides/websockets.md`).
+- `on_shutdown="end"` on a route, `EventStream` or `Response.stream` ends an endless stream cleanly when the app shuts
+  down: the producer is closed and the response completed, so `EventSource` clients reconnect. Without it a stream may
+  finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
+  chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
+  follow that pace too (`docs/guides/server-sent-events.md`).
+- `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
+  streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
+  `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
+  wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
+  `install_signal_handlers(app, hand_over=True)` calls it.
 - Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
   instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
   would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
+- Signal listeners that do not hold up the response: `signals.on(event, background=True)` runs each call in a task of
+  its own. `app.shutdown()` waits for running calls within its `drain_timeout`; beyond `max_running` unfinished calls
+  (default 1000) further events are dropped for that listener, with a warning. `timeout=` limits a listener, in the
+  background or not. Listeners without these options work and cost what they did.
 
 ### Changed
 
@@ -147,6 +166,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
   and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
   gone by then is a `404` instead of a broken response (`docs/guides/file-responses.md`).
+- The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
+  item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
+- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
+  because the server answered its `CONNECT` packet a second time.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
