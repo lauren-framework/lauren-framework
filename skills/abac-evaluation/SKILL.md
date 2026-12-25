@@ -91,7 +91,7 @@ class ABACEvaluator:
 # Guard
 # ---------------------------------------------------------------------------
 
-ACTION = MetadataKey[str]("app.abac_action", default="")
+abac_action = MetadataKey[str]("app.abac_action", default="")
 SUBJECT = StateKey[dict]("app.subject")
 
 
@@ -103,7 +103,7 @@ class ABACGuard:
         self._evaluator = evaluator
 
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        action = ctx.get_metadata(ACTION)
+        action = ctx.get_metadata(abac_action)
         # Subject attributes come from request state (populated by auth guard)
         subject = ctx.request.state.get(SUBJECT, {})
         if not self._evaluator.evaluate(subject, action):
@@ -122,7 +122,7 @@ class ABACGuard:
 @controller("/docs")
 class DocsController:
     @get("/secret")
-    @ACTION("read_secret")
+    @abac_action("read_secret")
     async def secret(self) -> dict:
         return {"content": "top secret"}
 
@@ -137,6 +137,6 @@ class ABACModule:
 - `PolicySet.actions` is empty → applies to all actions.
 - Multiple policy sets are all evaluated; access requires every set to pass.
 - Store `subject` with `ctx.request.state[SUBJECT] = subject` from an upstream
-  authentication guard. `@ACTION(...)` is typed route metadata; a controller
+  authentication guard. `@abac_action(...)` is typed route metadata; a controller
   can declare a default action and `merge="override"` lets the route replace it.
 - Swap in-memory `_policy_sets` for a database-backed loader without changing the guard interface.

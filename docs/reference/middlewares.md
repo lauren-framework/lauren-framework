@@ -10,7 +10,13 @@ them. Every option is keyword-only; an invalid one raises `MiddlewareOptionError
 
 ::: lauren.middlewares.rate_limit
 
+::: lauren.middlewares.concurrency_limit
+
+::: lauren.middlewares.compression
+
 ::: lauren.middlewares.gzip
+
+::: lauren.middlewares.decompression
 
 ::: lauren.middlewares.security_headers
 

@@ -212,26 +212,26 @@ the controller and the route, and reads are typed:
 ```python
 from lauren import MetadataSetKey
 
-Roles = MetadataSetKey[str]("app.roles")
+roles = MetadataSetKey[str]("app.roles")
 
 @injectable(scope=Scope.SINGLETON)
 class RolesGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        required = ctx.get_metadata(Roles)                  # tuple[str, ...]
+        required = ctx.get_metadata(roles)                  # tuple[str, ...]
         user = ctx.request.state.get(CurrentUser)           # a StateKey set by the auth guard
         return user is not None and set(required) <= set(user.roles)
 
-@Roles("staff")
+@roles("staff")
 @use_guards(RolesGuard)
 @controller("/admin")
 class AdminController:
     @get("/purge")
-    @Roles("admin")                                        # requires ("staff", "admin")
+    @roles("admin")                                        # requires ("staff", "admin")
     async def purge(self): ...
 ```
 
 Bundle the guard and the key into one decorator with `compose` —
-`def admin(*roles): return compose(use_guards(RolesGuard), Roles(*roles), name="admin")`.
+`def admin(*role_names): return compose(use_guards(RolesGuard), roles(*role_names), name="admin")`.
 The [Typed Metadata, State Keys & Composition](typed-metadata-and-state.md)
 guide covers merge policies, `StateKey` and startup provenance.
 

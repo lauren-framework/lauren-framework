@@ -79,6 +79,8 @@ pip install "lauren[pydantic]"      # adds pydantic>=2.0
 pip install "lauren[msgspec]"       # adds msgspec>=0.18
 pip install "lauren[full]"          # pydantic + msgspec
 pip install "lauren[redis]"         # redis>=5.0: lauren.middlewares.RedisRateLimitStore
+pip install "lauren[brotli]"        # brotli>=1.2: "br" in lauren.middlewares.compression / decompression
+pip install "lauren[zstd]"          # backports.zstd>=1.0 before Python 3.14 (then stdlib): "zstd" in the same
 pip install "lauren[structlog]"     # structlog>=24.0: lauren.logging.StructlogBackend
 pip install "lauren[otel]"          # opentelemetry-api>=1.20: lauren.logging.OpenTelemetryProcessor
 ```
@@ -2037,19 +2039,19 @@ declared on the controller and the route accumulate:
 ```python run
 from lauren import MetadataSetKey, controller, get, use_guards
 
-RequiredRoles = MetadataSetKey[str]("app.required_roles")
+required_roles = MetadataSetKey[str]("app.required_roles")
 
 class RoleGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         user = ctx.request.state.get(CurrentUser)
-        return user is not None and user.role in ctx.get_metadata(RequiredRoles)   # tuple[str, ...]
+        return user is not None and user.role in ctx.get_metadata(required_roles)   # tuple[str, ...]
 
-@RequiredRoles("admin")
+@required_roles("admin")
 @use_guards(RoleGuard)
 @controller("/ops")
 class Ops:
     @get("/purge")
-    @RequiredRoles("operator")              # effective: ("admin", "operator")
+    @required_roles("operator")             # effective: ("admin", "operator")
     async def purge(self) -> dict: ...
 ```
 
@@ -2323,13 +2325,13 @@ stored under the key's **name**, so string readers (`ctx.get_metadata("app.roles
 ### `MetadataKey[T]` / `MetadataSetKey[T]`
 
 - `MetadataKey[T](name, *, default, merge="override", validate=False, public=False, description=None)`
-  — a scalar key. `@Key(value)` attaches a value; `ctx.get_metadata(Key) -> T`
+  — a scalar key. `@key(value)` attaches a value; `ctx.get_metadata(key) -> T`
   returns it or the (required) `default`.
 - `MetadataSetKey[T](name, *, merge="union", validate=False, public=False, description=None)`
-  — a collection key. `@Key(*items)` adds items; `ctx.get_metadata(Key) -> tuple[T, ...]`
+  — a collection key. `@key(*items)` adds items; `ctx.get_metadata(key) -> tuple[T, ...]`
   (`()` when unset).
-- `@set_metadata(Key, value)` is the same as `@Key(value)` (a `MetadataSetKey`
-  takes a tuple: `@set_metadata(Roles, ("admin",))`).
+- `@set_metadata(key, value)` is the same as `@key(value)` (a `MetadataSetKey`
+  takes a tuple: `@set_metadata(roles, ("admin",))`).
 
 | | `MetadataKey[T]` | `MetadataSetKey[T]` |
 |---|---|---|
@@ -2338,8 +2340,8 @@ stored under the key's **name**, so string readers (`ctx.get_metadata("app.roles
 
 Rules:
 
-- **Readers** — `get_metadata(Key)` on `ExecutionContext`, `WsConnectionContext`
-  and `WsMessageContext`; `lauren.reflect.reflect_user_metadata(obj, Key)` reads
+- **Readers** — `get_metadata(key)` on `ExecutionContext`, `WsConnectionContext`
+  and `WsMessageContext`; `lauren.reflect.reflect_user_metadata(obj, key)` reads
   what one class / function declares. A typed read takes no `default` argument.
 - **Merging happens once, in `LaurenFactory.create`.** `ctx.metadata` is a
   read-only mapping shared by every request of the route (no per-request
@@ -2349,7 +2351,7 @@ Rules:
   target or in one route's merge raise `DecoratorUsageError`
   (`reason="metadata_key_collision"`, `detail["definitions"]` = both
   `module:line` sites). There is no process-wide registry.
-- **Bare usage** — `@Key` without a value is rejected (`reason="bare_metadata_key"`);
+- **Bare usage** — `@key` without a value is rejected (`reason="bare_metadata_key"`);
   a class or function *value* needs a key typed for it (`MetadataKey[type[Base]]`).
 - **`validate=True`** checks every decorated value against `T` at decoration
   time (`bool`/`int`/`str`/classes, unions, `Literal`, `tuple[...]` by origin);
@@ -2426,8 +2428,8 @@ class AuthUser:
     roles: frozenset[str]
 
 
-Roles = MetadataSetKey[str]("app.roles")
-IsPublic = MetadataKey[bool]("app.is_public", default=False)
+roles = MetadataSetKey[str]("app.roles")
+is_public = MetadataKey[bool]("app.is_public", default=False)
 CurrentUser = StateKey[AuthUser]("app.user", on_missing=UnauthorizedError, require_provider=True)
 User = Annotated[AuthUser, CurrentUser]
 TOKENS = {"t-alice": AuthUser("alice", frozenset({"admin", "auditor"})), "t-bob": AuthUser("bob", frozenset({"auditor"}))}
@@ -2438,7 +2440,7 @@ class TokenGuard:
     deny_error = UnauthorizedError
 
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IsPublic):                        # bool, default False
+        if ctx.get_metadata(is_public):                       # bool, default False
             return True
         user = TOKENS.get(ctx.request.headers.get("x-token", ""))
         if user is None:
@@ -2450,13 +2452,13 @@ class TokenGuard:
 class RolesGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         user = ctx.request.state.get(CurrentUser)             # AuthUser | None
-        return ctx.get_metadata(IsPublic) or (user is not None and set(ctx.get_metadata(Roles)) <= user.roles)
+        return ctx.get_metadata(is_public) or (user is not None and set(ctx.get_metadata(roles)) <= user.roles)
 
 
-def auth(*roles: str):
+def auth(*role_names: str):
     """Require a token and every listed role."""
-    reject_bare_usage("auth", roles[0] if roles else None)
-    return compose(use_guards(TokenGuard, RolesGuard), Roles(*roles), name="auth")
+    reject_bare_usage("auth", role_names[0] if role_names else None)
+    return compose(use_guards(TokenGuard, RolesGuard), roles(*role_names), name="auth")
 
 
 @auth("auditor")
@@ -2467,12 +2469,12 @@ class Reports:
         return {"viewer": user.id}
 
     @get("/purge")
-    @Roles("admin")                                           # unions with the controller: auditor + admin
+    @roles("admin")                                           # unions with the controller: auditor + admin
     async def purge(self, user: User) -> dict:
         return {"purged_by": user.id}
 
     @get("/status")
-    @IsPublic(True)
+    @is_public(True)
     async def status(self) -> dict:
         return {"ok": True}
 
@@ -4741,7 +4743,10 @@ app = LaurenFactory.create(
 |---|---|
 | `cors(allow_origins=, allow_origin_regex=, allow_credentials=, allow_headers=, expose_headers=, ...)` | Answers preflights (204). The regex must match the whole origin. Credentials with `"*"` is an error. |
 | `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
+| `concurrency_limit(max_in_flight=, max_queue=, queue_timeout=1.0, key=, exempt_paths=, exempt=, retry_after=1)` | Per process: runs `max_in_flight` requests, queues `max_queue` (FIFO, default the same number), refuses the rest with 503 `overloaded` + `Retry-After`. The slot is held until the response, streams included, is over. |
 | `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
+| `compression(algorithms=None, minimum_size=500, zstd_level=3, br_level=5, gzip_level=6, compressible_types=)` | Use instead of `gzip`. Negotiates `zstd`, `br`, `gzip` by `q`; the order of `algorithms` breaks ties. `None`: those installed (`lauren[brotli]`, `lauren[zstd]`); naming a missing one raises. Streams are flushed per chunk. Not SSE (unless `compressible_types` names `text/event-stream`), files, ranges or encoded bodies; makes ETags weak. |
+| `decompression(max_bytes=None, algorithms=None)` | Decodes request bodies in `gzip`, `br`, `zstd` (at most two stacked) while they are read; hides `Content-Encoding` / `Content-Length`. `max_bytes` (default: the effective `max_body_size`) and `max_body_size` count decompressed bytes; `body_size_limit` before it counts compressed ones, after it decompressed ones. 415 `unsupported_content_encoding` with `Accept-Encoding`, 400 `invalid_compressed_body`, 413. |
 | `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
 | `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |
 | `trusted_hosts(allowed_hosts=, www_redirect=)` | 400 for other hosts; `"*.example.com"` excludes the apex. |
@@ -5606,7 +5611,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6110,8 +6115,15 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
 
+Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
+`bytearray` / `memoryview` at any depth of an `emit` or an ack go out as
+attachments (`ws.emit` and `Channels` stay JSON only).
+`@socketio_controller(max_attachments=10, max_payload_bytes=1_000_000)` bounds
+the attachments of one inbound packet; a packet over the size closes the
+connection with 1009, one with too many attachments or broken framing with 1003.
+
 The adapter implements the **WebSocket transport** subset (no
-long-polling, no binary attachments, root namespace only). It layers
+long-polling, root namespace only). It layers
 on `@ws_controller` internally so DI, lifecycle, and middleware all
 work identically to a hand-written WS gateway.
 
@@ -8126,10 +8138,10 @@ check who owns its name on PyPI.
 | Add a guard to all routes on a controller | `@use_guards(MyGuard)` on the class |
 | Override JSON encoder for one route | `@use_encoder(OrjsonEncoder())` on the method |
 | Override JSON encoder for all routes on a controller | `@use_encoder(MsgspecEncoder())` on the class |
-| Read per-route metadata in a guard | `Roles = MetadataSetKey[str]("app.roles")`, `@Roles("admin")`, `ctx.get_metadata(Roles)` (strings: `ctx.get_metadata("key", default)`) |
+| Read per-route metadata in a guard | `roles = MetadataSetKey[str]("app.roles")`, `@roles("admin")`, `ctx.get_metadata(roles)` (strings: `ctx.get_metadata("key", default)`) |
 | Pass typed data from a guard to a handler | `CurrentUser = StateKey[User]("app.user")`; guard: `ctx.request.state[CurrentUser] = user`; handler: `user: Annotated[User, CurrentUser]` |
 | Fail startup when a route lacks the guard that sets a value | `StateKey(..., require_provider=True)` + `@provides_state(Key)` on the guard |
-| Build a reusable `@auth("admin")` decorator | `compose(use_guards(...), Roles(*roles), name="auth")` + `reject_bare_usage("auth", roles[0] if roles else None)` |
+| Build a reusable `@auth("admin")` decorator | `compose(use_guards(...), roles(*role_names), name="auth")` + `reject_bare_usage("auth", role_names[0] if role_names else None)` |
 | Attach a singleton explicitly | `app.container.set_singleton(MyCls, instance)` |
 | Run post-construct hook | `@post_construct` on an `async def` method of an `@injectable` |
 | Run a long-lived loop for the app's lifetime | `@hosted_service()` class with `async def run(self, ctx)`; list it in `providers` |
