@@ -276,6 +276,27 @@ tags when written; a read compares them and treats any difference as a miss.
 backend. Generations are read *before* the factory runs, so an invalidation
 that lands while a value is being computed leaves that value already stale.
 
+### When the store fails
+
+A cache that is down or full costs speed, not the request:
+
+| Call | When the store raises |
+|---|---|
+| `get` | Returns `None`, a miss |
+| `get_or_set` | Calls the factory and returns its value without storing it |
+| `@cache_response` | Runs the handler and sends its response without storing it |
+| `set`, `delete`, `invalidate_tags` | Raise the store's error |
+
+The last three raise because the old data may still be there: catch the error where
+old data is acceptable until its `ttl` ends. An entry whose tags cannot be checked is
+a miss. After the first error, the same call does not use the store again, except to
+release a lock it holds.
+
+The error is logged with its traceback at most once a minute per `Cache`. Errors of your
+factory or handler are raised as always. A store that hangs still costs its
+timeout, so give the client of your backend a short one. `@idempotent`
+[needs its store](#when-something-goes-wrong).
+
 ---
 
 ## Response caching — `@cache_response`

@@ -7236,6 +7236,10 @@ interceptors (they observe hits). Routes without a policy pay nothing.
   a request's `Cache-Control: no-cache` force a refresh (off by default — a
   trivial cache-busting lever).
 - OpenAPI marks the operation with `x-cache-ttl`.
+- A store that fails never fails the request: `get` is a miss, `get_or_set` and
+  `@cache_response` compute without storing, and the error is logged (at most
+  once a minute). `set`, `delete` and `invalidate_tags` raise, because the old
+  data may still be there. `@idempotent` needs its store.
 - Startup: no `Cache` provider → `StartupError(reason="cache_module_missing",
   handler=..., method=..., path=...)`; a cached route that injects `Session`
   without `key=` (or `vary` on `cookie` / `authorization`) logs a warning.

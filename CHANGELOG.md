@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
+  `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
+  `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed
