@@ -14,6 +14,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
   characters.
 
+### Security
+
+- `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
+  `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
+  their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`
+  notice:
+    - A retry with a renewed token, or after a new login, runs the handler again. Pass `scope=` with the user's id to
+      avoid that.
+    - Without a session or bearer token, a retry with other cookies gets a `422` (`idempotency_caller_mismatch`).
+    - Responses stored before the upgrade do not say whose they are. A retry of such a request gets the same `422` until
+      the stored response expires (`ttl`, one day by default); the handler does not run a second time.
+    - `scope=` functions that return `None` are treated the same way. Before, all their callers shared one set of keys.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added

@@ -368,15 +368,37 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K`, same payload, finished | Stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
+| Same `K`, same payload, not clearly the same caller | `422`, `code="idempotency_caller_mismatch"` |
 | Handler raised | Nothing stored — the retry runs the handler again |
 
 - The payload fingerprint covers the method, route template, path, query and
   body; the body is read (within `max_body_size`) before the handler runs.
-- `scope(ctx)` partitions keys per user or tenant — use it, so one client can
-  never replay another's response.
+- `scope(ctx)` partitions keys per user or tenant; see below for routes without it.
 - `Set-Cookie` is dropped from stored responses; streamed responses are not
   stored.
 - `lock_ttl` (default 60 s) bounds how long an in-flight request holds its key.
+
+### Who is the caller?
+
+Callers that lauren can tell apart never get each other's response. Best is a `scope` that returns the id of the user
+or tenant: it stays the same when a token is renewed. Without `scope`, or when it returns `None`, the request itself
+has to show who sent it:
+
+| The request carries | Same key, same payload |
+|---|---|
+| `Authorization`, `X-API-Key`, `API-Key`, `X-Auth-Token` or `X-Access-Token` | Every value has its own keys |
+| A lauren session with an id (any server-side store) | Every session has its own keys |
+| Other cookies, without a session or bearer token | Replayed only for the same `Cookie` header, else `422` |
+| None of these | All such requests count as one caller; only the key separates them |
+
+Consequences:
+
+- A retry with a renewed token or after a new login counts as another caller, so the handler runs again. `scope`
+  avoids that.
+- Cookies may identify a user or just count visits. If they changed, the retry is refused rather than answered or run
+  a second time.
+- lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
+  routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
 
 ---
 

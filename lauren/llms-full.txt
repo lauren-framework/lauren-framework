@@ -7254,10 +7254,17 @@ Retries of an unsafe request with the same key run the handler once
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
+| Same `K`, same payload, not clearly the same caller | `422` (`code="idempotency_caller_mismatch"`) |
 | Handler raised | nothing stored — the retry runs again |
 
 The payload fingerprint is SHA-256 over method, route template, path, query
-and body. `scope(ctx)` partitions keys per user / tenant; `lock_ttl` bounds
+and body. `scope(ctx)` partitions keys per user / tenant. Without it (or when
+it returns `None`) each value of `Authorization` / `X-API-Key` / `API-Key` /
+`X-Auth-Token` / `X-Access-Token` and each server-side session has its own
+keys; with neither a session nor a bearer token a retry must also carry the
+same `Cookie` header. Requests that show no credentials count as one caller,
+so pass `scope` for client certificates, custom headers or query tokens, and
+when tokens are renewed between retries. `lock_ttl` bounds
 how long an in-flight request holds its key. Needs a `Cache` (same startup
 check as `@cache_response`).
 
