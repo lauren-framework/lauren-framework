@@ -9,6 +9,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `ctx.stopping` and `await ctx.wait_stopping()` on `RequestContext`: a handler, stream producer, WebSocket handler,
+  background task or job learns that the app is about to stop, and can end long work itself, for example with a last
+  event that says where to resume (`docs/guides/server-sent-events.md`).
 - `StaticFilesModule.for_root(cache=StaticFileCache(...))` keeps small static files in memory. `max_bytes` bounds the
   memory, and `check_interval` how long a change can go unnoticed (one second by default). Off by default
   (`docs/guides/proxy-and-static-files.md`).

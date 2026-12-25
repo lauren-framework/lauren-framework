@@ -1547,6 +1547,7 @@ class LaurenApp:
         connections (a ``preStop`` window, a signal handler —
         :func:`~lauren.signals.install_signal_handlers` does) so load
         balancers polling readiness take the instance out of rotation first.
+        Running work learns of it through ``RequestContext.stopping``.
         Synchronous and idempotent: returns ``True`` when it changed the
         state, ``False`` in any state other than ``READY``.
         """
@@ -1557,6 +1558,7 @@ class LaurenApp:
             context="LaurenApp",
             reason=reason,
         )
+        self._tell_stopping()
         self._signals.emit_sync(self._set_lifecycle_state(AppLifecycleState.DRAINING, reason))
         return True
 
@@ -1624,6 +1626,10 @@ class LaurenApp:
                 if isinstance(app, LaurenApp) and app not in found:
                     found.append(app)
         return found
+
+    def _tell_stopping(self) -> None:
+        for app in self._with_mounted():
+            app._observability.stop.give()
 
     def _set_lifecycle_state(self, state: AppLifecycleState, reason: str = "") -> LifecycleStateChanged:
         """Record a transition and return the event announcing it (the caller emits it).
@@ -1963,6 +1969,7 @@ class LaurenApp:
             return
         shutdown_t0 = time.perf_counter()
         self._shutdown_running = True
+        self._tell_stopping()  # an app that never started, or failed to, has no DRAINING state
         if self._lifecycle_state is AppLifecycleState.READY:
             await self._transition(AppLifecycleState.DRAINING, "shutdown")
         self._logger.log(

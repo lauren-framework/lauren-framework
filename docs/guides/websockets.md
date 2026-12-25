@@ -1059,6 +1059,7 @@ app = LaurenFactory.create(
 
 * `drain_timeout` of `shutdown()` bounds the whole: if `spread + grace` is longer, the spread is shortened first. A connection cut short may miss part of its cleanup.
 * With `WsConcurrency`, the frames that were already read finish too.
+* A handler that works for a long time can [end itself](server-sent-events.md#ending-long-work-yourself): `ctx.stopping` of its `ctx: RequestContext` turns `True`, and what it still sends arrives before the close frame.
 * New upgrades are refused with a `503`, or a rejected handshake (`403`) on servers without the ASGI extension `websocket.http.response`.
 * `app.begin_draining()` alone only fails readiness: connections stay open and upgrades are accepted.
 * Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. A connection with several [namespaces](socketio.md#namespaces) is one connection here: it closes once, after the handlers of every namespace finished. Mounted Lauren apps are included, each with its own `ws_shutdown=`.

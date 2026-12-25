@@ -564,6 +564,7 @@ Requests are still served normally; the drain itself is
 connections (a ``preStop`` window, a signal handler —
 :func:`~lauren.signals.install_signal_handlers` does) so load
 balancers polling readiness take the instance out of rotation first.
+Running work learns of it through ``RequestContext.stopping``.
 Synchronous and idempotent: returns ``True`` when it changed the
 state, ``False`` in any state other than ``READY``.
 
