@@ -37,6 +37,8 @@ _NOT_A_FIELD = frozenset(
 #: another schema and is judged again.
 _judged: dict[Any, tuple[Any, bool]] = {}
 _JUDGED_LIMIT = 1024
+#: Model class -> (its schema, the serializer of a list of it).
+_lists: dict[Any, tuple[Any, Any]] = {}
 
 
 @functools.lru_cache(maxsize=1)
@@ -105,16 +107,25 @@ def _writes_directly(cls: Any, schema: Any) -> bool:
     return writes_same_json(schema)
 
 
-def model_json(value: Any) -> bytes | None:
-    """The compact JSON of ``value.model_dump(mode="json")``, or ``None`` to take the ordinary path."""
-    cls: Any = type(value)
+def _direct_schema(cls: Any) -> Any:
+    """The core schema of ``cls`` if its instances may be written directly, else ``None``."""
     schema = getattr(cls, "__pydantic_core_schema__", None)
     known = _judged.get(cls)
     if known is None or known[0] is not schema:
         if len(_judged) >= _JUDGED_LIMIT:  # classes made at run time must not pile up
             _judged.clear()
+            _lists.clear()
         known = _judged[cls] = (schema, _writes_directly(cls, schema))
-    if not known[1]:
+    return schema if known[1] else None
+
+
+def model_json(value: Any) -> bytes | None:
+    """The compact JSON of ``value.model_dump(mode="json")``, or ``None`` to take the ordinary path."""
+    cls: Any = type(value)
+    known = _judged.get(cls)
+    if known is not None and not known[1] and known[0] is cls.__pydantic_core_schema__:
+        return None  # the common "no", without another call
+    if _direct_schema(cls) is None:
         return None
     try:
         return cast(bytes, cls.__pydantic_serializer__.to_json(value, **cast(Any, _dump_options())))
@@ -123,11 +134,17 @@ def model_json(value: Any) -> bytes | None:
 
 
 def models_json(values: list[Any]) -> bytes | None:
-    """:func:`model_json` for a list of models."""
-    parts: list[bytes] = []
-    for value in values:
-        part = model_json(value)
-        if part is None:
-            return None
-        parts.append(part)
-    return b"[" + b",".join(parts) + b"]"
+    """:func:`model_json` for a list of models, all of one class, in a single call."""
+    cls: Any = type(values[0])
+    schema = _direct_schema(cls)
+    if schema is None or any(type(value) is not cls for value in values):
+        return None
+    try:
+        known = _lists.get(cls)
+        if known is None or known[0] is not schema:
+            from pydantic import TypeAdapter
+
+            known = _lists[cls] = (schema, TypeAdapter(list[cls]).serializer)
+        return cast(bytes, known[1].to_json(values, **cast(Any, _dump_options())))
+    except Exception:  # noqa: BLE001 — the ordinary path decides what its failure means
+        return None

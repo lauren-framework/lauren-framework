@@ -237,7 +237,8 @@ def test_a_model_is_written_like_its_json_mode_dump(
 def test_a_list_of_models_is_written_like_a_list_of_dumps(encoder: Any, pydantic: Any) -> None:
     models = _models(pydantic)
     some = [models[name][0] for name in ("validator", "enum", "validator")]
-    for values in (some, [*some, models["small float"][0]], [models["overridden model_dump"][0]]):
+    same = [models["plain"][0]] * 2 if encoder.name != "orjson" else [models["validator"][0]] * 2
+    for values in (some, same, [*some, models["small float"][0]], [models["overridden model_dump"][0]]):
         expected = encoder.encode_compact([value.model_dump(mode="json") for value in values])
         assert _coerce_to_response(values, encoder=encoder).body == expected
 
