@@ -70,19 +70,12 @@ from .types import UploadFile as UploadedFile
 from ._validation import (
     is_pydantic_model as _is_pydantic_model,
     is_json_body_type,
+    pydantic_installed,
     validate_as as _validate_as,
 )
 
 # Backwards-compat shim — external plugins may read _PYDANTIC_AVAILABLE.
-_BaseModel: type[Any] | None = None
-try:
-    import pydantic as _pydantic_module  # noqa: F401
-
-    _PYDANTIC_AVAILABLE = True
-    _BaseModel = _pydantic_module.BaseModel
-except ImportError:  # pragma: no cover
-    _PYDANTIC_AVAILABLE = False
-    _pydantic_module = None  # type: ignore[assignment]
+_PYDANTIC_AVAILABLE = pydantic_installed()
 
 T = TypeVar("T")
 V = TypeVar("V")
@@ -1666,12 +1659,7 @@ async def _extract_raw(
             # query params rather than looking for a single ``?filters=…``
             # key.  Pydantic handles type coercion when validating the dict.
             peeled_inner, _inner_opt = _peel_optional(inner)
-            if (
-                _PYDANTIC_AVAILABLE
-                and _BaseModel is not None
-                and isinstance(peeled_inner, type)
-                and issubclass(peeled_inner, _BaseModel)
-            ):
+            if isinstance(peeled_inner, type) and _is_pydantic_model(peeled_inner):
                 fields_dict: dict[str, object] = {}
                 for f_name, f_info in peeled_inner.model_fields.items():  # type: ignore[attr-defined]
                     f_alias = (

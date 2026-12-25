@@ -27,7 +27,9 @@ class PydanticEncoder:
 
     def __init__(self, default: Any = None, *, fallback: str | None = None) -> None:
         try:
-            import pydantic  # noqa: F401
+            # Both names, not just the package: pydantic loads its submodules on first use,
+            # and that belongs to building the app rather than to the first response.
+            from pydantic import BaseModel, TypeAdapter  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
                 "PydanticEncoder requires the 'pydantic' package (v2); "

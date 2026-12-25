@@ -46,6 +46,7 @@ The top-level entry points for creating and running a Lauren application.
 | `public_base_url` | `str` | `None` | The app's public URL: absolute links from `UrlBuilder` and the origin of pagination `Link` URLs |
 | `url_signing` | `UrlSigningConfig` | `None` | Enables signed URLs (`UrlBuilder.signed_url_for`, the `ValidSignature` guard) |
 | `on_disconnect` | `str` | `"continue"` | App default for a request whose client disconnects before the response starts: `"continue"` or `"cancel"` (a route's or controller's own `on_disconnect=` wins). Streaming responses always stop — see [Request Deadlines & Client Disconnects](../guides/request-deadlines.md) |
+| `ws_shutdown` | `WsShutdown` | `None` | How WebSocket connections end at shutdown: close code, reason, grace period and spread (`None`: `1001`, 5 s, all at once) — see [When the app shuts down](../guides/websockets.md#when-the-app-shuts-down) |
 | `default_timeout` | `float` | `None` | Time budget in seconds of every route without its own `timeout=` (`None`: none); exhausting it answers 504 `request_timeout` |
 | `trust_deadline_header` | `bool` | `False` | Adopt the tighter of a route's budget and an inbound `X-Request-Deadline-Ms` header (internal services only) |
 | `default_cache_control` | `Mapping[str, Any] \| str` | `None` | `Cache-Control` for `GET` / `HEAD` `2xx` responses whose route and controller declare no `@cache_control` — a directive mapping (`{"max_age": 0, "private": True}`) or a header string — see [Conditional Requests & Cache-Control](../guides/conditional-requests.md#declarative-policy-cache_control-and-etag) |
@@ -120,6 +121,7 @@ app.include_module(UserModule)
 | `url_path_for(target, /, *, route=None, **params)` | App-relative path of a named route or handler reference (`/users/7`) |
 | `startup()` | Run `@post_construct` hooks (then `Lauren.on_startup` hooks), start hosted services and emit lifecycle events |
 | `shutdown(drain_timeout)` | Gracefully stop: drain requests, run `@pre_destruct` |
+| `close_websockets(timeout=None)` | End every WebSocket connection as `ws_shutdown=` says and refuse new ones; `shutdown()` does it itself |
 | `begin_draining(reason="")` | `READY → DRAINING`: readiness fails while requests are still served (idempotent) |
 | `handle(request)` | Dispatch a `Request` through middleware, guards, and handler |
 | `routes()` | Return compiled route list |

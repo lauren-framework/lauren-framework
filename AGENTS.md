@@ -131,6 +131,7 @@ on decorators.
 | `lauren/_asgi/_openapi.py`        | OpenAPI 3.1 generator                        |
 | `lauren/_asgi/_lifetime.py`       | Request lifetime: `RoutePolicy` (`on_disconnect=` / `timeout=` compiled in Phase 5, run around the request stage), `send_stream` (streams stop on disconnect), the 499 outcome. To bound a route's runtime or stop work for vanished clients, start here |
 | `lauren/_disconnect.py`           | Client-disconnect `Watcher`, `Shield` (`request.shield()`), `RequestLife` (per-request state behind `Request._life`) |
+| `lauren/_eager.py`                | `start_task`: eager tasks on Python 3.12+, scheduled ones on 3.11; used by the channel outbox and concurrent WebSocket frames |
 | `lauren/_deadline.py`             | `Deadline` (injectable time budget), `timeout=` validation helpers |
 | `lauren/http_caching.py`          | Public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions` |
 | `lauren/_http/_early_hints.py`     | `103 Early Hints`: `Link`, `@early_hints` and the `send` behind `request.send_early_hints(...)` |
@@ -173,8 +174,9 @@ on decorators.
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
-| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
+| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + pydantic error translation), `_msgspec_errors`, `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
+| `lauren/_ws_shutdown.py`          | `WsShutdown` and the open-connection registry behind `LaurenApp.close_websockets()` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
 | `lauren/observability.py`         | Public observability surface (`RequestContext`, `ObservabilityConfig`, `TraceContext`, `current_context`, the request / WebSocket events) |
@@ -263,7 +265,9 @@ The same goes for the optional subsystems. A public name of one (`Channels`, `cr
 listed twice in `lauren/__init__.py`, in the `TYPE_CHECKING` block and in `_LAZY_MODULES`, and loads on first
 use. Core modules never import such a subsystem at module level: a factory hook goes through
 `lauren/_optional.py`, which skips it when nothing imported the subsystem. Whatever an app uses must be loaded
-before its first request (`tests/unit/test_lazy_imports.py`).
+before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgspec
+follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
+them only to build something for a type of theirs.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
@@ -531,7 +535,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="ws_reserved_event"`) | `@on_message("$x")` / `@emits(..., event="$x")` — the `$` prefix is reserved for control frames (`$cancel`, `$heartbeat`) | Rename the event |
 | `StartupError` (`reason="ws_duplicate_emit"`) | Two `@emits` share an event name, or one type is declared under two events on a gateway | Declare each event and each type once |
 | `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
-| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
+| `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` / `WsShutdown` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
 | `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
 | `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |
 | `StartupError` (`reason="unconfigured_module"` / `"invalid_module_options"`) | A `ConfigurableModule` template was imported instead of `Template.for_root(...)`; `for_root_async` produced options the native engine rejects | Import `Template.for_root(...)`; fix the options (`detail["module"]`) |

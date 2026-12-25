@@ -327,6 +327,7 @@ if TYPE_CHECKING:
         WebSocketValidationError,
         WsConcurrency,
         WsLimits,
+        WsShutdown,
         WsProtocol,
         WsReply,
         emits,
@@ -718,6 +719,7 @@ __all__ = [
     "WsReply",
     "WsConcurrency",
     "WsLimits",
+    "WsShutdown",
     "WsProtocol",
     "InboundFrame",
     "JsonEnvelopeProtocol",
@@ -865,7 +867,7 @@ _LAZY_MODULES: dict[str, str] = {
     "websockets": (
         "BroadcastGroup InboundFrame JsonEnvelopeProtocol RawTextProtocol WebSocket "
         "WebSocketDisconnect WebSocketError WebSocketRouteNotFoundError WebSocketValidationError "
-        "WsConcurrency WsLimits WsProtocol WsReply emits on_connect on_disconnect on_error "
+        "WsConcurrency WsLimits WsShutdown WsProtocol WsReply emits on_connect on_disconnect on_error "
         "on_message ws_controller"
     ),
 }

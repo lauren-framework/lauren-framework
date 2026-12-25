@@ -212,7 +212,8 @@ core ideas:
   `WsConnectionContext` (per connection) and `WsMessageContext` (per message).
   A handler's return value is its reply (`ref` correlation, acks, error
   replies), `@emits` + `ws.emit` push typed events, `WsLimits` / `heartbeat=`
-  bound frames, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
+  bound frames, `ws_shutdown=WsShutdown(...)` ends connections in an orderly way
+  when the app stops, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
   document (`AsyncAPIConfig`) with a docs page.
 * **Server-Sent Events** — `EventStream` with keep-alive heartbeats and
   `Last-Event-ID` resumability for AI token-streaming patterns.

@@ -99,6 +99,7 @@ lauren/                      — framework package
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
 ├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
 ├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
+├── _eager.py                — start_task: a task that runs up to its first suspension at once (3.12+), scheduled on 3.11
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
 ├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _context.py              — request context: `RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope` (private; public surface `lauren.observability`)
@@ -125,6 +126,7 @@ lauren/                      — framework package
 ├── _typing/                 — ForwardRef / PEP 563 resolver (private)
 ├── _validation.py           — provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader)
 ├── _ws_runtime.py           — WebSocket dispatch engine + WsConnectionContext / WsUpgradeRequest
+├── _ws_shutdown.py          — `WsShutdown` + the open-connection registry (`app.close_websockets()`)
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
 ├── _channels/               — real-time channels: hub, bounded outboxes, topic policies, presence, PubSub protocol + in-memory backend, ChannelsModule (private)
@@ -761,7 +763,8 @@ exit).
   Use `HealthModule.for_root()`, or at least answer from `app.lifecycle_state`.
   Under uvicorn `shutdown()` runs after the socket closed, so readiness must
   flip earlier: `app.begin_draining()` from a `preStop` window or
-  `install_signal_handlers(app, shutdown_delay=...)`.
+  `install_signal_handlers(app, shutdown_delay=..., hand_over=True)`, which also
+  ends WebSockets as `ws_shutdown=` says before uvicorn cuts them.
 - ❌ Comparing private flags (`app._started`, `app._running`) or keeping a
   private copy of the app's state in a framework component — both are derived
   from `app.lifecycle_state`; read that (the event bus does).

@@ -710,6 +710,11 @@ class Lauren:
         changed: bool = self._compiled.begin_draining(reason=reason)
         return changed
 
+    async def close_websockets(self, *, timeout: float | None = None) -> None:
+        """Same as :meth:`LaurenApp.close_websockets`; does nothing before the app has compiled."""
+        if self._compiled is not None:
+            await self._compiled.close_websockets(timeout=timeout)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
