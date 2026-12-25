@@ -212,7 +212,7 @@ on decorators.
 | `lauren/serialization.py`         | JSON encoders: `StdlibJSONEncoder`, `OrjsonEncoder`, `MsgspecEncoder`, `PydanticEncoder`; encoder threaded app-wide; `@use_encoder(enc)` overrides per-route or per-controller (method > controller > app) |
 | `lauren/logging/__init__.py`      | NestJS-style framework loggers, `LogLevel`; lazy exports of the pipeline |
 | `lauren/logging/`                 | Logging pipeline: `LoggingModule`, `LoggingService`, `backends/`, `processors/`, context binding, `request_logging` |
-| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
+| `lauren/middlewares/`             | Built-in middlewares: CORS, rate limit, concurrency limit, gzip, security headers, request id, trusted hosts, access log, HTTPS redirect, body limit, timeout |
 | `lauren/signals.py`               | POSIX signal integration (`install_signal_handlers(shutdown_delay=)` drains first), `SignalBus`, lifecycle events, `AppLifecycleState` |
 | `lauren/testing/`                 | `TestClient` (persistent portal loop), `AsyncTestClient`, `Test.create_testing_module` overrides, cookie jar, `WsTestClient`, opt-in `pytest_plugin` |
 | `lauren/client.py`                | Public typed-client surface (`ApiClient`, `SyncApiClient`, `ApiError`, `Transport`, `InProcessTransport`, `HttpxTransport`, `ClientContract`, `build_contract`, `generate_python_client`, `lauren_extensions`) |

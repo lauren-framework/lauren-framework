@@ -4741,6 +4741,7 @@ app = LaurenFactory.create(
 |---|---|
 | `cors(allow_origins=, allow_origin_regex=, allow_credentials=, allow_headers=, expose_headers=, ...)` | Answers preflights (204). The regex must match the whole origin. Credentials with `"*"` is an error. |
 | `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
+| `concurrency_limit(max_in_flight=, max_queue=, queue_timeout=1.0, key=, exempt_paths=, exempt=, retry_after=1)` | Per process: runs `max_in_flight` requests, queues `max_queue` (FIFO, default the same number), refuses the rest with 503 `overloaded` + `Retry-After`. The slot is held until the response, streams included, is over. |
 | `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
 | `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
 | `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |

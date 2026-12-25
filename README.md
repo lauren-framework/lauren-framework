@@ -316,7 +316,7 @@ core ideas:
   go multipart, and `generate_python_client` writes a standalone typed package
   with a `--check`-style drift gate.
 * **Built-in middlewares** — `lauren.middlewares` has `cors`, `rate_limit`
-  (in memory or Redis), `gzip`, `security_headers`, `request_id`,
+  (in memory or Redis), `concurrency_limit`, `gzip`, `security_headers`, `request_id`,
   `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit` and
   `timeout`. Forwarded headers only count from a proxy you trust. See
   [Built-in Middlewares](docs/guides/middlewares.md).

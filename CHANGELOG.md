@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
+  once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
+  `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
+  key a limit of its own.
+
 ### Fixed
 
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and
