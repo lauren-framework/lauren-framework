@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
+  `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
+  a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
+  characters.
+
 ### Security
 
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same

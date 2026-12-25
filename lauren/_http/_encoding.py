@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
+from ._repeated import RepeatedChoice
+
 
 def accepted_codings(values: Iterable[str]) -> dict[str, float]:
     """The weights in ``Accept-Encoding`` values by lower-cased coding; a malformed weight counts as ``0``."""
@@ -38,3 +40,7 @@ def choose_coding(weights: Mapping[str, float], offers: Sequence[str]) -> str | 
         if weight > best_weight:
             best, best_weight = coding, weight
     return best if best_weight >= weights.get("identity", 0.0) else None
+
+
+#: :func:`choose_coding` for an ``Accept-Encoding`` header; repeated ones are parsed once.
+negotiate_coding = RepeatedChoice(lambda header, offers: choose_coding(accepted_codings((header,)), offers))
