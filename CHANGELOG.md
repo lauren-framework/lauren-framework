@@ -26,6 +26,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
 
+### Changed
+
+- The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
+  (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
+
+  | Route | Before | After | Change |
+  |---|---|---|---|
+  | plain `GET` returning a dict | 26.2 | 16.9 | -36 % |
+  | path parameter and an injected singleton | 32.3 | 21.9 | -32 % |
+  | JSON body `POST` (Pydantic model) | 36.8 | 26.6 | -28 % |
+  | route guard and global middleware | 34.8 | 23.1 | -34 % |
+
+  Function calls per request, which do not depend on machine load, went from 201 to 151, 231 to 179, 255 to 203 and
+  256 to 185.
+
+  The DI container picks the provider of a token once per module instead of on every resolution, the stdlib JSON
+  encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
+  unchanged.
+
 ### Fixed
 
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
