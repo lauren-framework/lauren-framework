@@ -88,6 +88,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- Finding the route of a request with `host="{tenant}.eu.example.com"`-style patterns takes the same time however many
+  patterns an app has. Every pattern used to be tried: with 100 of them the lookup took about 200 µs, now 2 µs. The
+  matching order is unchanged. Paths and exact hosts were already independent of the number of routes.
 - `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
   midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
