@@ -183,6 +183,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
   because the server answered its `CONNECT` packet a second time.
+- User input in a cookie can no longer add attributes to it, such as `Domain`. `with_cookie` and `delete_cookie` raise
+  `ValueError` for a `;` in the value, path or domain, for `=`, `;` or whitespace in the name, for an empty name, a
+  `max_age` that is not a whole number and an unknown `same_site`. A `SessionConfig` with such a cookie name, path or
+  domain fails at startup (`docs/core-concepts/request-response.md`).
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
