@@ -397,9 +397,9 @@ readiness signal for a service whose restarts are exhausted.
 * **`exclusive=True` with a shared lock.** For each fire the scheduler calls
   `lock.acquire("lauren:job:{name}:{fire_time_iso}", ttl=...)` and skips the
   run (`JobSkipped(reason="locked")`) when another worker holds it. The key
-  names one fire time and is held until the TTL (the job's `timeout`, else
-  `min(period, 1 h)`) runs out, so a worker that wakes late cannot re-run it
-  and a crashed holder blocks nothing for long. The default
+  names one fire time and is held until after the next fire, for at least an
+  hour, so a worker that gets to a fire late does not run it again. It blocks
+  no other fire ([what is guaranteed](#what-exclusive-guarantees)). The default
   `InMemorySchedulerLock` is per process — the app logs one INFO line at
   startup saying so. Cron jobs suit this best; interval grids differ per
   worker.
@@ -408,6 +408,23 @@ readiness signal for a service whose restarts are exhausted.
   run one scheduler process.
 * **An external scheduler** (a Kubernetes `CronJob`) running a one-off command
   for heavy or critical work.
+
+### What `exclusive` guarantees
+
+While all workers reach the same lock, a `@cron` fire runs at most once. That holds with any `jitter` and `timeout`, for
+a worker whose event loop was blocked or whose machine was suspended, after a restart, and for clocks up to five minutes
+apart. It does not hold in these cases:
+
+* The shared store loses the claim, for example because it was restarted without its data or evicted the key.
+* The clocks of two workers differ by more than five minutes.
+* `@interval` and `@run_once` jobs count from the start of each worker, so every worker has its own fires. Only fires
+  that fall in the same second share a claim. For intervals under two seconds that claim lasts only for the `timeout`,
+  else the period.
+
+At most once also means that a fire is lost when its worker crashes after claiming it; the next fire runs as usual. A
+fire that waited so long that its claim may have run out is skipped with `JobSkipped(reason="misfire")`. This happens
+with `overlap="queue"`, when the run before takes more than an hour and longer than the time to the next fire, to a
+`@run_once` job that is a week late, and once after a machine slept through more than 10,000 fires.
 
 A shared lock needs only two methods. A Redis sketch until a store-backed lock
 ships:
