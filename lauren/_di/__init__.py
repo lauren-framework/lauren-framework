@@ -73,6 +73,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -2456,24 +2457,62 @@ def _resolve_class_signature_hints(cls: type, sig: inspect.Signature) -> inspect
             globalns = {**globalns, **found} if globalns else found
     if not globalns:
         # No user-defined initializer; pull the class module's globals.
-        import sys as _sys
-
-        mod = _sys.modules.get(cls.__module__)
+        mod = sys.modules.get(cls.__module__)
         if mod is not None:
             globalns = vars(mod)
 
-    # Walk the calling stack so locally-defined types (class declared
-    # inside a function) still resolve. Mirrors the fallback in the
-    # legacy ``_safe_type_hints`` path so behaviour stays consistent.
-    import sys as _sys
+    # Locally-defined types (class declared inside a function) resolve from
+    # the calling stack, as in ``_safe_type_hints``. A local wins over a
+    # module global of the same name.
+    localns = _StackLocals(sys._getframe(1))
+    new_params: list[inspect.Parameter] = []
+    for param in sig.parameters.values():
+        ann = param.annotation
+        if isinstance(ann, str):
+            param = param.replace(annotation=_resolve_string_annotation(ann, globalns, localns))
+        elif isinstance(ann, _typing.ForwardRef):
+            # NamedTuple / TypedDict-style — the class machinery
+            # already wrapped the string in a ForwardRef. Use the same
+            # eval-based resolution by extracting the inner string.
+            inner = getattr(ann, "__forward_arg__", None)
+            if isinstance(inner, str):
+                param = param.replace(annotation=_resolve_string_annotation(inner, globalns, localns))
+        new_params.append(param)
+    return sig.replace(parameters=new_params)
 
-    localns: dict[str, Any] = {}
-    frame = _sys._getframe(1)
-    while frame is not None:
-        for k, v in frame.f_locals.items():
-            localns.setdefault(k, v)
-        frame = frame.f_back  # type: ignore[assignment]
 
+class _StackLocals:
+    """The local variables of a frame and its callers, the nearest first, looked up by name.
+
+    Merging them into one dict would copy every variable of every caller. Here only a frame
+    that has the name is asked for its locals.
+    """
+
+    __slots__ = ("_frame",)
+
+    def __init__(self, frame: Any) -> None:
+        self._frame = frame
+
+    def __getitem__(self, name: str) -> Any:
+        frame = self._frame
+        while frame is not None:
+            code = frame.f_code
+            # A function's names are known without its ``f_locals``, which can be a copy.
+            # The locals of a module or class body are its real namespace.
+            if (
+                not code.co_flags & inspect.CO_OPTIMIZED
+                or name in code.co_varnames
+                or name in code.co_cellvars
+                or name in code.co_freevars
+            ):
+                found = frame.f_locals
+                if name in found:  # else not assigned yet
+                    return found[name]
+            frame = frame.f_back
+        raise KeyError(name)
+
+
+def _resolve_string_annotation(ann: str, globalns: dict[str, Any], localns: _StackLocals) -> Any:
     # Stringified annotations under PEP 563 may carry an extra layer
     # of quoting when the source already wrote the annotation as a
     # literal string (``foo: "UpstreamService"`` becomes the Python
@@ -2485,32 +2524,15 @@ def _resolve_class_signature_hints(cls: type, sig: inspect.Signature) -> inspect
     # call is restricted to the dependency-resolution namespaces we
     # built above, so it cannot reach arbitrary expressions — the
     # same trust boundary applied by :func:`typing.get_type_hints`.
-
-    def _resolve_string_annotation(ann: str) -> Any:
-        try:
-            resolved = eval(ann, globalns, localns)  # noqa: S307
-        except Exception:
-            return ann
-        # If the resolved value is itself a string the source had
-        # nested quoting; peel one more layer.
-        if isinstance(resolved, str) and resolved != ann:
-            return _resolve_string_annotation(resolved)
-        return resolved
-
-    new_params: list[inspect.Parameter] = []
-    for param in sig.parameters.values():
-        ann = param.annotation
-        if isinstance(ann, str):
-            param = param.replace(annotation=_resolve_string_annotation(ann))
-        elif isinstance(ann, _typing.ForwardRef):
-            # NamedTuple / TypedDict-style — the class machinery
-            # already wrapped the string in a ForwardRef. Use the same
-            # eval-based resolution by extracting the inner string.
-            inner = getattr(ann, "__forward_arg__", None)
-            if isinstance(inner, str):
-                param = param.replace(annotation=_resolve_string_annotation(inner))
-        new_params.append(param)
-    return sig.replace(parameters=new_params)
+    try:
+        resolved = eval(ann, globalns, localns)  # type: ignore[arg-type]  # noqa: S307
+    except Exception:
+        return ann
+    # If the resolved value is itself a string the source had
+    # nested quoting; peel one more layer.
+    if isinstance(resolved, str) and resolved != ann:
+        return _resolve_string_annotation(resolved, globalns, localns)
+    return resolved
 
 
 def _params_to_deps(
@@ -3067,8 +3089,7 @@ async def _construct_class(
     subsets.
     """
     try:
-        sig = inspect.signature(cls)
-        sig = _resolve_class_signature_hints(cls, sig)
+        sig = inspect.signature(cls)  # only for the names: the annotations are not resolved again
     except (TypeError, ValueError):
         sig = None
 
