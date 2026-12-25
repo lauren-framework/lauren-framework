@@ -212,6 +212,7 @@ async def test_a_replaced_singleton_guard_takes_effect_on_an_open_connection() -
 def test_the_frame_context_is_the_connection_context_child(handler: Any, labels: Any, baggage: Any) -> None:
     connection = RequestContext("websocket", None, "/p", route="/{x}", baggage=baggage, **labels)
     connection._lease = object()
+    connection._on_finish = [lambda: None]  # the connection's own: never run by a frame
 
     fast = connection._message("evt", handler)
     general = connection.child("websocket", handler=handler, baggage={"event": "evt"})
@@ -221,6 +222,7 @@ def test_the_frame_context_is_the_connection_context_child(handler: Any, labels:
         if slot != "started_at":
             assert getattr(fast, slot) == getattr(general, slot), slot
     assert fast.request_id == connection.request_id
+    assert fast._on_finish is None
     assert connection._baggage == baggage
 
 
