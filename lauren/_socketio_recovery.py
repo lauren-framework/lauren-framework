@@ -123,6 +123,7 @@ class Recovery:
         "replaying",
         "claimed",
         "moved",
+        "seen",
         "timer",
         "_store",
         "_head",
@@ -153,6 +154,8 @@ class Recovery:
         self.claimed = False
         #: The session is on another worker now.
         self.moved = False
+        #: Which broadcasts were sent but are not kept any more, when other workers need to know.
+        self.seen: deque[str] | None = None
         self.timer: asyncio.TimerHandle | None = None
         self._store = store
         self._head = _EVENT + store.prefix + "["
@@ -198,6 +201,8 @@ class Recovery:
             dropped = events.popleft()
             self._bytes -= dropped.size
             self._floor = dropped.number
+            if self.seen is not None:
+                self.seen.append(getattr(dropped.text, "key", ""))
         if self._lost_at is not None and self._floor > self._lost_at:
             self._store.end(self)  # the client cannot have got that one
 

@@ -249,7 +249,8 @@ async def test_my_backend(check: str) -> None:
     await run_pubsub_contract(make_nodes, checks=[check])   # make_nodes(n) -> n linked backends
 ```
 
-`HISTORY_CONTRACT_CHECKS` covers history, `run_presence_store_contract` a presence
+`HISTORY_CONTRACT_CHECKS` covers history, `ORDER_CONTRACT_CHECKS` the single order that
+[Socket.IO recovery with several workers](socketio.md#recovery-with-several-workers) needs, `run_presence_store_contract` a presence
 store. Anyone who can publish to the backend can address every client, so protect
 it like your database.
 

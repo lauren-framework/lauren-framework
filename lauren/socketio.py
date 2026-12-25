@@ -1337,8 +1337,8 @@ class _NamespaceMember:
         claimed = await store.claim(pid, offset, identity, self.ws)
         if claimed is None:
             self.recovery = Recovery(store, self.sid, identity, transport)
-            if isinstance(store, SharedRecoveryStore):
-                store.add(self.recovery)
+            if store.handover is not None:
+                store.handover.add(store, self.recovery)
             self.recovery.attach(transport, self)
             self._claim = None
             return

@@ -47,6 +47,8 @@ _KEY = "lauren-key"
 _MAX_WAITING = 1000
 #: How often a question is passed on to where the session went.
 _MAX_HOPS = 5
+#: How many broadcasts a client has are remembered, to recognise one that arrives late.
+_MAX_SEEN = 1000
 #: Longer offsets are none of ours.
 _MAX_OFFSET = 64
 
@@ -69,11 +71,6 @@ class SharedRecoveryStore(RecoveryStore):
         self.known: dict[str, Recovery] = {}
         self.key = ""
         self.warned = False
-
-    def add(self, recovery: Recovery) -> None:
-        assert self.handover is not None
-        recovery.pid = f"{self.handover.name}.{recovery.pid}"
-        self.known[recovery.pid] = recovery
 
     def end(self, recovery: Recovery) -> None:
         super().end(recovery)
@@ -122,6 +119,9 @@ class SharedRecoveryStore(RecoveryStore):
 class Handover:
     """What one worker says to the others. The hub treats it as a subscriber of the worker's topic."""
 
+    #: Not one of the streams that end when a shutdown begins.
+    finishes = True
+
     def __init__(self, hub: Channels, stores: Mapping[str, SharedRecoveryStore]) -> None:
         self.name = secrets.token_urlsafe(12)
         self._hub = hub
@@ -131,12 +131,19 @@ class Handover:
         self._unsent: set[asyncio.Future[None]] = set()
         #: Questions without an answer.
         self._open: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._waiting = 0
+        #: The private ids of the clients that wait for another worker.
+        self._fetching: set[str] = set()
         #: Where the sessions went that were here, oldest first.
         self._moved: dict[str, str] = {}
         for key, store in stores.items():
             store.key, store.handover = key, self
         hub._listen(_TOPIC + self.name, self)
+
+    def add(self, store: SharedRecoveryStore, recovery: Recovery) -> None:
+        """A client starts a session here."""
+        recovery.pid = f"{self.name}.{recovery.pid}"
+        recovery.seen = deque(maxlen=_MAX_SEEN)
+        store.known[recovery.pid] = recovery
 
     # -- Broadcasts of the hub --
 
@@ -206,7 +213,8 @@ class Handover:
                 recovery.claimed = True  # before anything is awaited: nobody else gets it
                 answer = await self._give(store, recovery, body)
             elif recovery is not None:
-                answer = {"topics": self._topics(recovery)[0]}
+                topics, connection = self._topics(recovery)
+                answer = {"topics": topics, "connection": connection.id if connection is not None else pid}
             elif pid not in store.known and self._moved.get(pid, worker) != worker:
                 if body["hops"] < _MAX_HOPS:
                     await self._send(self._moved[pid], **{**body, "hops": body["hops"] + 1})
@@ -248,25 +256,27 @@ class Handover:
                     "which exist in one process only; rooms of ChannelsModule go along"
                 )
             topics, connection = self._topics(recovery)
-            own = f"{self.name}:"
             session = {
                 "sid": recovery.sid,
                 "token": recovery._token,
                 "position": position,
                 "state": state,
                 "topics": topics,
-                "connection": connection.id if connection is not None else "",
                 "user": connection.user_id if connection is not None else None,
                 "events": [
                     [kept.text, [base64.b64encode(a).decode() for a in kept.attachments], _key(kept.text)]
                     for kept in recovery._events
                     if kept.number > position
                 ],
-                # The client may have a broadcast of this worker before the backend has it.
+                # What the client has may still arrive at the other worker: a worker delivers its own
+                # broadcasts before the backend has them, or when the backend has confirmed them.
                 "seen": [
-                    _key(kept.text)
-                    for kept in recovery._events
-                    if kept.number <= position and _key(kept.text).startswith(own)
+                    key
+                    for key in (
+                        *(recovery.seen or ()),
+                        *(_key(kept.text) for kept in recovery._events if kept.number <= position),
+                    )
+                    if key
                 ],
             }
             recovery.moved = True
@@ -296,12 +306,12 @@ class Handover:
     ) -> tuple[Recovery, int] | None:
         """Get a client from the worker that has it; ``None`` means a plain new connection."""
         worker = self._moved.get(pid) or pid.partition(".")[0]
-        if worker == self.name or self._waiting >= _MAX_WAITING:
+        if worker == self.name or pid in self._fetching or len(self._fetching) >= _MAX_WAITING:
             return None
         about = {"at": store.key, "pid": pid, "who": identity.hex(), "offset": offset}
         recovery = Recovery(store, "", identity, None)
         found = None
-        self._waiting += 1
+        self._fetching.add(pid)
         try:
             async with asyncio.timeout(store.options.ask_timeout):
                 answer = await self._ask(worker, "ask", **about)
@@ -313,7 +323,7 @@ class Handover:
         except Exception:
             logger.warning("Socket.IO recovery: could not ask another worker", exc_info=True)
         finally:
-            self._waiting -= 1
+            self._fetching.discard(pid)
             if found is None:
                 store.end(recovery)
         if found is None:
@@ -334,9 +344,10 @@ class Handover:
         hub, topics = self._hub, answer["topics"]
         limit = store.options.max_events
         held: deque[Any] = deque(maxlen=limit + 1)
-        # Stands in for the old connection until the client is in its rooms with the new one.
+        # Stands in for the old connection, by whose id it is still excluded from broadcasts, until
+        # the client is in its rooms with the new one.
         window = SimpleNamespace(keep=held.append)
-        absent = SimpleNamespace(_protocol=ws._protocol, _recovery=window, connection_id="")
+        absent = SimpleNamespace(_protocol=ws._protocol, _recovery=window, connection_id=answer["connection"])
         rooms = await hub._hold(absent, topics, recovery.parked)
         subscription = hub._subscription
         # The old worker must get this worker's broadcasts from before that, which were not held back.
@@ -355,6 +366,7 @@ class Handover:
         recovery.state = SimpleNamespace(_data=session["state"])
         recovery._last = recovery._floor = recovery._lost_at = position
         recovery.replaying = True
+        recovery.seen = deque(session["seen"], maxlen=_MAX_SEEN)
         seen = set(session["seen"])
         for text, attachments, key in session["events"]:
             recovery.record(text, tuple(base64.b64decode(item) for item in attachments))

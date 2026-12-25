@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from lauren import BroadcastGroup, LaurenFactory, module, use_guards
+from lauren import BroadcastGroup, LaurenFactory, WebSocketDisconnect, module, use_guards
 from lauren import _socketio_handover as handover
 from lauren.channels import (
     ChannelMessage,
@@ -108,7 +108,7 @@ class Cluster:
             yield workers
             await settle()
             for worker in workers:
-                assert worker.away == len(worker.store._away) == worker.handover._waiting == 0
+                assert worker.away == len(worker.store._away) == len(worker.handover._fetching) == 0
                 assert not worker.handover._open and not worker.handover._unsent
         finally:
             for worker in workers:
@@ -330,16 +330,16 @@ async def test_a_flood_of_made_up_ids_keeps_few_waits_open(
         messages = published(nodes)
         peers = [start(b, pid=f"{NAME}.{n:032}") for n in range(3)]
         await settle()
-        assert b.handover._waiting == 3 and len(messages) == 3
+        assert len(b.handover._fetching) == 3 and len(messages) == 3
         for n in range(3, 10):
             late = await Peer(b.app).join(pid=f"{NAME}.{n:032}")
             assert late.hello  # connected at once, as new
             await leave(late)
-        assert b.handover._waiting == 3 and len(messages) == 3
+        assert len(b.handover._fetching) == 3 and len(messages) == 3
         for question in list(b.handover._open.values()):
             question.set_result({})
         await settle()
-        assert b.handover._waiting == 0
+        assert not b.handover._fetching
         await leave(*peers)
 
 
@@ -362,7 +362,7 @@ async def test_only_the_answer_to_an_open_question_counts(cluster: Cluster) -> N
         # Every answer comes twice, and again later.
         send, sent = a.handover._send, []
 
-        async def twice(worker: str, **body: Any) -> None:
+        async def twice(worker: str, /, **body: Any) -> None:
             sent.append((worker, body))
             await send(worker, **body)
             await send(worker, **body)
@@ -571,8 +571,8 @@ class LaggyPubSub(InMemoryPubSub):
 
     rng = random.Random(0)
 
-    async def lag(self) -> None:
-        for _ in range(self.rng.choice((0, 0, 1, 3, 10, 40))):
+    async def lag(self, *turns: int) -> None:
+        for _ in range(self.rng.choice(turns or (0, 0, 1, 3, 10, 40))):
             await asyncio.sleep(0)
 
     async def publish(self, message: Any) -> str:
@@ -594,7 +594,7 @@ class LaggyPubSub(InMemoryPubSub):
         class Laggy(type(subscription)):  # type: ignore[misc]
             async def __anext__(self) -> Any:
                 message = await take(self)
-                await lag()
+                await lag(*[0] * 15, 20)  # on average less than the time between two messages
                 return message
 
         subscription.__class__ = Laggy
@@ -604,53 +604,119 @@ class LaggyPubSub(InMemoryPubSub):
 @pytest.mark.parametrize("history", [None, {"*": HistoryConfig(size=10)}], ids=["plain", "history"])
 @pytest.mark.parametrize("seed", range(6))
 async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int, history: Any) -> None:
-    """Three workers broadcast to two rooms all the time while the client moves about."""
+    """Three workers broadcast to two rooms, and one emits, while three clients move about."""
+    conns: dict[int, SocketIOConnection] = {}
 
     async def connected(worker: Worker, conn: SocketIOConnection) -> None:
+        conns[conn.auth["client"]] = conn
         if not conn.recovered:
             await worker.channels.join(conn, "one")
             await worker.channels.join(conn, "two")
 
     LaggyPubSub.rng = rng = random.Random(seed)
-    async with cluster.running(LaggyPubSub.cluster(3), on_connect=connected, history=history) as workers:
-        received: list[Any] = []
-        peer = await Peer(workers[0].app).join()
-        running = True
+    # Beyond the default limits, some returns would rightly be new connections: this is about the others.
+    options: dict[str, Any] = {"on_connect": connected, "history": history}
+    options |= {"ask_timeout": 60.0, "max_events": 5000, "max_bytes": 10_000_000}
+    async with cluster.running(LaggyPubSub.cluster(3), **options) as workers:
+        roaming = True
 
-        async def talk(worker: Worker, topic: str) -> int:
-            n = 0
-            while running:
-                await worker.channels.broadcast(topic, [worker.name, topic, n])
-                n += 1
-                for _ in range(rng.randrange(60)):
+        async def pause(turns: int) -> None:
+            for _ in range(rng.randrange(turns)):
+                await asyncio.sleep(0)
+
+        async def talk(worker: Worker, topic: str) -> list[Any]:
+            sent: list[Any] = []
+            while roaming:
+                event = [worker.name, topic, len(sent)]
+                await worker.channels.broadcast(topic, event)
+                sent.append(event)
+                await pause(60)
+            return sent
+
+        async def emit(client: int) -> list[Any]:
+            sent: list[Any] = []
+            while roaming:
+                event = ["emit", "", len(sent)]
+                try:
+                    await conns[client].emit("direct", event)
+                    sent.append(event)  # accepted: the client gets it, on whichever worker
+                except (SocketIOError, WebSocketDisconnect):
+                    pass
+                await pause(60)
+            return sent
+
+        async def roam(client: int, peer: Peer) -> tuple[Peer, list[Any]]:
+            received: list[Any] = []
+            for _ in range(10):
+                await pause(400)
+                claim, half_open = peer.claim, rng.random() < 0.4
+                # What is sent from now on does not reach it, and neither did the last ones.
+                got = len(peer.raw_events) - rng.choice((0, 0, 1, 5))
+                if 0 < got < len(peer.raw_events):
+                    claim["offset"] = peer.raw_events[got - 1][-1]
+                received += peer.events[:got] if got > 0 else peer.events
+                if not half_open:
+                    peer.disconnect(1006)
+                following = start(rng.choice(workers), client=client, **claim)
+                for _ in range(20_000):
+                    if following.texts[1:]:
+                        break
                     await asyncio.sleep(0)
-            return n
+                assert following.hello["pid"] == claim["pid"], cluster.log
+                if not following.raw_events:
+                    await settle()
+                peer = following
+            return peer, received
 
+        first = [await Peer(workers[n].app).join(client=n) for n in range(3)]
+        emits = [asyncio.create_task(emit(n)) for n in range(3)]
         talks = [asyncio.create_task(talk(w, topic)) for w in workers for topic in ("one", "two")]
-        for _ in range(12):
-            for _ in range(rng.randrange(400)):
-                await asyncio.sleep(0)
-            claim, half_open = peer.claim, rng.random() < 0.4
-            received += peer.events  # what is sent from now on does not reach it
-            if not half_open:
-                peer.disconnect(1006)
-            following = start(rng.choice(workers), **claim)
-            for _ in range(5000):
-                if following.texts[1:]:
-                    break
-                await asyncio.sleep(0)
-            assert following.hello["pid"] == claim["pid"], cluster.log
-            if not following.raw_events:
-                await settle()
-            peer = following
-        running = False
-        sent = await asyncio.gather(*talks)
+        try:
+            stays = await asyncio.gather(*(roam(n, peer) for n, peer in enumerate(first)))
+        finally:
+            roaming = False
+            rooms, direct = await asyncio.gather(*talks), await asyncio.gather(*emits)
         await settle()
         await settle()
-        received += peer.events
-        for count, (name, topic) in zip(sent, [(w.name, t) for w in workers for t in ("one", "two")]):
-            assert [n for w, t, n in received if (w, t) == (name, topic)] == list(range(count))
-        await leave(peer)
+        for n, (peer, received) in enumerate(stays):
+            received += peer.events
+            for sent in (*rooms, direct[n]):
+                assert [event for event in received if event[:2] == sent[0][:2]] == sent
+        await leave(*(peer for peer, _ in stays))
+
+
+async def test_several_clients_return_at_once(cluster: Cluster) -> None:
+    async with cluster.running(on_connect=join_news) as (a, b):
+        claims = [await (await Peer(a.app).join()).drop() for _ in range(5)]
+        await a.channels.broadcast("news", 1)
+        peers = [start(b, **claim) for claim in claims for _ in range(2)]  # each of them twice
+        await settle()
+        assert [sum(p.hello["pid"] == c["pid"] for p in peers) for c in claims] == [1] * 5
+        assert b.channels.local_count("news") == 10
+        await b.channels.broadcast("news", 2)
+        await settle()
+        restored = {claim["pid"] for claim in claims}
+        assert [p.events for p in peers if p.hello["pid"] in restored] == [[1, 2]] * 5
+        await leave(*peers)
+
+
+async def test_a_client_is_still_excluded_while_it_moves(cluster: Cluster) -> None:
+    release = asyncio.Event()
+
+    async def disconnected(worker: Worker, conn: SocketIOConnection) -> None:
+        await release.wait()
+
+    async with cluster.running(on_connect=join_news, on_disconnect=disconnected) as (a, b):
+        first = await Peer(a.app).join()
+        old = a.conn.websocket.connection_id
+        second = start(b, **first.claim)
+        await settle()
+        await b.channels.broadcast("news", "its own", exclude=old)
+        await b.channels.broadcast("news", "another")
+        release.set()
+        await settle()
+        assert second.events == ["another"]
+        await leave(second)
 
 
 def test_it_needs_connected_workers() -> None:
