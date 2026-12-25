@@ -39,6 +39,7 @@ from ._backends import (
     translate_pydantic,
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
+from ._fits import Fits, compile_fits
 from ._issues import ValidationIssue, _Invalid, make_issue
 from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode
 from ._nodes import OptionalNode as _OptionalNode
@@ -256,10 +257,28 @@ def _legacy_call(fn: Callable[[], Any], name: str, source: str) -> Any:
         ) from exc
 
 
+def _fits(fits: Fits | None, value: Any) -> bool:
+    try:
+        return fits is not None and fits(value)
+    except Exception:  # noqa: BLE001 — the validator runs next and handles it as always
+        return False
+
+
 class ParamPlan:
     """Base plan: strategy dispatch shared by every parameter source."""
 
-    __slots__ = ("runtime", "node", "strategy", "loc", "route", "field", "error_cls", "source", "name")
+    __slots__ = (
+        "runtime",
+        "node",
+        "strategy",
+        "loc",
+        "route",
+        "field",
+        "error_cls",
+        "source",
+        "name",
+        "fits",
+    )
 
     def __init__(
         self,
@@ -283,6 +302,8 @@ class ParamPlan:
         self.error_cls = error_cls
         self.source = source
         self.name = name
+        #: Warn mode: a quick check that the native validator has nothing to report (JSON bodies).
+        self.fits: Fits | None = None
 
     def native(self, raw: Any) -> Any:
         assert self.node is not None
@@ -334,7 +355,7 @@ class ParamPlan:
             native_issues = self._native_issues(nraw) if self.node is not None else None
             raise self._error(err, native_issues or synthesize_issues(err, self.loc)) from err.__cause__
         if strategy == WARN and self.node is not None:
-            shadow = self._native_issues(nraw)
+            shadow = None if _fits(self.fits, nraw) else self._native_issues(nraw)
             if shadow:
                 self.runtime.warn(self.route, shadow)
         return value
@@ -429,6 +450,8 @@ class JsonPlan(ParamPlan):
         from ..extractors import json_validator
 
         self.inner = inner
+        if self.strategy == WARN and self.node is not None:
+            self.fits = compile_fits(self.node)
         #: The pre-engine validator of ``inner``; ``None`` when it accepts any JSON.
         self._validator = json_validator(inner)
         #: msgspec ``Struct`` bodies decode and validate in one ``msgspec.json.decode``.
@@ -676,7 +699,7 @@ def _legacy_errors(exc: BaseException) -> list[Any]:
 class ItemPlan:
     """Validates WebSocket payloads and inbound ``Stream[T]`` items (same strategies as HTTP)."""
 
-    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type")
+    __slots__ = ("runtime", "node", "strategy", "legacy_adapter", "route", "type", "fits")
 
     def __init__(
         self,
@@ -693,6 +716,7 @@ class ItemPlan:
         self.legacy_adapter = legacy_adapter
         self.route = route
         self.type = tp
+        self.fits = compile_fits(node) if strategy == WARN and node is not None else None
 
     def _legacy(self, data: Any) -> Any:
         adapter = self.legacy_adapter
@@ -736,7 +760,7 @@ class ItemPlan:
                 ]
             raise ItemFailure(found, _legacy_errors(exc), exc) from exc
         if strategy == WARN and self.node is not None:
-            shadow = self._native_issues(data)
+            shadow = None if _fits(self.fits, data) else self._native_issues(data)
             if shadow:
                 self.runtime.warn(self.route, shadow)
         return value

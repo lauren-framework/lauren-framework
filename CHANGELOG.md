@@ -55,6 +55,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `ValidationPolicy(stdlib_models="warn")`, the default, no longer builds a second copy of every dataclass or `TypedDict`
+  JSON body to find out whether it has issues. A check that builds nothing runs first; the validator runs when that check
+  is not sure, so the same warnings are logged.
 - JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
   them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
   built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
