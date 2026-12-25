@@ -2079,6 +2079,10 @@ class DIContainer:
     def singletons(self) -> dict[type, Any]:
         return dict(self._singletons)
 
+    def holds(self, cls: type, instance: Any, request_cache: dict[type, Any]) -> bool:
+        """Whether ``instance`` is what this container or ``request_cache`` keeps for ``cls``."""
+        return self._singletons.get(cls) is instance or request_cache.get(cls) is instance
+
     def set_singleton(self, cls: type, instance: Any) -> None:
         self._singletons[cls] = instance
         self._singletons_initialized.add(cls)

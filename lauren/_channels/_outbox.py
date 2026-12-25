@@ -51,6 +51,9 @@ class Outbox:
         "_warned",
         "_task",
         "_closed",
+        "_deadline",
+        "_watchdog",
+        "_expired",
     )
 
     def __init__(
@@ -72,6 +75,12 @@ class Outbox:
         self._warned = False
         self._task: asyncio.Task[None] | None = None
         self._closed = False
+        #: When the frame being written must have been taken (loop time); ``None`` between frames.
+        self._deadline: float | None = None
+        #: One timer serves every frame: it checks the current deadline when it fires.
+        self._watchdog: asyncio.TimerHandle | None = None
+        #: The watchdog cancelled the writer.
+        self._expired = False
 
     def __len__(self) -> int:
         return len(self._frames)
@@ -108,11 +117,9 @@ class Outbox:
                     frame, self._dropped = self._lagged(self._dropped), 0
                 else:
                     frame = self._frames.popleft()
-                async with asyncio.timeout(self._timeout):
-                    await self._ws.send_frame(frame)
+                await self._send(frame)
         except TimeoutError:
-            self._closed = True
-            self._frames.clear()
+            self._stop()
             logger.warning(
                 "channels: closing connection %s: a frame was not taken within %.1fs",
                 self._ws.connection_id,
@@ -121,15 +128,62 @@ class Outbox:
             await self._ws._abort(CLOSE_SLOW_CONSUMER, _SLOW)
         except Exception as exc:  # the socket went away; the frame loop reports the disconnect
             logger.debug("channels: delivery to %s stopped: %r", self._ws.connection_id, exc)
-            self._closed = True
-            self._frames.clear()
+            self._stop()
         finally:
             if self._task is asyncio.current_task():  # ``_fail`` may have replaced it
                 self._task = None
 
-    def _fail(self) -> None:
+    async def _send(self, frame: Frame) -> None:
+        """``asyncio.timeout(send_timeout)`` around the send, without a timer per frame.
+
+        Nearly every frame is taken at once, so the timer of an earlier frame is left
+        running and moved on when it fires, instead of being cancelled and set again.
+        """
+        loop = asyncio.get_running_loop()
+        self._deadline = loop.time() + self._timeout
+        if self._watchdog is None:
+            self._watchdog = loop.call_at(self._deadline, self._check_deadline)
+        try:
+            await self._ws.send_frame(frame)
+        except asyncio.CancelledError as exc:
+            if self._end_send():
+                raise TimeoutError from exc
+            raise
+        finally:
+            self._end_send()
+
+    def _check_deadline(self) -> None:
+        """The watchdog fired: cancel a writer past its deadline, else look again when it is due."""
+        self._watchdog = None
+        if self._deadline is None:
+            return  # idle: the next frame starts a new timer
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._deadline:
+            self._watchdog = loop.call_at(self._deadline, self._check_deadline)
+        elif self._task is not None:
+            self._expired = True
+            self._task.cancel()
+
+    def _end_send(self) -> bool:
+        """The frame is done with; ``True`` when only the watchdog cancelled it."""
+        self._deadline = None
+        if not self._expired:
+            return False
+        self._expired = False
+        task = asyncio.current_task()
+        return task is not None and task.uncancel() == 0
+
+    def _stop(self) -> None:
+        """Take no more frames; whoever calls this ends the writer itself."""
         self._closed = True
         self._frames.clear()
+        self._deadline = None
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+
+    def _fail(self) -> None:
+        self._stop()
         logger.warning(
             "channels: closing connection %s: slow consumer (%d messages behind)",
             self._ws.connection_id,
@@ -145,8 +199,7 @@ class Outbox:
 
     async def aclose(self) -> None:
         """Discard what is queued and stop writing."""
-        self._closed = True
-        self._frames.clear()
+        self._stop()
         task = self._task
         if task is not None and task is not asyncio.current_task():
             task.cancel()

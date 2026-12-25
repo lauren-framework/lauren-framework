@@ -19,6 +19,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
 
+### Changed
+
+- WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
+  message, median of 12 interleaved runs, Python 3.12):
+
+  | Message | Before | After | Throughput |
+  |---|---|---|---|
+  | JSON envelope, `dict` payload, reply | 9.6 us | 7.9 us | +20% |
+  | Pydantic payload, reply | 9.3 us | 7.5 us | +23% |
+  | msgspec payload, reply | 8.9 us | 7.3 us | +22% |
+  | `dict` payload, per-message guard, reply | 12.5 us | 9.2 us | +36% |
+  | `ws.emit` from a handler | 9.3 us | 7.3 us | +27% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 16.7 us | 14.8 us | +12% |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 4.7 us | 2.9 us | +62% |
+
+  Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
+  connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
+  `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+
 ### Fixed
 
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

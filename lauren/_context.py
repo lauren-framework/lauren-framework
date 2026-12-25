@@ -313,6 +313,41 @@ class RequestContext:
         self._counter = None
         return self
 
+    def _message(self, event: str, handler: str | None) -> RequestContext:
+        """The context of one inbound WebSocket frame, made per frame (the hot path).
+
+        ``self.child("websocket", handler=handler, baggage={"event": event})`` with
+        the connection's DI scope attached.
+        """
+        child = _new(RequestContext)
+        child.kind = "websocket"
+        child.method = self.method
+        child.path = self.path
+        child.route = self.route
+        child.started_at = _now()
+        child.parent = self
+        child.deadline = None
+        child.client_disconnected = False
+        child.timings = None
+        child._baggage = {**self._baggage, "event": event} if self._baggage else {"event": event}
+        child._request_id = None
+        child._trace = _UNSET
+        child._hdr = None
+        child._obs = self._obs
+        child._routed = self._routed
+        labels = self._labels
+        if labels is None:
+            child._labels = (handler, None, None) if handler else None
+        else:
+            child._labels = (handler, labels[1], labels[2]) if handler else labels
+        child._token = None
+        child._error = None
+        child._finished = False
+        child._lease = self._lease
+        child._prefix = self._prefix
+        child._counter = None
+        return child
+
     # -- Lazily resolved values --------------------------------------------
 
     @property
