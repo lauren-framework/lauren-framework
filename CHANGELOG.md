@@ -7,6 +7,40 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Security
+
+- WebSockets: a client that left while `@on_connect` ran, or before the handshake was finished, was never cleaned up. Its
+  socket stayed in its `BroadcastGroup`s and channel topics, its user stayed listed in presence, and its request-scoped
+  providers (such as a database session) were not closed, all until the worker stopped. Affected are all versions up to
+  1.16.1, on ASGI servers that raise when a message is sent to a client that is gone; uvicorn does with `wsproto` and
+  `websockets-sansio`, its default when `websockets` is installed. An attacker only needs to connect and drop the
+  connection again and again, without logging in, if the gateway opens a resource or joins a group before it turns them
+  away. What such a connection holds is now released however it ends: refused by a guard or a policy, failed in
+  `@on_connect` or in the gateway's constructor, cancelled, or cut off by a shutdown. The log shows the error of the
+  application, not the one from telling the client.
+
+    Without an upgrade, wrap the app you give to the server:
+
+    ```python
+    def ignore_failed_close(app):
+        async def wrapped(scope, receive, send):
+            async def tolerant(message):
+                try:
+                    await send(message)
+                except Exception:
+                    if message["type"] != "websocket.close":
+                        raise
+
+            await app(scope, receive, tolerant if scope["type"] == "websocket" else send)
+
+        return wrapped
+    ```
+
+### Fixed
+
+- `StreamingResponse[T]`: when the response could not be started because the client had left, the producer's `finally`
+  block did not run right away.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed

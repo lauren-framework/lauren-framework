@@ -4283,13 +4283,17 @@ async def _send_response(
         )
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
-        )
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": response.status,
+                    "headers": raw_headers,
+                }
+            )
+        except BaseException:  # its producer may have begun already (``StreamingResponse[T]``)
+            await _close_unread_stream(stream)
+            raise
         if head:
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
