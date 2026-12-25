@@ -1,10 +1,18 @@
-"""Content-coding helpers shared by ``gzip`` and ``compression`` (private)."""
+"""Content-coding helpers shared by ``gzip``, ``compression`` and ``decompression`` (private)."""
 
 from __future__ import annotations
 
 import gzip as _gzip
+import importlib
+import sys
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, TypeVar
 
+from ..exceptions import MiddlewareOptionError
 from ..types import Response
+from ._support import as_tuple
+
+_T = TypeVar("_T")
 
 DEFAULT_COMPRESSIBLE = (
     "text/",
@@ -56,3 +64,45 @@ def as_encoded(response: Response, coding: str) -> Response:
 def gzip_bytes(body: bytes, level: int) -> bytes:
     """Compress a whole body; a fixed mtime keeps the output identical for identical bodies."""
     return _gzip.compress(body, compresslevel=level, mtime=0)
+
+
+def import_zstd() -> Any:
+    """The standard library's Zstandard module (Python 3.14) or its backport, with the same API."""
+    try:
+        return importlib.import_module("compression.zstd")
+    except ImportError:
+        return importlib.import_module("backports.zstd")
+
+
+def _missing_library(coding: str) -> str:
+    if coding == "br":
+        return "the 'brotli' package: install lauren with its [brotli] extra, or add brotli>=1.2"
+    if sys.version_info >= (3, 14):
+        return "the standard library's compression.zstd, which this Python was built without"
+    return (
+        "the 'backports.zstd' package on Python 3.13 and older: install lauren with its [zstd] extra, "
+        "or add backports.zstd>=1.0"
+    )
+
+
+def load_algorithms(
+    option: str, algorithms: str | Iterable[str] | None, loaders: Mapping[str, Callable[[], _T]]
+) -> dict[str, _T]:
+    """Load the named algorithms in order; ``None`` takes those whose library is installed."""
+    names = tuple(loaders) if algorithms is None else as_tuple(algorithms)
+    if not names:
+        raise MiddlewareOptionError(f"{option} must name at least one algorithm")
+    loaded: dict[str, _T] = {}
+    for name in names:
+        if name not in loaders:
+            raise MiddlewareOptionError(
+                f"{option}: unknown algorithm {name!r}; use {', '.join(map(repr, loaders))}"
+            )
+        if name in loaded:
+            raise MiddlewareOptionError(f"{option} names {name!r} twice")
+        try:
+            loaded[name] = loaders[name]()
+        except ImportError as exc:
+            if algorithms is not None:
+                raise MiddlewareOptionError(f"{option}: {name!r} needs {_missing_library(name)}") from exc
+    return loaded

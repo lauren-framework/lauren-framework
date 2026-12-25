@@ -473,6 +473,7 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.middlewares.rate_limit",
         "lauren.middlewares.compression",
         "lauren.middlewares.gzip",
+        "lauren.middlewares.decompression",
         "lauren.middlewares.security_headers",
         "lauren.middlewares.request_id",
         "lauren.middlewares.trusted_hosts",

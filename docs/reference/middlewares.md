@@ -14,6 +14,8 @@ them. Every option is keyword-only; an invalid one raises `MiddlewareOptionError
 
 ::: lauren.middlewares.gzip
 
+::: lauren.middlewares.decompression
+
 ::: lauren.middlewares.security_headers
 
 ::: lauren.middlewares.request_id

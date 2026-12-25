@@ -89,6 +89,38 @@ a strong tag: send ``Cache-Control: no-transform`` on resources that rely on it.
 Compressing a secret together with attacker-chosen input in one response can leak the
 secret through its length (BREACH). Do not echo request data next to one.
 
+### `decompression`
+
+Request decompression middleware for gzip, Brotli and Zstandard.
+
+A request whose ``Content-Encoding`` names a supported coding is decoded while the
+application reads it: ``body()``, ``stream()``, ``ByteStream``, multipart uploads and typed
+streams all get the decoded bytes. Nothing is decoded when nothing is read. The application
+sees neither ``Content-Encoding`` nor the compressed ``Content-Length``. As the decoded
+length is not known, the request says ``Transfer-Encoding: chunked`` instead.
+
+**Decompression bombs.** The decoders hand out their output in pieces and stop at the
+limit, so a small body never expands to more than the limit plus one piece. Three more
+limits bound the work and memory of a hostile body:
+
+* the compressed body, and what is between two stacked codings, may have twice the limit
+  plus 64 KiB. Such a body can carry any amount of data that decodes to nothing;
+* a Zstandard window may have 8 MiB, the most RFC 9659 allows for this coding. Without
+  this, a few bytes could reserve 128 MiB. Brotli and gzip windows are at most 16 MiB and
+  32 KiB by design;
+* at most two codings may be stacked.
+
+There is no limit on the ratio: repetitive data reaches a high one honestly, and the
+absolute limit already bounds the damage.
+
+**Which limit counts what.** ``max_bytes`` and Lauren's ``max_body_size`` count
+*decompressed* bytes. ``body_size_limit`` counts what it sees: *compressed* bytes outside
+this middleware (earlier in the list), *decompressed* ones inside it.
+
+**Errors**, in the app's ``error_format``: ``415`` with ``Accept-Encoding`` for a coding that
+is not supported, ``400`` for corrupt or truncated data, ``413`` above a limit. A handler
+that streams may have received a part of the body before a ``400`` or ``413``.
+
 ### `security_headers`
 
 Security-headers middleware.

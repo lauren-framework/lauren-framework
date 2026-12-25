@@ -9,6 +9,7 @@
 | [`rate_limit`](#rate-limiting) | Token bucket per client or your own key, in memory or shared in Redis |
 | [`compression`](#compression) | Compresses responses and streams with Zstandard, Brotli or gzip |
 | [`gzip`](#gzip) | Compresses responses with gzip only; leaves streams alone |
+| [`decompression`](#decompression) | Accepts compressed request bodies, safe against decompression bombs |
 | [`security_headers`](#security-headers) | HSTS, `X-Frame-Options`, `Referrer-Policy` and more; your own CSP |
 | [`request_id`](#request-id) | Creates or passes on `X-Request-ID` |
 | [`trusted_hosts`](#trusted-hosts) | Rejects requests for hosts that are not yours |
@@ -148,8 +149,8 @@ need both.
 
 A middleware that refuses a request answers in the application's `error_format`: the
 `{"error": {...}}` envelope, or `application/problem+json` with `error_format="rfc9457"`. The
-codes are `rate_limited` (429), `untrusted_host` (400), `request_body_too_large` (413) and
-`request_timeout` (504). Exception handlers do not see these responses.
+codes are `rate_limited` (429), `untrusted_host` (400), `request_body_too_large` (413),
+`invalid_compressed_body` (400), `unsupported_content_encoding` (415) and `request_timeout` (504). Exception handlers do not see these responses.
 
 ## Limits of a middleware
 
@@ -351,6 +352,61 @@ gzip(minimum_size=1024, compresslevel=5)
   size can reveal the secret (the BREACH attack). Keep them apart, or send `no-transform`.
 
 All options: [`gzip`](../reference/middlewares.md#lauren.middlewares.gzip).
+
+## Decompression
+
+Accepts request bodies that the client compressed, as telemetry exporters and bulk imports do.
+Without it, handlers get the compressed bytes.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import decompression
+
+decompression()
+```
+
+It decodes `gzip` (also as `x-gzip`), `br` and `zstd`, and two of them on top of each other. The
+[same libraries](#compression) as for `compression` are needed, and `algorithms` narrows the list.
+The body is decoded while your handler reads it, so buffered bodies, streams and multipart uploads
+all work. Your handler sees the headers of a normal request, without `Content-Encoding` and
+`Content-Length`.
+
+### Which limit counts which bytes
+
+A few kilobytes can expand to gigabytes. Decoding therefore stops as soon as the output reaches the
+limit, and the client gets a `413`.
+
+| Limit | Counts |
+|---|---|
+| `max_body_size` of the application or route | Decompressed bytes |
+| `decompression(max_bytes=...)` | Decompressed bytes. Not set: `max_body_size` |
+| `body_size_limit`, before `decompression` in the list | Compressed bytes |
+| `body_size_limit`, after it | Decompressed bytes |
+
+The smallest one wins. To allow larger bodies, raise `max_body_size`; `max_bytes` cannot do that.
+The exception is a typed [`Stream`](typed-streaming.md) body, to which `max_body_size` does not
+apply. There, `max_bytes` alone decides.
+
+The compressed body may have twice the limit plus 64 KiB, as data that decodes to nothing costs
+time too.
+
+### Refused requests
+
+| Status | Code | When |
+|---|---|---|
+| `415` | `unsupported_content_encoding` | Another coding, or more than two. `Accept-Encoding` lists the supported ones |
+| `400` | `invalid_compressed_body` | Corrupt or truncated data, or a Zstandard window above 8 MiB |
+| `413` | `request_body_too_large` | A limit was exceeded |
+
+**Good to know**
+
+- **A handler that reads a stream has already seen the first bytes** when a `400` or `413` occurs.
+  Do not keep a partial result.
+- **Signatures of the raw body.** A middleware that checks one must come before `decompression` in
+  the list. Reading the body there applies `max_body_size` to the compressed bytes too.
+- Large bodies are decoded in a thread, so they do not block other requests.
+
+All options: [`decompression`](../reference/middlewares.md#lauren.middlewares.decompression).
 
 ## Security headers
 

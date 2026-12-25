@@ -12,7 +12,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
   `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
   flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
-- Extras `brotli` and `zstd` install the libraries for it (Python 3.14 has Zstandard built in). There is no new
+- `lauren.middlewares.decompression` accepts request bodies compressed with gzip, Brotli or Zstandard. They are decoded
+  while they are read, and never beyond `max_body_size` or its own `max_bytes`, which count decompressed bytes. Other
+  codings get a `415` that lists the supported ones.
+- Extras `brotli` and `zstd` install the libraries for both (Python 3.14 has Zstandard built in). There is no new
   required dependency.
 
 ### Fixed
