@@ -70,11 +70,11 @@ registry; this preserves backward compatibility and keeps test setup concise.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
 import sys
-from collections.abc import Mapping
+from abc import get_cache_token
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -105,6 +105,7 @@ from ._advanced import (
     ModuleRef,
     OptionalMiss,
     OptionalSpec,
+    lead_flight,
     single_flight,
 )
 from ._overrides import OverridePlan, ProviderOverride
@@ -362,7 +363,7 @@ class DIContainer:
         self._lifecycle_owners: dict[int, Any] = {}
         #: In-flight constructions (single-flight): singleton key, or
         #: ``(id(request_cache), key)`` for a request-scoped provider.
-        self._flights: dict[Any, asyncio.Future[Any]] = {}
+        self._flights: dict[Any, Any] = {}
         #: Keyed bindings by base token, in registration order: ``T -> {key: provider}``.
         self._keyed_index: dict[Any, dict[str, Provider]] = {}
         #: One :class:`ModuleRef` per module (``None`` = app-wide providers).
@@ -1813,22 +1814,26 @@ class DIContainer:
                 return await self._single_flight(provider, _singleton_key, request_cache, framework_values)
         return await self._construct(provider, _singleton_key, request_cache, framework_values)
 
-    async def _single_flight(
+    def _single_flight(
         self,
         provider: Provider,
         key: Any,
         request_cache: dict[Any, Any] | None,
         framework_values: dict[Any, Any],
-    ) -> Any:
+    ) -> Awaitable[Any]:
         """Build a cached provider once, however many callers resolve it at the same time.
 
-        Only the cache-miss path comes here; a cache hit never pays for it.
+        Only the cache-miss path comes here, to be awaited at once; a cache hit never pays for it.
         """
         shared = provider.scope == Scope.SINGLETON
         table = self._singletons if shared else request_cache
         assert table is not None
         # A singleton is one flight per container; a request-scoped instance is one per request cache.
         flight_key = key if shared else (id(request_cache), key)
+        if flight_key not in self._flights:
+            return lead_flight(
+                self._flights, flight_key, self._construct(provider, key, request_cache, framework_values)
+            )
 
         def reentry() -> BaseException:
             name = _describe(provider.cls)
@@ -1838,7 +1843,7 @@ class DIContainer:
                 detail={"cycle": [name, name], "reason": "reentrant_resolution"},
             )
 
-        return await single_flight(
+        return single_flight(
             self._flights,
             flight_key,
             lambda: self._construct(provider, key, request_cache, framework_values),
@@ -1918,10 +1923,11 @@ class DIContainer:
             # implementation is a real Python class. Pick the right
             # one to pass to the constructor.
             target: Any = provider.factory if provider.provider_kind == "class" else provider.cls
-            accepted = _call_shape(provider, target).accepted
+            shape = _call_shape(provider, target)
+            accepted = shape.accepted
             if accepted is not None and not accepted.issuperset(kwargs):
                 kwargs = {name: value for name, value in kwargs.items() if name in accepted}
-            instance = await _construct_class(target, kwargs, field_values, absent)
+            instance = await _construct_class(shape, target, kwargs, field_values, absent)
         else:
             # Function provider: call the factory; the return value IS
             # the dependency. ``await`` if it returns a coroutine.
@@ -3051,7 +3057,7 @@ def _callable_default_map(provider: Provider) -> dict[str, bool]:
 class _CallShape:
     """What building an instance needs to know of a signature."""
 
-    __slots__ = ("key", "accepted", "defaults")
+    __slots__ = ("key", "accepted", "defaults", "not_awaitable")
 
     def __init__(self, target: Any, key: tuple[Any, ...]) -> None:
         self.key = key
@@ -3060,6 +3066,8 @@ class _CallShape:
         self.accepted: frozenset[str] | None = None
         #: Parameter name -> whether it has a default.
         self.defaults: dict[str, bool] = {}
+        #: The ABC cache token for which instances of the class were found not to be awaitable.
+        self.not_awaitable: Any = None
         try:
             parameters = inspect.signature(target).parameters
         except (TypeError, ValueError):
@@ -3107,6 +3115,7 @@ def _call_shape(provider: Provider, target: Any) -> _CallShape:
 
 
 async def _construct_class(
+    shape: _CallShape,
     cls: type,
     kwargs: dict[str, Any],
     field_values: dict[str, Any],
@@ -3145,11 +3154,19 @@ async def _construct_class(
         contract) rather than as a class-body annotation.
     """
     result = cls(**kwargs)
-    if inspect.isawaitable(result):
-        # ``cls(**kwargs)`` returning a coroutine is unusual but
-        # possible if a metaclass ``__call__`` is async. Await it
-        # consistently with the rest of the resolver path.
-        result = await result  # pragma: no cover
+    # ``cls(**kwargs)`` returning a coroutine is unusual but possible if
+    # a metaclass ``__call__`` is async. Await it consistently with the
+    # rest of the resolver path.
+    if type(result) is not cls or result.__class__ is not cls:
+        if inspect.isawaitable(result):
+            result = await result
+    elif shape.not_awaitable != (token := get_cache_token()):
+        # For a plain instance the answer depends on its class only. ``isinstance`` itself
+        # keeps a "no" until some class is registered with an ABC, which changes the token.
+        if inspect.isawaitable(result):
+            result = await result
+        else:
+            shape.not_awaitable = token
 
     # Field injection happens after construction. The class — and any
     # metaclass mediating its construction — has finished its work,

@@ -8,6 +8,7 @@ import functools
 import gc
 import inspect
 import weakref
+from collections.abc import Awaitable
 from typing import Any, Optional
 
 import pytest
@@ -314,3 +315,46 @@ def test_the_class_is_not_touched_and_not_kept_alive():
     gone = use()
     gc.collect()
     assert gone() is None
+
+
+def test_an_awaitable_instance_is_awaited_as_before():
+    @injectable(scope=Scope.REQUEST)
+    class Handler:
+        def __await__(self) -> Any:
+            yield from asyncio.sleep(0).__await__()
+            return "awaited"
+
+    container = _container(Handler)
+    assert [_build(container, Handler) for _ in range(3)] == ["awaited"] * 3
+
+
+def test_a_class_that_becomes_awaitable_for_isinstance_is_noticed():
+    @injectable(scope=Scope.REQUEST)
+    class Handler: ...
+
+    container = _container(Handler)
+    assert isinstance(_build(container, Handler), Handler)
+    Awaitable.register(Handler)
+    assert inspect.isawaitable(Handler())
+    with pytest.raises(TypeError):  # it has no ``__await__``, but it was awaited
+        _build(container, Handler)
+
+
+def test_an_instance_that_claims_another_class_is_asked_each_time():
+    class Coroutine:
+        def __await__(self) -> Any:
+            raise AssertionError("not used")
+
+    @injectable(scope=Scope.REQUEST)
+    class Handler:
+        pretend = False
+
+        @property
+        def __class__(self) -> Any:
+            return Coroutine if Handler.pretend else Handler
+
+    container = _container(Handler)
+    assert type(_build(container, Handler)) is Handler
+    Handler.pretend = True
+    with pytest.raises(TypeError):
+        _build(container, Handler)

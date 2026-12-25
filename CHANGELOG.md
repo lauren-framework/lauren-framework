@@ -21,6 +21,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
   Changing `__signature__` or `__wrapped__` on the `__init__` function itself, or the code of a metaclass's `__call__`,
   no longer does once the signature was read.
+- Building a request-scoped instance makes no `asyncio` future unless a second task asks for the same instance
+  meanwhile, which saves about another quarter of the time.
 
 ## [1.16.0] - 2026-12-25
 
