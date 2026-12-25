@@ -29,10 +29,10 @@ surface (decorators, :class:`WebSocket`, :class:`BroadcastGroup`).
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect as _inspect
 import logging as _stdlib_logging
 import time as _time
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -41,12 +41,14 @@ from typing import Annotated, Any, Awaitable, Callable, Iterable, TypeVar, get_a
 import anyio
 
 from ._context import _CURRENT, RequestContext, ScopeRef
+from ._eager import start_task
 from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_levels, own_metadata, read_metadata
 from ._routing import RouteEntry, Router, raw_routing_path
 from ._routing._compose import describe_conflict
 from ._routing._converters import is_builtin_converter
+from ._modules._routing import register_policy_providers
 from .decorators import (
     USE_ENCODER,
     USE_EXCEPTION_HANDLERS,
@@ -95,7 +97,7 @@ from ._wsproto import (
     negotiate_subprotocol,
 )
 from .signals import WebSocketClosed, WebSocketConnected, WebSocketMessageHandled
-from .types import ExecutionContext, Headers, Scope as DScope
+from .types import CallHandler, ExecutionContext, Headers, Scope as DScope
 from .websockets import (
     WebSocket,
     WebSocketDisconnect,
@@ -661,7 +663,7 @@ def compile_gateways(
         policy_classes = list(class_guards + class_interceptors + connect_guards + connect_interceptors)
         for compiled_message in messages.values():
             policy_classes.extend(compiled_message.guards + compiled_message.interceptors)
-        _register_policy_providers(container, policy_classes)
+        register_policy_providers(container, policy_classes)
 
         compiled = CompiledGateway(
             controller_cls=cls,
@@ -875,24 +877,6 @@ def _denial_reason(app: Any, guard_cls: type) -> str:
             "deny_error of WebSocket guard %s failed; closing without a reason", guard_cls.__name__
         )
         return ""
-
-
-def _register_policy_providers(container: DIContainer, classes: Iterable[type]) -> None:
-    """Register guard and interceptor classes with the container.
-
-    A class named in ``@use_guards`` / ``@use_interceptors`` is auto-marked
-    ``@injectable`` (singleton) and registered without an owning module —
-    exactly what the HTTP compiler does for route guards.
-    """
-    from ._asgi import _ensure_injectable as _ensure_policy_injectable  # noqa: PLC0415
-
-    registered = {p.cls for p in container.all_providers()}
-    for policy_cls in classes:
-        if policy_cls in registered:
-            continue
-        _ensure_policy_injectable(policy_cls)
-        container.register(policy_cls)
-        registered.add(policy_cls)
 
 
 def _iter_ws_controllers(module_graph: Any) -> Iterable[type]:
@@ -1388,6 +1372,7 @@ async def handle_websocket(
         json_encoder=app._json_encoder,
         connection=connection,
     )
+    app._ws_open.add(ws)
     if host_params:
         ws.host_params = dict(host_params)
     if gateway.version is not None:
@@ -1420,28 +1405,29 @@ async def handle_websocket(
 
     logger = app._logger
 
-    # Guards the container keeps for at least this connection (see ``_resolve_guard``).
-    held_guards: dict[type, Any] = {}
+    # Message guards and interceptors the container keeps for at least this connection
+    # (see ``_resolve_policy``).
+    held_policies: dict[type, Any] = {}
 
-    async def _resolve_guard(guard_cls: type) -> Any:
-        """The guard instance ``container.resolve`` answers, without asking it on every frame.
+    async def _resolve_policy(policy_cls: type) -> Any:
+        """The guard or interceptor instance ``container.resolve`` answers, without asking it on every frame.
 
-        Only an instance the container itself keeps under the guard's class (a
+        Only an instance the container itself keeps under its own class (a
         singleton, or one scoped to this connection) is remembered, and only for as
-        long as the container still keeps that one; a transient guard is built per frame.
+        long as the container still keeps that one; a transient one is built per frame.
         """
-        held = held_guards.get(guard_cls)
-        if held is not None and container.holds(guard_cls, held, request_cache):
+        held = held_policies.get(policy_cls)
+        if held is not None and container.holds(policy_cls, held, request_cache):
             return held
-        guard = await container.resolve(
-            guard_cls,
+        policy = await container.resolve(
+            policy_cls,
             request_cache=request_cache,
             framework_values=_fv,
             owning_module=owning_module,
         )
-        if container.holds(guard_cls, guard, request_cache):
-            held_guards[guard_cls] = guard
-        return guard
+        if container.holds(policy_cls, policy, request_cache):
+            held_policies[policy_cls] = policy
+        return policy
 
     def _run_hook(
         fn: Callable[..., Any],
@@ -1520,7 +1506,7 @@ async def handle_websocket(
             request_context=_CURRENT.get(),
         )
         for guard_cls in compiled.guards:
-            guard = await _resolve_guard(guard_cls)
+            guard = await _resolve_policy(guard_cls)
             try:
                 allowed = await guard.can_activate(msg_ctx)
             except HTTPError as denial:
@@ -1539,15 +1525,30 @@ async def handle_websocket(
 
         if not compiled.interceptors:
             return await _invoke_handler()
-        return await apply_interceptors(
-            compiled.interceptors,
-            _invoke_handler,
-            msg_ctx,
-            container=container,
-            request_cache=request_cache,
-            framework_values=_fv,
-            owning_module=owning_module,
-        )
+        chain = CallHandler(_invoke_handler)
+        for interceptor_cls in reversed(compiled.interceptors):
+            chain = _layer(await _resolve_policy(interceptor_cls), msg_ctx, chain)
+        return await chain.handle()
+
+    # ``@on_connect`` completed (a gateway without one: the connection was accepted), so
+    # ``@on_disconnect`` is due, once, however the connection ends.
+    opened = False
+
+    async def _run_on_disconnect() -> None:
+        if gateway.on_disconnect is None:
+            return
+        try:
+            await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
+        except Exception:
+            _stdlib_logging.getLogger("lauren").exception("Error in @on_disconnect handler")
+
+    async def _abandon() -> None:
+        """End a connection that does not reach the message loop."""
+        try:
+            if opened:
+                await _run_on_disconnect()
+        finally:
+            await _release_connection(ws, container, request_cache)
 
     # ---- Guards + @on_connect (+ interceptors) ----
     #
@@ -1559,7 +1560,7 @@ async def handle_websocket(
     # Lazy imports here to avoid circular dependency at module load time:
     #   _ws_runtime → reflect._reader → reflect/__init__.py → reflect._context
     #               → _ws_runtime  [cycle!]
-    from .reflect._composer import apply_guards, apply_interceptors  # noqa: PLC0415
+    from .reflect._composer import _layer, apply_guards, apply_interceptors  # noqa: PLC0415
 
     _effective_guards: tuple[type, ...] = (
         tuple(global_ws_guards or ()) + gateway.guards + gateway.on_connect_guards
@@ -1644,10 +1645,13 @@ async def handle_websocket(
         # --- @on_connect (optionally wrapped by interceptors) ---
         async def _run_connect() -> Any:
             """Run @on_connect + auto-accept; innermost of the interceptor chain."""
+            nonlocal opened
             if gateway.on_connect is not None:
                 await _run_hook(gateway.on_connect, gateway.on_connect_extractions)
+                opened = True
             if ws.connection_state == ws.STATE_CONNECTING:
                 await ws.accept()
+            opened = True
 
         if _effective_interceptors:
             await apply_interceptors(
@@ -1680,10 +1684,10 @@ async def handle_websocket(
             path=path,
             error=type(exc).__name__,
         )
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
     except asyncio.CancelledError:
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         raise
     except ForbiddenError as exc:
         # A topic policy (``lauren.channels``) refused a join in ``@on_connect``.
@@ -1691,25 +1695,27 @@ async def handle_websocket(
             await _reject_failed_connect(ws, send)
         else:
             await ws.close(code=1008, reason=exc.code)
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
     except Exception:
         # Any unexpected error during @on_connect → internal error
         # close. The hook machinery itself shouldn't leak exceptions to
         # the wire, so we log with traceback but send only the code.
         await _reject_failed_connect(ws, send)
-        await _release_connection(ws, container, request_cache)
+        await _abandon()
         return
 
     # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
     accepted = ws_ctx is not None and ws.connected
     signals = ws_ctx._obs.signals if ws_ctx is not None else None
-    if accepted and signals is not None and signals.wants(WebSocketConnected):
-        try:
-            await signals.emit(WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol))
-        except asyncio.CancelledError:  # the frame loop's cleanup is not armed yet
-            await _release_connection(ws, container, request_cache)
-            raise
+
+    def _closed_event(close_code: int | None) -> WebSocketClosed | None:
+        """The event that ends the connection, or ``None`` when nobody is to be told."""
+        if not accepted or signals is None or not signals.wants(WebSocketClosed):
+            return None
+        assert ws_ctx is not None
+        duration = _time.perf_counter() - ws_ctx.started_at
+        return WebSocketClosed(context=ws_ctx, close_code=close_code, duration_s=duration)
 
     # ---- Message dispatch loop ----
 
@@ -1769,6 +1775,7 @@ async def handle_websocket(
             )
 
     disconnect_reason: WebSocketDisconnect | None = None
+    cancelled = False
     limits = gateway.limits if member is None else None
     limiter = (
         RateLimiter(limits.messages_per_second, limits.bucket_capacity)
@@ -1792,14 +1799,18 @@ async def handle_websocket(
         if ws._send_lock is None:
             ws._send_lock = asyncio.Lock()
         runner = _FrameRunner(gateway, ws, _run_hook, _on_frame_error)
-    if heartbeat_interval:
-        ws._heartbeat_ack = asyncio.Event()
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
-        )
     try:
+        if accepted and signals is not None and signals.wants(WebSocketConnected):
+            await signals._emit_to_all(
+                WebSocketConnected(context=ws_ctx, subprotocol=ws._negotiated_subprotocol)
+            )
+        if heartbeat_interval:
+            ws._heartbeat_ack = asyncio.Event()
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
+            )
         with anyio.CancelScope() as ws._read_scope:  # ``ws._abort`` ends a loop waiting for its peer
-            while ws.connected:
+            while ws.connected and ws._ending is None:
                 try:
                     if reader is not None:
                         received = await reader.next()
@@ -1844,52 +1855,61 @@ async def handle_websocket(
                     await _on_frame_error(exc)
                 finally:
                     ws._busy = False
+        if ws._ending is not None and ws.connected:  # the app is shutting down
+            if runner is not None:
+                await runner.finish()
+            try:
+                await ws.close(*ws._ending)
+            except Exception:
+                pass  # the transport is gone; the connection counts as closed
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
         try:
-            # The heartbeat and the reader's stop watcher end with the loop.
-            if reader is not None:
-                reader.close()
-            if heartbeat_task is not None:
-                heartbeat_task.cancel()
-                await asyncio.gather(heartbeat_task, return_exceptions=True)
-            # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
-            if runner is not None:
-                await runner.close()
-            # ---- @on_disconnect + scope cleanup ----
             try:
-                if gateway.on_disconnect is not None:
-                    await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
-            except Exception:
-                import logging as _logging
-
-                _logging.getLogger("lauren").exception("Error in @on_disconnect handler")
-            # If the loop exited without peer disconnect, ensure we emitted
-            # a close frame so the client doesn't hang.
-            if ws.connected:
-                try:
-                    await ws.close(code=1000)
-                except Exception:
-                    pass
+                # The heartbeat and the reader's stop watcher end with the loop.
+                if reader is not None:
+                    reader.close()
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
+                # In-flight frames are cancelled and drained before ``@on_disconnect`` runs.
+                if runner is not None:
+                    await runner.close()
+                # ---- @on_disconnect + scope cleanup ----
+                await _run_on_disconnect()
+                # If the loop exited without peer disconnect, ensure we emitted
+                # a close frame so the client doesn't hang.
+                if ws.connected:
+                    try:
+                        await ws.close(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
+                    except Exception:
+                        pass
+            finally:
+                await _release_connection(ws, container, request_cache)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await _release_connection(ws, container, request_cache)
-
-        # Publish the disconnect code on the app logger for observability.
-        close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
-        logger.log(
-            f"WebSocket closed {path} code={close_code}",
-            context="WebSocket",
-            path=path,
-            code=close_code,
-        )
-        if accepted and signals is not None and signals.wants(WebSocketClosed):
-            assert ws_ctx is not None
-            await signals.emit(
-                WebSocketClosed(
-                    context=ws_ctx,
-                    close_code=close_code,
-                    duration_s=_time.perf_counter() - ws_ctx.started_at,
-                )
+            # Reached even when the cleanup itself was cancelled.
+            close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
+            if close_code is None and cancelled:
+                close_code = ws._ending[0] if ws._ending is not None else _CANCELLED_CLOSE_CODE
+            # Publish the disconnect code on the app logger for observability.
+            logger.log(
+                f"WebSocket closed {path} code={close_code}",
+                context="WebSocket",
+                path=path,
+                code=close_code,
             )
+            closed = _closed_event(close_code)
+            if closed is not None:
+                assert signals is not None
+                if cancelled:
+                    signals.emit_sync(closed)  # a listener must not hold up the cancellation
+                else:
+                    await signals._emit_to_all(closed)
 
 
 async def _serve_shared(
@@ -2040,6 +2060,9 @@ async def _serve_shared(
             await session.close(ws.close_code or 1006, cancel=cancelled)
 
 
+#: The close code of a connection whose task was cancelled: "going away" (RFC 6455 §7.4.1).
+_CANCELLED_CLOSE_CODE = 1001
+
 #: ``_Reader.next`` result: no frame arrived within ``idle_timeout``.
 _IDLE: Any = object()
 
@@ -2118,16 +2141,36 @@ async def _heartbeat_loop(
         return
 
 
+class _Lane(asyncio.Lock):
+    """The lock of one ordering lane; ``users`` counts the frames that hold it or wait for it."""
+
+    users = 0
+
+
+class _Pending:
+    """A frame between being read and being done."""
+
+    __slots__ = ("frame", "task", "cancelled")
+
+    def __init__(self, frame: InboundFrame) -> None:
+        self.frame = frame
+        #: The task handling the frame, once it has begun to.
+        self.task: asyncio.Task[Any] | None = None
+        self.cancelled = False
+
+
 class _FrameRunner:
     """Runs a connection's frames concurrently (``WsConcurrency(max_in_flight > 1)``).
 
     The frame loop only reads and decodes: a control frame (``$cancel``,
-    heartbeats) is acted on at once, any other frame goes into a queue as long
-    as the reader's lookahead (``max_in_flight`` frames) allows — beyond that the
-    loop stops reading, so the transport pushes back instead of the server
-    buffering. A pump task starts each queued frame as soon as one of
-    ``max_in_flight`` slots is free. Frames in the same ordering lane take a
-    per-lane lock in arrival order, so they run strictly one after another.
+    heartbeats) is acted on at once, any other frame starts its task as soon as
+    one of ``max_in_flight`` slots is free. Behind them waits a lookahead of
+    ``max_in_flight + 1`` frames; beyond that the loop stops reading, so the
+    transport pushes back instead of the server buffering. A frame that ends
+    hands its slot to the oldest waiting one. Frames in the same ordering lane
+    take a per-lane lock in arrival order, so they run strictly one after another;
+    a lane exists only while a frame uses it. Everything kept here is bounded by the
+    frames in flight, whatever ordering keys and refs the client sends.
     ``close`` cancels everything still running and waits ``drain_timeout``.
     """
 
@@ -2145,17 +2188,16 @@ class _FrameRunner:
         self._run_hook = run_hook
         self._on_error = on_error
         self._concurrency = concurrency
-        self._queue: asyncio.Queue[InboundFrame] = asyncio.Queue(maxsize=concurrency.max_in_flight)
-        self._slots = asyncio.Semaphore(concurrency.max_in_flight)
-        self._lanes: dict[Any, asyncio.Lock] = {}
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._by_ref: dict[Any, asyncio.Task[None]] = {}
-        self._queued: set[Any] = set()
-        self._cancelled: set[Any] = set()
-        self._pump_task = asyncio.create_task(self._pump())
+        self._lookahead = concurrency.max_in_flight + 1
+        self._waiting: deque[_Pending] = deque()
+        #: Set while the frame loop waits for the lookahead to have room.
+        self._room: asyncio.Future[None] | None = None
+        self._lanes: dict[Any, _Lane] = {}
+        self._tasks: dict[asyncio.Task[None], _Pending] = {}
+        self._closed = False
 
     async def feed(self, msg: dict[str, Any]) -> None:
-        """Decode one received message; run control frames now, queue everything else."""
+        """Decode one received message; run control frames now, start or queue everything else."""
         data = msg.get("bytes")
         if data is not None:
             frame: Any = InboundFrame(BINARY_EVENT, data, None, True, data)
@@ -2172,63 +2214,72 @@ class _FrameRunner:
                 else:
                     await _handle_control(self._ws, frame)
                 return
-        if frame.ref is not None:
-            self._queued.add(frame.ref)
-        await self._queue.put(frame)
+        pending = _Pending(frame)
+        if len(self._waiting) >= self._lookahead:
+            self._room = asyncio.get_running_loop().create_future()
+            try:
+                await self._room
+            finally:
+                self._room = None
+        if len(self._tasks) < self._concurrency.max_in_flight:
+            self._start(pending)  # nothing waits while a slot is free
+        else:
+            self._waiting.append(pending)
 
     def cancel(self, ref: Any) -> None:
-        """Cancel the frame with this ``ref``, running or still queued; an unknown ref is ignored."""
-        task = self._by_ref.get(ref)
-        if task is not None:
-            self._cancelled.add(ref)
-            task.cancel()
-        elif ref in self._queued:
-            self._cancelled.add(ref)
+        """Cancel the frame with this ``ref``, running or still queued; an unknown ref is ignored.
 
-    async def _pump(self) -> None:
-        while True:
-            frame = await self._queue.get()
-            await self._slots.acquire()
-            ref = frame.ref
-            self._queued.discard(ref)
-            if ref is not None and ref in self._cancelled:
-                self._cancelled.discard(ref)
-                self._slots.release()
-                await self._reply_cancelled(frame)
-                continue
-            try:
-                lane = self._concurrency.lane(frame.event, frame.data)
-            except Exception as exc:
-                self._slots.release()
-                await self._on_error(exc)
-                continue
-            task = asyncio.create_task(self._run(frame, self._lane_lock(lane)))
-            self._tasks.add(task)
-            if ref is not None:
-                self._by_ref[ref] = task
-            task.add_done_callback(functools.partial(self._finished, ref=ref))
+        When a client reuses the ref of a frame that is not done, the older frame is the one cancelled.
+        """
+        if ref is None:
+            return
+        for pending in (*self._tasks.values(), *self._waiting):
+            if pending.frame.ref == ref:
+                pending.cancelled = True
+                if pending.task is not None:
+                    pending.task.cancel()
+                return  # one that has not begun to run answers when its turn comes
 
-    def _lane_lock(self, lane: Any) -> asyncio.Lock | None:
-        if lane is None:
-            return None
-        return self._lanes.setdefault(lane, asyncio.Lock())
+    def _start(self, pending: _Pending) -> None:
+        """Run a frame in a task of its own; a handler that never waits is done when this returns."""
+        task = start_task(self._run(pending))
+        if not task.done():
+            self._tasks[task] = pending
+            task.add_done_callback(self._finished)
 
-    def _finished(self, task: asyncio.Task[None], *, ref: Any) -> None:
-        self._tasks.discard(task)
-        if ref is not None and self._by_ref.get(ref) is task:
-            del self._by_ref[ref]
-        self._cancelled.discard(ref)
-        self._slots.release()
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.pop(task, None)
+        if self._closed:
+            return
+        while self._waiting and len(self._tasks) < self._concurrency.max_in_flight:
+            self._start(self._waiting.popleft())
+        if self._room is not None and not self._room.done():
+            self._room.set_result(None)
 
-    async def _run(self, frame: InboundFrame, lane: asyncio.Lock | None) -> None:
+    async def _run(self, pending: _Pending) -> None:
+        frame = pending.frame
+        if pending.cancelled:
+            await self._reply_cancelled(frame)
+            return
+        pending.task = asyncio.current_task()  # from here on ``$cancel`` interrupts it
         try:
-            if lane is None:
+            key = self._concurrency.lane(frame.event, frame.data)
+            if key is None:
                 await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
-            else:
+                return
+            lane = self._lanes.get(key)
+            if lane is None:
+                lane = self._lanes[key] = _Lane()
+            lane.users += 1
+            try:
                 async with lane:
                     await _dispatch_frame(self._gateway, self._run_hook, frame, self._ws)
+            finally:
+                lane.users -= 1
+                if not lane.users:  # nothing awaits in between, so a new frame never misses this one
+                    self._lanes.pop(key, None)
         except asyncio.CancelledError:
-            if frame.ref is None or frame.ref not in self._cancelled:
+            if not pending.cancelled:
                 raise  # the connection is closing, not a ``$cancel``
             await self._reply_cancelled(frame)
         except WebSocketDisconnect:
@@ -2247,10 +2298,18 @@ class _FrameRunner:
             _coded_error("cancelled", "the frame was cancelled", {"event": frame.event}),
         )
 
+    async def finish(self) -> None:
+        """Wait until every frame read so far has run."""
+        while self._tasks:  # a finished frame starts the oldest waiting one
+            await asyncio.wait(self._tasks)
+
     async def close(self) -> None:
-        """Cancel the pump and every running frame, then wait up to ``drain_timeout`` for them."""
-        self._pump_task.cancel()
-        tasks = [self._pump_task, *self._tasks]
+        """Drop the waiting frames, cancel every running one, wait up to ``drain_timeout`` for them."""
+        self._closed = True
+        self._waiting.clear()
+        tasks = tuple(self._tasks)
+        if not tasks:
+            return
         for task in tasks:
             task.cancel()
         _done, pending = await asyncio.wait(tasks, timeout=self._concurrency.drain_timeout)

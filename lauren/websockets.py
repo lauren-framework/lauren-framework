@@ -59,6 +59,7 @@ from typing import (
     TypeVar,
 )
 
+from .decorators import WS_CONTROLLER_META
 from .exceptions import (
     DecoratorUsageError,
     LaurenError,
@@ -83,6 +84,7 @@ from ._wsproto import (
     WsReply,
     emits,
 )
+from ._ws_shutdown import WsShutdown
 from .types import ClientInfo, Headers, State
 
 from ._validation import is_pydantic_model as _is_pydantic_model  # noqa: F401
@@ -102,7 +104,6 @@ _NO_DATA: Any = object()
 # ---------------------------------------------------------------------------
 
 
-WS_CONTROLLER_META = "__lauren_ws_controller__"
 WS_ROUTE_META = "__lauren_ws_route__"
 WS_ON_CONNECT = "__lauren_ws_on_connect__"
 WS_ON_DISCONNECT = "__lauren_ws_on_disconnect__"
@@ -625,6 +626,8 @@ class WebSocket(UrlAccess):
         self._outbox: Any = None
         #: Cancels the runtime's frame loop while it waits for a frame (see :meth:`_abort`).
         self._read_scope: Any = None
+        #: ``(code, reason)`` once the app asked the frame loop to end (see :meth:`_end`).
+        self._ending: tuple[int, str] | None = None
         #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
         self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
@@ -947,6 +950,13 @@ class WebSocket(UrlAccess):
             )
         finally:
             self._state_code = self.STATE_CLOSED
+
+    def _end(self, code: int, reason: str) -> None:
+        """Ask the frame loop to close the connection: now, or after the frame it is handling."""
+        if self._ending is None:
+            self._ending = (code, reason)
+        if self._read_scope is not None and not self._busy:
+            self._read_scope.cancel()
 
     async def _abort(self, code: int, reason: str) -> None:
         """Close a connection whose peer may not be reading, from outside its frame loop.
@@ -1338,6 +1348,7 @@ __all__ = [
     "WsConcurrency",
     "WsEmitMeta",
     "WsLimits",
+    "WsShutdown",
     "WsProtocol",
     "WsReply",
     # Errors

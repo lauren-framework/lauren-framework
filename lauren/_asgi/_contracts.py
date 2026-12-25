@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any, Callable, Union, get_args, get_origin
 
-from .._pagination._openapi import page_type
+from .._optional import page_type
 from .._schema._compiler import TypeCompiler, split_annotated, type_name
 from .._schema._contract import Projector, build_projector
 from .._schema._issues import ValidationIssue, _Invalid, make_issue

@@ -23,8 +23,8 @@ from __future__ import annotations
 import argparse
 import datetime
 import decimal
-import difflib
 import enum
+import functools
 import inspect
 import os
 import pathlib
@@ -36,11 +36,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, TextIO, Union, get_args, get_origin
 
 from .._config._coerce import CoercionError, coerce, type_name
-from .._discovery import ARGUMENT, DiscoveredMethod, DiscoveryIndex, PlanParam
+from .._discovery import ARGUMENT, DiscoveryIndex, PlanParam
 from .._scheduling._context import bound_logger
 from ..exceptions import DecoratorUsageError, DuplicateBindingError, UnresolvableParameterError
 from ._context import CommandContext, CommandInfo, CommandParameter, _write
 from ._meta import COMMAND_META, CommandMeta, Opt
+from ._registry import CommandRegistry
+from ._types import CommandOutcome, CompiledCommand, PreparedCommand
 
 if TYPE_CHECKING:
     from .._asgi import LaurenApp
@@ -465,178 +467,6 @@ def _parse(parser: _Parser, specs: tuple[_ArgSpec, ...], argv: Sequence[str]) ->
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class CompiledCommand:
-    """One command: metadata, discovered method, argument specs and parser."""
-
-    meta: CommandMeta
-    entry: DiscoveredMethod
-    specs: tuple[_ArgSpec, ...]
-    parser: _Parser
-    info: CommandInfo
-    option_strings: frozenset[str]
-
-    def parse(self, argv: Sequence[str]) -> dict[str, Any]:
-        """Parse ``argv``; raises ``_HelpRequested`` / ``_UsageError``."""
-        return _parse(self.parser, self.specs, argv)
-
-    def format_help(self) -> str:
-        return self.parser.format_help()
-
-
-@dataclass(frozen=True, slots=True)
-class CommandOutcome:
-    """What :meth:`CommandRegistry.run` reports back to a runner."""
-
-    exit_code: int
-    value: Any = None
-    exception: BaseException | None = None
-
-
-class CommandRegistry:
-    """The commands of one app, by name and alias (built once per app)."""
-
-    __slots__ = ("_commands", "_aliases")
-
-    def __init__(
-        self, commands: dict[str, CompiledCommand] | None = None, aliases: dict[str, str] | None = None
-    ) -> None:
-        self._commands: dict[str, CompiledCommand] = dict(commands or {})
-        self._aliases: dict[str, str] = dict(aliases or {})
-
-    def lookup(self, name: str) -> CompiledCommand | None:
-        """The command called ``name`` (or aliased so), else ``None``."""
-        found = self._commands.get(name)
-        if found is None and name in self._aliases:
-            found = self._commands[self._aliases[name]]
-        return found
-
-    def infos(self, *, include_hidden: bool = False) -> tuple[CommandInfo, ...]:
-        """Every command's :class:`CommandInfo`, sorted by name."""
-        return tuple(
-            command.info
-            for name, command in sorted(self._commands.items())
-            if include_hidden or not command.meta.hidden
-        )
-
-    def unknown(self, name: str) -> str:
-        """The message for an unknown command name (with close matches)."""
-        visible = [n for n, c in self._commands.items() if not c.meta.hidden]
-        visible += [a for a, n in self._aliases.items() if not self._commands[n].meta.hidden]
-        close = difflib.get_close_matches(name, visible, n=3)
-        if close:
-            return f"unknown command {name!r}; did you mean {', '.join(repr(c) for c in close)}?"
-        known = (
-            ", ".join(sorted(n for n, c in self._commands.items() if not c.meta.hidden)) or "none declared"
-        )
-        return f"unknown command {name!r} (known commands: {known})"
-
-    def prepare(
-        self, name: str, argv: Sequence[str], *, stdout: TextIO, stderr: TextIO
-    ) -> PreparedCommand | CommandOutcome:
-        """Look up ``name`` and parse ``argv`` without touching the app.
-
-        Returns a :class:`PreparedCommand`, or the final :class:`CommandOutcome`
-        for an unknown command (2), ``--help`` (0, help on ``stdout``) and a
-        usage error (2, usage on ``stderr``). ``--yes`` / ``--verbose`` in
-        ``argv`` are runner flags unless the command declares those options.
-        """
-        command = self.lookup(name)
-        if command is None:
-            _write(stderr, self.unknown(name) + "\n")
-            return CommandOutcome(2)
-        args, assume_yes, verbose = _split_runner_flags(command, argv)
-        try:
-            arguments = command.parse(args)
-        except _HelpRequested:
-            _write(stdout, command.format_help())
-            return CommandOutcome(0)
-        except _UsageError as exc:
-            _write(stderr, f"{command.parser.format_usage()}{command.parser.prog}: error: {exc.message}\n")
-            return CommandOutcome(2)
-        return PreparedCommand(command, tuple(args), arguments, assume_yes, verbose)
-
-    async def execute(
-        self,
-        app: LaurenApp,
-        prepared: PreparedCommand,
-        *,
-        stdout: TextIO,
-        stderr: TextIO,
-        stdin: TextIO | None = None,
-        interactive: bool = False,
-        assume_yes: bool = False,
-        verbose: bool = False,
-    ) -> CommandOutcome:
-        """Run a prepared command in a fresh operation scope (the app must be started).
-
-        Command failures become exit codes and are never raised;
-        ``asyncio.CancelledError`` propagates after the scope is torn down.
-        """
-        command = prepared.command
-        verbose = verbose or prepared.verbose
-        ctx = CommandContext(
-            name=command.meta.name,
-            argv=prepared.argv,
-            stdout=stdout,
-            stderr=stderr,
-            stdin=stdin,
-            interactive=interactive,
-            assume_yes=assume_yes or prepared.assume_yes,
-            log=bound_logger(app.logger, f"Command:{command.meta.name}", command=command.meta.name),
-        )
-        try:
-            value = await _invoke(app, command, ctx, prepared.arguments)
-        except SystemExit as exc:
-            return CommandOutcome(_exit_code(exc.code, stderr))
-        except Exception as exc:
-            if verbose:
-                _write(stderr, "".join(traceback.format_exception(exc)))
-            else:
-                _write(stderr, f"error: {type(exc).__name__}: {exc} (run with --verbose for the traceback)\n")
-            return CommandOutcome(1, None, exc)
-        return _render_value(value, app, stdout, stderr)
-
-    async def run(
-        self,
-        app: LaurenApp,
-        name: str,
-        argv: Sequence[str],
-        *,
-        stdout: TextIO,
-        stderr: TextIO,
-        stdin: TextIO | None = None,
-        interactive: bool = False,
-        assume_yes: bool = False,
-        verbose: bool = False,
-    ) -> CommandOutcome:
-        """:meth:`prepare` then :meth:`execute`."""
-        prepared = self.prepare(name, argv, stdout=stdout, stderr=stderr)
-        if isinstance(prepared, CommandOutcome):
-            return prepared
-        return await self.execute(
-            app,
-            prepared,
-            stdout=stdout,
-            stderr=stderr,
-            stdin=stdin,
-            interactive=interactive,
-            assume_yes=assume_yes,
-            verbose=verbose,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedCommand:
-    """A command whose ``argv`` parsed cleanly (``CommandRegistry.prepare``)."""
-
-    command: CompiledCommand
-    argv: tuple[str, ...]
-    arguments: dict[str, Any]
-    assume_yes: bool
-    verbose: bool
-
-
 def _split_runner_flags(command: CompiledCommand, argv: Sequence[str]) -> tuple[list[str], bool, bool]:
     args: list[str] = []
     assume_yes = verbose = False
@@ -651,6 +481,59 @@ def _split_runner_flags(command: CompiledCommand, argv: Sequence[str]) -> tuple[
         else:
             args.append(token)
     return args, assume_yes, verbose
+
+
+def prepare_command(
+    command: CompiledCommand, argv: Sequence[str], *, stdout: TextIO, stderr: TextIO
+) -> PreparedCommand | CommandOutcome:
+    """Parse ``argv`` for ``command`` (see :meth:`CommandRegistry.prepare`)."""
+    args, assume_yes, verbose = _split_runner_flags(command, argv)
+    try:
+        arguments = command.parse(args)
+    except _HelpRequested:
+        _write(stdout, command.format_help())
+        return CommandOutcome(0)
+    except _UsageError as exc:
+        _write(stderr, f"{command.parser.format_usage()}{command.parser.prog}: error: {exc.message}\n")
+        return CommandOutcome(2)
+    return PreparedCommand(command, tuple(args), arguments, assume_yes, verbose)
+
+
+async def execute_command(
+    app: LaurenApp,
+    prepared: PreparedCommand,
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+    stdin: TextIO | None,
+    interactive: bool,
+    assume_yes: bool,
+    verbose: bool,
+) -> CommandOutcome:
+    """Run ``prepared`` in a fresh operation scope (see :meth:`CommandRegistry.execute`)."""
+    command = prepared.command
+    verbose = verbose or prepared.verbose
+    ctx = CommandContext(
+        name=command.meta.name,
+        argv=prepared.argv,
+        stdout=stdout,
+        stderr=stderr,
+        stdin=stdin,
+        interactive=interactive,
+        assume_yes=assume_yes or prepared.assume_yes,
+        log=bound_logger(app.logger, f"Command:{command.meta.name}", command=command.meta.name),
+    )
+    try:
+        value = await _invoke(app, command, ctx, prepared.arguments)
+    except SystemExit as exc:
+        return CommandOutcome(_exit_code(exc.code, stderr))
+    except Exception as exc:
+        if verbose:
+            _write(stderr, "".join(traceback.format_exception(exc)))
+        else:
+            _write(stderr, f"error: {type(exc).__name__}: {exc} (run with --verbose for the traceback)\n")
+        return CommandOutcome(1, None, exc)
+    return _render_value(value, app, stdout, stderr)
 
 
 async def _invoke(
@@ -750,8 +633,8 @@ def compile_commands(discovery: DiscoveryIndex) -> CommandRegistry:
             commands[meta.name] = CompiledCommand(
                 meta=meta,
                 entry=entry,
-                specs=specs,
                 parser=parser,
+                parse=functools.partial(_parse, parser, specs),
                 info=CommandInfo(
                     name=meta.name,
                     aliases=meta.aliases,

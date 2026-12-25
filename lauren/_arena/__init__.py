@@ -54,6 +54,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+#: Attribute ``LaurenApp.handle`` sets on each ``Request``: the arena lease
+#: holding the request's DI cache and framework values. ``Request.reset``
+#: clears it with the rest of ``__dict__`` when the object is reused.
+LEASE_ATTR = "_lauren_lease"
+
 
 # ---------------------------------------------------------------------------
 # Leased allocation bundle
@@ -330,6 +335,7 @@ class _ArenaStats:
 
 
 __all__ = [
+    "LEASE_ATTR",
     "RequestAllocation",
     "RequestArena",
 ]

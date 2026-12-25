@@ -39,9 +39,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
   and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
   imported.
+- `103 Early Hints`: `await request.send_early_hints(Link.preload("/app.css", as_="style"))` tells the browser what to
+  load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
+  needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
+  `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
+- `ws_shutdown=WsShutdown(code=1001, reason=..., grace=5.0, spread=0.0)` on `LaurenFactory.create` and `Lauren(...)`:
+  how WebSocket connections end when the app shuts down. `app.close_websockets()` and
+  `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
+  (`docs/guides/websockets.md`).
 
 ### Changed
 
+- `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
+  used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
   (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
 
@@ -79,8 +89,57 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   (`Invalid namespace`), and ignores the other packets of that namespace. It used to repeat the root namespace's
   `CONNECT`, which left official clients waiting, and to pass such events to the root controller.
 
+- Concurrent WebSocket frames, message interceptors and channel fan-out cost less CPU. Median of 12 interleaved runs of
+  `benches/ws_throughput.py` (in process, no network, CPU time), on top of the change above:
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 15.7 us | 9.4 us | -40% | 16.5 us | 15.4 us | -7% |
+  | `WsConcurrency(max_in_flight=8)`, no lane | 14.9 us | 8.9 us | -41% | 15.4 us | 14.4 us | -7% |
+  | `Channels.broadcast` to 100 connections, per frame | 2.76 us | 2.06 us | -25% | 3.5 us | 3.5 us | none |
+  | one message interceptor | 10.6 us | 9.8 us | -8% | 12.1 us | 11.2 us | -7% |
+
+  On Python 3.12+ a concurrent frame's handler, and the task that writes a broadcast to a connection, run at once up to
+  their first wait instead of on the event loop's next turn. A handler that never waits has therefore answered before
+  the next frame is read, so a `$cancel` sent right behind such a frame finds nothing to cancel. Order, limits,
+  `send_timeout`, slow-consumer handling and shutdown are unchanged, and an idle connection still holds no writer task.
+- `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
+  stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
+  static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
+  an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
+  modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
+  the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
+  once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
+  the option types passed as `localns`.
+- `import lauren` no longer loads an installed pydantic. It loads when the app first needs it (its own models, a
+  streamed response or `PydanticEncoder()`), and by the end of startup. With pydantic installed, `import lauren` goes
+  from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
+  without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
+  now loads the form parser at startup instead of on its first request.
+
 ### Fixed
 
+- A gateway with `WsConcurrency(ordering_key=...)` kept a lock for every key a client had used until the connection
+  closed, so a client sending ever new keys grew the server's memory. A lane now ends with its last frame.
+- With `WsConcurrency`, `$cancel` for a `ref` that the client had reused while its first frame was still running could
+  cancel the second frame too and leave the first one unanswered. It now cancels the older frame only.
+- `install_signal_handlers(app)` warns (`RuntimeWarning`) when it replaces a server's signal handlers, as under uvicorn:
+  the app stops on SIGTERM and the server keeps running. The warning names the fix, `hand_over=True`. With
+  `hand_over=True`, the Ctrl-C handler of `asyncio.run()` is no longer taken for a server's.
+- `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
+  the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
+  and when an interceptor failed after `@on_connect`.
+- `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
+  `asyncio.eager_task_factory`.
+- `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
+  cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
+  cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
+  `WebSocketClosed` listener no longer holds up the cancellation: async listeners then run as tasks of their own.
+- `@app.get` and the other route decorators of `Lauren` no longer modify a function whose first parameter is `self`. It
+  was renamed and given the route's metadata, and registering it on two routes failed at startup with
+  `RouterConflictError`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and
