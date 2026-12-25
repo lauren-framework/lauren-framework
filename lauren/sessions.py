@@ -53,7 +53,7 @@ the session.
 
 from __future__ import annotations
 
-from .exceptions import SessionConfigError
+from .exceptions import SessionConfigError, SessionUnavailableError
 from ._sessions import (
     InMemoryRevocationStore,
     InMemorySessionStore,
@@ -77,4 +77,5 @@ __all__ = [
     "RevocationStore",
     "InMemoryRevocationStore",
     "SessionConfigError",
+    "SessionUnavailableError",
 ]

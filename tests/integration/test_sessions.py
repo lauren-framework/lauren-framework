@@ -350,7 +350,7 @@ class FlakyStore(InMemorySessionStore):
 
 
 class TestStoreOutage:
-    def test_store_failure_is_logged_and_rendered_as_internal_error(self):
+    def test_store_failure_is_logged_and_rendered_as_unavailable(self):
         from lauren.logging import InMemoryLogger, LogLevel
 
         store = FlakyStore()
@@ -367,17 +367,13 @@ class TestStoreOutage:
 
         store.down = True
         r = client.get("/session/visits", cookies={COOKIE: cookie})
-        assert r.status_code == 500
-        assert r.json()["error"]["code"] == "internal_error"
-        assert r.json()["error"]["detail"] == {"type": "ConnectionError"}
+        assert r.status_code == 503
+        assert r.json()["error"]["code"] == "session_unavailable"
+        assert "backend" not in r.text
         assert r.header("connection") is None
-        logged = [
-            rec
-            for rec in log.records
-            if rec.extra.get("error") == "ConnectionError" and "origin" in rec.extra
-        ]
+        logged = [rec for rec in log.records if rec.extra.get("error") == "ConnectionError"]
         assert len(logged) == 1
-        assert logged[0].extra["origin"] == "global middleware _SessionEngine"
+        assert "session backend unavailable" in logged[0].message
 
 
 # ---------------------------------------------------------------------------

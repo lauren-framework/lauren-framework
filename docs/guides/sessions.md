@@ -272,6 +272,32 @@ user's session.
 
 ---
 
+### When a store fails
+
+While the session store or the revocation store cannot be reached, nobody knows whether a cookie is still
+valid. lauren then logs nobody in and nobody out:
+
+| Situation | The client gets |
+|---|---|
+| The route does not use the session | The normal response; the cookie stays |
+| A handler declares `session: Session`, or a guard or middleware reads `request.state.session` | `503` (`session_unavailable`); a handler that declares it does not run |
+| A changed session cannot be saved | `503`, although the handler has run |
+| `rolling=True` cannot renew the lifetime of an unchanged session | The normal response, without a new cookie |
+| `session.invalidate()` cannot end the session | `503`; the cookie stays, so the client can try again |
+| `session.regenerate_id()` cannot save the new session or delete the old one | `503`; the old session stays |
+
+Every use of such a session raises `SessionUnavailableError`, also `bool(session)`, `"key" in session` and
+`session.is_new`. Only `repr(session)` works. The cause is in the log, at most once a minute for each kind of failure,
+and never in the response. The session is loaded for every request that has a cookie, so a store that hangs
+delays all of these until its client gives up: set a short timeout there.
+
+A stored session that the serializer cannot decode counts as an invalid cookie: the visitor gets a new session
+and has to log in again. If your serializer needs a service, for example for a key, let its connection
+and timeout errors through, or raise your own error `from` them. They then give a `503`. In a session store of your own,
+return `None` from `load` for data you cannot decode: any error it raises is a `503`.
+
+---
+
 ## Login, logout, and session fixation
 
 At a privilege change (login), call `regenerate_id()` **before** writing the new

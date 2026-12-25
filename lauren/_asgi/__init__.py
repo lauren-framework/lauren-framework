@@ -196,6 +196,7 @@ from ..types import (
     ServerInfo,
 )
 from .._sessions import Session as _SessionType, configure_sessions
+from .._sessions._outage import require_session
 from .._pagination._base import PageResponse as _PageResponse
 from .._versioning._runtime import VersionRuntime
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
@@ -2963,7 +2964,7 @@ class LaurenApp:
                                     # when sessions= is set) populated this before
                                     # routing; startup validation guarantees it is
                                     # present whenever a handler injects Session.
-                                    kwargs_dict[ext.name] = req2.state.session
+                                    kwargs_dict[ext.name] = require_session(req2.state.session)
                                 elif ext.source == "state_key" and not ext.pipes:
                                     # ``Annotated[T, Key]``: a dict read; a missing
                                     # value raises the key's error (500 by default).
@@ -4778,7 +4779,7 @@ class LaurenFactory:
         # response. ``configure_sessions`` raises ``SessionConfigError`` on
         # any unsafe config — at startup, never at runtime.
         if sessions is not None:
-            session_engine_cls = configure_sessions(sessions, container)
+            session_engine_cls = configure_sessions(sessions, container, logger=_log)
             # After the plugins' "outermost" middlewares, before everything else.
             effective_global_middlewares.insert(
                 plugin_run.outermost_count if plugin_run is not None else 0, session_engine_cls

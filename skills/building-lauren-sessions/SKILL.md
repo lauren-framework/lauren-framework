@@ -186,6 +186,9 @@ await run_session_store_contract(lambda: store, advance=asyncio.sleep)
 
 ## Key points
 
+- **A failing store is a 503, not a logout.** Every use of the session raises
+  `SessionUnavailableError`; routes that do not use it answer as usual. Never
+  catch it to treat the visitor as anonymous.
 - Always call `session.regenerate_id()` at login / privilege change (fixation).
 - `invalidate()` truly revokes a server-side session; a `SignedCookieSessionStore`
   cannot be revoked server-side (logout relies on the browser dropping the cookie).

@@ -280,6 +280,7 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.InterceptorConfigError",
         "lauren.ExceptionHandlerConfigError",
         "lauren.SessionConfigError",
+        "lauren.SessionUnavailableError",
         "lauren.OpenAPISchemaError",
         ("## HTTP errors", ""),
         "lauren.ExtractorError",

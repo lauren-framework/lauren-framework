@@ -3963,6 +3963,7 @@ by `LaurenFactory.create` or at decoration time and are never HTTP-mapped;
 | `PreconditionRequiredError` | `HTTPError` | 428 | `precondition_required` | <span id="precondition-required"></span>The request must be conditional: a route that requires `If-Match` got none. |
 | `TooManyRequestsError` | `HTTPError` | 429 | `too_many_requests` | <span id="too-many-requests"></span>The client sent too many requests; `retry_after=` sets `Retry-After`. |
 | `ServiceUnavailableError` | `HTTPError` | 503 | `service_unavailable` | <span id="service-unavailable"></span>The server cannot handle the request right now; `retry_after=` sets `Retry-After`. |
+| `SessionUnavailableError` | `ServiceUnavailableError` | 503 | `session_unavailable` | <span id="session-unavailable"></span>The session could not be checked or saved, because the session or revocation store failed. |
 | `RequestTimeoutError` | `HTTPError` | 504 | `request_timeout` | <span id="request-timeout"></span>A server-side deadline was exceeded while handling the request (504). |
 | `UnauthorizedError` | `HTTPError` | 401 | `unauthorized` | <span id="unauthorized"></span>Authentication is missing or invalid; `challenge=` sets `WWW-Authenticate`. |
 | `ForbiddenError` | `HTTPError` | 403 | `forbidden` | <span id="forbidden"></span>The caller is not allowed — also what a guard returning `False` raises by default. |
@@ -6797,6 +6798,14 @@ is the dev default: TTL-pruned and bounded (an entry evicted beyond
 Any `Store` passed as `revocation_store=` is adapted with
 `StoreRevocationStore`. The store is registered as a global provider (with
 its lifecycle hooks), so handlers can inject it directly.
+
+**Failing stores.** While the session or revocation store fails, routes that do
+not use the session answer as usual. Every use (a `session: Session` parameter,
+or `bool`, `in`, `is_new`, `.get()` ... on `request.state.session`; not `repr`)
+raises `SessionUnavailableError` (503, `session_unavailable`), and so does a
+change, `invalidate()` or `regenerate_id()` that cannot be saved. The cookie
+stays. Do not catch it and treat the visitor as logged out. A `load` of your own
+store returns `None` for data it cannot decode; any error means "not reachable".
 
 **Rule:** revocation requires a finite `max_age` (or `idle_timeout`) so
 deny-list entries can self-prune — `SessionConfigError` at startup

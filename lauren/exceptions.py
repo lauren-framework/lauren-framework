@@ -728,6 +728,16 @@ class ServiceUnavailableError(HTTPError):
         self.retry_after = _parse_retry_after(headers.get("retry-after"))
 
 
+class SessionUnavailableError(ServiceUnavailableError):
+    """The session could not be checked or saved, because the session or revocation store failed.
+
+    The client is neither logged in nor logged out: its cookie stays as it is,
+    and the same request may work again later. The cause is only in the log.
+    """
+
+    code = "session_unavailable"
+
+
 class RequestTimeoutError(HTTPError):
     """A server-side deadline was exceeded while handling the request (504).
 
@@ -892,6 +902,7 @@ __all__ = [
     "PreconditionRequiredError",
     "TooManyRequestsError",
     "ServiceUnavailableError",
+    "SessionUnavailableError",
     "RequestTimeoutError",
     "UnauthorizedError",
     "ForbiddenError",

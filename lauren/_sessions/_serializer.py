@@ -20,7 +20,9 @@ class SessionSerializer(Protocol):
     Implementations must round-trip: ``loads(dumps(d)) == d`` for any
     JSON-compatible ``d``. A failed ``loads`` should raise (the engine
     treats a raising ``loads`` as a tampered/garbage cookie and starts a
-    fresh session).
+    fresh session). An ``OSError``, or an error whose class name says that
+    something was not reached (``ConnectionError``, ``ReadTimeout``), is no
+    garbage, also when it is the cause of the error: the request gets a 503.
     """
 
     def dumps(self, data: dict[str, Any]) -> bytes: ...

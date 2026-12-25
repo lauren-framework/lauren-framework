@@ -30,9 +30,12 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from .._failure_log import FailureLog
 from .._metadata import StateKey, provides_state
 from ..types import Request, Response
+from ._adapters import StoreSessionStore
 from ._config import ResolvedSessionConfig
+from ._outage import UnavailableSession, is_outage, unavailable
 from ._session import Session
 
 #: The state slot the engine fills (``request.state.session``). Declared with
@@ -43,6 +46,11 @@ SESSION_STATE: StateKey[Session] = StateKey("session")
 
 #: The warning about changes in place names at most this many keys: clients may choose the names.
 _MAX_NAMED = 100
+
+_LOAD_FAILED = "could not load a session or check that it is not revoked; requests that use it get a 503"
+_SAVE_FAILED = "could not save a session"
+_DELETE_FAILED = "could not delete a session"
+_REVOKE_FAILED = "could not revoke a session"
 
 
 def _now() -> float:
@@ -95,9 +103,10 @@ class _SessionEngine:
         "revocation",
         "user_id_key",
         "_named",
+        "_failures",
     )
 
-    def __init__(self, resolved: ResolvedSessionConfig) -> None:
+    def __init__(self, resolved: ResolvedSessionConfig, *, logger: Any = None) -> None:
         self.store = resolved.store
         self.signer = resolved.signer
         self.serializer = resolved.serializer
@@ -116,6 +125,9 @@ class _SessionEngine:
         self.revocation = resolved.revocation
         self.user_id_key = resolved.user_id_key
         self._named: set[str] = set()
+        self._failures = FailureLog(logger)
+        if isinstance(self.store, StoreSessionStore):
+            self.store._failures = self._failures
 
     # -- middleware entry point ---------------------------------------
 
@@ -124,7 +136,13 @@ class _SessionEngine:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        session, inbound = await self._load(request)
+        try:
+            session, inbound = await self._load(request)
+        except Exception as exc:
+            # Not "no session": that would log the user out, or skip a revocation check.
+            self._failures.error(_LOAD_FAILED, exc)
+            request.state.session = UnavailableSession()
+            return await call_next(request)
         request.state.session = session
         if not self.rolling and not session.is_new:
             session._handed_out = {}
@@ -228,22 +246,34 @@ class _SessionEngine:
     # -- persist -------------------------------------------------------
 
     async def _persist(self, response: Response, session: Session, inbound: _Inbound) -> Response:
-        if self.revocation is None:
-            return await self._persist_plain(response, session, inbound)
-        return await self._persist_revocable(response, session, inbound)
-
-    async def _persist_plain(self, response: Response, session: Session, inbound: _Inbound) -> Response:
         if session.is_invalidated:
-            if not self.client_side and inbound.original_id:
-                await self.store.delete(inbound.original_id)
-            return self._expire_cookie(response)
-        if self.client_side:
+            return await self._persist_logout(response, inbound)
+        if not self.client_side:
+            return await self._persist_server_store(response, session, inbound)
+        if self.revocation is None:
             return self._persist_cookie_store(response, session, inbound.loaded_expiry)
-        return await self._persist_server_store(response, session, inbound.original_id)
+        return await self._persist_revocable_cookie(response, session, inbound)
+
+    async def _persist_logout(self, response: Response, inbound: _Inbound) -> Response:
+        # Both are tried even when the first fails: one of them may be enough to end the session.
+        done = True
+        if not self.client_side and inbound.original_id:
+            done = await self._reached(self.store.delete(inbound.original_id), _DELETE_FAILED)
+        if self.revocation is not None and inbound.original_jti:
+            ttl = self._revoke_ttl(inbound.loaded_expiry)
+            done &= await self._reached(
+                self.revocation.revoke_token(inbound.original_jti, ttl=ttl), _REVOKE_FAILED
+            )
+        if not done:
+            # The cookie stays, so that the client can try to log out again.
+            raise unavailable()
+        return self._expire_cookie(response)
 
     async def _persist_server_store(
-        self, response: Response, session: Session, original_id: str | None
+        self, response: Response, session: Session, inbound: _Inbound
     ) -> Response:
+        """Data in the store; the cookie has the id, with revocation also its times."""
+        original_id = inbound.original_id
         has_content = bool(session) or session.is_modified
         should_save = (session.is_modified or (self.rolling and not session.is_new)) and has_content
 
@@ -253,17 +283,37 @@ class _SessionEngine:
             if not sid:
                 sid = self.store.new_id()
                 session._id = sid
+            saved = await self._reached(
+                self.store.save(sid, session.as_dict(), max_age=(self.idle_timeout or self.max_age)),
+                _SAVE_FAILED,
+            )
+            if not saved:
+                if session.is_modified:
+                    raise unavailable()
+                # Only the lifetime was to be renewed. The cookie must not outlive the stored session.
+                return response
             if original_id and original_id != sid:
-                await self.store.delete(original_id)
-            await self.store.save(sid, session.as_dict(), max_age=(self.idle_timeout or self.max_age))
+                # After the save: until then, the old session is all the user has.
+                if not await self._reached(self.store.delete(original_id), _DELETE_FAILED):
+                    # The old id would stay valid next to the new one, which is what
+                    # ``regenerate_id()`` has to prevent. So the change of id does not happen.
+                    await self._reached(self.store.delete(sid), _DELETE_FAILED)
+                    raise unavailable()
             if session.is_new or original_id != sid:
                 emit_cookie = True
         if self.rolling and not session.is_new and sid and not emit_cookie:
             emit_cookie = True
 
-        if emit_cookie and sid:
+        if not (emit_cookie and sid):
+            return response
+        if self.revocation is None:
             return self._set_cookie(response, self.signer.sign(sid))
-        return response
+        iat = inbound.original_iat if inbound.original_iat is not None else _now()
+        envelope: dict[str, Any] = {"i": sid, "t": iat}
+        expiry = self._compute_expiry(inbound.loaded_expiry)
+        if expiry is not None:
+            envelope["x"] = expiry
+        return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=False))
 
     def _persist_cookie_store(
         self, response: Response, session: Session, loaded_expiry: float | None
@@ -277,61 +327,48 @@ class _SessionEngine:
             envelope["x"] = expiry
         return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=True))
 
-    async def _persist_revocable(self, response: Response, session: Session, inbound: _Inbound) -> Response:
+    async def _persist_revocable_cookie(
+        self, response: Response, session: Session, inbound: _Inbound
+    ) -> Response:
         assert self.revocation is not None
-        remaining = self._revoke_ttl(inbound.loaded_expiry)
-
-        if session.is_invalidated:
-            if not self.client_side and inbound.original_id:
-                await self.store.delete(inbound.original_id)
-            if inbound.original_jti:
-                await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
-            return self._expire_cookie(response)
-
-        # On id rotation, deny-list the prior cookie lineage so a replayed
-        # pre-login cookie cannot be reused (cookie-store fixation defence).
-        if session._regenerated and inbound.original_jti:
-            await self.revocation.revoke_token(inbound.original_jti, ttl=remaining)
-
-        iat = inbound.original_iat if inbound.original_iat is not None else _now()
-        jti = inbound.original_jti
-        if jti is None or session._regenerated:
-            jti = _token()
-
-        if self.client_side:
-            should_emit = session.is_modified or (self.rolling and not session.is_new)
-            if not (should_emit and (bool(session) or self.rolling)):
-                return response
+        should_emit = session.is_modified or (self.rolling and not session.is_new)
+        cookie: str | None = None
+        if should_emit and (bool(session) or self.rolling):
+            iat = inbound.original_iat if inbound.original_iat is not None else _now()
+            jti = inbound.original_jti
+            if jti is None or session._regenerated:
+                jti = _token()
             envelope: dict[str, Any] = {"d": session.as_dict(), "t": iat, "j": jti}
             expiry = self._compute_expiry(inbound.loaded_expiry)
             if expiry is not None:
                 envelope["x"] = expiry
-            return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=True))
+            cookie = self._encode_and_sign(envelope, enforce_size=True)
 
-        # Server-side store: data in the store, metadata (id/iat) in the cookie.
-        has_content = bool(session) or session.is_modified
-        should_save = (session.is_modified or (self.rolling and not session.is_new)) and has_content
-        emit_cookie = False
-        sid = session.id or ""
-        if should_save:
-            if not sid:
-                sid = self.store.new_id()
-                session._id = sid
-            if inbound.original_id and inbound.original_id != sid:
-                await self.store.delete(inbound.original_id)
-            await self.store.save(sid, session.as_dict(), max_age=(self.idle_timeout or self.max_age))
-            if session.is_new or inbound.original_id != sid:
-                emit_cookie = True
-        if self.rolling and not session.is_new and sid and not emit_cookie:
-            emit_cookie = True
+        # On id rotation, deny-list the prior cookie lineage so a replayed
+        # pre-login cookie cannot be reused (cookie-store fixation defence).
+        # After encoding: data that does not fit must not cost the old session.
+        if session._regenerated and inbound.original_jti:
+            ttl = self._revoke_ttl(inbound.loaded_expiry)
+            if not await self._reached(
+                self.revocation.revoke_token(inbound.original_jti, ttl=ttl), _REVOKE_FAILED
+            ):
+                raise unavailable()
+        return response if cookie is None else self._set_cookie(response, cookie)
 
-        if emit_cookie and sid:
-            envelope = {"i": sid, "t": iat}
-            expiry = self._compute_expiry(inbound.loaded_expiry)
-            if expiry is not None:
-                envelope["x"] = expiry
-            return self._set_cookie(response, self._encode_and_sign(envelope, enforce_size=False))
-        return response
+    async def _reached(self, call: Awaitable[Any], message: str) -> bool:
+        """Run one store call: ``False``, and a log line, when the store failed."""
+        try:
+            await call
+        except Exception as exc:
+            if (
+                message is _SAVE_FAILED
+                and isinstance(exc, (TypeError, ValueError, RecursionError))
+                and not is_outage(exc)
+            ):
+                raise  # data that cannot be serialized: the application's error
+            self._failures.error(message, exc)
+            return False
+        return True
 
     # -- helpers -------------------------------------------------------
 
@@ -386,6 +423,8 @@ class _SessionEngine:
     def _decode_envelope(self, encoded: str) -> dict[str, Any] | None:
         try:
             env = self.serializer.loads(_b64decode(encoded))
-        except Exception:
+        except Exception as exc:
+            if is_outage(exc):  # a serializer that fetches its key, for example
+                raise
             return None
         return env if isinstance(env, dict) else None

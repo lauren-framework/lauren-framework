@@ -90,6 +90,8 @@ returns it as data.
 
 ::: lauren.ServiceUnavailableError
 
+::: lauren.SessionUnavailableError
+
 ::: lauren.RequestTimeoutError
 
 ::: lauren.MissingStateError

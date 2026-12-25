@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 
-def configure_sessions(config: SessionConfig, container: Any) -> type:
+def configure_sessions(config: SessionConfig, container: Any, *, logger: Any = None) -> type:
     """Validate ``config``, build the engine, register DI providers.
 
     Returns the ``_SessionEngine`` class token. The caller
@@ -73,7 +73,7 @@ def configure_sessions(config: SessionConfig, container: Any) -> type:
     from ._store import SessionStore
 
     resolved = resolve_session_config(config)
-    engine = _SessionEngine(resolved)
+    engine = _SessionEngine(resolved, logger=logger)
 
     existing = {p.cls for p in container.all_providers()}
     container.register_custom(use_value(provide=_SessionEngine, value=engine), owning_module=None)

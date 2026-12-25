@@ -239,6 +239,17 @@ Joins the existing ``*ConfigError`` family (``MiddlewareConfigError``,
 ``GuardConfigError``, ``InterceptorConfigError``,
 ``ExceptionHandlerConfigError``).
 
+### `SessionUnavailableError`
+
+```python
+class SessionUnavailableError
+```
+
+The session could not be checked or saved, because the session or revocation store failed.
+
+The client is neither logged in nor logged out: its cookie stays as it is,
+and the same request may work again later. The cause is only in the log.
+
 ### `OpenAPISchemaError`
 
 ```python

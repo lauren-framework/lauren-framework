@@ -25,11 +25,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
-- The Redis session store and the Redis scheduler lock in the guides and skills had the same problem. If you copied
-  one, replace `redis.from_url(url)` with `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+- When the session or revocation store fails, routes that do not use the session answer as usual instead of with a `500`.
+  Every use of the session gives a `503` with the new `SessionUnavailableError` (`session_unavailable`). Nobody is
+  logged in or out by the failure, and the cause is logged, at most once a minute. See `docs/guides/sessions.md`.
+- `session.regenerate_id()` saves the new session before it deletes the old one. Before, a store that failed in between
+  logged the user out. If the old session cannot be deleted, the client gets a `503` and keeps the old session.
+- With the cookie store and a revocation store, `regenerate_id()` no longer revokes the old cookie when the new one would
+  be too large to send.
+- A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
+  `500` until the stored session expired.
 
 ## [1.16.1] - 2026-12-25
 

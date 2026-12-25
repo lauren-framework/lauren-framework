@@ -13,7 +13,9 @@ import secrets
 import time
 from typing import Any, ClassVar
 
+from .._failure_log import FailureLog
 from .._stores._protocol import Store
+from ._outage import is_outage
 from ._serializer import JSONSessionSerializer, SessionSerializer
 
 
@@ -58,6 +60,7 @@ class StoreSessionStore:
         self._serializer: SessionSerializer = (
             serializer if serializer is not None else JSONSessionSerializer()
         )
+        self._failures = FailureLog()
         # The object whose lifecycle (startup / aclose) this adapter depends on.
         self._lauren_backend = store
 
@@ -71,7 +74,19 @@ class StoreSessionStore:
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         raw = await self._store.get(session_id)
-        return None if raw is None else self._serializer.loads(raw)
+        if raw is None:
+            return None
+        try:
+            data = self._serializer.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("session payload did not decode to a dict")
+        except Exception as exc:
+            if is_outage(exc):  # a serializer that fetches its key, for example
+                raise
+            # As with an invalid cookie: the visitor gets a new session.
+            self._failures.error("a stored session cannot be decoded; its user has to log in again", exc)
+            return None
+        return data
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
         write, ttl = _entry_ttl(max_age)
