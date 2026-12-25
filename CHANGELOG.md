@@ -15,18 +15,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `dict[str, Model]`, a union, a tuple, a field of a dataclass or `TypedDict`) were not validated under the default
   `ValidationPolicy(stdlib_models="warn")`: an invalid value was logged and still reached the handler. It is now refused
   with a `422`, like a body that is the model itself. The same goes for WebSocket payloads and `Stream[T]` items with a
-  `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts. Not affected were
-  `Json[Model]`, implicit model bodies and `stdlib_models="enforce"`. `stdlib_models="legacy"` still checks nothing
-  inside such types. Affected: 1.0.0 to 1.16.1. Before 1.11.0 there was no
-  `ValidationPolicy` to turn this check on.
+  `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts.
+  `stdlib_models="legacy"` still checks nothing inside such types. Affected: 1.0.0 to 1.16.1. Before 1.11.0 there was no
+  `ValidationPolicy` to turn this check on. Not affected: `stdlib_models="enforce"`, and types that are the model itself.
+  For a Pydantic model that holds in every version, for a Struct since 1.1.0 (`Json[Struct]` bodies) and since 1.5.0
+  (WebSocket payloads and stream items).
 - Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
   handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
-  `datetime`, `true` is not an `int`. The same goes, with Pydantic installed too, for `Discriminated[A | B, "key"]`
-  payloads and items, where only the tag was checked, and for types that Pydantic cannot handle.
+  `datetime`, `true` is not an `int`. With Pydantic installed too, these rules now apply to payloads and items that
+  Pydantic does not check:
+    - `Discriminated[A | B, "key"]`, where only the tag was checked.
+    - Types that contain a `msgspec.Struct`, in all their fields. For a dataclass with a Struct and a field
+      `when: datetime`, `"when": 1700000000` reached the handler and is now refused. Send an ISO 8601 string.
+    - Other types that Pydantic cannot handle.
+
   `stdlib_models="legacy"` keeps the old behaviour. Affected: 1.0.0 to 1.16.1, `Discriminated` since 1.5.0, which added
-  it.
+  it. Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under
+  the default policy; `stdlib_models="enforce"` refuses them.
 - Emptying a session of the `SignedCookieSessionStore`, with `session.clear()` or by deleting its last key, had no
   effect: the browser kept its cookie, and the next request had the old data again. **An app that logs users out this way
   did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
