@@ -293,7 +293,7 @@ async def test_websocket_connections_open_and_total(ending: str) -> None:
     during = await rendered(app)
     if ending == "disconnect":
         inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
-    else:  # a server that cancels the connection's task: no ``WebSocketClosed`` is emitted
+    else:  # a server that cancels the connection's task
         task.cancel()
     await asyncio.wait([task], timeout=10)
     after = await rendered(app)

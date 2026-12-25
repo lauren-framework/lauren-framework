@@ -25,8 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 
+from .._arena import LEASE_ATTR
 from .._discovery import DiscoveredMethod
-from .._events._bus import LEASE_ATTR
 from ..exceptions import DuplicateBindingError, HTTPError, LifecycleConfigError, LifecycleViolationError
 from ..signals import AppLifecycleState, HealthChanged, LifecycleEvent, LifecycleStateChanged
 from ..types import ExecutionContext, Headers, Request, Response, Scope

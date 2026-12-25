@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from .._loaded import loaded
 from ..exceptions import RouterConflictError, StartupError
 
 
@@ -110,10 +111,11 @@ class RouteComposer:
         return list(exclude)
 
     def _exclude_health_modules(self) -> None:
-        from .._health._module import HEALTH_OPTIONS_ATTR
-
+        health = loaded("_health._module")
+        if health is None:  # no ``HealthModule`` without it
+            return
         for module_cls, compiled in self._graph.modules.items():
-            if HEALTH_OPTIONS_ATTR in module_cls.__dict__:
+            if health.HEALTH_OPTIONS_ATTR in module_cls.__dict__:
                 self._excluded_controllers.update(compiled.controllers)
 
     def _add_exclusion(self, entry: Any) -> None:

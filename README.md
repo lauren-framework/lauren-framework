@@ -212,7 +212,8 @@ core ideas:
   `WsConnectionContext` (per connection) and `WsMessageContext` (per message).
   A handler's return value is its reply (`ref` correlation, acks, error
   replies), `@emits` + `ws.emit` push typed events, `WsLimits` / `heartbeat=`
-  bound frames, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
+  bound frames, `ws_shutdown=WsShutdown(...)` ends connections in an orderly way
+  when the app stops, and `app.asyncapi()` is a startup-built **AsyncAPI 3.0**
   document (`AsyncAPIConfig`) with a docs page.
 * **Server-Sent Events** — `EventStream` with keep-alive heartbeats and
   `Last-Event-ID` resumability for AI token-streaming patterns.
@@ -251,6 +252,10 @@ core ideas:
   startup warning for `public` on a guarded route), and `IfMatch` +
   `@require_if_match()` stop lost updates with `412` / `428`. See
   [Conditional Requests](docs/guides/conditional-requests.md).
+* **103 Early Hints** — `await request.send_early_hints(Link.preload(...))` or
+  `@early_hints(...)` lets the browser load assets while the response is being
+  prepared, on servers that support it. See
+  [103 Early Hints](docs/guides/early-hints.md).
 * **Background tasks** — `BackgroundTasks` extractor fires work after the
   response is sent. `TaskHandle` exposes `status`, `done`, `cancel()` (before
   the task starts) and `await result()` (from another coroutine). Signals

@@ -71,9 +71,10 @@ import asyncio
 import enum
 import inspect as _inspect
 import signal
+import warnings
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, TypeVar, cast
 
 from .logging import Logger
 
@@ -484,11 +485,18 @@ class WebSocketMessageHandled(LifecycleEvent):
 
 @dataclass
 class WebSocketClosed(LifecycleEvent):
-    """Emitted after a connection's ``@on_disconnect`` hook ran and its scope was finalised."""
+    """Emitted once for every :class:`WebSocketConnected`, however the connection ended.
+
+    That is after the ``@on_disconnect`` hook ran and the connection's scope was
+    finalised. When the connection's task is cancelled (a server shutting down),
+    that cleanup may be cut short; the event follows it all the same, and async
+    listeners run as tasks of their own so that they do not delay the cancellation.
+    """
 
     #: The connection's :class:`~lauren.RequestContext`.
     context: Any = None
-    #: The close code (``None`` when it never became known).
+    #: The code the client or the server closed with. ``1001`` (going away) when the task was
+    #: cancelled first, even if no close frame could be sent; ``None`` when no code became known.
     close_code: int | None = None
     #: Seconds from the upgrade to this event.
     duration_s: float = 0.0
@@ -683,6 +691,25 @@ class SignalBus:
                 # silently lost.
                 self._log_listener_error(fn, event, exc)
 
+    async def _emit_to_all(self, event: LifecycleEvent) -> None:
+        """:meth:`emit`, but a cancellation does not skip the listeners still to be called.
+
+        For events that come in pairs: whoever saw the first must see the second.
+        When the task is cancelled while a listener runs, the later ones are
+        called as :meth:`emit_sync` does, and the cancellation propagates.
+        """
+        listeners = self._listeners_for(event)
+        for index, fn in enumerate(listeners):
+            try:
+                result = fn(event)
+                if _inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                self._call_now(listeners[index + 1 :], event)
+                raise
+            except Exception as exc:
+                self._log_listener_error(fn, event, exc)
+
     def emit_sync(self, event: LifecycleEvent) -> None:
         """Synchronous variant of :meth:`emit`.
 
@@ -693,8 +720,15 @@ class SignalBus:
         loop just to run a listener, because doing so would subtly
         break applications that rely on a specific loop policy.
         """
-        if not self._listeners:
-            return
+        if self._listeners:
+            self._call_now(self._listeners_for(event), event)
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _listeners_for(self, event: LifecycleEvent) -> list[Listener]:
+        """A snapshot of the listeners ``event`` reaches, in the order :meth:`emit` calls them."""
         listeners: list[Listener] = []
         for base in type(event).__mro__:
             registered = self._listeners.get(base)
@@ -702,6 +736,10 @@ class SignalBus:
                 listeners.extend(registered)
             if base is LifecycleEvent:
                 break
+        return listeners
+
+    def _call_now(self, listeners: list[Listener], event: LifecycleEvent) -> None:
+        """Call sync listeners inline and start async ones as tasks; awaits nothing."""
         for fn in listeners:
             try:
                 result = fn(event)
@@ -718,10 +756,6 @@ class SignalBus:
                             result.close()
             except Exception as exc:
                 self._log_listener_error(fn, event, exc)
-
-    # ------------------------------------------------------------------
-    # Internals
-    # ------------------------------------------------------------------
 
     def _log_listener_error(self, fn: Listener, event: LifecycleEvent, exc: BaseException) -> None:
         """Record a listener failure without escalating it."""
@@ -780,12 +814,25 @@ def on(event_type: type[E]) -> Callable[[Listener], Listener]:
 # ---------------------------------------------------------------------------
 
 
+def _handler_owner(sig: int) -> str:
+    """The module whose handler ``sig`` has now; ``""`` when no server or program set one."""
+    handler = signal.getsignal(sig)
+    if not callable(handler) or handler is signal.default_int_handler:
+        return ""
+    # A ``functools.partial`` or bound method says where its function comes from.
+    owner = str(getattr(getattr(handler, "func", handler), "__module__", None) or "unknown code")
+    if owner in ("asyncio.runners", "anyio._backends._asyncio"):
+        return ""  # Ctrl-C of ``asyncio.run()``: it cancels the main task, no server depends on it
+    return owner
+
+
 def install_signal_handlers(
     app: "LaurenApp",
     *,
     signals: Iterable[int] = DEFAULT_SIGNALS,
     drain_timeout: float = 10.0,
     shutdown_delay: float = 0.0,
+    hand_over: bool = False,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> asyncio.Event:
     """Install async signal handlers that shut the app down gracefully.
@@ -794,6 +841,18 @@ def install_signal_handlers(
     (``READY → DRAINING``: readiness probes answer 503 while requests are
     still served), waits ``shutdown_delay`` seconds so load balancers polling
     readiness notice, then schedules ``app.shutdown(drain_timeout=...)``.
+
+    ``hand_over=True`` is for a server that handles the signals itself, such as
+    uvicorn; call this function while the app starts, when the server's handlers
+    are in place. After ``shutdown_delay`` the app's WebSocket connections are
+    closed (``app.close_websockets()``), then the server's own handler is called,
+    which stops the server and with it the app. A second signal reaches the
+    server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
+    handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
+    is left alone, with a ``RuntimeWarning``.
+
+    Without ``hand_over`` the handlers of a server are replaced: the app stops and
+    the server keeps running. A ``RuntimeWarning`` says so.
 
     Returns an :class:`asyncio.Event` that fires once a handled signal has
     been received. Callers can ``await event.wait()`` to block until that
@@ -809,14 +868,33 @@ def install_signal_handlers(
     logger = app.logger
     tasks: set[asyncio.Task[Any]] = set()
 
-    def _shutdown() -> None:
-        task = loop.create_task(app.shutdown(drain_timeout=drain_timeout))
+    servers: dict[int, Callable[[int, Any], Any]] = {}
+    server_knows = False
+
+    def _tell_server(signum: int) -> None:
+        nonlocal server_knows
+        server_knows = True
+        servers[signum](signum, None)
+
+    async def _hand_over(signum: int) -> None:
+        try:
+            await app.close_websockets()
+        finally:
+            if not server_knows:  # a second signal is an order to hurry
+                _tell_server(signum)
+
+    def _shutdown(signum: int) -> None:
+        work = _hand_over(signum) if signum in servers else app.shutdown(drain_timeout=drain_timeout)
+        task = loop.create_task(work)
         tasks.add(task)  # keep a reference until it finishes
         task.add_done_callback(tasks.discard)
 
     def _handler(signum: int) -> None:
         sig_name = signal.Signals(signum).name
         if event.is_set():
+            if signum in servers:
+                _tell_server(signum)
+                return
             logger.warn(
                 f"Signal {sig_name} received during shutdown; ignoring.",
                 context="Shutdown",
@@ -836,11 +914,24 @@ def install_signal_handlers(
                 context="Shutdown",
                 shutdown_delay=shutdown_delay,
             )
-            loop.call_later(shutdown_delay, _shutdown)
+            loop.call_later(shutdown_delay, lambda: _shutdown(signum))
         else:
-            _shutdown()
+            _shutdown(signum)
 
+    replaced: list[tuple[str, str]] = []
+    left: list[str] = []
     for sig in signals:
+        owner = _handler_owner(sig)
+        if owner:
+            # Set with ``loop.add_signal_handler``: such a handler cannot be read back, only replaced.
+            of_the_loop = owner.split(".")[0] in ("asyncio", "uvloop")
+            if not hand_over:
+                replaced.append((signal.Signals(sig).name, "" if of_the_loop else owner))
+            elif of_the_loop:
+                left.append(signal.Signals(sig).name)
+                continue
+            else:
+                servers[int(sig)] = cast("Callable[[int, Any], Any]", signal.getsignal(sig))
         try:
             loop.add_signal_handler(sig, _handler, sig)
         except (NotImplementedError, RuntimeError):
@@ -852,6 +943,29 @@ def install_signal_handlers(
                     f"Could not install handler for {signal.Signals(sig).name}",
                     context="Shutdown",
                 )
+    # ``warnings`` rather than the app's logger, which is silent unless one is configured.
+    if left:
+        warnings.warn(
+            f"install_signal_handlers(hand_over=True): the {', '.join(left)} handler belongs to the event "
+            "loop (hypercorn sets it there) and cannot be called; it was left in place. Await "
+            "app.close_websockets() in the server's shutdown trigger instead.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if replaced:
+        owners = sorted({owner for _, owner in replaced if owner})
+        fix = (
+            "Pass hand_over=True to call them after the app has closed its WebSocket connections."
+            if owners
+            else "Leave the signals to the server and await app.close_websockets() in its shutdown trigger."
+        )
+        warnings.warn(
+            f"install_signal_handlers() replaced the {', '.join(name for name, _ in replaced)} handlers of "
+            f"{', '.join(owners) or 'the event loop'}. If they belong to the server, it will keep running "
+            f"after the app has stopped. {fix}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return event
 
 

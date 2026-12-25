@@ -95,7 +95,7 @@ WebSocket connections emit three more ([WebSockets](websockets.md)):
 |---|---|---|
 | `WebSocketConnected` | The connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | After each inbound frame was dispatched | `context` (the frame's), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | After `@on_disconnect` and scope teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | Once per `WebSocketConnected`, after `@on_disconnect` and scope teardown, also when the connection's task is cancelled | `context`, `close_code`, `duration_s` |
 
 The [application event bus](events.md) adds one more:
 
@@ -578,6 +578,14 @@ await wait_for_shutdown(event)
 
 `install_signal_handlers` returns an `asyncio.Event` that fires when a signal is
 received. `wait_for_shutdown` is a thin wrapper for `await event.wait()`.
+
+`hand_over=True` is for uvicorn, which handles the signals itself: the app's
+WebSocket connections are closed first, then uvicorn's own handler stops the
+server (see [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first)).
+
+Without it, uvicorn's handlers are replaced: the app stops and the server keeps
+running. A `RuntimeWarning` tells you when that happens. The Ctrl-C handler of
+`asyncio.run()` does not count as a server's.
 
 The handlers are idempotent — multiple signals don't trigger multiple shutdowns.
 During `shutdown_delay` the app is `DRAINING`: readiness probes answer 503 while

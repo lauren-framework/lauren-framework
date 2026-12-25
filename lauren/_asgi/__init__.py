@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 from urllib.parse import quote
 
 import anyio.to_thread
@@ -19,17 +19,14 @@ import anyio.to_thread
 from .._typing import resolve_type_hints
 
 from .._arena import RequestArena
-from .._config._module import install_config
 from .._di import INJECTABLE_META, DIContainer, InjectableMeta
 from .._di._scope import finalize_scope
 from .._di._overrides import active_override_plan
 from .._di.custom import CustomProvider
-from .._commands._compile import CommandRegistry, compile_commands
+from .._commands._registry import CommandRegistry
 from .._discovery import DiscoveryIndex, build_discovery_index, registered_markers
 from .._events import EventBus, compile_events, install_events
-from .._scheduling._module import SchedulingRuntime, compile_scheduling, prepare_scheduling
-from .._health._module import compile_health, install_health
-from .._cache import compile_cache_routes, install_cache
+from .._http._early_hints import EXTENSION as _EARLY_HINTS, track_hints as _track_hints
 from .._http._file import FileResponse
 from .._http._policy import (
     compile_http_policies,
@@ -37,8 +34,22 @@ from .._http._policy import (
     parse_default_cache_control,
     require_if_match as _require_if_match,
 )
-from .._channels import install_channels
-from .._stores import install_stores
+from .._optional import (
+    PAGINATION_DEFAULTS as _PAGINATION_DEFAULTS,
+    build_pagination_plan as _build_pagination_plan,
+    compile_cache_routes,
+    compile_commands,
+    compile_health,
+    compile_scheduling,
+    install_cache,
+    install_channels,
+    install_config,
+    install_health,
+    install_stores,
+    is_paging_annotation as _is_paging_annotation,
+    prepare_scheduling,
+    resolve_pagination as _resolve_pagination,
+)
 from ..serialization import (
     _ACTIVE_FALLBACK,
     JSON_FALLBACK_POLICIES,
@@ -151,7 +162,6 @@ from .._asyncapi._runtime import (
     resolve_asyncapi as _resolve_asyncapi,
 )
 from ..asyncapi import AsyncAPIConfig
-from .._wsproto import WsLimits
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -180,22 +190,9 @@ from ..types import (
     Response,
     ServerInfo,
 )
-from .._sessions import (
-    Session as _SessionType,
-    SessionConfig,
-    configure_sessions,
-)
-from .._pagination import (
-    PageResponse as _PageResponse,
-    PaginationConfig,
-    ResolvedPagination,
-    build_plan as _build_pagination_plan,
-    is_paging_annotation as _is_paging_annotation,
-    resolve_app as _resolve_pagination,
-)
-from .._pagination._config import BUILTIN_DEFAULTS as _PAGINATION_DEFAULTS
+from .._sessions import Session as _SessionType, configure_sessions
+from .._pagination._base import PageResponse as _PageResponse
 from .._versioning._runtime import VersionRuntime
-from .._versioning._strategies import Versioning
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
 from .._urls._module import (
     build_route_table as _build_route_table,
@@ -204,11 +201,10 @@ from .._urls._module import (
     prepare_urls as _prepare_urls,
 )
 from .._urls._registry import UrlBuilder
-from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
-from .._plugins import AppOptions, LaurenPlugin, PluginRun, fold_options, run_plugins
 from ._lifetime import (
     AppLifetime,
     abandon as _abandon,
@@ -233,6 +229,15 @@ from ._contracts import (
     describe_responses,
 )
 from ..responses import RESULT_TYPES as _RESULT_TYPES
+
+if TYPE_CHECKING:
+    from .._pagination import PaginationConfig, ResolvedPagination
+    from .._plugins import AppOptions, LaurenPlugin, PluginRun
+    from .._scheduling._module import SchedulingRuntime
+    from .._sessions import SessionConfig
+    from .._urls._signing import UrlSigningConfig
+    from .._versioning._strategies import Versioning
+    from .._wsproto import WsLimits
 
 logger = logging.getLogger("lauren")
 
@@ -1263,6 +1268,8 @@ class LaurenApp:
         # ``_running`` are derived from it.
         self._lifecycle_state = AppLifecycleState.CREATED
         self._in_flight: set[asyncio.Task[Any]] = set()
+        #: The open WebSocket connections and how they end at shutdown (``ws_shutdown=``).
+        self._ws_open = OpenConnections()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
@@ -1544,6 +1551,32 @@ class LaurenApp:
         )
         self._signals.emit_sync(self._set_lifecycle_state(AppLifecycleState.DRAINING, reason))
         return True
+
+    async def close_websockets(self, *, timeout: float | None = None) -> None:
+        """End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
+
+        Each connection gets its close frame, once the frame it is handling is
+        done, then ``@on_disconnect`` and teardown run; one that takes longer than
+        ``grace`` is cancelled. Returns when all are gone, after at most
+        ``spread + grace`` seconds and a moment for the cancelled ones; ``timeout``
+        shortens that. HTTP requests are still served; the app is ``DRAINING``.
+
+        :meth:`shutdown` does this itself. Call it earlier when the server cuts
+        WebSocket connections before it sends ``lifespan.shutdown``, as uvicorn
+        does. Lauren apps mounted in this one are included, each with its own settings.
+        """
+        self.begin_draining(reason="closing WebSocket connections")
+        await asyncio.gather(*(app._ws_open.close_all(timeout=timeout) for app in self._with_mounted()))
+
+    def _with_mounted(self) -> list[LaurenApp]:
+        """This app and the Lauren apps mounted in it, at any depth."""
+        found = [self]
+        for parent in found:  # grows while it is walked; an app may be mounted twice, or in itself
+            for _, mounted in parent._mounts:
+                app = getattr(mounted, "_compiled", mounted)  # a ``Lauren`` holds its ``LaurenApp`` there
+                if isinstance(app, LaurenApp) and app not in found:
+                    found.append(app)
+        return found
 
     def _set_lifecycle_state(self, state: AppLifecycleState, reason: str = "") -> LifecycleStateChanged:
         """Record a transition and return the event announcing it (the caller emits it).
@@ -1858,7 +1891,8 @@ class LaurenApp:
         1. Mark the app not-running — no new request scheduling — and move
            ``READY → DRAINING`` (a no-op after :meth:`begin_draining`); the
            scheduler stops firing (hosted services keep running).
-        2. Drain in-flight requests (up to ``drain_timeout`` seconds).
+        2. Close WebSocket connections as ``ws_shutdown=`` says (:meth:`close_websockets`)
+           and drain in-flight requests, together up to ``drain_timeout`` seconds.
         3. Await in-flight scheduled runs (``ScheduleModule`` ``job_drain_timeout``,
            default what is left of ``drain_timeout``), then cancel them.
         4. Stop hosted services in reverse start order.
@@ -1893,8 +1927,13 @@ class LaurenApp:
         if self._channels is not None:
             self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
-        # 1. Drain in-flight requests.
-        if self._in_flight:
+        # 1. Drain in-flight requests; WebSocket connections are among them, and are told to end.
+        draining: list[asyncio.Future[Any]] = list(self._in_flight)
+        for app in self._with_mounted():
+            app._ws_open.closing = True
+        if any(len(app._ws_open) for app in self._with_mounted()):
+            draining.append(asyncio.ensure_future(self.close_websockets(timeout=drain_timeout)))
+        if draining:
             self._logger.log(
                 f"Draining {len(self._in_flight)} in-flight request(s)",
                 context="Shutdown",
@@ -1902,7 +1941,7 @@ class LaurenApp:
             )
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*self._in_flight, return_exceptions=True),
+                    asyncio.gather(*draining, return_exceptions=True),
                     timeout=drain_timeout,
                 )
                 self._logger.log("All in-flight requests drained", context="Shutdown")
@@ -1956,6 +1995,8 @@ class LaurenApp:
             await self._events._on_stopped()  # cancel stragglers; emit() raises from now on
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
+        for app in self._with_mounted():
+            app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")
         self._shutdown_complete.set()
 
@@ -2783,8 +2824,11 @@ class LaurenApp:
                         # is read.
                         if compiled.content_gate is not None:
                             self._enforce_content_type(req2, compiled.content_gate, compiled.path_template)
-                        if compiled.http_policy is not None and compiled.http_policy.require_if_match:
-                            _require_if_match(req2)
+                        if compiled.http_policy is not None:
+                            if compiled.http_policy.require_if_match:
+                                _require_if_match(req2)
+                            if compiled.http_policy.early_hints:
+                                await req2.send_early_hints(*compiled.http_policy.early_hints)
                         # Response negotiation (``produces=``): chosen once, before
                         # interceptors, so a response cache can key on it.
                         _negotiation = compiled.negotiation
@@ -3293,6 +3337,8 @@ class LaurenApp:
         if _obs.signals is not None and _obs.signals.wants(RequestFinished):
             # Somebody listens: learn what reached the server (bytes, whether it started).
             send = _ctx._counter = _observe.CountingSend(send)
+        if _EARLY_HINTS in (scope.get("extensions") or ()):
+            send = _track_hints(request, scope, send)
         try:
             response = await self.handle(request)
             _life = request._life
@@ -3456,6 +3502,9 @@ class LaurenApp:
                 return
             await send({"type": "websocket.close", "code": 1008})
             return
+        if self._ws_open.closing:
+            await _refuse_upgrade(scope, receive, send)
+            return
         from .._ws_runtime import WsConnectionInfo, handle_websocket
 
         # Routing and URL accessors must use the same trusted public host.
@@ -3520,6 +3569,7 @@ class LaurenApp:
                 "Unhandled error in WebSocket handler (path=%s)", scope.get("path", "?")
             )
         finally:
+            self._ws_open.discard(task)
             _observe.close_context(_ws_ctx)
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
@@ -3558,6 +3608,26 @@ class LaurenApp:
                     )
                     await send({"type": "lifespan.shutdown.failed", "message": str(e)})
                 return
+
+
+async def _refuse_upgrade(
+    scope: dict[str, Any],
+    receive: Callable[[], Awaitable[dict[str, Any]]],
+    send: Callable[[dict[str, Any]], Awaitable[None]],
+) -> None:
+    """Refuse a WebSocket upgrade while the app stops: 503 where the server supports it, else a close."""
+    if (await receive()).get("type") != "websocket.connect":
+        return
+    if "websocket.http.response" in (scope.get("extensions") or ()):
+        start = {
+            "type": "websocket.http.response.start",
+            "status": 503,
+            "headers": [(b"content-length", b"0")],
+        }
+        await send(start)
+        await send({"type": "websocket.http.response.body", "body": b""})
+    else:
+        await send({"type": "websocket.close", "code": 1001})
 
 
 def _forwarded_authority(forwarded: Forwarded, headers: Headers) -> str | None:
@@ -4152,6 +4222,7 @@ class LaurenFactory:
         default_cache_control: Mapping[str, Any] | str | None = None,
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
+        ws_shutdown: WsShutdown | None = None,
         observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
@@ -4323,12 +4394,16 @@ class LaurenFactory:
         for _own in ("root_module", "options", "plugins"):
             del _flat[_own]
         if options is not None:
+            from .._plugins import fold_options
+
             # ``options=`` is the same options as flat keyword arguments: re-enter with them.
             return LaurenFactory.create(
                 root_module, **fold_options(options, _flat).as_kwargs(), plugins=plugins
             )
         plugin_run: PluginRun | None = None
         if plugins:
+            from .._plugins import AppOptions, run_plugins
+
             plugin_run = run_plugins(plugins, root_module, AppOptions(**_flat))
             root_module = plugin_run.root_module
             global_middlewares = plugin_run.middlewares(global_middlewares)
@@ -4343,6 +4418,11 @@ class LaurenFactory:
         _log: Logger = logger or NullLogger()
         app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
         observability_config = check_observability_config(observability)
+        if ws_shutdown is not None and not isinstance(ws_shutdown, WsShutdown):
+            raise StartupError(
+                f"ws_shutdown= must be a WsShutdown, got {type(ws_shutdown).__name__}",
+                detail={"reason": "ws_shutdown", "got": type(ws_shutdown).__name__},
+            )
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
                 f"routing must be a RoutingConfig, got {type(routing).__name__}",
@@ -4597,7 +4677,7 @@ class LaurenFactory:
 
         # Module-level policies (``@module(guards=[...], ...)``): registered exactly like
         # controller-level ones, so a class used at several levels binds once.
-        from .._ws_runtime import _register_policy_providers
+        from .._modules._routing import register_policy_providers as _register_policy_providers
 
         _register_policy_providers(container, graph.policy_classes())
 
@@ -4679,7 +4759,7 @@ class LaurenFactory:
         compiled_handlers: dict[tuple[str, str], CompiledHandler] = {}
         # Routes whose ``response_model=`` only documents (contract off).
         documentation_only_models: list[str] = []
-        from ..websockets import WS_CONTROLLER_META
+        from ..decorators import WS_CONTROLLER_META
 
         for ctrl_cls in graph.iter_controllers():
             # Skip classes that are ONLY WebSocket gateways — they're
@@ -5090,7 +5170,7 @@ class LaurenFactory:
         # provider registrations from the gateway compiler (e.g. a
         # gateway class that wasn't already in ``container``) still
         # make it into the DI graph before it's re-compiled below.
-        from .._ws_runtime import compile_gateways
+        from .._optional import compile_gateways
 
         # The WebSocket router accepts only the ``WEBSOCKET`` pseudo-verb — an
         # instance property, so nothing process-wide changes.
@@ -5325,6 +5405,8 @@ class LaurenFactory:
         app._versions = api_versions
         app._version_routing = api_versions if api_versions.same_path else None
         app._proxy = url_setup.proxy
+        if ws_shutdown is not None:
+            app._ws_open.policy = ws_shutdown
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )

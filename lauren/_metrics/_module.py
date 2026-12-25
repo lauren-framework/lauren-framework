@@ -166,7 +166,8 @@ def _is_scrape(ctx: RequestContext) -> bool:
 def _live(contexts: dict[int, RequestContext]) -> list[RequestContext]:
     """The contexts still open; forgets the others.
 
-    A cancelled WebSocket task closes its context without ``WebSocketClosed``.
+    A safety net: ``RequestFinished`` and ``WebSocketClosed`` end every context, also when
+    its task is cancelled, but a gauge must not stay too high if one ever went missing.
     """
     live = []
     for key, ctx in list(contexts.items()):

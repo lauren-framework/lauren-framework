@@ -12,7 +12,8 @@ import pytest
 
 from lauren import DecoratorUsageError
 from lauren._di.custom import Token
-from lauren._stores import TTLMap, lifecycle_root
+from lauren._stores._lifecycle import lifecycle_root
+from lauren._stores._memory import TTLMap
 from lauren.stores import (
     Lock,
     MemoryStore,
