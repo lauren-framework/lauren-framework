@@ -271,6 +271,7 @@ class SocketIOConnection:
         "_calls",
         "_inbox",
         "_over",
+        "_greeted",
     )
 
     def __init__(
@@ -294,6 +295,8 @@ class SocketIOConnection:
         self._inbox: _Inbox | None = None
         #: The connection has ended for the gateway: no acknowledgement can arrive.
         self._over = False
+        #: The client's own CONNECT arrived, on an endpoint that serves only ``/``.
+        self._greeted = False
 
     # ---- Identity --------------------------------------------------------
 
@@ -1501,13 +1504,16 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             await ws.close(code=1000)
             return
         if pkt.type == _proto.SIO_CONNECT:
-            # Some clients re-send CONNECT after a transport
-            # upgrade; tolerate it by re-emitting the ack. Official
-            # clients send it once, with their ``auth`` payload.
+            # Official clients send it once, with their ``auth`` payload. It was
+            # answered when the socket opened, and the JS client fires ``connect``
+            # for every answer. Some clients re-send CONNECT after a transport
+            # upgrade; tolerate it by re-emitting the ack.
             if isinstance(pkt.data, dict):
                 ws.state.set(SocketIOAuth.name, pkt.data)
             conn = ws.state.get("__sio_conn__")
-            if conn is not None:
+            if conn is not None and not conn._greeted:
+                conn._greeted = True
+            elif conn is not None:
                 ack_packet = _proto.SocketIOPacket(
                     type=_proto.SIO_CONNECT,
                     data={"sid": conn.sid},

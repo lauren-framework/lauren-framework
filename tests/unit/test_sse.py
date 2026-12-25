@@ -623,8 +623,9 @@ class TestEventStreamCancelledError:
             body = stream.stream_body
             assert body is not None
             task = asyncio.ensure_future(_collect_chunks(body, chunks))
-            # Let it run briefly (should emit one keep-alive comment)
-            await asyncio.sleep(0.2)
+            async with asyncio.timeout(30):  # until the first keep-alive comment
+                while not chunks:
+                    await asyncio.sleep(0.01)
             task.cancel()
             try:
                 await task

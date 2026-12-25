@@ -19,11 +19,12 @@ import logging
 import random
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .._context import _CURRENT
+from .._stream_shutdown import FINISHES
 from .._wsproto import JsonEnvelopeProtocol
 from ..decorators import post_construct, pre_destruct
 from ..exceptions import ForbiddenError, LifecycleViolationError
@@ -82,12 +83,33 @@ class _Topic:
         self.streams: set[_Stream] = set()
 
 
+class _Events:
+    """What :meth:`Channels.stream` returns; ``EventStream`` sees by ``_endless`` that it never finishes."""
+
+    __slots__ = ("_items",)
+    _endless = True
+
+    def __init__(self, items: AsyncGenerator[ServerSentEvent, None]) -> None:
+        self._items = items
+
+    def __aiter__(self) -> AsyncIterator[ServerSentEvent]:
+        return self._items
+
+    async def __anext__(self) -> ServerSentEvent:
+        return await self._items.__anext__()
+
+    async def aclose(self) -> None:
+        await self._items.aclose()
+
+
 class _Stream:
     """The buffer of one SSE subscriber."""
 
-    __slots__ = ("_size", "_messages", "_dropped", "_missed", "_ended", "_wake")
+    __slots__ = ("finishes", "_size", "_messages", "_dropped", "_missed", "_ended", "_wake")
 
     def __init__(self, size: int) -> None:
+        #: Its response was given ``on_shutdown="finish"``.
+        self.finishes = False
         self._size = size
         self._messages: deque[ChannelMessage] = deque()
         #: Messages dropped since the last ``channels.lagged`` event.
@@ -326,7 +348,7 @@ class Channels:
         (or :meth:`authorize`) decide who may listen.
         """
         names = tuple(dict.fromkeys(check_topic(name) for name in (topic, *topics)))
-        return self._stream(names, last_event_id)
+        return _Events(self._stream(names, last_event_id))
 
     # -- authorization ------------------------------------------------------------
 
@@ -619,10 +641,12 @@ class Channels:
 
     async def _stream(
         self, topics: tuple[str, ...], last_event_id: str | None
-    ) -> AsyncIterator[ServerSentEvent]:
-        if self._draining or self._closed:
+    ) -> AsyncGenerator[ServerSentEvent, None]:
+        finishes = FINISHES.get()
+        if self._closed or (self._draining and not finishes):
             return
         stream = _Stream(self._options.stream_buffer)
+        stream.finishes = finishes
         # The position the client has reached on each topic that can be resumed.
         positions = {topic: "" for topic in topics if self._history and self._history.match(topic)}
         for topic in topics:
@@ -774,18 +798,22 @@ class Channels:
             await asyncio.sleep(pause)
             delay = min(delay * 2, _BACKOFF_MAX)
 
-    def _end_streams(self) -> None:
-        """Start of shutdown: end SSE responses so that draining does not wait for them."""
+    def _end_streams(self, *, everything: bool = False) -> None:
+        """Start of shutdown: end SSE responses so that draining does not wait for them.
+
+        Those whose route or response says ``on_shutdown="finish"`` go on until ``everything`` ends.
+        """
         self._draining = True
         for entry in tuple(self._topics.values()):
             for stream in tuple(entry.streams):
-                stream.end()
+                if everything or not stream.finishes:
+                    stream.end()
 
     @pre_destruct
     async def _stop(self) -> None:
         if self._closed:
             return
-        self._end_streams()
+        self._end_streams(everything=True)
         connections = list(self._connections.values())
         if connections:
             await self._settle(self._disconnect_all(connections))

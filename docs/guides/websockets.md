@@ -953,7 +953,8 @@ Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
 for MessagePack or another framing: a protocol is shared by every connection, so
 keep per-connection state on `ws.state`. An object that is not a valid protocol
 fails startup (`detail.reason="ws_protocol_invalid"`). Parameters annotated
-`InboundFrame` receive the decoded frame (`event`, `data`, `ref`, `raw`).
+`InboundFrame` receive the decoded frame (`event`, `data`, `ref`, `raw`). The `ref` your `decode` sets must be
+a string, an integer or `None` (the client expects no reply); `$cancel` finds a frame by comparing it with `==`.
 
 **Subprotocols.** When the client sends `Sec-WebSocket-Protocol`, `accept()`
 selects the first of the protocol's `subprotocols` that the client offered (the
@@ -1066,7 +1067,7 @@ app = LaurenFactory.create(
 
 On SIGTERM, uvicorn closes every WebSocket itself (`1012`, no reason, all at once) and sends `lifespan.shutdown` only when the connections are gone. `app.shutdown()` then finds nothing to close, and `ws_shutdown=` has no effect. Hypercorn also sends `lifespan.shutdown` last. The app has to act **before** the server does.
 
-**uvicorn:** `hand_over=True` closes the connections on the signal and then calls uvicorn's own handler:
+**uvicorn:** `hand_over=True` ends WebSocket connections and event streams on the signal and then calls uvicorn's own handler:
 
 <!-- docs-contract: fragment -->
 ```python
@@ -1079,7 +1080,7 @@ async def handle_signals(event: StartupComplete) -> None:
 
 Install it while the app starts, as here: uvicorn's handlers are in place then. During `shutdown_delay` readiness fails and everything is still served. A second signal goes straight to uvicorn. Without `hand_over=True`, the handlers replace uvicorn's, and the server keeps running after the app has stopped; a `RuntimeWarning` says so.
 
-**Your own runner, or hypercorn:** await `app.close_websockets()` before the server stops:
+**Your own runner, or hypercorn:** await `app.close_connections()` before the server stops:
 
 <!-- docs-contract: fragment -->
 ```python
@@ -1087,14 +1088,16 @@ from hypercorn.asyncio import serve
 
 async def stop_requested() -> None:
     await sigterm.wait()  # an asyncio.Event that your signal handler sets
-    await app.close_websockets()
+    await app.close_connections()
 
 await serve(app, config, shutdown_trigger=stop_requested)
 ```
 
 This matters most on hypercorn with Python 3.12.1 or newer. There hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, and `lifespan.shutdown` never arrives. The `hypercorn` command has no `shutdown_trigger`, so start the server from Python as above. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
 
-`close_websockets()` puts the app in `DRAINING`, refuses new upgrades and returns when the connections are gone, after `spread + grace` seconds at most (plus a second for handlers that ignore their cancellation). HTTP requests are still served meanwhile. Allow for this time in `terminationGracePeriodSeconds` or the equivalent of your platform.
+`close_connections()` ends the WebSocket connections and the [event streams that are to end](server-sent-events.md#when-the-app-shuts-down) (`on_shutdown="end"`, and those of channels), which keep a server running just as long. It does not wait for other responses; the server does. `close_websockets()` does only the first.
+
+Either call puts the app in `DRAINING`, refuses new upgrades and returns when the connections are gone, after `spread + grace` seconds at most (plus a second for handlers that ignore their cancellation). HTTP requests are still served meanwhile. Allow for this time in `terminationGracePeriodSeconds` or the equivalent of your platform.
 
 ## AsyncAPI
 

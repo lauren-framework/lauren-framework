@@ -2028,6 +2028,23 @@ async def _extract_upload_file(
     return files[0]
 
 
+def json_validator(target: Any) -> Any:
+    """:func:`_validate_json` for one target as a ``(data, field_name)`` callable; ``None`` accepts any data.
+
+    What to do with a target depends on the type alone, so a route plan asks once.
+    """
+    from ._discriminated import is_native_discriminated_union  # noqa: PLC0415
+    from ._validation import validator_for  # noqa: PLC0415
+    from .streaming import is_discriminated_union  # noqa: PLC0415
+
+    if is_native_discriminated_union(target) or is_discriminated_union(target):
+        return lambda data, field_name: _validate_json(data, target, field_name)
+    validate = validator_for(target) if isinstance(target, type) else None
+    if validate is None:
+        return None
+    return lambda data, field_name: validate(target, data, field_name)
+
+
 def _validate_json(data: object, target: object, field_name: str) -> object:
     from ._discriminated import is_native_discriminated_union, validate_native_discriminated  # noqa: PLC0415
     from .streaming import is_discriminated_union, _build_adapter  # noqa: PLC0415

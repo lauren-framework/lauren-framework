@@ -106,7 +106,7 @@ lauren/                      — framework package
 ├── _trace.py                — W3C Trace Context (`TraceContext`: parse / child / to_headers) (private)
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
-├── _encoders/               — optional encoder backends (pydantic)
+├── _encoders/               — optional encoder backends (pydantic); _models.py = pydantic models written straight to JSON when that yields the same bytes
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`), `103 Early Hints` (`_early_hints`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
@@ -126,6 +126,7 @@ lauren/                      — framework package
 ├── _typing/                 — ForwardRef / PEP 563 resolver (private)
 ├── _validation.py           — provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader)
 ├── _ws_runtime.py           — WebSocket dispatch engine + WsConnectionContext / WsUpgradeRequest
+├── _stream_shutdown.py      — `StreamShutdown` + the registry of open event streams (`app.close_connections()`)
 ├── _ws_shutdown.py          — `WsShutdown` + the open-connection registry (`app.close_websockets()`)
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
@@ -764,7 +765,8 @@ exit).
   Under uvicorn `shutdown()` runs after the socket closed, so readiness must
   flip earlier: `app.begin_draining()` from a `preStop` window or
   `install_signal_handlers(app, shutdown_delay=..., hand_over=True)`, which also
-  ends WebSockets as `ws_shutdown=` says before uvicorn cuts them.
+  ends WebSockets (`ws_shutdown=`) and event streams (`stream_shutdown=`) before
+  uvicorn cuts the former and waits for the latter.
 - ❌ Comparing private flags (`app._started`, `app._running`) or keeping a
   private copy of the app's state in a framework component — both are derived
   from `app.lifecycle_state`; read that (the event bus does).

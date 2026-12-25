@@ -82,6 +82,7 @@ preserving all ``@field_serializer`` and ``model_config`` rules.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json as _stdlib_json
 import logging as _stdlib_logging
@@ -165,6 +166,47 @@ def _object_fallback(obj: Any, policy: _FallbackPolicy | None = None) -> Any:
     if active is None:
         return _public_attributes(obj)
     return active.apply(obj)
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+_ATOMIC = frozenset({type(None), bool, int, float, str, bytes})
+
+
+@functools.lru_cache(maxsize=1024)
+def dataclass_field_names(cls: type) -> tuple[str, ...]:
+    """The field names of a dataclass, looked up once per class."""
+    return tuple(field.name for field in dataclasses.fields(cls))
+
+
+@functools.cache
+def _holder() -> Any:
+    return dataclasses.make_dataclass("_Holder", ["value"])
+
+
+def _plain(value: Any) -> Any:
+    cls = type(value)
+    if cls in _ATOMIC:
+        return value
+    if cls is list:
+        return [item if type(item) in _ATOMIC else _plain(item) for item in value]
+    if hasattr(cls, "__dataclass_fields__"):
+        return dataclass_dict(value)
+    if cls is dict and all(type(key) in _ATOMIC for key in value):
+        return {key: item if type(item) in _ATOMIC else _plain(item) for key, item in value.items()}
+    return dataclasses.asdict(_holder()(value))["value"]  # anything rarer: its rules, not a copy of them
+
+
+def dataclass_dict(obj: Any) -> dict[str, Any]:
+    """``dataclasses.asdict(obj)``, without reading the class again for every instance."""
+    cls: Any = type(obj)
+    out: dict[str, Any] = {}
+    for name in dataclass_field_names(cls):
+        value = getattr(obj, name)
+        out[name] = value if type(value) in _ATOMIC else _plain(value)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +430,18 @@ def auto_encoder(default: Any = None, *, fallback: str | None = None) -> JSONEnc
     except ImportError:
         pass
     return StdlibJSONEncoder(default=default, fallback=fallback)
+
+
+#: Encoders that write plain JSON data (what ``model_dump(mode="json")`` returns) in one
+#: way. Exactly these types: a subclass may write something else.
+_PLAIN_JSON_ENCODERS: frozenset[type] = frozenset(
+    {StdlibJSONEncoder, OrjsonEncoder, MsgspecEncoder, PydanticEncoder}
+)
+
+
+def writes_plain_json(encoder: Any) -> bool:
+    """Whether bytes pydantic wrote itself may stand in for what ``encoder`` would write."""
+    return type(encoder if encoder is not None else _active_encoder) in _PLAIN_JSON_ENCODERS
 
 
 #: The process-wide fallback encoder. Used by the ``Response.json``

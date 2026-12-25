@@ -137,7 +137,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, ws_shutdown=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, ws_shutdown=None, stream_shutdown=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -179,6 +179,7 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `asyncapi_docs_url` | `str` | `None` | Serve the AsyncAPI docs page at this path (e.g. `"/asyncapi"`; the document defaults to `/asyncapi.json`) |
 | `ws_limits` | `WsLimits` | `None` | Default per-connection limits for every gateway that sets no `limits=` of its own (see [Wire protocols, limits and heartbeats](#wire-protocols-limits-and-heartbeats)) |
 | `ws_shutdown` | `WsShutdown` | `None` | How WebSocket connections end at shutdown (`None`: `WsShutdown()`; see [WebSocket connections at shutdown](#websocket-connections-at-shutdown)) |
+| `stream_shutdown` | `StreamShutdown` | `None` | How event streams end at shutdown (`None`: `StreamShutdown()`; see [Event streams at shutdown](#event-streams-at-shutdown)) |
 | `arena` | `RequestArena` | `None` | Custom arena for per-request object pooling |
 | `arena_capacity` | `int` | `None` | Override arena pool capacity |
 | `json_encoder` | `JSONEncoder` | `None` | Encoder for all JSON output (responses, errors, SSE, WS) |
@@ -283,6 +284,7 @@ Attributes & methods:
 - `await app.shutdown(drain_timeout=10.0)` — stops the scheduler firing, awaits in-flight requests and job runs, stops hosted services (reverse start order), awaits running `@on_event` handler tasks, runs `on_shutdown` callbacks, then `@pre_destruct` hooks.
 - `app.lifecycle_state: AppLifecycleState` — `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED` when `startup()` raised (until it is retried; see [Lifecycle state](#lifecycle-state)).
 - `app.begin_draining(*, reason="") -> bool` — `READY → DRAINING`: readiness fails while requests are still served. Synchronous, idempotent; `True` only when it changed the state.
+- `await app.close_connections(*, timeout=None)` — `close_websockets()` plus the streams that are to end (`on_shutdown="end"`, channels); await it before the server stops (see [Event streams at shutdown](#event-streams-at-shutdown)).
 - `await app.close_websockets(*, timeout=None)` — end every WebSocket connection as `ws_shutdown=` says and refuse new upgrades; `shutdown()` does it itself (see [WebSocket connections at shutdown](#websocket-connections-at-shutdown)).
 - `await app(scope, receive, send)` — standard ASGI callable (HTTP + lifespan).
 - `app.mount(path, app, *, lifespan=True)` — mount a sub-ASGI application at a path prefix; a mounted `LaurenApp` / `Lauren` is started and stopped with this app and a foreign ASGI app receives the lifespan protocol (see [Mounting Sub-Applications](#mounting-sub-applications)).
@@ -412,7 +414,7 @@ class UserController:
 
 ### Route decorators
 
-- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, name=None)`
+- `@get(path="", *, summary=None, description=None, response_model=None, responses=None, deprecated=False, operation_id=None, include_in_schema=True, tags=None, status_code=None, response_validation=None, response_headers=None, consumes=None, produces=None, max_body_size=None, on_disconnect=None, timeout=<unset>, on_shutdown=None, name=None)`
 - `@post(...)`, `@put(...)`, `@patch(...)`, `@delete(...)`, `@head(...)`, `@options(...)`
 - `@route(path="", *, methods=["GET", "POST"], **options)` — one metadata entry per verb; invalid methods raise `DecoratorUsageError` at decoration time.
 - `@any_method(path="", **options)` — catch any method at a node; explicit verb handlers win. Not an OpenAPI operation.
@@ -429,6 +431,7 @@ Each decorator attaches a `RouteMeta` to the method. Multiple route decorators o
 - `max_body_size` — this route's body limit in bytes (positive `int`; larger or smaller than the app's).
 - `on_disconnect` — `"continue"` or `"cancel"`: what a client disconnect does to this route's request stage (route, else controller, else the app's `on_disconnect=`). See [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects).
 - `timeout` — the route's time budget in seconds (positive, finite); `None` opts out of the controller's / app's budget. Exhausting it answers 504 `request_timeout`. `@controller(...)` takes both options as defaults for its routes.
+- `on_shutdown` — `"end"` or `"finish"`: what happens to this route's streaming response when the app shuts down; `None`: as `StreamShutdown(event_streams=)` says for event streams, others may finish (see [Event streams at shutdown](#event-streams-at-shutdown)).
 - `name` — the route name for URL building (dot-separated identifiers); without it a route is named `ControllerClass.method` (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links)).
 
 Invalid option values fail at decoration time with `DecoratorUsageError`
@@ -4255,6 +4258,12 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
   truncated, later sends are dropped, and the call returns after the app's
   coroutine finished with `r.aborted is True` (`status_code` is `None` if the
   response never started).
+- **Shutdown with open connections**: `client.shutdown(drain_timeout=10.0)`, called
+  inside `websocket_connect(...)` / `stream(...)` blocks, runs `app.shutdown()` and
+  returns when it is done. Then `ws.wait_closed()` returns the close code (`1006`: no
+  close frame; earlier frames can still be received), and after `response.read()`
+  `response.aborted` is `False` for a stream that was completed, `True` for one
+  `drain_timeout` cut off. `AsyncTestClient`: the same, awaited.
 - **Diagnostics**: `raise_server_exceptions=True` re-raises errors that became a
   500 (not `HTTPError`s) via a `lauren.testing` scope extension
   (`request.extensions`); `with client.capture(RequestComplete) as events:`
@@ -4276,6 +4285,22 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
 `is_server_error`, `raise_for_status()` (raises
 `HTTPStatusAssertionError(AssertionError)`), `aborted`, `url`, `request`,
 `elapsed`, `history`, `early_hints`.
+
+```python run
+from lauren import LaurenFactory, WsShutdown, module, ws_controller
+from lauren.testing import TestClient
+
+@ws_controller("/room")
+class RoomGateway: ...
+
+@module(controllers=[RoomGateway])
+class RoomModule: ...
+
+room_app = LaurenFactory.create(RoomModule, ws_shutdown=WsShutdown(code=1012, reason="deploy"))
+with TestClient(room_app) as client, client.websocket_connect("/room") as ws:
+    client.shutdown()
+    assert (ws.wait_closed(), ws.close_reason) == (1012, "deploy")
+```
 
 `AsyncTestClient` has the same keywords and methods, awaited, on the caller's
 loop (`async with AsyncTestClient(app) as client`, `await client.get(...)`,
@@ -4864,7 +4889,8 @@ Refusals follow `error_format`. Middlewares do not run for WebSocket connections
 1. Stops admitting new work and moves ``READY → DRAINING`` (a no-op when
    ``app.begin_draining()`` already did); the scheduler stops firing (hosted
    services keep running).
-2. Ends WebSocket connections as ``ws_shutdown=`` says and drains in-flight
+2. Ends WebSocket connections (``ws_shutdown=``) and event streams
+   (``stream_shutdown=``) and drains in-flight
    requests (together up to ``drain_timeout`` seconds).
 3. Awaits in-flight scheduled job runs (``job_drain_timeout``, default what is
    left of ``drain_timeout``), then cancels them.
@@ -4906,11 +4932,11 @@ schedules `app.shutdown(drain_timeout=...)`. Later signals are logged and
 ignored; a negative or non-numeric `shutdown_delay` raises `ValueError`.
 
 Under uvicorn pass `hand_over=True` and call it from a `StartupComplete`
-listener: after `shutdown_delay` it awaits `app.close_websockets()` instead of
+listener: after `shutdown_delay` it awaits `app.close_connections()` instead of
 `app.shutdown()`, then calls uvicorn's own signal handler, which stops the
 server. Without it the server keeps running, and a `RuntimeWarning` says so. A
 handler set with `loop.add_signal_handler` (hypercorn) is left alone, with a
-`RuntimeWarning`: await `app.close_websockets()` in hypercorn's `shutdown_trigger`.
+`RuntimeWarning`: await `app.close_connections()` in hypercorn's `shutdown_trigger`.
 On Python 3.12.1+ hypercorn 0.18 otherwise never stops while a client stays connected.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
@@ -4939,7 +4965,7 @@ apps (each with its own setting) are included.
   `begin_draining()` alone they are still accepted.
 * uvicorn closes WebSockets itself (`1012`) before it sends `lifespan.shutdown`:
   use `install_signal_handlers(app, hand_over=True)` there, or await
-  `app.close_websockets()` in your own runner or hypercorn's `shutdown_trigger`.
+  `app.close_connections()` in your own runner or hypercorn's `shutdown_trigger`.
 
 ```python run
 from lauren import LaurenFactory, WsShutdown, module, on_message, ws_controller
@@ -4957,6 +4983,69 @@ feed_app = LaurenFactory.create(FeedModule, ws_shutdown=WsShutdown(code=1012, re
 await feed_app.startup()
 await feed_app.close_websockets()   # upgrades are refused from here on
 await feed_app.shutdown()
+```
+
+### Event streams at shutdown
+
+At shutdown a streaming response may finish within `drain_timeout`, then it is cut
+off. One with `on_shutdown="end"` ends between two events instead: the producer gets
+`CancelledError` where it waits, its `finally` runs, the final chunk is sent, and
+`EventSource` clients reconnect. Use it for every endless feed.
+`EventStream(channels.stream(...))` ends by default.
+
+* **Truncation risk:** never `"end"` a finite stream, such as an answer generated
+  token by token: it is cut short and the client sees a normal end. Give the app a
+  `drain_timeout` longer than the longest answer instead.
+* `on_shutdown="end" | "finish"` — on the response (`EventStream`,
+  `Response.stream`), else on the route (`@get(..., on_shutdown=)`; the way to
+  choose for `StreamingResponse[T]`), else app-wide
+  `StreamShutdown(event_streams=)` for `text/event-stream` responses (not for
+  channel streams, which end). A body with a `Content-Length` always may finish. A
+  bad value raises `ValueError` / `DecoratorUsageError`.
+* `LaurenFactory.create(..., stream_shutdown=StreamShutdown(grace=5.0, spread=0.0, event_streams="finish"))`
+  — `grace`: seconds per stream for its cleanup, then its request is cancelled;
+  `spread`: end the streams one after the other over this many seconds.
+* A stream that is to end and starts during the shutdown, or a
+  `StreamingResponse[T]` without its first item yet, answers with an empty `200`:
+  `EventSource` retries after that, but not after an error status.
+* uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
+  event stream keeps them running. Use `install_signal_handlers(app,
+  hand_over=True)`, or await `app.close_connections()` before the server stops; both
+  end WebSockets too. Neither waits for streams that may finish: uvicorn does, up to
+  its `timeout_graceful_shutdown`.
+* With `debug=` the log names each route whose event stream was cut off without a setting.
+
+```python run
+import asyncio
+
+from lauren import EventStream, LaurenFactory, StreamingResponse, StreamShutdown, controller, get, module
+
+@controller("/answers")
+class AnswerController:
+    @get("/", on_shutdown="finish")
+    async def answer(self) -> StreamingResponse[str]:
+        async def tokens():
+            for token in ("Hello", "world"):
+                yield token
+
+        return tokens()
+
+    @get("/news", on_shutdown="end")
+    async def news(self) -> EventStream:
+        async def feed():
+            while True:
+                yield "tick"
+                await asyncio.sleep(1)
+
+        return EventStream(feed())
+
+@module(controllers=[AnswerController])
+class AnswerModule: ...
+
+answer_app = LaurenFactory.create(AnswerModule, stream_shutdown=StreamShutdown(spread=10))
+await answer_app.startup()
+await answer_app.close_connections()
+await answer_app.shutdown()
 ```
 
 ### Lifecycle state
@@ -5688,7 +5777,7 @@ class HistoryGateway:
 class HistoryModule: ...
 
 history_app = LaurenFactory.create(HistoryModule)
-async with WsTestClient(history_app).connect("/history/r1") as ws:
+async with WsTestClient(history_app, timeout=10).connect("/history/r1") as ws:
     assert await ws.request("history.get", {"limit": 2}) == [
         {"room": "r1", "n": 0}, {"room": "r1", "n": 1},
     ]

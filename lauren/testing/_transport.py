@@ -199,6 +199,8 @@ class Exchange:
     body: Body
     disconnect_after: float | None = None
     streaming: bool = False
+    #: Set once the app is told to shut down.
+    stopping: asyncio.Event = field(default_factory=asyncio.Event)
     status: int | None = None
     headers: list[tuple[str, str]] = field(default_factory=list)
     chunks: list[bytes] = field(default_factory=list)
@@ -251,9 +253,15 @@ class Exchange:
             chunk = bytes(message.get("body", b"") or b"")
             if chunk:
                 if self.streaming:
-                    while len(self._pending) >= STREAM_BUFFER_LIMIT and not self.client_gone.is_set():
+                    if self.stopping.is_set():
+                        await asyncio.sleep(0)  # below: no limit, so let others run
+                    while (
+                        len(self._pending) >= STREAM_BUFFER_LIMIT
+                        and not self.client_gone.is_set()
+                        and not self.stopping.is_set()  # the test cannot read while it waits for that
+                    ):
                         self._writable.clear()
-                        await _first_of(self._writable, self.client_gone)
+                        await _first_of(self._writable, self.client_gone, self.stopping)
                     if self.client_gone.is_set():
                         return
                     self._pending.append(chunk)
@@ -359,6 +367,11 @@ class Exchange:
     async def _run_app(self) -> None:
         try:
             await self.app(self.scope, self.receive, self.send)
+        except asyncio.CancelledError:
+            if not self.stopping.is_set():
+                raise
+            # The shutdown ran out of ``drain_timeout``: to a client, the connection dropped.
+            self.aborted = self.aborted or not self.response_complete.is_set()
         finally:
             self._complete()
 

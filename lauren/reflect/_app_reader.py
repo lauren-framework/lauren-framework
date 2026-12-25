@@ -95,6 +95,7 @@ def _reflected(method: str, path_template: str, ch: Any, name: str | None = None
         max_body_size=getattr(ch, "body_limit", None),
         on_disconnect=getattr(ch, "disconnect_policy", None),
         timeout=getattr(ch, "timeout", None),
+        on_shutdown=getattr(rm, "on_shutdown", None),
         host=ch.host,
         name=name,
         owning_module=getattr(ch, "owning_module", None),

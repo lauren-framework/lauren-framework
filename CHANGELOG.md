@@ -53,6 +53,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   how WebSocket connections end when the app shuts down. `app.close_websockets()` and
   `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
   (`docs/guides/websockets.md`).
+- `on_shutdown="end"` on a route, `EventStream` or `Response.stream` ends an endless stream cleanly when the app shuts
+  down: the producer is closed and the response completed, so `EventSource` clients reconnect. Without it a stream may
+  finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
+  chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
+  follow that pace too (`docs/guides/server-sent-events.md`).
+- `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
+  streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
+  `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
+  wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
+  `install_signal_handlers(app, hand_over=True)` calls it.
 - Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
   instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
   would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
@@ -63,6 +74,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
+  them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
+  built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
+  how to validate their type once instead of on every request.
 - `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
   used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
@@ -149,6 +164,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
+  item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
+- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
+  because the server answered its `CONNECT` packet a second time.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
