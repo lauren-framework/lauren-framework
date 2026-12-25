@@ -5612,6 +5612,9 @@ Errors related to WebSockets:
 * `WebSocketRouteNotFoundError` — no gateway matched the path.
 * `SocketIOError` (code `socketio_error`) — a Socket.IO-layer misuse, e.g.
   emitting on a closed connection (raised in-process, never sent).
+* `SocketIOCallError` (`socketio_call_failed`) and its subclass
+  `SocketIOCallTimeout` (`socketio_call_timeout`, also a `TimeoutError`) — a
+  `conn.call(...)` the client did not acknowledge; see Socket.IO Compatibility.
 
 ### Testing
 
@@ -6347,6 +6350,15 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 `"disconnect"`. Every other name routes inbound `EVENT` packets to
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
+
+`await conn.call(event, *args, timeout=10.0)` emits and returns what the client passes
+to the event's callback: `None` for nothing, the value for one argument, a `tuple` for
+several. It works in any handler (the ack is read past the running handler; the
+client's other events wait) and in background tasks. `SocketIOCallTimeout` after
+`timeout`; `SocketIOCallError` at once with `reason` `"disconnected"`, `"shutdown"`,
+`"too_many_calls"` (100 pending) or `"too_many_events"` (64 events in front of the
+ack). Late and unknown acks are ignored. A client that needs an answer to another of
+its events before it acknowledges waits for the handler, so call from a task then.
 
 Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
 `bytearray` / `memoryview` at any depth of an `emit` or an ack go out as

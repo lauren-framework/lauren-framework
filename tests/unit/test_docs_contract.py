@@ -8,6 +8,7 @@ regenerates the fact regions. Both are plain scripts, loaded here by path.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
@@ -415,3 +416,13 @@ def test_stale_regions_are_detected(tmp_path: Path) -> None:
 
 def test_repository_fact_regions_are_current() -> None:
     assert facts.stale_regions() == []
+
+
+def test_the_fact_regions_are_built_without_installed_packages() -> None:
+    """``nox -s docs`` runs the script where neither lauren nor its dependencies are installed."""
+    script = str(ROOT / "scripts" / "sync_doc_facts.py")
+
+    # -S leaves out site-packages, -E a PYTHONPATH that may point to this checkout.
+    result = subprocess.run([sys.executable, "-E", "-S", script, "--check"], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
