@@ -9,6 +9,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- **Handlers get model instances where they got dicts.** Under the default `ValidationPolicy(stdlib_models="warn")`, a
+  JSON body with a Pydantic model or `msgspec.Struct` inside another type (`Json[list[Item]]`, `Json[Item | None]`,
+  `dict[str, Item]`, a union, a tuple, a field of a dataclass or `TypedDict`) is now converted to what the annotation
+  says, like `Json[Item]`. WebSocket payloads and `Stream[T]` items are converted too when Pydantic is not installed, and
+  always for `Discriminated[A | B, "key"]`; other types already were with Pydantic. How to adapt:
+    - `item["text"]` becomes `item.text`, `item.get("n")` becomes `item.n` (defaults are filled in), and
+      `Item(**item)` becomes `item`. A `TypedDict` is still a dict, with converted values.
+    - A handler that needs the dict calls `item.model_dump()`, `msgspec.to_builtins(item)` or `dataclasses.asdict(item)`.
+    - Fields arrive in their declared type: a `date` field is a `datetime.date`, not a string.
+    - The whole body is validated: a wrong value beside the model (`{"item": {...}, "count": "x"}` with `count: int`)
+      is a `422`. Before, it was logged.
+    - Until a handler is adapted, `body: Json[list[dict]]` gives it unvalidated dicts. `stdlib_models="legacy"` turns the
+      conversion off for the whole app, and with it all validation of such types.
+    - JSON bodies without any Pydantic model or Struct in their type stay as they are until 2.0.
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256

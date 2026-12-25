@@ -1,4 +1,4 @@
-"""WebSocket frames and stream items refuse the same values with and without pydantic."""
+"""WebSocket frames and stream items are validated alike with and without pydantic."""
 
 from __future__ import annotations
 
@@ -51,11 +51,12 @@ REFUSED = "refused"
 
 
 @pytest.fixture(params=["with pydantic", "without pydantic"])
-def library(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+def library(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     if request.param == "with pydantic":
         pytest.importorskip("pydantic")
     else:
         _hide_pydantic(monkeypatch)
+    return request.param
 
 
 def _hide_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -151,25 +152,12 @@ def _item(tp: Any, sent: Any, policy: ValidationPolicy | None = None) -> Any:
         (dict, [1], REFUSED),
     ],
 )
-def test_the_same_values_are_refused(transport: Any, policy: Any, tp: Any, sent: Any, received: Any) -> None:
+def test_a_value_is_converted_or_refused_alike(
+    transport: Any, policy: Any, tp: Any, sent: Any, received: Any
+) -> None:
     options = None if policy is None else ValidationPolicy(stdlib_models=policy)
     got = transport(tp, sent, options)
-    if policy != "enforce" and received != REFUSED:
-        # Refusing must not change a valid value: it is what "legacy" makes of it, converted by Pydantic or not.
-        received = transport(tp, sent, ValidationPolicy(stdlib_models="legacy"))
-        assert received != REFUSED
     assert got == received and type(got) is type(received)
-
-
-@pytest.mark.parametrize("transport", [_frame, _item])
-def test_a_valid_value_is_not_converted_without_pydantic(
-    transport: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _hide_pydantic(monkeypatch)
-    assert transport(list[Item], [{"text": "a"}]) == [{"text": "a"}]
-    assert transport(Item, {"text": "a", "n": "2"}) == Item("a", "2")  # type: ignore[arg-type]
-    assert transport(dt.date, "2026-01-02") == "2026-01-02"
-    assert transport(Color, "red") == "red"
 
 
 @pytest.mark.parametrize("transport", [_frame, _item])
@@ -219,8 +207,8 @@ def test_the_fields_of_a_tagged_variant_are_checked(transport: Any, sent: Any) -
 
 @pytest.mark.usefixtures("library")
 @pytest.mark.parametrize("transport", [_frame, _item])
-def test_a_valid_tagged_variant_is_not_converted(transport: Any) -> None:
+def test_a_valid_tagged_variant_is_converted(transport: Any) -> None:
     pet = Discriminated[Union[Cat, Dog], "kind"]
     sent = {"kind": "cat", "lives": "3", "item": {"text": "a"}, "born": "2026-01-02"}
-    assert transport(pet, sent) == Cat("cat", "3", {"text": "a"}, "2026-01-02")  # type: ignore[arg-type]
-    assert transport(pet, {"kind": "dog", "age": "3"}) == {"kind": "dog", "age": "3"}
+    assert transport(pet, sent) == Cat("cat", 3, Item("a"), dt.date(2026, 1, 2))
+    assert transport(pet, {"kind": "dog", "age": "3"}) == {"kind": "dog", "age": 3}

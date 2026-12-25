@@ -1,11 +1,10 @@
-"""A model inside a JSON body, frame or stream item is checked by its library in every place it can stand."""
+"""A model inside a JSON body, frame or stream item is validated and converted in every place it can stand."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
 import json
-import logging
 from typing import Any, Literal, NamedTuple, Optional, TypedDict, Union
 
 import pytest
@@ -164,14 +163,29 @@ def test_an_invalid_model_is_refused_wherever_it_stands(
     assert issues == transport(make(model), wrap(BAD), "enforce")[1]
 
 
+@TRANSPORTS
+@pytest.mark.parametrize("policy", [None, "warn"])
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_valid_body_reaches_the_handler_as_before(shape: str, model: Any) -> None:
+def test_a_valid_model_is_an_instance_wherever_it_stands(
+    transport: Any, policy: Any, shape: str, model: Any
+) -> None:
     make, wrap = SHAPES[shape]
-    tp, sent = make(model), wrap(GOOD)
-    result, _ = _body(tp, sent)
-    if dataclasses.is_dataclass(tp):
-        result = {name: getattr(result, name) for name in sent}
-    assert result == sent and type(result) is type(sent)
+    tp = make(model)
+    result = transport(tp, wrap(GOOD), policy)[0]
+    expected = transport(tp, wrap(GOOD), "enforce")[0]
+    assert result == expected and type(result) is type(expected)
+    assert _count(result, model) == _count(wrap(GOOD), dict, like=GOOD)
+
+
+def _count(value: Any, kind: Any, like: Any = None) -> int:
+    """How many instances of ``kind`` are in ``value``."""
+    if isinstance(value, kind) and like in (None, value):
+        return 1
+    if dataclasses.is_dataclass(value):
+        value = vars(value)
+    if isinstance(value, dict):
+        value = list(value.values())
+    return sum(_count(part, kind, like) for part in value) if isinstance(value, (list, tuple)) else 0
 
 
 @TRANSPORTS
@@ -208,26 +222,13 @@ def test_a_strict_model_keeps_the_json_rules() -> None:
         assert transport(list[Strict], [bad])[0] == REFUSED
 
 
-def test_errors_outside_the_model_are_still_only_logged(caplog: pytest.LogCaptureFixture, model: Any) -> None:
+def test_errors_beside_the_model_are_refused_too(model: Any) -> None:
     sent = {"item": GOOD, "count": "x"}
-    with caplog.at_level(logging.WARNING, logger="lauren"):
-        result, _ = _body(_holder(model), sent)
-        assert (result.item, result.count) == (GOOD, "x")
-        assert _body(_typed_dict(model), sent)[0] == sent
-        assert _body(tuple[int, model], ["x", GOOD])[0] == ["x", GOOD]
-        assert _body(dict[int, model], {"x": GOOD})[0] == {"x": GOOD}
-    assert "would reject this request" in caplog.text
-    # With an invalid model next to it, every issue is reported.
-    result, issues = _body(_holder(model), {"item": BAD, "count": "x"})
-    assert result == REFUSED
-    assert {tuple(issue["loc"]) for issue in issues} == {("body", "item", "text"), ("body", "count")}
-
-
-def test_an_invalid_model_is_found_behind_many_other_issues(model: Any) -> None:
-    row = TypedDict("Row", {"count": int, "item": model})
-    rows = [{"count": "x", "item": GOOD}] * 200
-    assert _body(list[row], rows)[0] == rows
-    assert _body(list[row], [*rows, {"count": 1, "item": BAD}])[0] == REFUSED
+    for tp in (_holder(model), _typed_dict(model)):
+        result, issues = _body(tp, sent)
+        assert result == REFUSED
+        assert [issue["loc"] for issue in issues] == [["body", "count"]]
+    assert _body(dict[int, model], {"x": GOOD})[0] == REFUSED
 
 
 def test_types_without_a_model_stay_as_warn_documents() -> None:
@@ -252,10 +253,11 @@ def test_a_tag_picks_the_variant_that_is_checked() -> None:
         age: int
 
     pet = Discriminated[Union[Cat, Dog], "kind"]
-    assert _body(list[pet], [{"kind": "cat", "lives": 9}])[0] == [{"kind": "cat", "lives": 9}]
+    assert _body(list[pet], [{"kind": "cat", "lives": 9}])[0] == [Cat(kind="cat", lives=9)]
+    assert _body(list[pet], [{"kind": "dog", "age": "3"}])[0] == [Dog("dog", 3)]
     assert _body(list[pet], [{"kind": "cat"}])[0] == REFUSED
     assert _body(list[pet], [{"kind": "bird"}])[0] == REFUSED
-    assert _body(list[pet], [{"kind": "dog", "age": "x"}])[0] == [{"kind": "dog", "age": "x"}]
+    assert _body(list[pet], [{"kind": "dog", "age": "x"}])[0] == REFUSED
 
 
 def test_a_recursive_type_is_checked_at_every_level(model: Any, monkeypatch: pytest.MonkeyPatch) -> None:
