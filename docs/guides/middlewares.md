@@ -7,7 +7,8 @@
 |---|---|
 | [`cors`](#cors) | Allows origins by name or pattern, with or without credentials |
 | [`rate_limit`](#rate-limiting) | Token bucket per client or your own key, in memory or shared in Redis |
-| [`gzip`](#gzip) | Compresses responses; leaves streams, ranges and encoded bodies alone |
+| [`compression`](#compression) | Compresses responses and streams with Zstandard, Brotli or gzip |
+| [`gzip`](#gzip) | Compresses responses with gzip only; leaves streams alone |
 | [`security_headers`](#security-headers) | HSTS, `X-Frame-Options`, `Referrer-Policy` and more; your own CSP |
 | [`request_id`](#request-id) | Creates or passes on `X-Request-ID` |
 | [`trusted_hosts`](#trusted-hosts) | Rejects requests for hosts that are not yours |
@@ -16,7 +17,8 @@
 | [`body_size_limit`](#body-size-limit) | `413` for large bodies, also chunked ones |
 | [`timeout`](#timeout) | Cancels slow requests with a `504` |
 
-They come with `pip install lauren`; only the Redis store for rate limits needs an extra. An
+They come with `pip install lauren`; only the Redis store for
+rate limits, Brotli, and Zstandard before Python 3.14 need an extra. An
 application that does not import `lauren.middlewares` does not load it. Dangerous combinations of
 options are errors when you create the middleware, before the application starts.
 
@@ -265,10 +267,72 @@ more than 100,000. Both numbers are options of `InMemoryRateLimitStore`.
 
 All options: [`rate_limit`](../reference/middlewares.md#lauren.middlewares.rate_limit).
 
+## Compression
+
+Compresses text, JSON, JavaScript, XML and SVG responses of 500 bytes or more with Zstandard,
+Brotli or gzip. The client's `Accept-Encoding` decides which one.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import compression
+
+compression(minimum_size=1024)
+```
+
+gzip always works. The others need a library:
+
+| Algorithm | Install |
+|---|---|
+| `zstd` | nothing from Python 3.14 on; before that, `pip install "lauren[zstd]"` |
+| `br` | `pip install "lauren[brotli]"` |
+
+By default the middleware offers every algorithm whose library is installed, in the order `zstd`,
+`br`, `gzip`. When a client accepts several equally, as browsers do, the first one wins. Choose
+your own list and order with `algorithms`. If you name one whose library is missing, creating the
+middleware raises an error that says what to install:
+
+```python
+compression(algorithms=["br", "gzip"], br_level=4)
+```
+
+A 100 KB JSON list of records at the default levels, measured with Python 3.13 on a cloud VM
+(AMD EPYC):
+
+| Algorithm | Level | Size | Time |
+|---|---|---|---|
+| `zstd` | 3 | 25.2 KB | 0.17 ms |
+| `br` | 5 | 24.8 KB | 1.3 ms |
+| `gzip` | 6 | 25.2 KB | 2.0 ms |
+
+Your bodies will give other numbers, so measure with them before you change a level. Bodies of
+128 KB or more are compressed in a thread, so they do not block other requests. At the slowest
+levels (`br_level` from 9, `zstd_level` from 13) that starts at 4 KB.
+
+**Good to know**
+
+- **Streams are compressed chunk by chunk.** The client can read each chunk as soon as you send it.
+  Many tiny chunks compress badly, so join them if you can. `minimum_size` does not apply to a
+  stream, unless you set its `Content-Length`.
+- **Server-sent events are not compressed.** Every open connection would keep a compressor in
+  memory, between 75 KB (gzip) and 800 KB (Zstandard). To compress them anyway, add
+  `"text/event-stream"` to `compressible_types`.
+- **Files are not compressed**: `Response.file` and static files keep byte ranges. Use
+  [`precompressed=`](proxy-and-static-files.md) for static files.
+- **ETags become weak.** `If-None-Match` still works. `If-Match` needs a strong tag, so send
+  `Cache-Control: no-transform` on resources where clients use it. Such responses are not
+  compressed.
+- **Secrets.** When a response contains both a secret and text an attacker chose, its compressed
+  size can reveal the secret (the BREACH attack). Keep them apart, or send `no-transform`.
+- **Use it instead of `gzip`, not with it.** With both, the inner one compresses and the outer one
+  does nothing.
+
+All options: [`compression`](../reference/middlewares.md#lauren.middlewares.compression).
+
 ## GZip
 
 Compresses text, JSON, JavaScript, XML and SVG responses of 500 bytes or more, for clients that
-accept it.
+accept it. [`compression`](#compression) does the same with better algorithms, and also compresses
+streams.
 
 <!-- docs-contract: run -->
 ```python
@@ -279,8 +343,7 @@ gzip(minimum_size=1024, compresslevel=5)
 
 **Good to know**
 
-- **Streams are not compressed**: `Response.stream`, server-sent events and `Response.file`. Let
-  your proxy or CDN do that.
+- **Streams are not compressed**: `Response.stream`, server-sent events and `Response.file`.
 - **ETags become weak.** `If-None-Match` still works. `If-Match` needs a strong tag, so send
   `Cache-Control: no-transform` on resources where clients use it. Such responses are not
   compressed.
