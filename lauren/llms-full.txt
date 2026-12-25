@@ -6776,7 +6776,9 @@ Two mechanisms, both automatic once enabled:
 - **Per-user cutoff** — inject `revocation: RevocationStore` and call
   `await revocation.revoke_user(user_id)` for "log out everywhere" /
   force-logout-on-password-change. Any session minted before the cutoff is
-  rejected (works for the cookie store *and* server-side stores).
+  rejected (works for the cookie store *and* server-side stores). Ids are compared
+  as text (`42` and `"42"` are the same user); `None` raises `TypeError`. A store of
+  your own must convert ids with `str()` in `revoke_user` and `user_cutoff`.
 
 `InMemoryRevocationStore(*, max_entries=100_000, sweep_interval=60.0, clock=None)`
 is the dev default: TTL-pruned and bounded (an entry evicted beyond

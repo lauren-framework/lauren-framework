@@ -195,7 +195,7 @@ class _SessionEngine:
 
         # Per-user cutoff — "log out everywhere" / force-logout-on-change.
         uid = candidate.get(self.user_id_key)
-        if uid and iat is not None:
+        if uid not in (None, "") and iat is not None:  # 0 is an id too
             cutoff = await self.revocation.user_cutoff(str(uid))
             if cutoff is not None and iat < cutoff:
                 return {}, True

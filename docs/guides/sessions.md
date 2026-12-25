@@ -323,6 +323,10 @@ async def logout_everywhere(self, session: Session, revocation: RevocationStore)
     return {"ok": True}
 ```
 
+Ids are compared as text, so `42` and `"42"` are the same user. `revoke_user(None)` raises a
+`TypeError`. In a store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`:
+lauren asks for `str(session["user_id"])`.
+
 The default `InMemoryRevocationStore` is dev/single-worker: TTL-pruned and
 bounded by `max_entries` (default 100 000). An entry evicted to make room is no
 longer enforced — size `max_entries` above the revocations you expect within

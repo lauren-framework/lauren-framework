@@ -33,6 +33,13 @@ from typing import Callable, ClassVar, Protocol, runtime_checkable
 from .._stores._memory import DEFAULT_MAX_ENTRIES, TTLMap
 
 
+def user_key(user_id: object) -> str:
+    """The text under which a user is stored: the engine asks for ``str(id)``."""
+    if user_id is None:
+        raise TypeError("a user id is required to log a user out everywhere; got None")
+    return str(user_id)
+
+
 @runtime_checkable
 class RevocationStore(Protocol):
     """Server-side index of revoked session tokens and per-user cutoffs.
@@ -41,6 +48,11 @@ class RevocationStore(Protocol):
     expired entries so the index stays bounded. The default
     :class:`InMemoryRevocationStore` does both; production multi-worker
     deployments implement the same surface over Redis or a database.
+
+    lauren calls ``user_cutoff`` with the id as text, ``str(session["user_id"])``.
+    An application may pass the id as it is, for example an ``int``, to
+    ``revoke_user``: convert it with ``str`` in both methods, or the two do not
+    meet and the user stays logged in.
     """
 
     async def revoke_token(self, token_id: str, *, ttl: int | None = None) -> None: ...
@@ -110,12 +122,14 @@ class InMemoryRevocationStore:
 
     async def revoke_user(self, user_id: str, *, cutoff: float | None = None, ttl: int | None = None) -> None:
         at = cutoff if cutoff is not None else time.time()
+        key = user_key(user_id)
         with self._lock:
-            self._put(self._users, user_id, at, ttl)
+            self._put(self._users, key, at, ttl)
 
     async def user_cutoff(self, user_id: str) -> float | None:
+        key = user_key(user_id)
         with self._lock:
-            entry = self._users.get(user_id, self._users.clock())
+            entry = self._users.get(key, self._users.clock())
             return None if entry is None else entry[0]
 
     # -- test/introspection helpers (not part of the Protocol) ---------

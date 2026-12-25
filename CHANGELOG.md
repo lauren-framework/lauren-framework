@@ -21,6 +21,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
   refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`. Affected: 1.8.0
   to 1.16.1, without `rolling=True`. Not affected: `session.invalidate()` and server-side stores.
+- `revoke_user()` ("log out everywhere") had no effect for some user ids, and gave no error: **the user's other sessions
+  stayed logged in.** This concerned ids that are not strings, such as `42`, with the default `InMemoryRevocationStore`,
+  and the id `0` with every revocation store. Ids are now compared as text. `revoke_user(None)` raises a `TypeError`. If
+  you wrote a revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`. Affected:
+  1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on a `Store` such as Redis.
 - `@idempotent` without `scope=` could answer one user with the stored response of another who had sent the same
   `Idempotency-Key` and the same payload, and did not run the second user's request. Callers are now told apart by
   their `Authorization` or API-key header and by their session (`docs/guides/caching.md`). What apps without `scope=`
