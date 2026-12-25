@@ -62,27 +62,35 @@ class AppLifetime:
     on_disconnect: str = "continue"
     default_timeout: float | None = None
     trust_deadline_header: bool = False
+    #: Seconds a client may take nothing of what is sent to it.
+    send_timeout: float | None = 60.0
 
 
-def check_app_lifetime(on_disconnect: Any, default_timeout: Any, trust_deadline_header: Any) -> AppLifetime:
+def check_app_lifetime(
+    on_disconnect: Any, default_timeout: Any, trust_deadline_header: Any, send_timeout: Any = 60.0
+) -> AppLifetime:
     """Validate the ``LaurenFactory.create`` options of the lifetime feature."""
     if on_disconnect not in ON_DISCONNECT_POLICIES:
         raise StartupError(
             f"on_disconnect must be one of {', '.join(map(repr, ON_DISCONNECT_POLICIES))}, got {on_disconnect!r}",
             detail={"reason": "invalid_on_disconnect", "got": repr(on_disconnect)},
         )
-    if default_timeout is not None and not is_valid_timeout(default_timeout):
-        raise StartupError(
-            f"default_timeout must be a positive, finite number of seconds or None, got {default_timeout!r}",
-            detail={"reason": "invalid_timeout", "got": repr(default_timeout)},
-        )
+    for name, seconds in (("default_timeout", default_timeout), ("send_timeout", send_timeout)):
+        if seconds is not None and not is_valid_timeout(seconds):
+            raise StartupError(
+                f"{name} must be a positive, finite number of seconds or None, got {seconds!r}",
+                detail={"reason": "invalid_timeout", "got": repr(seconds)},
+            )
     if not isinstance(trust_deadline_header, bool):
         raise StartupError(
             f"trust_deadline_header must be a bool, got {trust_deadline_header!r}",
             detail={"reason": "invalid_trust_deadline_header", "got": repr(trust_deadline_header)},
         )
     return AppLifetime(
-        on_disconnect, None if default_timeout is None else float(default_timeout), trust_deadline_header
+        on_disconnect,
+        None if default_timeout is None else float(default_timeout),
+        trust_deadline_header,
+        None if send_timeout is None else float(send_timeout),
     )
 
 

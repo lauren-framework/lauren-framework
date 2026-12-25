@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,56 @@ RUNNER_SOURCE = textwrap.dedent(
 )
 
 
+OWN_SOURCE = (
+    textwrap.dedent(
+        """
+    import asyncio
+    import sys
+
+    from lauren import LaurenFactory, Response, WebSocket, controller, get, module, on_connect, ws_controller
+
+    CHUNK = b"x" * int(sys.argv[3])
+
+
+    @ws_controller("/ws")
+    class Socket:
+        @on_connect
+        async def talk(self, ws: WebSocket) -> None:
+            await ws.accept()
+            try:
+                for _ in range(int(sys.argv[4])):
+                    await ws.send_bytes(CHUNK)
+                await ws.send_text("complete")
+            finally:
+                print("ended", flush=True)
+
+
+    @controller("/")
+    class Files:
+        @get("/file")
+        async def file(self) -> Response:
+            async def chunks():
+                try:
+                    for _ in range(int(sys.argv[4])):
+                        yield CHUNK
+                finally:
+                    print("ended", flush=True)
+
+            return Response.stream(chunks())
+
+
+    @module(controllers=[Socket, Files])
+    class AppModule:
+        pass
+
+
+    app = LaurenFactory.create(AppModule, send_timeout=1.0)
+    """
+    )
+    + RUNNER_SOURCE[RUNNER_SOURCE.index("server, port =") :]
+)
+
+
 async def play(port: int, *, dropped: bool) -> None:
     loop = asyncio.get_running_loop()
     with socket.socket() as stalled:
@@ -127,3 +178,51 @@ def test_a_room_drops_a_client_that_does_not_read(server: str, tmp_path: Path) -
             process.wait()
     left = [line for line in output.read_text().splitlines() if line.startswith("left")]
     assert left[0] == "left 1013"
+
+
+HEADS = {
+    "/file": "GET /file HTTP/1.1\r\nHost: x\r\n\r\n",
+    "/ws": (
+        "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("path", HEADS)
+@pytest.mark.parametrize("reads", [False, True], ids=["stalled", "slow"])
+@pytest.mark.parametrize("server", ["websockets-sansio", "wsproto", "hypercorn"])
+def test_only_a_client_that_takes_nothing_loses_its_connection(
+    server: str, reads: bool, path: str, tmp_path: Path
+) -> None:
+    """The limit is 1 s. The slow client needs several for one message that the server buffers whole."""
+    pytest.importorskip("hypercorn" if server == "hypercorn" else server.partition("-")[0])
+    runner, output, port = tmp_path / "runner.py", tmp_path / "output", free_port()
+    runner.write_text(OWN_SOURCE, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    size, count = (12_000_000, 2) if reads else (8_000, 10_000)
+    with output.open("wb") as out:
+        command = [sys.executable, str(runner), server, str(port), str(size), str(count)]
+        process = subprocess.Popen(command, env=env, stdout=out, stderr=out)
+        try:
+            wait_until_listening(process, port, output)
+            with socket.socket() as client:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                client.connect(("127.0.0.1", port))
+                client.settimeout(20)
+                client.sendall(HEADS[path].encode())
+                if reads:
+                    received = 0
+                    while received < size * count:
+                        data = client.recv(1 << 20)
+                        assert data, f"cut off after {received} bytes"
+                        received += len(data)
+                        time.sleep(len(data) / 5_000_000)  # 5 MB/s
+                else:
+                    deadline = time.monotonic() + 15
+                    while b"ended" not in output.read_bytes():
+                        assert time.monotonic() < deadline, "the handler still waits for the client"
+                        time.sleep(0.05)
+        finally:
+            process.kill()
+            process.wait()

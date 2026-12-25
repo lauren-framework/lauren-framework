@@ -123,6 +123,7 @@ class AppOptions:
     url_signing: UrlSigningConfig | None = None
     on_disconnect: str = "continue"
     default_timeout: float | None = None
+    send_timeout: float | None = 60.0
     trust_deadline_header: bool = False
     default_cache_control: Mapping[str, Any] | str | None = None
     auto_etag: bool = False

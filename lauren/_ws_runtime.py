@@ -43,6 +43,7 @@ import anyio
 
 from ._context import _CURRENT, RequestContext, ScopeRef
 from ._eager import start_task
+from ._stalled import LimitedSend
 from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_levels, own_metadata, read_metadata
@@ -1376,6 +1377,8 @@ async def handle_websocket(
     )
     if member is None:  # else the transport is the one connection to end at shutdown
         app._ws_open.add(ws)
+        if isinstance(send, LimitedSend):
+            send.on_stall = ws._stalled
     if host_params:
         ws.host_params = dict(host_params)
     if gateway.version is not None:
@@ -1983,6 +1986,8 @@ async def _serve_shared(
         connection=connection,
     )
     app._ws_open.add(ws)
+    if isinstance(send, LimitedSend):
+        send.on_stall = ws._stalled
     if shared.endpoint.forget is not None:
         app._ws_open.forget_at_shutdown(shared.endpoint.forget)
     stop = asyncio.Event()

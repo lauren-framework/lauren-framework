@@ -7,6 +7,27 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+**What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.
+Clients that read slowly are not affected. If yours may pause for longer, such as phones that sleep during an event
+stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the waiting without a limit.
+
+### Security
+
+- **Clients that read nothing could hold connections open for ever.** You are affected if clients reach your app without
+  a proxy that limits this (nginx does, after 60 seconds). A client that asked for an event stream or a download, or
+  opened a WebSocket whose handler sends to it, and then stopped reading kept the handler, the request-scoped providers
+  (such as a database session) and the connection for as long as it liked. 1.16.3 had solved this only for groups,
+  channels and heartbeats. Affected: all versions up to 1.16.3. Until you can upgrade, put such a proxy in front, or set
+  `TCP_USER_TIMEOUT` on the listening socket (Linux).
+    - A WebSocket handler that waits for such a client gets a `ConnectionAbortedError`; `@on_disconnect` runs with `1013`.
+    - With servers other than uvicorn everything of the app is released, but the socket stays open until the client reads
+      or leaves.
+    - A client that takes a little every minute can still keep its connection.
+
+### Added
+
+- `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
+
 ## [1.16.3] - 2026-12-25
 
 **What to do when you upgrade.** Look at this if you use `BroadcastGroup` without `ChannelsModule`: a client that does not

@@ -206,6 +206,9 @@ async def producer():
 A producer that always has the next item and never waits does not block the worker: the stream lets other work run every
 20 ms.
 
+A client that stays connected but takes nothing for `send_timeout` seconds (60, an option of `LaurenFactory.create`) is
+treated like one that left; see [Clients that take nothing](websockets.md#clients-that-take-nothing).
+
 For an explicit "end of stream" signal that the browser will respect (no automatic reconnect), the conventional pattern is to send a sentinel event the client knows to handle:
 
 <!-- docs-contract: fragment -->
