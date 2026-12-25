@@ -29,6 +29,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
   makes fewer Python calls. Messages, logs, signals and the bytes of a response are unchanged. The app no longer calls
   `lease()` and `acquire_request()` of its `RequestArena`, so a subclass that overrides them has no effect.
+- Path, query, header and cookie parameters reach the handler sooner: a request with four query parameters takes about
+  a sixth less time, one with five parameters from all four places about the same. Values and error responses are
+  unchanged.
 
 ## [1.16.0] - 2026-12-25
 
