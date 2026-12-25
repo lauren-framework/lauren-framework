@@ -100,6 +100,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   to the first request, and the document is the same byte for byte. Handler annotations are resolved once instead of
   twice, Pydantic no longer searches for shorter schema names that were never used, and providers and schemas are no
   longer copied for every route. `python benches/startup.py` measures it.
+- `ValidationPolicy(stdlib_models="warn")`, the default, no longer builds a second copy of every dataclass or `TypedDict`
+  JSON body to find out whether it has issues. A check that builds nothing runs first; the validator runs when that check
+  is not sure, so the same warnings are logged.
 - `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
   midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
 - Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
