@@ -258,8 +258,9 @@ Stream the chunks of ``iterable``.
 ``on_shutdown`` says what happens when the app shuts down meanwhile:
 ``"finish"`` lets the stream run on (at most ``drain_timeout`` seconds),
 ``"end"`` closes the iterable and completes the body, for a stream that
-never ends by itself. Default: ``"end"`` for ``text/event-stream``, else
-``"finish"``. A body with a ``Content-Length`` always finishes.
+never ends by itself. Default: what ``StreamShutdown(event_streams=)`` says
+for ``text/event-stream``, else ``"finish"``. A body with a
+``Content-Length`` always finishes.
 
 #### `Response.file`
 
@@ -477,10 +478,14 @@ def mutable_copy(self) -> 'MutableHeaders'
 ### `MutableHeaders`
 
 ```python
-class MutableHeaders
+class MutableHeaders(items: list[tuple[str, str]] | None = None)
 ```
 
 Mutable variant used when building responses.
+
+A :class:`Response` keeps its headers in one, so this is where they are
+checked: a name that is not a token, and a value with a control character
+(such as CR, LF or NUL) or a character outside latin-1, raise :class:`ValueError`.
 
 #### `MutableHeaders.set`
 

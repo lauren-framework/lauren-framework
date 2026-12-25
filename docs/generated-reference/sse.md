@@ -44,11 +44,13 @@ polluting the application event stream.
 Shutdown
 --------
 
-When the app shuts down, the stream ends between two events: the producer
-gets ``CancelledError`` where it waits (its ``finally`` runs), the response
-is completed and a browser's ``EventSource`` reconnects. Pass
-``on_shutdown="finish"`` for a stream that ends by itself, such as one
-generated answer, to give it up to ``drain_timeout`` seconds instead.
+When the app shuts down, the stream may finish for up to ``drain_timeout``
+seconds and is then cut off. Pass ``on_shutdown="end"`` for an endless feed:
+it ends between two events, the producer gets ``CancelledError`` where it
+waits (its ``finally`` runs), the response is completed and a browser's
+``EventSource`` reconnects. A stream that would have finished by itself,
+such as a generated answer, would be truncated without the client noticing.
+A ``channels.stream()`` ends that way by default.
 
 Headers
 -------

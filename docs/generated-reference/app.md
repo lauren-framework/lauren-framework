@@ -575,16 +575,22 @@ def close_connections(self, timeout: float | None = None) -> None
 
 End what would keep a server from stopping: WebSocket connections and event streams.
 
-WebSockets end as in :meth:`close_websockets`. An event stream ends between
-two events as ``stream_shutdown=`` says: its producer is closed and the
-response completed, so that ``EventSource`` clients reconnect. Downloads
-(any other response) are left alone. Returns when all are gone; ``timeout``
-bounds the whole. The app is ``DRAINING``; a stream that starts from now on
-ends at once.
+WebSockets end as in :meth:`close_websockets`. The streams that
+``on_shutdown="end"`` or ``StreamShutdown(event_streams="end")`` covers, and
+those of :mod:`lauren.channels`, end between two events: the producer is
+closed and the response completed, so that ``EventSource`` clients
+reconnect. Returns when these are gone; ``timeout`` bounds the whole. The
+app is ``DRAINING``; such a stream ends at once if it starts from now on.
+
+Streams that may finish are neither ended nor waited for. A server such as
+uvicorn then waits for them itself, without a limit unless its
+``timeout_graceful_shutdown`` is set.
 
 :meth:`shutdown` does this itself. Call it earlier when the server waits
 for its connections before it sends ``lifespan.shutdown``, as uvicorn and
-hypercorn do. Lauren apps mounted in this one are included.
+hypercorn do. A WebSocket handler or stream producer that awaits this is
+left out: it would wait for itself. Lauren apps mounted in this one are
+included.
 
 #### `LaurenApp.close_websockets`
 

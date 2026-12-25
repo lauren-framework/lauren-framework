@@ -231,14 +231,15 @@ async def test_mounted_apps_are_included_with_their_own_settings(trigger: str) -
     assert closes(outer) == [(1001, "server shutting down")]
 
 
-async def test_a_handler_may_close_the_connections() -> None:
+@pytest.mark.parametrize("trigger", ["close_websockets", "close_connections"])
+async def test_a_handler_may_close_the_connections(trigger: str) -> None:
     """The connection whose handler asks is not waited for; ``shutdown()`` ends it."""
 
     @ws_controller("/admin")
     class Admin(Hooks):
         @on_message("stop")
         async def stop(self) -> None:
-            await app.close_websockets()
+            await getattr(app, trigger)()
             log.append("the others are closed")
 
     @module(controllers=[Room, Admin])
