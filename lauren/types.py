@@ -28,7 +28,7 @@ from typing import (
     overload,
     runtime_checkable,
 )
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, unquote_plus
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._config._secret import REDACTED, is_secret
@@ -152,10 +152,12 @@ class Headers(Mapping[str, str]):
         return any(k == key for k, _ in self._items)
 
     def get(self, key: str, default: Any = None) -> Any:
-        try:
-            return self[key]
-        except KeyError:
-            return default
+        # Not through ``self[key]``: most lookups miss, and raising costs more than looking.
+        key = key.lower()
+        for k, v in self._items:
+            if k == key:
+                return v
+        return default
 
     def getall(self, key: str) -> list[str]:
         key = key.lower()
@@ -553,6 +555,26 @@ class Preconditions:
 _EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
 
 
+def _parse_query(raw: bytes) -> dict[str, list[str]]:
+    """The values of each key, in order: what ``parse_qsl(..., keep_blank_values=True)`` finds."""
+    parsed: dict[str, list[str]] = {}
+    if not raw:
+        return parsed
+    text = raw.decode("latin-1")
+    quoted = "%" in text or "+" in text
+    for pair in text.split("&"):
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        if quoted:
+            key, value = unquote_plus(key), unquote_plus(value)
+        if key in parsed:
+            parsed[key].append(value)
+        else:
+            parsed[key] = [value]
+    return parsed
+
+
 class Request(UrlAccess):
     """Incoming HTTP request.
 
@@ -813,10 +835,7 @@ class Request(UrlAccess):
     @property
     def query_params(self) -> dict[str, list[str]]:
         if self._query_params is None:
-            parsed: dict[str, list[str]] = {}
-            for k, v in parse_qsl(self._raw_query_string.decode("latin-1"), keep_blank_values=True):
-                parsed.setdefault(k, []).append(v)
-            self._query_params = parsed
+            self._query_params = _parse_query(self._raw_query_string)
         return self._query_params
 
     @property
@@ -925,6 +944,8 @@ class Request(UrlAccess):
         # number of digits it will convert, and an attacker can supply a much
         # longer but syntactically valid Content-Length. Still answer 413 before
         # awaiting receive, without a ValueError turning into a 500.
+        if len(declared) < 16 and int(declared) <= self._max_body_size:
+            return  # the usual case
         digits = declared.lstrip("0") or "0"
         maximum = str(self._max_body_size)
         if len(digits) > len(maximum) or (len(digits) == len(maximum) and digits > maximum):
