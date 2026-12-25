@@ -339,6 +339,87 @@ RECOVERY_CLIENT = textwrap.dedent(
 )
 
 
+#: One of several workers; ``worker`` is its name.
+WORKER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import LaurenFactory, module
+    from lauren.channels import Channels, ChannelsModule
+    from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
+
+    port, worker, broker, helpers = sys.argv[1:]
+    sys.path.append(helpers)
+    from tcp_pubsub import TcpPubSub
+
+
+    @socketio_controller("/socket.io/", recovery=SocketIORecovery(shared=True))
+    class Gateway:
+        def __init__(self, channels: Channels) -> None:
+            self.channels = channels
+
+        @on_socketio_event("connect")
+        async def hello(self, conn: SocketIOConnection) -> None:
+            print("connect", worker, conn.recovered, flush=True)
+            if not conn.recovered:
+                conn.websocket.state.set("name", conn.auth["name"])
+                await self.channels.join(conn, "news")
+
+        @on_socketio_event("disconnect")
+        async def bye(self, conn: SocketIOConnection) -> None:
+            await self.channels.broadcast("news", "missed on " + worker, event="news")
+            await conn.emit("bytes", b"\\x01\\xff")
+
+        @on_socketio_event("name")
+        async def name(self, conn: SocketIOConnection) -> str:
+            await self.channels.broadcast("news", "live on " + worker, event="news")
+            return conn.websocket.state.get("name")
+
+
+    @module(
+        controllers=[Gateway],
+        imports=[ChannelsModule.for_root(pubsub=lambda: TcpPubSub(int(broker)))],
+    )
+    class AppModule: ...
+
+
+    uvicorn.run(LaurenFactory.create(AppModule), host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Goes from one worker to the other: with a closed connection, then with one it only gave up, and
+#: once more when the worker has been killed.
+WORKERS_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const urls = process.argv.slice(2).map((port) => `http://127.0.0.1:${port}`);
+    const socket = io(urls[0], {
+      transports: ["websocket"], reconnectionDelay: 50, reconnectionDelayMax: 100, auth: { name: "amy" },
+    });
+    let connects = 0;
+    let first;
+    socket.on("news", (text) => console.log("news", text));
+    socket.on("bytes", (body) => console.log("bytes", Buffer.from(body).toString("hex")));
+    socket.on("connect", async () => {
+      const stay = ++connects;
+      first = first || socket.id;
+      console.log("connect", stay, "recovered", !!socket.recovered, "same id", socket.id === first);
+      console.log("name", await socket.emitWithAck("name"));
+      if (stay === 4) process.exit(0);
+      setTimeout(() => {
+        socket.io.uri = urls[stay % 2];
+        const engine = socket.io.engine;
+        if (stay === 2) engine.transport.doClose = () => {};  // the server hears nothing
+        if (stay === 3) console.log("ready");
+        else engine.close();
+      }, 200);
+    });
+    """
+)
+
+
 BROADCAST_SERVER = textwrap.dedent(
     """
     import sys
@@ -621,6 +702,64 @@ def test_the_official_client_recovers_after_a_lost_connection_but_not_after_a_re
         ],
         ["connect 3 recovered false same id false", "name amy", f"news live {namespace}", "news welcome"],
     ]
+
+
+def test_the_official_client_recovers_on_another_worker(node_modules: Path, tmp_path: Path) -> None:
+    helper, printed = Path(__file__).parent / "tcp_pubsub.py", tmp_path / "client.log"
+    broker, *ports = (_free_port() for _ in range(3))
+    for name in ("broker", "a", "b"):
+        (tmp_path / name).mkdir()
+
+    def lines() -> list[str]:
+        return printed.read_text(encoding="utf-8").splitlines()
+
+    def worker(name: str, port: int) -> Any:
+        return _server(tmp_path / name, WORKER, port, name, str(broker), str(helper.parent))
+
+    with (
+        _script(node_modules, WORKERS_CLIENT) as script,
+        _server(tmp_path / "broker", helper.read_text(encoding="utf-8"), broker),
+        worker("a", ports[0]) as (first, first_log),
+        worker("b", ports[1]) as (_, second_log),
+        printed.open("wb") as out,
+    ):
+        command = ["node", str(script), *map(str, ports)]
+        client = subprocess.Popen(command, cwd=node_modules, stdout=out, stderr=out)
+        try:
+            _wait(lambda: "ready" in lines() or client.poll() is not None, "the recovery", printed)
+            first.kill()
+            assert client.wait(timeout=60) == 0
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+
+    stays: list[list[str]] = []
+    for line in lines():
+        if line.startswith("connect"):
+            stays.append([])
+        stays[-1].append(line)
+    assert [sorted(stay) for stay in stays] == [
+        ["connect 1 recovered false same id true", "name amy", "news live on a"],
+        [
+            "bytes 01ff",
+            "connect 2 recovered true same id true",
+            "name amy",
+            "news live on b",
+            "news missed on a",
+        ],
+        [
+            "bytes 01ff",
+            "connect 3 recovered true same id true",
+            "name amy",
+            "news live on a",
+            "news missed on b",
+            "ready",
+        ],
+        ["connect 4 recovered false same id false", "name amy", "news live on b"],
+    ]
+    assert first_log.read_text(encoding="utf-8").splitlines() == ["connect a False", "connect a True"]
+    assert second_log.read_text(encoding="utf-8").splitlines() == ["connect b True", "connect b False"]
 
 
 @pytest.mark.parametrize("options", [[], ["channels"]], ids=["one-process", "channels"])

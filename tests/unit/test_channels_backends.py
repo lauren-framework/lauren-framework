@@ -9,6 +9,7 @@ import pytest
 from lauren.channels import ChannelMessage, HistoryConfig, InMemoryPresenceStore, InMemoryPubSub
 from lauren.testing.channels_contract import (
     HISTORY_CONTRACT_CHECKS,
+    ORDER_CONTRACT_CHECKS,
     PRESENCE_CONTRACT_CHECKS,
     PUBSUB_CONTRACT_CHECKS,
     run_presence_store_contract,
@@ -34,7 +35,7 @@ def _message(topic: str, data: bytes = b"1") -> ChannelMessage:
 # -- contract ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("check", PUBSUB_CONTRACT_CHECKS + HISTORY_CONTRACT_CHECKS)
+@pytest.mark.parametrize("check", PUBSUB_CONTRACT_CHECKS + HISTORY_CONTRACT_CHECKS + ORDER_CONTRACT_CHECKS)
 async def test_in_memory_pubsub_contract(check: str) -> None:
     assert await run_pubsub_contract(InMemoryPubSub.cluster, checks=[check]) == [check]
 
@@ -62,6 +63,26 @@ class _Duplicating(InMemoryPubSub):
 class _Swallowing(InMemoryPubSub):
     async def publish(self, message: ChannelMessage) -> str:
         return "1"
+
+
+class _Sharded(InMemoryPubSub):
+    """Every topic has its own connection to the broker, and some are slower."""
+
+    async def publish(self, message: ChannelMessage) -> str:
+        if message.topic == "t2":
+            asyncio.get_running_loop().call_soon(lambda: self._bus.publish(message, None))
+            return "1"
+        return await super().publish(message)
+
+
+def test_order_across_topics_is_only_asked_of_those_who_need_it() -> None:
+    assert not set(ORDER_CONTRACT_CHECKS) & set(PUBSUB_CONTRACT_CHECKS)
+
+
+async def test_a_sharded_backend_passes_everything_but_the_order_check() -> None:
+    assert await run_pubsub_contract(_Sharded.cluster, checks=["publisher_order"])
+    with pytest.raises(AssertionError, match="after another one was accepted"):
+        await run_pubsub_contract(_Sharded.cluster, checks=ORDER_CONTRACT_CHECKS)
 
 
 @pytest.mark.parametrize(

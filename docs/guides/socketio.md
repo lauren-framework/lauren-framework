@@ -259,13 +259,13 @@ plain new connection (`conn.recovered` is `False`) when:
 | Too many clients are away | `max_sessions` (10 000) per namespace; the one that has been away longest goes first |
 | One side ended the connection | `socket.disconnect()`, `conn.disconnect()`, `conn.websocket.close()`, a limit or a slow consumer |
 | Its credentials changed | The `auth` payload or the `Authorization` or `Cookie` header differs from last time |
-| The server does not know it | The process was restarted, or another one answers |
+| The server does not know it | The process was restarted, or another one answers (see [several workers](#recovery-with-several-workers)) |
 | The server has not noticed the loss yet | The old connection still counts as open, until the heartbeat times out |
 
 Things to know before you turn it on:
 
-* **One process.** The state is in memory. With several workers, a client is only recovered if the load balancer leads
-  it back to the same worker. A shutdown forgets everybody.
+* **In memory.** A shutdown forgets everybody. With several workers, a client is only recovered if the load balancer
+  leads it back to the same worker, unless you turn on [`shared=True`](#recovery-with-several-workers).
 * **Memory.** The latest events are kept for connected clients too, because the server cannot know what a lost connection
   still delivered. Plan with up to `max_bytes` for every client, connected or away.
 * **An extra argument.** As with the official server, every event without an acknowledgement carries its offset as an
@@ -279,6 +279,57 @@ Things to know before you turn it on:
 * `conn.call`, acknowledgements and frames other than Socket.IO events are not kept.
 * An endpoint that serves only `/` waits for the client's `CONNECT`, like one with several
   [namespaces](#namespaces), because the client sends its private id there. `recovery=` is set per namespace.
+
+#### Recovery with several workers
+
+With `shared=True` a client may come back to any worker. The worker it was connected to hands over its `sid`, state,
+Channels topics and missed events, in order and once, and then forgets them:
+
+<!-- docs-contract: fragment -->
+```python
+@socketio_controller("/socket.io/", recovery=SocketIORecovery(shared=True, ask_timeout=1.0))
+class NewsGateway: ...
+
+
+@module(controllers=[NewsGateway], imports=[ChannelsModule.for_root(pubsub=lambda: MyPubSub(url))])
+class AppModule: ...
+```
+
+It needs `ChannelsModule` with a `PubSub` backend that [connects the workers](channels.md#several-workers); without one,
+startup fails. All workers must run with this setting. Nothing is stored in between: a room's broadcast gets a short key,
+`conn.emit` costs nothing extra, and a client that returns to another worker costs a few messages.
+
+**A deploy or a crash still gives clients a new connection.** The state is in the memory of the old worker, so that worker
+must still be running. This also applies to the worker that first served a client: it knows where the client went.
+
+| Case | Result |
+|---|---|
+| The old worker still counts the client as connected | It closes the old connection, waits up to 5 seconds for its `"disconnect"` handler, and hands over |
+| The old worker is gone, or does not answer within `ask_timeout` seconds | New connection. The client waits for that long |
+| The backend is down or slow | New connection, after the same time limits |
+| The state is not plain JSON, or larger than `max_bytes` | New connection, and a warning. A value must be the same after JSON, so no `tuple`, `bytes` or objects. What your guards set again on every connection does not count |
+| The client was in rooms of a plain `BroadcastGroup` (without `ChannelsModule`) | Recovered, but without these rooms, which exist in one process only. The old worker logs a warning once |
+| Two connections come back with the same id | One is recovered, the other is new |
+| More than 1000 clients of one worker wait for an answer | Further ones connect as new at once, so made-up ids cannot pile up |
+
+The private id contains a random name for the worker that issued it, nothing about its host or process. As before, the id
+only counts together with the same credentials.
+
+**The backend must deliver in one order.** A subscription has to receive the messages of all its topics in the order in
+which the backend accepted them, or a client can miss a message while it changes workers. This is more than Channels asks
+of a backend otherwise. According to its documentation, Redis delivers this way:
+[subscribers receive the messages in the order that the messages are published](https://redis.io/docs/latest/develop/pubsub/).
+What breaks it: sharded Pub/Sub or a cluster in which topics live on different nodes, more than one connection for a
+subscription, or publishing over several brokers. Check your backend with `ORDER_CONTRACT_CHECKS`:
+
+<!-- docs-contract: fragment -->
+```python
+from lauren.testing.channels_contract import ORDER_CONTRACT_CHECKS, run_pubsub_contract
+
+
+async def test_my_backend_keeps_one_order() -> None:
+    await run_pubsub_contract(make_nodes, checks=ORDER_CONTRACT_CHECKS)
+```
 
 ### Strict inheritance
 
@@ -622,7 +673,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Recovery in another process or after a restart | Not supported — [recovery](#connection-state-recovery) keeps its state in one process |
+| Recovery after a restart, a deploy or a crash | Not supported — [recovery](#connection-state-recovery) keeps its state in the memory of the worker |
 | Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 
