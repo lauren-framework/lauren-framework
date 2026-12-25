@@ -46,7 +46,8 @@ class Session(MutableMapping[str, Any]):
 
     Mutating the mapping (``session[k] = v``, ``del``, ``pop``,
     ``setdefault``, ``update``, ``clear``) flags the session modified so
-    the engine knows to persist it. ``regenerate_id()`` issues a fresh id
+    the engine knows to persist it; ``mark_modified()`` does so for a value
+    changed in place. ``regenerate_id()`` issues a fresh id
     (session-fixation defence at login); ``invalidate()`` drops the
     server row and expires the cookie (logout).
     """
@@ -193,6 +194,17 @@ class Session(MutableMapping[str, Any]):
         self._data.clear()
 
     # -- lifecycle -----------------------------------------------------
+
+    def mark_modified(self) -> None:
+        """Save the session at the end of the request, whether or not it noticed a change.
+
+        Call this after changing a value in place, such as
+        ``session["cart"].append(x)`` or an object of your own. It does
+        nothing for a session that ``invalidate()`` destroyed. A new, empty
+        session is stored with a server-side store, so the visitor gets a
+        cookie; a cookie store sends none until there is data.
+        """
+        self._modified = True
 
     def regenerate_id(self) -> None:
         """Issue a fresh session id while preserving the data.

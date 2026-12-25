@@ -6697,8 +6697,9 @@ class AccountController:
   re-sent only when new-with-content, modified, regenerated, invalidated, or
   (under `rolling`) refreshed — a pure read touches neither store nor cookie.
   Changing a value in place (`session["cart"].append(x)`) is not a modification: the
-  change is lost and a warning is logged. Assign the value afterwards:
-  `session["cart"] = session["cart"]`.
+  change is lost and a warning is logged. Call `session.mark_modified()`
+  afterwards: it saves the session with every store, also for a change inside an
+  object of your own, and does nothing after `invalidate()`.
 - `regenerate_id()` rotates the id (deletes the old server row, re-issues the
   cookie); `invalidate()` clears the session and expires the cookie.
 

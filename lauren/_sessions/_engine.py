@@ -138,14 +138,10 @@ class _SessionEngine:
             if key in self._named or len(self._named) >= _MAX_NAMED:
                 continue
             self._named.add(key)
-            name = repr(key)[:100]
             logging.getLogger("lauren").warning(
                 "session value %s was changed in place, which does not save it: the change is lost. "
-                "Assign the value again to save it: session[%s] = session[%s]. "
-                "(Logged once per name.)",
-                name,
-                name,
-                name,
+                "Call session.mark_modified() after the change. (Logged once per name.)",
+                repr(key)[:100],
             )
 
     # -- load ----------------------------------------------------------
