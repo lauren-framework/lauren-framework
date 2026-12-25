@@ -1,13 +1,14 @@
 """Middleware, guard and interceptor chains behave like the simpler code they replaced.
 
 ``_as_before`` puts that code back: every layer is resolved through ``DIContainer.resolve``, a
-global middleware is wrapped twice and an interceptor is a closure in a ``CallHandler``. Random
-apps then have to give the same events, messages, log entries and signals with both.
+global middleware is wrapped twice and an interceptor takes one more coroutine. Random apps then
+have to give the same events, messages, log entries and signals with both.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import random
 import re
@@ -42,11 +43,11 @@ from lauren.types import CallHandler
 
 
 def _as_before(patch: pytest.MonkeyPatch) -> None:
-    def interceptor_call(instance: Any, ctx: Any, next_handler: CallHandler) -> CallHandler:
+    def call_handler(stage: Any) -> CallHandler:
         async def fn() -> Any:
-            return await instance.intercept(ctx, next_handler)
+            return await stage()
 
-        return CallHandler(fn)
+        return CallHandler(fn if isinstance(stage, functools.partial) else stage)
 
     def global_middleware(cls: Any, instance: Any, next_call: Any, attribute: Any) -> Any:
         return dispatch_module._wrap_attributed(
@@ -56,7 +57,7 @@ def _as_before(patch: pytest.MonkeyPatch) -> None:
         )
 
     patch.setattr(DIContainer, "_built", lambda *_: MISS)
-    patch.setattr(dispatch_module, "_InterceptorCall", interceptor_call)
+    patch.setattr(dispatch_module, "CallHandler", call_handler)
     patch.setattr(dispatch_module, "_wrap_global_middleware", global_middleware)
 
 

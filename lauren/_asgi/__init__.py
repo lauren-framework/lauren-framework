@@ -3096,7 +3096,9 @@ class LaurenApp:
                                     framework_values=framework_values,
                                     owning_module=inter_owning,
                                 )
-                            call_handler = _InterceptorCall(inter_inst, ctx, call_handler)
+                            call_handler = CallHandler(
+                                functools.partial(inter_inst.intercept, ctx, call_handler)
+                            )
 
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
@@ -3858,18 +3860,6 @@ def _wrap_attributed(
             raise
 
     return wrapped
-
-
-class _InterceptorCall(CallHandler):
-    """The stage that runs ``instance.intercept`` around ``next_handler``."""
-
-    def __init__(self, instance: Any, ctx: ExecutionContext, next_handler: CallHandler) -> None:
-        self._instance = instance
-        self._ctx = ctx
-        self._next = next_handler
-
-    async def handle(self) -> Any:
-        return await self._instance.intercept(self._ctx, self._next)
 
 
 def _coerce_to_response(
