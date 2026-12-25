@@ -17,6 +17,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   (`docs/guides/proxy-and-static-files.md`).
 - With `lauren.middlewares.compression`, files in a `StaticFileCache` are sent compressed. Each is compressed once per
   algorithm and kept in the cache, inside `max_bytes`. Other files are still sent as they are.
+  When the cache is too small to keep the result, files are sent uncompressed instead of compressed on each request.
+- With a `StaticFileCache`, `spa_fallback` answers deep links from memory. A file created at such a path shows after
+  `check_interval` at most.
 - `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
   `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
   from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
