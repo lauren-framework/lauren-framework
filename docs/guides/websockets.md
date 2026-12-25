@@ -948,7 +948,7 @@ class RawGateway:
 ```
 
 Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
-`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`
+`SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`
 (what `@socketio_controller` uses — see [Socket.IO](socketio.md)). Write your own
 for MessagePack or another framing: a protocol is shared by every connection, so
 keep per-connection state on `ws.state`. An object that is not a valid protocol

@@ -360,7 +360,7 @@ def member_count(self, group: str) -> int
 ### `socketio_controller`
 
 ```python
-def socketio_controller(path: str, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000) -> Callable[[type], type]
+def socketio_controller(path: str, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10) -> Callable[[type], type]
 ```
 
 Mount a class as a Socket.IO endpoint at ``path``.
@@ -374,6 +374,9 @@ This is :func:`@ws_controller <lauren.ws_controller>` with
 3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
    WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
    like any hand-written gateway.
+
+An inbound binary packet may carry up to ``max_attachments`` attachments and
+``max_payload_bytes`` of them in total; a connection that sends more is closed.
 
 The class gains metadata only, no methods. At startup the framework reads the
 event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -407,7 +410,7 @@ The handler signature determines what's injected:
 * ``self`` -- the controller instance (DI-built).
 * ``conn: SocketIOConnection`` -- the per-connection facade.
 * **Positional payload args** -- the JSON args the client sent,
-  in order. ``async def chat(self, conn, payload)`` matches a
+  in order, with binary values as ``bytes``. ``async def chat(self, conn, payload)`` matches a
   ``socket.emit("chat", {...})`` call from JS.
 * **Return value** -- if the client supplied an ack callback, the
   handler's return value is forwarded as the ack args. Returning
@@ -465,7 +468,9 @@ Emit a Socket.IO event to this client.
 JS client's ``socket.emit(event, ...args)`` signature. Any
 JSON-able value is acceptable: lauren's permissive default
 handler turns Pydantic models, dataclasses, datetimes, etc.
-into wire-friendly JSON.
+into wire-friendly JSON. ``bytes``, ``bytearray`` and
+``memoryview`` values, at any depth, are sent as binary
+attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
 
 #### `SocketIOConnection.send_ack`
 
@@ -478,7 +483,8 @@ Send an ACK packet for an event the client previously emitted.
 Most user code doesn't call this directly: returning a value
 from an event handler triggers an automatic ACK reply. Exposed
 for cases where the ack must be sent asynchronously (e.g.
-after kicking off a background task).
+after kicking off a background task). Binary values are sent
+as attachments, as in :meth:`emit`.
 
 #### `SocketIOConnection.disconnect`
 
