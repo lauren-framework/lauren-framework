@@ -44,6 +44,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
 
+### Fixed
+
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added

@@ -354,7 +354,10 @@ key_prefix:
 def from_url(cls, url: str, key_prefix: str = 'rl:', options: Any = {}) -> RedisRateLimitStore
 ```
 
-Create the client too; ``options`` go to ``redis.asyncio.Redis.from_url``.
+Create the client too; ``options`` go to its connection pool and the connections.
+
+With all ``max_connections`` (default: 50) in use, a request waits for a free one, for as
+long as the ``socket_timeout``, or 20 seconds without one.
 
 Raises :class:`ImportError` when the ``redis`` extra is not installed.
 
