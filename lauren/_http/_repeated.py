@@ -24,8 +24,8 @@ class RepeatedChoice:
     def __init__(self, choose: Callable[[str, Sequence[str]], str | None]) -> None:
         self._choose = choose
         self._results: dict[tuple[str, tuple[str, ...]], str | None] = {}
-        #: Hashes of values seen once, each in the slot its hash gives.
-        self._seen = [0] * _MAX_RESULTS
+        #: Hashes of values seen once. Starts again when full, too.
+        self._seen: set[int] = set()
 
     def __call__(self, header: str, offers: tuple[str, ...]) -> str | None:
         key = (header, offers)
@@ -35,10 +35,12 @@ class RepeatedChoice:
         result = self._choose(header, offers)
         if len(header) <= _MAX_LENGTH:
             seen = hash(key)
-            if self._seen[seen % _MAX_RESULTS] == seen:
+            if seen in self._seen:
                 if len(self._results) >= _MAX_RESULTS:
                     self._results.clear()
                 self._results[key] = result
             else:
-                self._seen[seen % _MAX_RESULTS] = seen
+                if len(self._seen) >= _MAX_RESULTS:
+                    self._seen.clear()
+                self._seen.add(seen)
         return result
