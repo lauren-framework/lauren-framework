@@ -117,6 +117,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
   without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
   now loads the form parser at startup instead of on its first request.
+- anyio's backend for the running event loop is loaded at startup instead of by the first streamed response: 24
+  modules, about 20 ms of CPU time.
 
 ### Fixed
 
