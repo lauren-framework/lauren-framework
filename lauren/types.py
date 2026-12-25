@@ -1552,7 +1552,7 @@ class Response:
         media_type: str | None = None,
         filename: str | None = None,
         inline: bool = False,
-        chunk_size: int = 65536,
+        chunk_size: int = 262144,
         headers: "Headers | None" = None,
         etag: Any = True,
         last_modified: bool = True,
@@ -1561,7 +1561,7 @@ class Response:
     ) -> "Response":
         """Stream a file from the filesystem asynchronously.
 
-        Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+        Reads in worker threads and takes one non-blocking
         ``stat`` so the event loop is never blocked, even for large files.
         MIME type is auto-detected from the file extension when
         ``media_type`` is omitted. The response carries ``Content-Length``, a
@@ -1581,7 +1581,7 @@ class Response:
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
             (``Content-Disposition: attachment``).
-        :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
+        :param chunk_size: Bytes read at a time, and so held in memory per response.  Default is 256 KB.
         :param headers: Extra response headers merged before the
             Content-Type and Content-Disposition headers are applied.
         :param etag: ``True`` (default) for a strong stat-based ``ETag``

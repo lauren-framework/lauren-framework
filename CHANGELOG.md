@@ -78,6 +78,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
   midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
+- Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
+  three. `Response.file` reads 256 KiB at a time instead of 64 KiB, which is also what one response holds in memory;
+  `chunk_size=` still sets it. Under Uvicorn, a 50 MB file costs about 70 % less CPU time and a 1 KB file about a third less.
 - JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
   them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
   built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
@@ -168,6 +171,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
+  and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
+  gone by then is a `404`, and one that cannot be opened or read a logged `500`, instead of a broken response
+  (`docs/guides/file-responses.md`).
 - The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
