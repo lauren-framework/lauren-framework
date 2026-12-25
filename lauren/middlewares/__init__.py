@@ -24,6 +24,7 @@ package. See ``docs/guides/middlewares.md``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import MiddlewareOptionError
@@ -31,6 +32,7 @@ from ._redis_rate_limit import RedisRateLimitStore
 from .body_size_limit import BodySizeLimitMiddleware, body_size_limit
 from .compression import compression
 from .concurrency_limit import ConcurrencyLimitMiddleware, concurrency_limit
+from .decompression import decompression
 from .cors import CorsMiddleware, cors
 from .gzip import GZipMiddleware, gzip
 from .https_redirect import LOOPBACK_PROXIES, HttpsRedirectMiddleware, https_redirect
@@ -49,13 +51,20 @@ from .trusted_hosts import TrustedHostsMiddleware, trusted_hosts
 
 if TYPE_CHECKING:
     CompressionMiddleware: type[Any]
+    DecompressionMiddleware: type[Any]
+
+#: Default classes built on first use, as they load the compression libraries.
+_LAZY: dict[str, Callable[..., type[Any]]] = {
+    "CompressionMiddleware": compression,
+    "DecompressionMiddleware": decompression,
+}
 
 
 def __getattr__(name: str) -> Any:
-    """Build ``CompressionMiddleware`` on first use, as it loads the compression libraries."""
-    if name != "CompressionMiddleware":
+    factory = _LAZY.get(name)
+    if factory is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    cls = compression()
+    cls: type[Any] = factory()
     cls.__name__ = cls.__qualname__ = name
     globals()[name] = cls
     return cls
@@ -71,6 +80,7 @@ __all__ = [
     "CompressionMiddleware",
     "ConcurrencyLimitMiddleware",
     "CorsMiddleware",
+    "DecompressionMiddleware",
     "GZipMiddleware",
     "HttpsRedirectMiddleware",
     "InMemoryRateLimitStore",
@@ -88,6 +98,7 @@ __all__ = [
     "compression",
     "concurrency_limit",
     "cors",
+    "decompression",
     "gzip",
     "https_redirect",
     "json_emit",

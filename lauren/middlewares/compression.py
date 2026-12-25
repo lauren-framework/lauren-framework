@@ -33,12 +33,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import sys
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
+from .._http._encoding import accepted_codings, choose_coding
 from .._http._file import FileResponse
 from .._http._validators import EntityTag, parse_entity_tag, parse_entity_tags
 from ..decorators import middleware
@@ -47,10 +48,10 @@ from ..types import CallNext, Request, Response
 from ._encoding import (
     DEFAULT_COMPRESSIBLE,
     OFFLOAD_BYTES,
-    accepted_codings,
     as_encoded,
-    choose_coding,
     gzip_bytes,
+    import_zstd,
+    load_algorithms,
     may_compress,
     no_transform,
     weaken_etag,
@@ -82,10 +83,7 @@ class _Codec:
 
 
 def _zstd_codec(level: int) -> _Codec:
-    try:
-        zstd: Any = importlib.import_module("compression.zstd")  # Python 3.14
-    except ImportError:
-        zstd = importlib.import_module("backports.zstd")  # the same API
+    zstd = import_zstd()
 
     def start() -> tuple[Callable[[bytes], bytes], Callable[[], bytes]]:
         stream = zstd.ZstdCompressor(level)
@@ -120,40 +118,6 @@ def _gzip_codec(level: int) -> _Codec:
 
 #: The codings in the default order of preference.
 _CODECS: dict[str, Callable[[int], _Codec]] = {"zstd": _zstd_codec, "br": _br_codec, "gzip": _gzip_codec}
-
-
-def _missing_library(coding: str) -> str:
-    if coding == "br":
-        return "the 'brotli' package: install lauren with its [brotli] extra, or add brotli>=1.1"
-    if sys.version_info >= (3, 14):
-        return "the standard library's compression.zstd, which this Python was built without"
-    return (
-        "the 'backports.zstd' package on Python 3.13 and older: install lauren with its [zstd] extra, "
-        "or add backports.zstd>=1.0"
-    )
-
-
-def _load_codecs(algorithms: str | Iterable[str] | None, levels: dict[str, int]) -> dict[str, _Codec]:
-    """The codecs in order of preference; ``None`` takes those whose library is installed."""
-    names = tuple(_CODECS) if algorithms is None else as_tuple(algorithms)
-    if not names:
-        raise MiddlewareOptionError("compression.algorithms must name at least one algorithm")
-    codecs: dict[str, _Codec] = {}
-    for name in names:
-        if name not in _CODECS:
-            raise MiddlewareOptionError(
-                f"compression.algorithms: unknown algorithm {name!r}; use {', '.join(map(repr, _CODECS))}"
-            )
-        if name in codecs:
-            raise MiddlewareOptionError(f"compression.algorithms names {name!r} twice")
-        try:
-            codecs[name] = _CODECS[name](levels[name])
-        except ImportError as exc:
-            if algorithms is not None:
-                raise MiddlewareOptionError(
-                    f"compression.algorithms: {name!r} needs {_missing_library(name)}"
-                ) from exc
-    return codecs
 
 
 class _CompressedStream:
@@ -264,7 +228,11 @@ def compression(
         "br": _check_level("br_level", br_level, 0, 11),
         "gzip": _check_level("gzip_level", gzip_level, 1, 9),
     }
-    codecs = _load_codecs(algorithms, levels)
+    codecs = load_algorithms(
+        "compression.algorithms",
+        algorithms,
+        {name: partial(codec, levels[name]) for name, codec in _CODECS.items()},
+    )
     offers = tuple(codecs)
     threshold = max(int(minimum_size), 1)
     types = tuple(t.lower() for t in as_tuple(compressible_types))
@@ -296,7 +264,7 @@ def compression(
 
         # The uncompressed copy varies too: caches must keep the two apart.
         response = with_vary(response, "Accept-Encoding")
-        coding = choose_coding(accepted_codings(request), offers)
+        coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
         if coding is None:
             return response
 

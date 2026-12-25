@@ -317,8 +317,8 @@ core ideas:
   with a `--check`-style drift gate.
 * **Built-in middlewares** — `lauren.middlewares` has `cors`, `rate_limit`
   (in memory or Redis), `concurrency_limit`, `compression` (Zstandard, Brotli,
-  gzip), `gzip`, `security_headers`, `request_id`, `trusted_hosts`, `request_log`,
-  `https_redirect`, `body_size_limit` and
+  gzip), `gzip`, `decompression` (of request bodies), `security_headers`, `request_id`,
+  `trusted_hosts`, `request_log`, `https_redirect`, `body_size_limit` and
   `timeout`. Forwarded headers only count from a proxy you trust. See
   [Built-in Middlewares](docs/guides/middlewares.md).
 * **Structured logging** — `LoggingModule` provides an injectable
@@ -375,8 +375,8 @@ Optional extras:
 * `pip install "lauren[msgspec]"` — adds `msgspec>=0.18` for struct-based serialisation.
 * `pip install "lauren[full]"` — installs both.
 * `pip install "lauren[redis]"` — adds `redis>=5.0` for the shared rate-limit store.
-* `pip install "lauren[brotli]"` — adds `brotli>=1.1` for Brotli in the `compression` middleware.
-* `pip install "lauren[zstd]"` — adds `backports.zstd>=1.0` for Zstandard in the `compression` middleware (built into Python 3.14).
+* `pip install "lauren[brotli]"` — adds `brotli>=1.2` for Brotli in the `compression` and `decompression` middlewares.
+* `pip install "lauren[zstd]"` — adds `backports.zstd>=1.0` for Zstandard in the same two (built into Python 3.14).
 * `pip install "lauren[structlog]"` — adds `structlog>=24.0` for `StructlogBackend`.
 * `pip install "lauren[otel]"` — adds `opentelemetry-api>=1.20` for `OpenTelemetryProcessor`.
 
@@ -932,7 +932,7 @@ full tables, the method and the pinned dependency set are on the
 | `pyyaml` | `YamlSource` for typed configuration (`lauren[yaml]`); TOML, `.env` and the environment need nothing extra |
 | `httpx` | The HTTP transport of `lauren.client` (`lauren[client]`); tests need nothing extra — `lauren.testing.TestClient` and `ApiClient.in_process` do not use it |
 | `redis` | `RedisRateLimitStore` of `lauren.middlewares` (`lauren[redis]`) |
-| `brotli` / `backports.zstd` | Brotli and Zstandard in `lauren.middlewares.compression` (`lauren[brotli]`, `lauren[zstd]`); Python 3.14 has Zstandard built in |
+| `brotli` / `backports.zstd` | Brotli and Zstandard in `compression` and `decompression` of `lauren.middlewares` (`lauren[brotli]`, `lauren[zstd]`); Python 3.14 has Zstandard built in |
 | `structlog` / `opentelemetry-api` | `StructlogBackend` and `OpenTelemetryProcessor` of `lauren.logging` (`lauren[structlog]`, `lauren[otel]`) |
 
 Form bodies and multipart uploads are parsed in-tree; no `python-multipart` needed.
