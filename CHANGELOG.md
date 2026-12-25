@@ -17,6 +17,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
+  `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and
   `_sio_on_disconnect` methods to the decorated class; the framework now supplies that dispatch when it compiles the
   gateway at startup. Socket.IO behaviour is unchanged.

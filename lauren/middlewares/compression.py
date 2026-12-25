@@ -39,6 +39,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .._http._encoding import accepted_codings, choose_coding
 from .._http._file import FileResponse
 from .._http._validators import EntityTag, parse_entity_tag, parse_entity_tags
 from ..decorators import middleware
@@ -47,9 +48,7 @@ from ..types import CallNext, Request, Response
 from ._encoding import (
     DEFAULT_COMPRESSIBLE,
     OFFLOAD_BYTES,
-    accepted_codings,
     as_encoded,
-    choose_coding,
     gzip_bytes,
     may_compress,
     no_transform,
@@ -296,7 +295,7 @@ def compression(
 
         # The uncompressed copy varies too: caches must keep the two apart.
         response = with_vary(response, "Accept-Encoding")
-        coding = choose_coding(accepted_codings(request), offers)
+        coding = choose_coding(accepted_codings(request.headers.getall("accept-encoding")), offers)
         if coding is None:
             return response
 
