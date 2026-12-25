@@ -17,14 +17,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   with a `422`, like a body that is the model itself. The same goes for WebSocket payloads and `Stream[T]` items with a
   `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts. Not affected were
   `Json[Model]`, implicit model bodies and `stdlib_models="enforce"`. `stdlib_models="legacy"` still checks nothing
-  inside such types.
+  inside such types. Affected: 1.0.0 to 1.16.1. Before 1.11.0 there was no
+  `ValidationPolicy` to turn this check on.
 - Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
   handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
   `datetime`, `true` is not an `int`. The same goes, with Pydantic installed too, for `Discriminated[A | B, "key"]`
   payloads and items, where only the tag was checked, and for types that Pydantic cannot handle.
-  `stdlib_models="legacy"` keeps the old behaviour.
+  `stdlib_models="legacy"` keeps the old behaviour. Affected: 1.0.0 to 1.16.1, `Discriminated` since 1.5.0, which added
+  it.
 - Emptying a session of the `SignedCookieSessionStore`, with `session.clear()` or by deleting its last key, had no
   effect: the browser kept its cookie, and the next request had the old data again. **An app that logs users out this way
   did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
@@ -38,8 +40,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
-- Without Pydantic installed, a WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict`
-  accepts `null`.
+- A WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict` accepts `null` also without
+  Pydantic installed, and when the type contains a `msgspec.Struct`.
 - One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
   lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
   with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
