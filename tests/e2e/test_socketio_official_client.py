@@ -19,6 +19,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -82,6 +83,76 @@ CLIENT = textwrap.dedent(
     """
 )
 
+NAMESPACES_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import LaurenFactory, module, use_guards
+    from lauren.socketio import SocketIOAuth, SocketIOConnection, on_socketio_event, socketio_controller
+
+
+    class HasToken:
+        async def can_activate(self, ctx) -> bool:
+            return ctx.request.state[SocketIOAuth].get("token") == "ok"
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            @on_socketio_event("hello")
+            async def hello(self, conn: SocketIOConnection) -> str:
+                return conn.namespace
+
+            @on_socketio_event("kick")
+            async def kick(self, conn: SocketIOConnection) -> None:
+                await conn.disconnect()
+
+        return socketio_controller("/socket.io/", namespace=namespace)(Gateway)
+
+
+    @module(controllers=[gateway("/"), gateway("/kick"), use_guards(HasToken)(gateway("/admin"))])
+    class AppModule: ...
+
+
+    uvicorn.run(LaurenFactory.create(AppModule), host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+    """
+)
+
+NAMESPACES_CLIENT = textwrap.dedent(
+    """
+    const { Manager } = require("socket.io-client");
+    const [port, hold] = [process.argv[2], Number(process.argv[3])];
+    const manager = new Manager(`http://127.0.0.1:${port}`, { transports: ["websocket"], reconnection: false });
+    const log = [];
+    let opened = 0;
+    manager.on("open", () => (opened += 1));
+    const join = (label, namespace, auth) => {
+      const socket = manager.socket(namespace, { auth });
+      socket.on("connect", () =>
+        socket.timeout(5000).emit("hello", (err, ack) => {
+          log.push(err ? `${label}:ack-error` : `${label}:ack:${ack}`);
+          if (namespace === "/kick") socket.emit("kick");
+        }));
+      socket.on("connect_error", (err) => log.push(`${label}:refused:${err.message}:${err.data && err.data.code}`));
+      socket.on("disconnect", (reason) => log.push(`${label}:disconnect:${reason}`));
+      return socket;
+    };
+    const root = join("root", "/");
+    join("kick", "/kick");
+    join("nope", "/nope");
+    const admin = join("admin", "/admin", { token: "bad" });
+    admin.once("connect_error", () => {
+      admin.auth = { token: "ok" };
+      admin.connect();
+    });
+    setTimeout(() => {
+      console.log(JSON.stringify({ connected: root.connected && admin.connected, opened, log }));
+      process.exit(0);
+    }, hold);
+    """
+)
+
 
 def _free_port() -> int:
     with socket.socket() as probe:
@@ -103,13 +174,12 @@ def node_modules() -> Path:
     return Path(directory)
 
 
-def test_the_official_client_stays_connected_and_exchanges_binary_data(
-    node_modules: Path, tmp_path: Path
-) -> None:
+def _outcome(node_modules: Path, tmp_path: Path, server_code: str, client_code: str) -> dict[str, Any]:
+    """Run the client against the server for three seconds and return what it printed."""
     server_script = tmp_path / "serve.py"
     client_script = node_modules / "lauren_e2e_client.js"
-    server_script.write_text(SERVER, encoding="utf-8")
-    client_script.write_text(CLIENT, encoding="utf-8")
+    server_script.write_text(server_code, encoding="utf-8")
+    client_script.write_text(client_code, encoding="utf-8")
     port = _free_port()
     server = subprocess.Popen(
         [sys.executable, str(server_script), str(port)],
@@ -136,11 +206,18 @@ def test_the_official_client_stays_connected_and_exchanges_binary_data(
             timeout=30,
             check=True,
         )
-        outcome = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
+        outcome: dict[str, Any] = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
     finally:
         server.terminate()
         server.wait(timeout=10)
         client_script.unlink(missing_ok=True)
+    return outcome
+
+
+def test_the_official_client_stays_connected_and_exchanges_binary_data(
+    node_modules: Path, tmp_path: Path
+) -> None:
+    outcome = _outcome(node_modules, tmp_path, SERVER, CLIENT)
 
     assert outcome["connected"] is True
     assert "ack:amy" in outcome["log"]
@@ -148,3 +225,20 @@ def test_the_official_client_stays_connected_and_exchanges_binary_data(
     assert "binary-push:f:0001feff,0708" in outcome["log"]
     assert "binary-ack:0001feff0708" in outcome["log"]
     assert not any(entry.startswith("disconnect") for entry in outcome["log"])
+
+
+def test_the_official_client_multiplexes_namespaces_over_one_connection(
+    node_modules: Path, tmp_path: Path
+) -> None:
+    outcome = _outcome(node_modules, tmp_path, NAMESPACES_SERVER, NAMESPACES_CLIENT)
+
+    assert outcome["opened"] == 1
+    assert outcome["connected"] is True
+    assert sorted(outcome["log"]) == [
+        "admin:ack:/admin",
+        "admin:refused:forbidden:1008",
+        "kick:ack:/kick",
+        "kick:disconnect:io server disconnect",
+        "nope:refused:Invalid namespace:undefined",
+        "root:ack:/",
+    ]

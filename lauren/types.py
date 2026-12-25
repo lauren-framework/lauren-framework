@@ -177,7 +177,7 @@ class MutableHeaders(Headers):
     """
 
     def __init__(self, items: list[tuple[str, str]] | None = None) -> None:
-        self._items = [(k.lower(), v) for k, v in items] if items else []
+        super().__init__(items)
         for name, value in self._items:
             # The usual case inline: no call for a header that is plainly valid.
             if (

@@ -360,7 +360,7 @@ def member_count(self, group: str) -> int
 ### `socketio_controller`
 
 ```python
-def socketio_controller(path: str, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10) -> Callable[[type], type]
+def socketio_controller(path: str, namespace: str = _proto.DEFAULT_NAMESPACE, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10) -> Callable[[type], type]
 ```
 
 Mount a class as a Socket.IO endpoint at ``path``.
@@ -377,6 +377,13 @@ This is :func:`@ws_controller <lauren.ws_controller>` with
 
 An inbound binary packet may carry up to ``max_attachments`` attachments and
 ``max_payload_bytes`` of them in total; a connection that sends more is closed.
+
+``namespace`` is the Socket.IO namespace the class serves. Controllers with the
+same ``path`` form one endpoint: a client joins any of their namespaces over one
+connection, and each stay in a namespace has its own ``sid``, guards, DI scope and
+``connect`` / ``disconnect`` events. They must agree on the options below, which
+belong to the connection. Two controllers with the same path and namespace fail
+startup with :class:`~lauren.exceptions.RouterConflictError`.
 
 The class gains metadata only, no methods. At startup the framework reads the
 event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -436,6 +443,9 @@ object is intentionally small: it wraps the underlying
 :class:`~lauren.WebSocket` and adds Socket.IO-aware send helpers
 (:meth:`emit`, :meth:`send_ack`, :meth:`disconnect`).
 
+On an endpoint with several namespaces a client has one of these per
+namespace it joined.
+
 Lifecycle
 ---------
 
@@ -494,7 +504,10 @@ def disconnect(self) -> None
 
 Initiate a graceful Socket.IO + transport closure.
 
-Sends the Socket.IO ``DISCONNECT`` packet, then the Engine.IO
+On an endpoint with several namespaces the client leaves only this
+one, and the transport stays open for the others.
+
+Otherwise sends the Socket.IO ``DISCONNECT`` packet, then the Engine.IO
 ``CLOSE`` packet, then closes the underlying WebSocket. The
 sequence matches what the official Socket.IO server does so
 the JS client surfaces the disconnect cleanly.

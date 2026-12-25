@@ -18,10 +18,11 @@ reason.
 
 from __future__ import annotations
 
+import asyncio
 import json as _jsonlib
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
@@ -139,6 +140,68 @@ class WsProtocol(Protocol):
 
     def heartbeat(self) -> str | bytes | None:
         """The periodic application-level heartbeat frame, or ``None`` for no heartbeat."""
+
+
+# ---------------------------------------------------------------------------
+# Several gateways on one path
+# ---------------------------------------------------------------------------
+#
+# A protocol that multiplexes (Socket.IO namespaces) has a ``share_key`` attribute, a
+# string, and a ``share(path, protocols)`` method. Gateways on one path whose protocols
+# have different keys are compiled into one endpoint: ``share`` receives the protocols
+# by key and returns a :class:`SharedEndpoint`, or ``None`` when the only gateway is
+# served like any other.
+
+
+class SharedEndpoint(Protocol):
+    """How a protocol serves several gateways over the connections of one path."""
+
+    def member(self, key: str) -> WsProtocol:
+        """The protocol the gateway with this key runs on inside a shared connection.
+
+        Its extra method ``bind(ws)`` runs before the gateway's guards.
+        """
+
+    def connect(self, ws: Any, serve: Callable[..., Awaitable[None]], stop: asyncio.Event) -> SharedSession:
+        """The state of one accepted transport ``ws``.
+
+        ``serve(key, scope, receive, send)`` runs one gateway as if ``receive`` and
+        ``send`` were a WebSocket of its own; setting ``stop`` ends the transport.
+        """
+
+
+class SharedSession(Protocol):
+    """One transport that several gateways share. The runtime also uses it as ``ws._protocol``."""
+
+    heartbeat_interval: float | None
+    heartbeat_timeout: float | None
+    #: Close code and reason when the session itself ends the transport through ``stop``.
+    closing: tuple[int, str]
+
+    async def on_open(self, ws: Any) -> None:
+        """Send the handshake frames of the transport."""
+
+    def decode(self, message: str) -> InboundFrame | ControlFrame | None:
+        """Parse one text frame; the ``raw`` of an :class:`InboundFrame` goes to :meth:`feed`."""
+
+    def encode_error(self, error: ErrorObject, *, encode: Encode) -> str | bytes:
+        """Frame an error that concerns the whole transport."""
+
+    def heartbeat(self) -> str | bytes | None:
+        """The transport's heartbeat frame."""
+
+    async def feed(self, raw: Any) -> None:
+        """Hand one decoded text frame, or the ``bytes`` of a binary one, to its gateway."""
+
+    async def finish(self, code: int, reason: str) -> None:
+        """The app shuts down: let the gateways handle what was read; start none any more.
+
+        Returns when they have; each one then ends with ``code`` and ``reason``. The
+        client learns it from the transport, which the runtime closes next.
+        """
+
+    async def close(self, code: int, *, cancel: bool) -> None:
+        """The transport is gone: end every gateway's connection and wait until all have ended."""
 
 
 def _frame_error(message: str, detail: dict[str, Any]) -> Exception:

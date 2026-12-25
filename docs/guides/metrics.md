@@ -67,7 +67,8 @@ assert 'orders_placed_total{channel="web"} 1.0' in text
   which run afterwards, are not part of it.
 * **`status="499"`** means the client left before a response started. Leave it out of error rates. A
   client that leaves in the middle of a stream counts under the status it was sent.
-* **WebSocket** connections count once accepted; a rejected upgrade does not.
+* **WebSocket** connections count once accepted; a rejected upgrade does not. A Socket.IO client counts once per
+  [namespace](socketio.md#namespaces) it is in when a path serves several.
 * Requests for the metrics endpoint are not measured. Requests to a [mounted](proxy-and-static-files.md#mounting-asgi-sub-applications)
   application are measured by *its* `MetricsModule`, not by the parent's: import one in each.
 
