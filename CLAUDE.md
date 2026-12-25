@@ -107,9 +107,11 @@ lauren/                      — framework package
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
 ├── _encoders/               — optional encoder backends (pydantic)
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
-├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
+├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`), `103 Early Hints` (`_early_hints`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
+├── _loaded.py               — `loaded("_channels._hub")`: an optional subsystem's module if something imported it (a leaf: no lauren imports)
+├── _optional.py             — factory hooks of optional subsystems, skipped until the subsystem is imported (keeps `import lauren` cheap; see `_LAZY_MODULES` in `__init__.py`)
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
 ├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics
 ├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
@@ -156,6 +158,7 @@ lauren/                      — framework package
 ├── events.py                — EventBus, EventPublisher, @on_event, EventContext, EmitResult (domain events)
 ├── scheduling.py            — @hosted_service, @interval/@cron/@run_once, ScheduleModule, SchedulerRegistry, ManualClock
 ├── http_caching.py          — public HTTP caching surface: `@cache_control`, `@etag`, `@require_if_match`, `IfMatch`, `FileResponse`, `Preconditions`
+├── metrics.py               — MetricsModule, MetricsRegistry (Prometheus; loaded only when imported; internals in _metrics/)
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
@@ -306,6 +309,7 @@ without updating `lauren/__init__.py::__all__` *and* `llms-full.txt`.
 | Configure `create()` and `Lauren(...)` identically | One `AppOptions(...)` passed as `options=`; a new factory option is added to `create` **and** `AppOptions` (the parity test enforces it), never hand-copied into `Lauren` |
 | Share state for the app lifetime | `Scope.SINGLETON` injectable |
 | Decouple modules with domain events | `EventBus` / `EventPublisher` + `@on_event` (`lauren.events`) |
+| Expose Prometheus metrics, count your own events | `MetricsModule.for_root()`, inject `MetricsRegistry` (`lauren.metrics`); label by route template, never the path |
 | Expose liveness / readiness / startup probes | `HealthModule.for_root()` + `@health_check("name")` on a singleton method (`lauren.health`) |
 | Fail readiness before the server stops accepting traffic | `app.begin_draining()` (or `install_signal_handlers(app, shutdown_delay=...)`); read `app.lifecycle_state` |
 | Let a global guard skip public routes | `ctx.get_metadata(PUBLIC_METADATA_KEY, False)` in the guard; mark routes with `@set_metadata(PUBLIC_METADATA_KEY, True)` |
@@ -377,7 +381,8 @@ See `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` for d
 2. Implement the smallest version that makes the test pass.
 3. Ensure the change is observable via startup validation — add a
    dedicated exception subclass if a misuse is possible.
-4. Update `lauren/__init__.py::__all__` if there's a new public name.
+4. Update `lauren/__init__.py::__all__` if there's a new public name. A name of an optional
+   subsystem goes in the `TYPE_CHECKING` block and `_LAZY_MODULES`, not in the eager imports.
 5. Update `README.md`, `llms.txt`, and `llms-full.txt` with the new
    surface. The two `llms*` files are read by AI agents and matter.
    Mark the canonical example ```` ```python run ```` (MkDocs pages:
@@ -1077,6 +1082,9 @@ exit).
   `HealthRuntime` (probe semantics, timeouts, single-flight, cache, details
   policy, `HealthChanged`). The lifecycle state machine itself lives on
   `LaurenApp` (`lifecycle_state`, `begin_draining()`, `_transition`).
+- `lauren/metrics.py` / `lauren/_metrics/` — `MetricsModule.for_root`,
+  `MetricsRegistry` and the text exposition. It only listens to
+  `RequestReceived` / `RequestFinished` / `WebSocketConnected` / `WebSocketClosed`.
 - `lauren/_ws_runtime.py` — `WsConnectionContext`, `WsUpgradeRequest`, `CompiledGateway`, `handle_websocket`.
 - `lauren/websockets.py` — gateway runtime + `BroadcastGroup`.
 - `lauren/reflect/` — full metadata introspection API: `reflect_routes`, `reflect_controller`, `get_all_routes`, `get_controller_metadata`, `propagate_metadata` targets this module's readers.

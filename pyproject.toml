@@ -96,6 +96,7 @@ dev = [
     "httpx",
     "hypothesis>=6.0",
     "uvicorn>=0.29",
+    "hypercorn>=0.17",
     "sqlalchemy>=2.0",
     "sqlmodel>=0.0.14",
     "pyjwt>=2.0",

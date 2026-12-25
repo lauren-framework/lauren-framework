@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 from urllib.parse import quote
 
 import anyio.to_thread
@@ -19,17 +19,14 @@ import anyio.to_thread
 from .._typing import resolve_type_hints
 
 from .._arena import RequestArena
-from .._config._module import install_config
 from .._di import INJECTABLE_META, DIContainer, InjectableMeta
 from .._di._scope import finalize_scope
 from .._di._overrides import active_override_plan
 from .._di.custom import CustomProvider
-from .._commands._compile import CommandRegistry, compile_commands
+from .._commands._registry import CommandRegistry
 from .._discovery import DiscoveryIndex, build_discovery_index, registered_markers
 from .._events import EventBus, compile_events, install_events
-from .._scheduling._module import SchedulingRuntime, compile_scheduling, prepare_scheduling
-from .._health._module import compile_health, install_health
-from .._cache import compile_cache_routes, install_cache
+from .._http._early_hints import EXTENSION as _EARLY_HINTS, track_hints as _track_hints
 from .._http._file import FileResponse
 from .._http._policy import (
     compile_http_policies,
@@ -37,8 +34,22 @@ from .._http._policy import (
     parse_default_cache_control,
     require_if_match as _require_if_match,
 )
-from .._channels import install_channels
-from .._stores import install_stores
+from .._optional import (
+    PAGINATION_DEFAULTS as _PAGINATION_DEFAULTS,
+    build_pagination_plan as _build_pagination_plan,
+    compile_cache_routes,
+    compile_commands,
+    compile_health,
+    compile_scheduling,
+    install_cache,
+    install_channels,
+    install_config,
+    install_health,
+    install_stores,
+    is_paging_annotation as _is_paging_annotation,
+    prepare_scheduling,
+    resolve_pagination as _resolve_pagination,
+)
 from ..serialization import (
     _ACTIVE_FALLBACK,
     JSON_FALLBACK_POLICIES,
@@ -151,7 +162,6 @@ from .._asyncapi._runtime import (
     resolve_asyncapi as _resolve_asyncapi,
 )
 from ..asyncapi import AsyncAPIConfig
-from .._wsproto import WsLimits
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -180,22 +190,9 @@ from ..types import (
     Response,
     ServerInfo,
 )
-from .._sessions import (
-    Session as _SessionType,
-    SessionConfig,
-    configure_sessions,
-)
-from .._pagination import (
-    PageResponse as _PageResponse,
-    PaginationConfig,
-    ResolvedPagination,
-    build_plan as _build_pagination_plan,
-    is_paging_annotation as _is_paging_annotation,
-    resolve_app as _resolve_pagination,
-)
-from .._pagination._config import BUILTIN_DEFAULTS as _PAGINATION_DEFAULTS
+from .._sessions import Session as _SessionType, configure_sessions
+from .._pagination._base import PageResponse as _PageResponse
 from .._versioning._runtime import VersionRuntime
-from .._versioning._strategies import Versioning
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
 from .._urls._module import (
     build_route_table as _build_route_table,
@@ -204,11 +201,9 @@ from .._urls._module import (
     prepare_urls as _prepare_urls,
 )
 from .._urls._registry import UrlBuilder
-from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
 from ._mounts import MountLifecycle as _MountLifecycle
-from .._plugins import AppOptions, LaurenPlugin, PluginRun, fold_options, run_plugins
 from ._lifetime import (
     AppLifetime,
     abandon as _abandon,
@@ -233,6 +228,15 @@ from ._contracts import (
     describe_responses,
 )
 from ..responses import RESULT_TYPES as _RESULT_TYPES
+
+if TYPE_CHECKING:
+    from .._pagination import PaginationConfig, ResolvedPagination
+    from .._plugins import AppOptions, LaurenPlugin, PluginRun
+    from .._scheduling._module import SchedulingRuntime
+    from .._sessions import SessionConfig
+    from .._urls._signing import UrlSigningConfig
+    from .._versioning._strategies import Versioning
+    from .._wsproto import WsLimits
 
 logger = logging.getLogger("lauren")
 
@@ -2727,30 +2731,19 @@ class LaurenApp:
                             req.__dict__["__lauren_form_buffer_body__"] = True
                     handler_qualname = getattr(compiled.handler_fn, "__qualname__", None)
 
-                    # Build effective per-route middleware list: controller → route.
-                    # Global middlewares already wrap _route_and_run so they are
-                    # intentionally excluded here.
-                    mw_classes = list(compiled.middleware_chain)
-
                     # Effective guard chain: global guards run FIRST, then the
                     # route's compiled chain (which itself is class-then-method).
                     # Global guards see no controller-module restriction so they
                     # behave like cross-cutting middleware.
-                    effective_guards = list(self._global_guards) + list(compiled.guards)
+                    effective_guards: Sequence[type] = compiled.guards
+                    if self._global_guards:
+                        effective_guards = (*self._global_guards, *compiled.guards)
 
                     # Effective interceptor chain: global interceptors are outermost,
                     # then controller-level, then method-level.
-                    effective_interceptors = list(self._global_interceptors) + list(compiled.interceptors)
-
-                    # Effective exception-handler chain. Route handlers come
-                    # first (they are most specific), then controller, then
-                    # global. The compiled tuple already encodes route-then-
-                    # controller; appending globals here keeps the per-app
-                    # configuration mutable without having to recompile every
-                    # CompiledHandler when globals change in tests.
-                    effective_exception_handlers = list(compiled.exception_handlers) + list(
-                        self._global_exception_handlers
-                    )
+                    effective_interceptors: Sequence[type] = compiled.interceptors
+                    if self._global_interceptors:
+                        effective_interceptors = (*self._global_interceptors, *compiled.interceptors)
 
                     owning_module = compiled.owning_module
 
@@ -2794,8 +2787,11 @@ class LaurenApp:
                         # is read.
                         if compiled.content_gate is not None:
                             self._enforce_content_type(req2, compiled.content_gate, compiled.path_template)
-                        if compiled.http_policy is not None and compiled.http_policy.require_if_match:
-                            _require_if_match(req2)
+                        if compiled.http_policy is not None:
+                            if compiled.http_policy.require_if_match:
+                                _require_if_match(req2)
+                            if compiled.http_policy.early_hints:
+                                await req2.send_early_hints(*compiled.http_policy.early_hints)
                         # Response negotiation (``produces=``): chosen once, before
                         # interceptors, so a response cache can key on it.
                         _negotiation = compiled.negotiation
@@ -2961,9 +2957,12 @@ class LaurenApp:
                                 raw, encoder=_captured_effective_encoder, pagination=self._pagination
                             )
 
-                        call_handler: CallHandler = CallHandler(
+                        invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
+                        if not effective_interceptors:
+                            return _finalize_http(req2, await invoke(), compiled.http_policy)
+                        call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
                             inter_inst = await self._container.resolve(
@@ -3016,7 +3015,14 @@ class LaurenApp:
                             handled = await self._dispatch_exception_handlers(
                                 e,
                                 request=req,
-                                handlers=effective_exception_handlers,
+                                # Route handlers come first (they are most
+                                # specific), then controller, then global. The
+                                # compiled tuple already encodes route-then-
+                                # controller; appending globals here keeps the
+                                # per-app configuration mutable without having
+                                # to recompile every CompiledHandler when
+                                # globals change in tests.
+                                handlers=[*compiled.exception_handlers, *self._global_exception_handlers],
                                 request_cache=request_cache,
                                 framework_values=framework_values,
                                 owning_module=owning_module,
@@ -3063,14 +3069,13 @@ class LaurenApp:
                             # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
                             # runs under a cancel scope (routes without either skip this).
                             chain = functools.partial(_lifetime.run, run_handler)
-                        for mw_cls in reversed(mw_classes):
-                            # Middleware declared on the controller resolves
-                            # within that controller's module.
-                            mw_owning = owning_module if mw_cls in compiled.middleware_chain else None
+                        # Controller → route middlewares; the global ones already wrap
+                        # _route_and_run. They resolve within the controller's module.
+                        for mw_cls in reversed(compiled.middleware_chain):
                             mw_instance = await self._container.resolve(
                                 mw_cls,
                                 framework_values=framework_values,
-                                owning_module=mw_owning,
+                                owning_module=owning_module,
                             )
                             chain = _wrap_middleware(mw_instance, chain)
                         routed = await chain(req)
@@ -3139,7 +3144,8 @@ class LaurenApp:
                     # that is never closed.
                     if _ctx is not None:
                         _ctx._lease = None
-                    await self._finalize_request_scope(request_cache)
+                    if request_cache:
+                        await self._finalize_request_scope(request_cache)
                 if _ctx is not None and self._observability.stamps:
                     response = _observe.stamp_response(_ctx, response)
                 self._log_request(request, response, t0, handler=handler_qualname)
@@ -3192,7 +3198,12 @@ class LaurenApp:
             self._lifespan_seen = True
             await self._lifespan(scope, receive, send)
             return
-        if not self._started and self._lazy_startup and not self._lifespan_seen:
+        if (
+            self._lifecycle_state is not AppLifecycleState.READY  # the per-request case, decided first
+            and not self._started
+            and self._lazy_startup
+            and not self._lifespan_seen
+        ):
             if scope["type"] in ("http", "websocket") and not self._shutdown_running:
                 await self._start_lazily()
         # Check mounted sub-applications before lauren's own routing.  Only
@@ -3226,7 +3237,7 @@ class LaurenApp:
             return
         if scope["type"] != "http":
             return
-        headers = Headers([(k.decode("latin-1"), v.decode("latin-1")) for k, v in scope.get("headers", [])])
+        headers = Headers._from_asgi(scope.get("headers", []))
         client = scope.get("client") or (None, None)
         server = scope.get("server") or (None, None)
         effective_path, public_root = self._split_root(scope)
@@ -3289,6 +3300,8 @@ class LaurenApp:
         if _obs.signals is not None and _obs.signals.wants(RequestFinished):
             # Somebody listens: learn what reached the server (bytes, whether it started).
             send = _ctx._counter = _observe.CountingSend(send)
+        if _EARLY_HINTS in (scope.get("extensions") or ()):
+            send = _track_hints(request, scope, send)
         try:
             response = await self.handle(request)
             _life = request._life
@@ -3654,6 +3667,9 @@ def _coerce_to_response(
     12. Anything else → JSON with a permissive default handler (subject to
         the app's ``json_fallback`` policy).
     """
+    if type(value) is dict:
+        # The most common return value; none of the rules above JSON apply to it.
+        return Response.json(value, encoder=encoder)
     # Status-override tuple form: (body, status) or (body, status, headers).
     # A plain tuple only: a NamedTuple is a value, not a status pair.
     if type(value) is tuple and len(value) in (2, 3):
@@ -4316,12 +4332,16 @@ class LaurenFactory:
         for _own in ("root_module", "options", "plugins"):
             del _flat[_own]
         if options is not None:
+            from .._plugins import fold_options
+
             # ``options=`` is the same options as flat keyword arguments: re-enter with them.
             return LaurenFactory.create(
                 root_module, **fold_options(options, _flat).as_kwargs(), plugins=plugins
             )
         plugin_run: PluginRun | None = None
         if plugins:
+            from .._plugins import AppOptions, run_plugins
+
             plugin_run = run_plugins(plugins, root_module, AppOptions(**_flat))
             root_module = plugin_run.root_module
             global_middlewares = plugin_run.middlewares(global_middlewares)
@@ -4590,7 +4610,7 @@ class LaurenFactory:
 
         # Module-level policies (``@module(guards=[...], ...)``): registered exactly like
         # controller-level ones, so a class used at several levels binds once.
-        from .._ws_runtime import _register_policy_providers
+        from .._modules._routing import register_policy_providers as _register_policy_providers
 
         _register_policy_providers(container, graph.policy_classes())
 
@@ -4672,7 +4692,7 @@ class LaurenFactory:
         compiled_handlers: dict[tuple[str, str], CompiledHandler] = {}
         # Routes whose ``response_model=`` only documents (contract off).
         documentation_only_models: list[str] = []
-        from ..websockets import WS_CONTROLLER_META
+        from ..decorators import WS_CONTROLLER_META
 
         for ctrl_cls in graph.iter_controllers():
             # Skip classes that are ONLY WebSocket gateways — they're
@@ -5083,7 +5103,7 @@ class LaurenFactory:
         # provider registrations from the gateway compiler (e.g. a
         # gateway class that wasn't already in ``container``) still
         # make it into the DI graph before it's re-compiled below.
-        from .._ws_runtime import compile_gateways
+        from .._optional import compile_gateways
 
         # The WebSocket router accepts only the ``WEBSOCKET`` pseudo-verb — an
         # instance property, so nothing process-wide changes.

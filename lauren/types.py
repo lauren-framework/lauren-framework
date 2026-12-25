@@ -30,8 +30,11 @@ from typing import (
 from urllib.parse import parse_qsl, quote
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
+from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._disposition import content_disposition
+from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
     evaluate_conditions,
@@ -115,6 +118,13 @@ class Headers(Mapping[str, str]):
 
     def __init__(self, items: list[tuple[str, str]] | None = None) -> None:
         self._items: list[tuple[str, str]] = [(k.lower(), v) for k, v in (items or [])]
+
+    @classmethod
+    def _from_asgi(cls, raw: Iterable[tuple[bytes, bytes]]) -> "Headers":
+        """Decode an ASGI scope's header pairs in one pass."""
+        self = cls.__new__(cls)
+        self._items = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in raw]
+        return self
 
     def __getitem__(self, key: str) -> str:
         key = key.lower()
@@ -541,6 +551,8 @@ class Request(UrlAccess):
     _body_truncated: bool = False
     _body_waiter: Any = None
     _life: Any = None
+    #: Sends early hints; set by the dispatcher when the server supports them.
+    _early_hints: Any = None
 
     def __init__(
         self,
@@ -840,6 +852,20 @@ class Request(UrlAccess):
         if not ext:
             return _EMPTY_EXTENSIONS
         return MappingProxyType(ext)
+
+    async def send_early_hints(self, *links: Link) -> None:
+        """Send a ``103 Early Hints`` response with these ``Link`` headers, before the final response.
+
+        The browser can then load the resources while the response is still being
+        prepared. May be called several times. Nothing happens when the server does not
+        support it, once the response has started, or when the client is gone::
+
+            await request.send_early_hints(Link.preload("/static/app.css", as_="style"))
+        """
+        check_links(links)
+        sender = self._early_hints
+        if sender is not None and links:
+            await sender.hint(self, links)
 
     # -- Body consumption --------------------------------------------------
 
@@ -1328,9 +1354,12 @@ class Response:
         self._body: bytes = body
         self._stream: AsyncIterable[bytes] | None = stream
         self._status = status
-        hdr = MutableHeaders(list((headers or Headers()).raw()))
-        if media_type and "content-type" not in hdr:
-            hdr.set("content-type", media_type)
+        if headers:
+            hdr = MutableHeaders(headers.raw())
+            if media_type and "content-type" not in hdr:
+                hdr.set("content-type", media_type)
+        else:
+            hdr = MutableHeaders([("content-type", media_type)] if media_type else None)
         self._headers = hdr
         self._media_type = media_type
 
@@ -1536,7 +1565,6 @@ class Response:
 
         import anyio
 
-        from ._http._disposition import content_disposition
         from ._http._file import FileResponse
 
         file_path = os.fspath(path)
@@ -1763,8 +1791,6 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     import decimal
     import pathlib
     import uuid
-
-    from ._config._secret import REDACTED, is_secret
 
     # Pydantic v2 models
     if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):

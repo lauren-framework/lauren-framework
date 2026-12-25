@@ -9,6 +9,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
+  `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
+  from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
+  `application/merge-patch+json` and `application/json`, and OpenAPI describes a `<Model>Patch` body.
 - `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
   `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
   flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
@@ -25,25 +29,62 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
   key a limit of its own.
+- `lauren.metrics` (`docs/guides/metrics.md`): `MetricsModule.for_root()` records request count, duration, response size
+  and requests in flight, plus WebSocket connections, labelled by method, route template and status, and serves them at
+  `/metrics` in the Prometheus text format or OpenMetrics. `MetricsRegistry` is injectable for your own counters, gauges
+  and histograms; each metric holds at most `max_series` label combinations. No new dependency, and no cost unless
+  imported.
+- `103 Early Hints`: `await request.send_early_hints(Link.preload("/app.css", as_="style"))` tells the browser what to
+  load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
+  needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
+  `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
 
 ### Changed
 
+- The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
+  (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
+
+  | Route | Before | After | Change |
+  |---|---|---|---|
+  | plain `GET` returning a dict | 26.2 | 16.9 | -36 % |
+  | path parameter and an injected singleton | 32.3 | 21.9 | -32 % |
+  | JSON body `POST` (Pydantic model) | 36.8 | 26.6 | -28 % |
+  | route guard and global middleware | 34.8 | 23.1 | -34 % |
+
+  Function calls per request, which do not depend on machine load, went from 201 to 151, 231 to 179, 255 to 203 and
+  256 to 185.
+
+  The DI container picks the provider of a token once per module instead of on every resolution, the stdlib JSON
+  encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
+  unchanged.
+
 - WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
-  message, median of 12 interleaved runs, Python 3.12):
+  message, median of 12 interleaved runs on a busy machine, Python 3.12):
 
   | Message | Before | After | Throughput |
   |---|---|---|---|
-  | JSON envelope, `dict` payload, reply | 9.6 us | 7.9 us | +20% |
-  | Pydantic payload, reply | 9.3 us | 7.5 us | +23% |
-  | msgspec payload, reply | 8.9 us | 7.3 us | +22% |
-  | `dict` payload, per-message guard, reply | 12.5 us | 9.2 us | +36% |
-  | `ws.emit` from a handler | 9.3 us | 7.3 us | +27% |
-  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 16.7 us | 14.8 us | +12% |
-  | `Channels.broadcast` to 100 connections, per delivered frame | 4.7 us | 2.9 us | +62% |
+  | JSON envelope, `dict` payload, reply | 11.0 us | 9.5 us | +16% |
+  | Pydantic payload, reply | 10.3 us | 8.6 us | +20% |
+  | msgspec payload, reply | 10.0 us | 8.3 us | +20% |
+  | `dict` payload, per-message guard, reply | 13.9 us | 11.0 us | +26% |
+  | `ws.emit` from a handler | 10.1 us | 8.8 us | +15% |
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 19.8 us | 18.8 us | +5%, within noise |
+  | `Channels.broadcast` to 100 connections, per delivered frame | 6.1 us | 4.3 us | +44% |
 
   Handler arguments that come from the frame no longer pass through the extractor pipeline, a singleton or
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
   `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
+
+- `import lauren` no longer imports the subsystems an application may not use (channels, scheduling, health, cache,
+  stores, sessions, configuration, commands, pagination, plugins, versioning strategies, WebSockets, Socket.IO,
+  static files, `lauren.reflect`). Every public name still comes from `lauren` and loads on first use; a subsystem
+  an app imports is loaded before its first request. On Python 3.13 without optional dependencies `import lauren`
+  goes from 442 to 311 loaded modules and from 300 to 190 ms of CPU time (median of 25 interleaved runs on a busy
+  machine, 10 ms resolution); importing, building a one-route app and serving one request goes from 447 to 316
+  modules and from 310 to 200 ms, so the work is gone rather than postponed. Two things to know: a handler that is
+  the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
+  once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
+  the option types passed as `localns`.
 
 ### Fixed
 
@@ -51,6 +92,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
   cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
   `WebSocketClosed` listener no longer holds up the cancellation: async listeners then run as tasks of their own.
+- `@app.get` and the other route decorators of `Lauren` no longer modify a function whose first parameter is `self`. It
+  was renamed and given the route's metadata, and registering it on two routes failed at startup with
+  `RouterConflictError`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

@@ -1,4 +1,4 @@
-"""Per-route HTTP policy (``@cache_control`` / ``@etag`` / ``@require_if_match``) and the dispatch step.
+"""Per-route HTTP policy (``@cache_control``, ``@etag``, ``@require_if_match``, ``@early_hints``) and the dispatch step.
 
 Phase 5 of ``LaurenFactory.create`` calls :func:`compile_http_policies`, which
 folds the decorators, the controller's own declarations and the app defaults
@@ -19,6 +19,7 @@ from ..exceptions import DecoratorUsageError, PreconditionRequiredError, Startup
 from ..types import Request, Response
 from ._cache_control import normalize_directives, serialize_directives
 from ._conditional import not_modified_response
+from ._early_hints import EARLY_HINTS_META, Link
 from ._file import FileResponse
 from ._validators import (
     CONDITIONAL_HEADERS,
@@ -77,6 +78,8 @@ class HttpPolicy:
     cache_control: str | None = None
     etag: EtagSpec | None = None
     require_if_match: bool = False
+    #: ``Link`` values sent as ``103 Early Hints`` after the guards.
+    early_hints: tuple[Link, ...] = ()
 
     def apply(self, response: Response) -> Response:
         """Add ``Cache-Control`` / an automatic ``ETag`` to a 2xx or 304 response that lacks them."""
@@ -228,12 +231,18 @@ def compile_http_policies(
             or _own(cls, REQUIRE_IF_MATCH_META)
             or _module(module_policies, REQUIRE_IF_MATCH_META)
         )
-        if spec is None and etag_spec is None and not needs_if_match:
+        hints = (
+            *(_module(module_policies, EARLY_HINTS_META) or ()),
+            *(_own(cls, EARLY_HINTS_META) or ()),
+            *getattr(fn, EARLY_HINTS_META, ()),
+        )
+        if spec is None and etag_spec is None and not needs_if_match and not hints:
             continue
         ch.http_policy = HttpPolicy(
             cache_control=None if spec is None else spec.header,
             etag=etag_spec,
             require_if_match=needs_if_match,
+            early_hints=tuple(dict.fromkeys(hints)),
         )
         if (route_cc is not None or route_etag is not None) and method not in ("GET", "HEAD"):
             ineffective.append(f"{method} {path}")
