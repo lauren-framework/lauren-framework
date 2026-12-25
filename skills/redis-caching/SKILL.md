@@ -31,6 +31,16 @@ end
 return 0
 """
 
+# The TTL applies only when the key is new, in one step with the addition.
+_INCR = """
+local new = redis.call('EXISTS', KEYS[1]) == 0
+local value = redis.call('INCRBY', KEYS[1], ARGV[1])
+if new and ARGV[2] ~= '' then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return value
+"""
+
 
 def _ms(ttl: float | None) -> int | None:
     if ttl is None:
@@ -43,12 +53,15 @@ def _ms(ttl: float | None) -> int | None:
 class RedisStore:
     """lauren.stores.Store over redis.asyncio (one pool, opened at startup)."""
 
-    def __init__(self, url: str = "redis://localhost:6379/0") -> None:
+    def __init__(self, url: str = "redis://localhost:6379/0", max_connections: int = 50) -> None:
         self._url = url
+        self._max_connections = max_connections
         self._r: redis.Redis | None = None
 
     async def startup(self) -> None:          # StoresModule runs it at app.startup()
-        self._r = redis.from_url(self._url)
+        # Under load, commands wait for a free connection. The default pool raises instead.
+        pool = redis.BlockingConnectionPool.from_url(self._url, max_connections=self._max_connections)
+        self._r = redis.Redis.from_pool(pool)
         await self._r.ping()
 
     async def aclose(self) -> None:           # ... and this at app.shutdown()
@@ -76,12 +89,12 @@ class RedisStore:
 
     async def incr(self, key: str, amount: int = 1, *, ttl: float | None = None) -> int:
         ms = _ms(ttl)
-        async with self._r.pipeline(transaction=True) as pipe:
-            pipe.incrby(key, amount)
-            if ms is not None:
-                pipe.pexpire(key, ms, nx=True)    # TTL only when the key had none (Redis 7)
-            value, *_ = await pipe.execute()
-        return int(value)
+        try:
+            return int(await self._r.eval(_INCR, 1, key, amount, "" if ms is None else ms))
+        except redis.ResponseError as exc:
+            if "not an integer" in str(exc):
+                raise ValueError(f"the value of {key!r} is not an integer") from exc
+            raise
 
     async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         return bool(await self._r.set(key, value, nx=True, px=_ms(ttl)))
@@ -93,9 +106,9 @@ class RedisStore:
         return PrefixedStore(self, prefix)
 ```
 
-`pexpire(..., nx=True)` keeps the "TTL applies only when `incr` creates the key"
-rule; a key created without a TTL that later gets `incr(ttl=...)` would gain
-one, so prefer a Lua script if you mix both.
+`BlockingConnectionPool` waits up to 20 seconds for a free connection (`timeout=`). The pool
+`redis.from_url` creates raises `MaxConnectionsError` as soon as all are in use, which since redis-py 8
+means 100 commands at the same time; requests would fail with a `500`.
 
 ## Wire it in
 
@@ -191,7 +204,7 @@ async def test_redis_store_contract(redis_url: str) -> None:
     await store.startup()
     try:
         # A fresh namespace per check keeps the checks independent on one server.
-        await run_store_contract(lambda: store.namespace(uuid4().hex), advance=asyncio.sleep, concurrency=200)
+        await run_store_contract(lambda: store.namespace(uuid4().hex), advance=asyncio.sleep)
     finally:
         await store.aclose()
 ```

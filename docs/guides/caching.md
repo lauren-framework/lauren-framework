@@ -489,7 +489,8 @@ class RedisStore:
         self._r: redis.Redis | None = None
 
     async def startup(self) -> None:              # run by StoresModule at app.startup()
-        self._r = redis.from_url(self._url)
+        # Waits for a free connection under load; the default pool raises an error.
+        self._r = redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(self._url))
 
     async def aclose(self) -> None:               # run at app.shutdown()
         await self._r.aclose()
@@ -500,8 +501,8 @@ class RedisStore:
     async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         return bool(await self._r.set(key, value, nx=True, px=int(ttl * 1000) if ttl else None))
 
-    # … set / delete / exists / expire / ttl / incr (INCR + PEXPIRE in MULTI) /
-    #   delete_if_equal (a Lua compare-and-delete) …
+    # … set / delete / exists / expire / ttl / incr (a Lua script: the TTL applies only to
+    #   a new key) / delete_if_equal (a Lua compare-and-delete) …
 
     def namespace(self, prefix: str) -> PrefixedStore:
         return PrefixedStore(self, prefix)
