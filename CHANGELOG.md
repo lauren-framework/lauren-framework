@@ -36,6 +36,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
   (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
   method to get the same.
+- `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
+  `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
+  deletion, ids and parallel use.
 
 ### Changed
 
@@ -64,6 +67,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
     - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
       at 00:00 UTC.
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Assign the value afterwards to save it: `session["cart"] = session["cart"]`. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 
 ### Fixed
 
@@ -78,6 +86,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
     - Until every worker has this version, a fire that an older worker claimed can still run twice.
     - The scheduling guide lists what `exclusive` guarantees and what it does not.
+- The Redis session store and the Redis scheduler lock in the guides and skills had the connection problem that 1.16.1
+  fixed in `RedisRateLimitStore`. If you copied one, replace `redis.from_url(url)` with
+  `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
 
 ## [1.16.1] - 2026-12-25
 

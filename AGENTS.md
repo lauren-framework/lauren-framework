@@ -210,6 +210,7 @@ on decorators.
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |
 | `lauren/testing/store_contract.py` | Shared `Store` contract suite (`run_store_contract`, `STORE_CONTRACT_CHECKS`) for core and extension backends |
+| `lauren/testing/sessions_contract.py` | Shared `SessionStore` / `RevocationStore` contract suites, for core's and any other backend |
 | `lauren/_signing.py`              | The shared HMAC signer: key rotation, constant-time verify, per-feature `namespace` (sessions, pagination cursors, signed URLs) |
 | `lauren/urls.py`                  | Public URL surface (`URL`, `UrlBuilder`, `ProxyConfig`, `UrlSigningConfig`, `ValidSignature`) |
 | `lauren/_urls/`                   | Route names + `RouteTable` + `UrlBuilder` (`_registry`), URL templates and the path-parameter formatting hook (`_template`), `URL` + request `url_for` accessors (`_url`), name syntax (`_names`), `ProxyConfig` + `resolve_forwarded` (`_forwarded`), URL signer (`_signing`), factory hooks (`_module`) |

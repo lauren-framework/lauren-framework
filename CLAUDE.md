@@ -1154,7 +1154,7 @@ exit).
 - `lauren/stores.py` / `lauren/_stores/` — `Store` protocol, `MemoryStore` and
   its `TTLMap` engine, `PrefixedStore`, `Lock`, `StoresModule` (Phase 2 hook
   `install_stores`); session adapters in `lauren/_sessions/_adapters.py`;
-  contract suite in `lauren/testing/store_contract.py`.
+  contract suites in `lauren/testing/store_contract.py` and `sessions_contract.py`.
 - `lauren/cache.py` / `lauren/_cache/` — `Cache` (single-flight, tags,
   stale-while-revalidate), `CacheModule` (Phase 2d `install_cache`), the
   `@cache_response` / `@idempotent` policies and their interceptors, compiled

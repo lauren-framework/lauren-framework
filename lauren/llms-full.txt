@@ -6764,6 +6764,9 @@ class AccountController:
 - **Dirty-tracked persistence:** the session is written back and the cookie
   re-sent only when new-with-content, modified, regenerated, invalidated, or
   (under `rolling`) refreshed — a pure read touches neither store nor cookie.
+  Changing a value in place (`session["cart"].append(x)`) is not a modification: the
+  change is lost and a warning is logged. Assign the value afterwards:
+  `session["cart"] = session["cart"]`.
 - `regenerate_id()` rotates the id (deletes the old server row, re-issues the
   cookie); `invalidate()` clears the session and expires the cookie.
 
@@ -6797,6 +6800,16 @@ class SessionStore(Protocol):
   lifecycle-managed singleton: its `@post_construct` / `@pre_destruct` (or
   `startup()` / `aclose()`) hooks run at `app.startup()` / `app.shutdown()`,
   so a store may open its connection pool in `@post_construct`.
+
+- Test a store of your own with `lauren.testing.sessions_contract`:
+  `run_session_store_contract(make_store, *, advance=None, checks=None,
+  concurrency=1000)` and `run_revocation_store_contract(...)` with the same
+  parameters; `SESSION_STORE_CONTRACT_CHECKS` and `REVOCATION_STORE_CONTRACT_CHECKS`
+  list the check names. `advance` as in [`run_store_contract`](#testing-stores).
+  A store must return JSON values with their types (integers of up to 64 bits, any
+  string as key), hand out independent copies, treat `max_age=0` and `None` as no
+  limit, set the limit anew on every `save()` but not on `load()`, ignore `delete()`
+  of an unknown id, and return ids with at least 120 random bits.
 
 ### `SessionSerializer` (Protocol)
 

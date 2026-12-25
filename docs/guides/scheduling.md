@@ -476,6 +476,8 @@ The lock is renewed for as long as the job runs. After a crash it is free within
 store was unreachable or the event loop blocked for that long, the job still runs to its end, and a warning says that
 another worker may have started it. Give jobs a `timeout`: a job that hangs keeps its lock.
 
+A job whose claim fails because the store raised is skipped on that worker, and the error is logged.
+
 ### Your own lock
 
 A `SchedulerLock` needs only `acquire(key, *, ttl)` and `release(key)`. With these two, one worker runs each fire, but

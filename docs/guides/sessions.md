@@ -113,6 +113,19 @@ async def whoami(self, session: Session) -> dict:
     return {"user": session.get("user_id")}   # pure read → no Set-Cookie
 ```
 
+Changing a value **in place** does not count as a modification, so it is lost, whatever the store.
+Assign the value again to save it:
+
+<!-- docs-contract: fragment -->
+```python
+session["cart"].append(item)          # not saved on its own
+session["cart"] = session["cart"]     # saved
+```
+
+When a request loses such a change, lauren logs a warning, once per name. It names the key, never the
+value. It notices changes in plain dicts, lists, tuples and sets, not in your own objects.
+With `rolling=True` every request saves the session, so nothing is lost.
+
 ---
 
 ## Stores
@@ -203,13 +216,16 @@ class RedisSessionStore:
     requires_secret: ClassVar[bool] = True
     client_side: ClassVar[bool] = False
 
-    def __init__(self, url: str = "redis://localhost:6379") -> None:
+    def __init__(self, url: str = "redis://localhost:6379/0", max_connections: int = 50) -> None:
         self._url = url
+        self._max_connections = max_connections
         self._r: redis.Redis | None = None
 
     @post_construct
     async def connect(self) -> None:          # runs at app.startup()
-        self._r = redis.from_url(self._url)
+        # Under load, commands wait for a free connection. The default pool raises instead.
+        pool = redis.BlockingConnectionPool.from_url(self._url, max_connections=self._max_connections)
+        self._r = redis.Redis.from_pool(pool)
         await self._r.ping()
 
     @pre_destruct
@@ -225,7 +241,7 @@ class RedisSessionStore:
         return json.loads(raw) if raw else None
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
-        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age)
+        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)
 
     async def delete(self, session_id: str) -> None:
         await self._r.delete(f"sess:{session_id}")
@@ -233,6 +249,12 @@ class RedisSessionStore:
 
 app = LaurenFactory.create(AppModule, sessions=SessionConfig(secret=SECRET, store=RedisSessionStore()))
 ```
+
+The pool matters: since redis-py 8, the one `redis.from_url` creates raises
+`MaxConnectionsError` when 100 commands already run, and those requests get a `500`.
+`BlockingConnectionPool` waits up to 20 seconds for a free connection (`timeout=`).
+
+Write a store of your own? [Test it](#testing-a-store-of-your-own) with lauren's contract suite.
 
 The same rule applies to `revocation_store=`. Each object's hooks run once, even
 if you also register it elsewhere. (A plain `use_value(provide=..., value=...)`
@@ -322,8 +344,8 @@ The default `InMemoryRevocationStore` is dev/single-worker: TTL-pruned and
 bounded by `max_entries` (default 100 000). An entry evicted to make room is no
 longer enforced — size `max_entries` above the revocations you expect within
 one `max_age`; a warning is logged the first time a live entry is evicted. For
-multi-worker production implement the `RevocationStore` Protocol over Redis (a
-shared blocklist is the whole point). Revocation requires a finite `max_age` (or
+multi-worker production pass a shared [`Store`](#any-store) as `revocation_store=`, or implement
+the `RevocationStore` Protocol and [test it](#testing-a-store-of-your-own). Revocation requires a finite `max_age` (or
 `idle_timeout`) so entries can self-prune — `SessionConfigError` at startup
 otherwise.
 
@@ -429,6 +451,50 @@ storing `Set-Cookie` (opt in with `persist_cookies=True`). See the
 [Testing guide](testing.md#cookies-and-sessions).
 
 ---
+
+### Testing a store of your own
+
+`run_session_store_contract` checks what lauren expects from a `SessionStore`. The built-in
+stores and the Redis recipe above pass the same checks:
+
+<!-- docs-contract: fragment -->
+```python
+import asyncio
+
+import pytest
+
+from lauren.testing.sessions_contract import SESSION_STORE_CONTRACT_CHECKS, run_session_store_contract
+
+
+@pytest.mark.parametrize("check", SESSION_STORE_CONTRACT_CHECKS)
+async def test_my_session_store(check: str) -> None:
+    store = RedisSessionStore("redis://localhost:6379/0")
+    await store.connect()
+    try:
+        await run_session_store_contract(lambda: store, advance=asyncio.sleep, checks=[check])
+    finally:
+        await store.close()
+```
+
+| Check | What the store must do |
+|---|---|
+| `protocol`, `new_id` | Have the attributes and methods. Return a new id every time, with at least 120 random bits |
+| `round_trip`, `independent` | Return what was saved, `None` for an unknown id and `{}` for an empty session. Replace the whole session on `save()` |
+| `types` | Return JSON values with their types: `None`, booleans, integers of up to 64 bits, finite floats, strings, lists, and dicts with any string as key |
+| `copies` | Keep its data when the caller changes a saved or loaded dict, nested values too |
+| `deletion` | Delete only the named session. Do nothing for an unknown id |
+| `max_age`, `expiry` | Forget a session after `max_age` seconds. `0` and `None` mean no limit. Every `save()` sets the limit anew; `load()` does not |
+| `concurrency` | Keep sessions apart, and each one whole, with 1000 at the same time (`concurrency=` changes the number) |
+
+- `advance` moves the store's clock. Pass `asyncio.sleep` for a real one, or the method of a fake
+  clock. Without it, `expiry` is skipped.
+- Tuples, sets, other objects, larger integers and NUL characters are not covered: some stores keep
+  them, others change or refuse them.
+- The suite deletes the sessions it saves, so the store need not be empty.
+- For a `client_side` store, only `protocol` and `new_id` run.
+
+`run_revocation_store_contract` does the same for a `RevocationStore`. For a key-value `Store`, use the
+[`Store` suite](caching.md#testing) instead; the adapters for sessions and revocation are lauren's.
 
 ## Comparison with FastAPI / Starlette sessions
 
