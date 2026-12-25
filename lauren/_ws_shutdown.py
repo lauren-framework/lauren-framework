@@ -9,20 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from .exceptions import DecoratorUsageError
+
+T = TypeVar("T")
 
 #: Codes a server may close with to announce that it goes away; 3000-4999 are the application's.
 _CODES = frozenset({1000, 1001, 1012, 1013})
 #: A close frame's payload holds 125 bytes, two of them the code (RFC 6455 §5.5).
 _MAX_REASON_BYTES = 123
 #: Seconds a cancelled connection may take to clean up before nobody waits for it any longer.
-_CANCEL_WAIT = 1.0
+CANCEL_WAIT = 1.0
 
 
 @dataclass(frozen=True)
@@ -51,14 +53,39 @@ class WsShutdown:
         if not isinstance(self.reason, str) or len(self.reason.encode()) > _MAX_REASON_BYTES:
             raise _invalid("reason", f"must be a string of at most {_MAX_REASON_BYTES} bytes in UTF-8")
         for name in ("grace", "spread"):
-            value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value < 0
-            ):
-                raise _invalid(name, f"must be a number of seconds >= 0, got {value!r}")
+            check_seconds("WsShutdown", name, getattr(self, name))
+
+
+def check_seconds(config: str, field: str, value: Any) -> None:
+    """Refuse a ``field`` of ``config`` that is not a finite number of seconds >= 0."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise DecoratorUsageError(
+            f"{config}.{field} must be a number of seconds >= 0, got {value!r}",
+            detail={"decorator": config, "field": field},
+        )
+
+
+def fit(grace: float, spread: float, timeout: float | None) -> tuple[float, float]:
+    """``(grace, spread)`` within ``timeout`` seconds in all: the spread is shortened first."""
+    if timeout is None:
+        return grace, spread
+    grace = min(grace, timeout)
+    return grace, min(spread, timeout - grace)
+
+
+async def paced(items: Sequence[T], spread: float) -> AsyncIterator[T]:
+    """Yield ``items`` one after the other, evenly over ``spread`` seconds."""
+    start = monotonic()
+    for index, item in enumerate(items):
+        delay = start + index * spread / len(items) - monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        yield item
 
 
 class _Endable(Protocol):
@@ -132,19 +159,11 @@ class OpenConnections:
         """
         self.closing = True
         policy = self.policy
-        grace, spread = policy.grace, policy.spread
-        if timeout is not None:
-            grace = min(grace, timeout)
-            spread = min(spread, timeout - grace)
+        grace, spread = fit(policy.grace, policy.spread, timeout)
         me = self._carriers.get(caller, caller) if caller is not None else None
         targets = [(task, ws) for task, ws in self._sockets.items() if task is not me]
-        step = spread / len(targets) if targets else 0.0
-        start = monotonic()
         waits = []
-        for index, (task, ws) in enumerate(targets):
-            delay = start + index * step - monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
+        async for task, ws in paced(targets, spread):
             if not task.done():
                 ws._end(policy.code, policy.reason)
                 waits.append(asyncio.ensure_future(_finish(task, grace)))
@@ -156,7 +175,7 @@ async def _finish(task: asyncio.Task[Any], grace: float) -> None:
     done, _ = await asyncio.wait({task}, timeout=grace)
     if not done:
         task.cancel()
-        await asyncio.wait({task}, timeout=_CANCEL_WAIT)
+        await asyncio.wait({task}, timeout=CANCEL_WAIT)
 
 
 __all__ = ["OpenConnections", "WsShutdown"]

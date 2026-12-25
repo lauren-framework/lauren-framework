@@ -618,6 +618,7 @@ class RouteMeta:
         max_body_size: int | None = None,
         on_disconnect: str | None = None,
         timeout: Any = UNSET_TIMEOUT,
+        on_shutdown: str | None = None,
         name: str | None = None,
     ) -> None:
         self.method = method.upper()
@@ -648,6 +649,8 @@ class RouteMeta:
         self.on_disconnect = on_disconnect
         #: Time budget in seconds; ``None``: explicitly none; unset: controller / app default.
         self.timeout = timeout
+        #: ``"end"`` / ``"finish"`` for a stream at shutdown (``None``: its media type decides).
+        self.on_shutdown = on_shutdown
         #: Route name (``name=``); namespaced by the controller / module names.
         self.name = name
 
@@ -761,6 +764,14 @@ def _check_on_disconnect(value: Any) -> str:
     return value
 
 
+def _check_on_shutdown(value: Any) -> str:
+    if value not in ("end", "finish"):
+        raise _RouteOptionError(
+            "invalid_on_shutdown", f"on_shutdown must be 'end' or 'finish', got {value!r}"
+        )
+    return str(value)
+
+
 def _check_timeout(value: Any) -> float:
     if not is_valid_timeout(value):
         raise _RouteOptionError(
@@ -853,6 +864,7 @@ _ROUTE_OPTION_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "max_body_size": _check_max_body_size,
     "on_disconnect": _check_on_disconnect,
     "timeout": _check_timeout,
+    "on_shutdown": _check_on_shutdown,
     "methods": _check_route_methods,
     "name": _check_route_name,
     "include_in_schema": _check_include_in_schema,
@@ -941,6 +953,7 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
         max_body_size: int | None = None,
         on_disconnect: str | None = None,
         timeout: float | None = UNSET_TIMEOUT,
+        on_shutdown: str | None = None,
         name: str | None = None,
     ) -> Callable[[F], F]:
         # Bare usage — ``@get`` on a function — passes the function as
@@ -966,6 +979,7 @@ def _route_decorator(method: str) -> Callable[..., Callable[[F], F]]:
                     "max_body_size": max_body_size,
                     "on_disconnect": on_disconnect,
                     "timeout": timeout,
+                    "on_shutdown": on_shutdown,
                     "name": name,
                 },
             )

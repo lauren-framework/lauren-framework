@@ -71,9 +71,11 @@ import asyncio
 import enum
 import inspect as _inspect
 import logging as _stdlib_logging
+import math
 import signal
 import warnings
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, TypeVar, cast
 
@@ -525,6 +527,82 @@ E = TypeVar("E", bound=LifecycleEvent)
 #: Seconds a listener cancelled at shutdown gets to clean up before it is left behind.
 _CANCEL_GRACE_S = 1.0
 
+#: Unfinished calls one ``background=True`` listener may have, unless it says otherwise.
+_MAX_RUNNING = 1000
+
+#: The task of the listener this code runs in or was started by.
+_listener_task: ContextVar[asyncio.Task[None] | None] = ContextVar("lauren_listener_task", default=None)
+
+
+class _Managed:
+    """What a bus calls in place of a listener registered with options."""
+
+    __slots__ = ("_bus", "_dropped", "_in_thread", "_running", "fn", "options")
+
+    def __init__(self, bus: "SignalBus", fn: Listener, options: tuple[bool, float | None, int]) -> None:
+        self._bus = bus
+        self.fn = fn
+        self.options = options
+        self._in_thread = not (
+            _inspect.iscoroutinefunction(fn) or _inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+        )
+        self._running: set[asyncio.Task[None]] = set()
+        self._dropped = 0
+
+    def __call__(self, event: LifecycleEvent) -> Any:
+        background, timeout, max_running = self.options
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # nothing to start a task on or to measure time with
+            return self.fn(event)
+        if not background:
+            result = self.fn(event)
+            return self._limited(result, timeout) if _inspect.isawaitable(result) else None
+        if len(self._running) >= max_running:
+            if not self._dropped:
+                self._warn(f"has {max_running} unfinished calls; events are dropped while it does")
+            self._dropped += 1
+            return None
+        task = self._bus._start(self.fn, event, self._limited(self._run(event), timeout))
+        self._running.add(task)
+        task.add_done_callback(self._ended)
+        return None
+
+    async def _run(self, event: LifecycleEvent) -> None:
+        # A sync function would block the event loop, and with it the response.
+        result = await asyncio.to_thread(self.fn, event) if self._in_thread else self.fn(event)
+        if _inspect.isawaitable(result):
+            await result
+
+    @staticmethod
+    async def _limited(result: Awaitable[Any], timeout: float | None) -> None:
+        limit = asyncio.timeout(timeout)
+        try:
+            async with limit:
+                await result
+        except TimeoutError as exc:
+            if limit.expired():
+                raise TimeoutError(f"not finished after {timeout:g} s") from exc
+            raise
+
+    def _ended(self, task: asyncio.Task[None]) -> None:
+        self._running.discard(task)
+        if self._dropped and len(self._running) <= self.options[2] // 2:
+            self._warn(f"caught up; {self._dropped} event(s) dropped")
+            self._dropped = 0
+
+    def _warn(self, what: str) -> None:
+        self._bus._warn(f"background signal listener {_name_of(self.fn)} {what}", context="SignalBus")
+
+
+def _name_of(fn: Listener) -> str:
+    return getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or repr(fn)
+
+
+def _registered(entry: Listener) -> Listener:
+    """The function the user registered, for an entry of ``SignalBus._listeners``."""
+    return entry.fn if isinstance(entry, _Managed) else entry
+
 
 class SignalBus:
     """In-process pub/sub bus for :class:`LifecycleEvent` subclasses.
@@ -571,14 +649,22 @@ class SignalBus:
         #: ``wants()`` answer. Both are replaced whenever the listener set changes.
         self._resolved: dict[type, tuple[Listener, ...]] = {}
         self._wants: dict[type, bool] = {}
-        #: Async listeners :meth:`emit_sync` started and that are still running.
+        #: Listeners nobody awaits that are still running: ``background=True``, or async
+        #: ones :meth:`emit_sync` started.
         self._tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
 
-    def on(self, event_type: type[E]) -> Callable[[Listener], Listener]:
+    def on(
+        self,
+        event_type: type[E],
+        *,
+        background: bool = False,
+        timeout: float | None = None,
+        max_running: int | None = None,
+    ) -> Callable[[Listener], Listener]:
         """Register ``fn`` as a listener for ``event_type``.
 
         Returns the original callable so ``@bus.on(StartupComplete)``
@@ -589,14 +675,46 @@ class SignalBus:
         A listener is registered at most once per ``(event_type, fn)``
         pair \u2014 re-registration is silently idempotent so module
         reloads during development do not create duplicate
-        subscriptions.
+        subscriptions. Registering it again with other options
+        replaces the options.
+
+        ``background=True`` runs each call in a task of its own: :meth:`emit`
+        does not wait for it, so it cannot hold up a response. A ``def`` function
+        then runs in a worker thread. Calls start in the order of the events but may
+        overlap and finish in any order. ``app.shutdown()`` waits for them within its
+        ``drain_timeout`` and cancels the rest. While a listener has ``max_running``
+        unfinished calls (default 1000), further events are dropped for it, with a
+        logged warning.
+
+        ``timeout`` cancels a call after that many seconds and logs it as a
+        failure of the listener. It works with and without ``background``, but a
+        ``def`` function cannot be interrupted: without ``background`` it has no
+        limit, and with it the thread is left to finish.
         """
+        if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf
+        ):
+            raise ValueError(f"timeout must be a positive number of seconds or None, got {timeout!r}")
+        if max_running is not None:
+            if not background:
+                raise ValueError("max_running limits background listeners; pass background=True with it")
+            if isinstance(max_running, bool) or not isinstance(max_running, int) or max_running < 1:
+                raise ValueError(f"max_running must be a whole number of at least 1, got {max_running!r}")
+        options = (background, timeout, max_running or _MAX_RUNNING)
+        plain = not background and timeout is None
 
         def decorator(fn: Listener) -> Listener:
             listeners = self._listeners.setdefault(event_type, [])
-            if fn not in listeners:
-                listeners.append(fn)
-                self._changed()
+            for index, entry in enumerate(listeners):
+                if _registered(entry) == fn:
+                    if (entry.options if isinstance(entry, _Managed) else None) != (
+                        None if plain else options
+                    ):
+                        listeners[index] = fn if plain else _Managed(self, fn, options)
+                        self._changed()
+                    return fn
+            listeners.append(fn if plain else _Managed(self, fn, options))
+            self._changed()
             return fn
 
         return decorator
@@ -612,12 +730,12 @@ class SignalBus:
         listeners = self._listeners.get(event_type)
         if not listeners:
             return False
-        try:
-            listeners.remove(fn)
-        except ValueError:
-            return False
-        self._changed()
-        return True
+        for index, entry in enumerate(listeners):
+            if _registered(entry) == fn:
+                del listeners[index]
+                self._changed()
+                return True
+        return False
 
     def listener_count(self, event_type: type[LifecycleEvent]) -> int:
         """Total listeners that would be invoked for ``event_type``.
@@ -731,6 +849,21 @@ class SignalBus:
     # Internals
     # ------------------------------------------------------------------
 
+    def _copy_from(self, other: "SignalBus") -> None:
+        """Register the listeners of ``other`` here too, with their options."""
+        for event_type, entries in other._listeners.items():
+            for entry in entries:
+                if isinstance(entry, _Managed):
+                    background, timeout, max_running = entry.options
+                    self.on(
+                        event_type,
+                        background=background,
+                        timeout=timeout,
+                        max_running=max_running if background else None,
+                    )(entry.fn)
+                else:
+                    self.on(event_type)(entry)
+
     def _changed(self) -> None:
         """Forget what was resolved; call it *after* changing ``_listeners``.
 
@@ -761,7 +894,7 @@ class SignalBus:
                 if result is not None and _inspect.isawaitable(result):
                     # Best-effort: schedule on the current loop if any.
                     try:
-                        loop = asyncio.get_running_loop()
+                        asyncio.get_running_loop()
                     except RuntimeError:
                         # No loop \u2014 drop the coroutine to avoid a
                         # "never awaited" warning storm; a sync
@@ -769,51 +902,62 @@ class SignalBus:
                         if hasattr(result, "close"):
                             result.close()
                     else:
-                        # The loop itself only keeps a weak reference to a task.
-                        task = loop.create_task(self._finish(fn, event, result))
-                        self._tasks.add(task)
-                        task.add_done_callback(self._tasks.discard)
+                        self._start(fn, event, result)
             except Exception as exc:
                 self._log_listener_error(fn, event, exc)
 
+    def _start(self, fn: Listener, event: LifecycleEvent, result: Awaitable[Any]) -> asyncio.Task[None]:
+        """Await ``result`` in a task that shutdown drains."""
+        # The loop itself only keeps a weak reference to a task.
+        task = asyncio.get_running_loop().create_task(self._finish(fn, event, result))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
     async def _finish(self, fn: Listener, event: LifecycleEvent, result: Awaitable[Any]) -> None:
-        """Await what an async listener returned to :meth:`_call_now`."""
+        _listener_task.set(asyncio.current_task())
         try:
             await result
         except Exception as exc:
             self._log_listener_error(fn, event, exc)
 
     async def _drain(self, timeout: float) -> None:
-        """Shutdown: await the listeners :meth:`emit_sync` started, then cancel the rest.
+        """Shutdown: await the listeners nobody awaits, then cancel the rest.
 
         Takes ``timeout`` seconds at most, plus ``_CANCEL_GRACE_S`` for listeners that
-        resist their cancellation. Skips the calling task (a listener may be the one
-        shutting the app down) and tasks of other event loops (a bus can be shared).
+        resist their cancellation. Skips the listener that is shutting the app down, also
+        when it does so in a task of its own (``wait_for(app.shutdown(), 5)``): it waits for
+        this very call, and cancelling it would cancel the shutdown. Skips tasks of other
+        event loops too (a bus can be shared).
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        this = asyncio.current_task()
+        this = _listener_task.get()
         while tasks := [t for t in tuple(self._tasks) if t is not this and t.get_loop() is loop]:
             # Again after each round: a listener may have emitted something itself.
             remaining = max(0.0, deadline - loop.time())
             _, late = await asyncio.wait(tasks, timeout=remaining)
             if late:
-                message = (
-                    f"Signal listener drain timeout after {timeout:.1f}s; cancelling {len(late)} task(s)"
+                self._warn(
+                    f"Signal listener drain timeout after {timeout:.1f}s; cancelling {len(late)} task(s)",
+                    context="Shutdown",
+                    tasks=len(late),
                 )
-                if self._logger is not None:
-                    self._logger.warn(message, context="Shutdown", tasks=len(late))
-                else:
-                    _stdlib_logging.getLogger("lauren.signals").warning(message)
                 for task in late:
                     task.cancel()
                 await asyncio.wait(late, timeout=_CANCEL_GRACE_S)
             if late or not remaining:
                 return
 
+    def _warn(self, message: str, *, context: str, **fields: Any) -> None:
+        if self._logger is not None:
+            self._logger.warn(message, context=context, **fields)
+        else:
+            _stdlib_logging.getLogger("lauren.signals").warning(message)
+
     def _log_listener_error(self, fn: Listener, event: LifecycleEvent, exc: BaseException) -> None:
         """Record a listener failure without escalating it."""
-        name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", repr(fn))
+        name = _name_of(_registered(fn))
         event_name = type(event).__name__
         if self._logger is not None:
             self._logger.error(
@@ -852,15 +996,22 @@ def get_default_bus() -> SignalBus:
     return _default_bus
 
 
-def on(event_type: type[E]) -> Callable[[Listener], Listener]:
+def on(
+    event_type: type[E],
+    *,
+    background: bool = False,
+    timeout: float | None = None,
+    max_running: int | None = None,
+) -> Callable[[Listener], Listener]:
     """Decorator that registers against the process-wide default bus.
 
     Convenience shortcut so user code can write ``@on(RequestComplete)``
     at module level without threading an app instance around. When a
     :class:`LaurenApp` is later constructed, its bus is seeded with
-    the default bus's listeners.
+    the default bus's listeners. The options are those of
+    :meth:`SignalBus.on`.
     """
-    return get_default_bus().on(event_type)
+    return get_default_bus().on(event_type, background=background, timeout=timeout, max_running=max_running)
 
 
 # ---------------------------------------------------------------------------
@@ -898,12 +1049,13 @@ def install_signal_handlers(
 
     ``hand_over=True`` is for a server that handles the signals itself, such as
     uvicorn; call this function while the app starts, when the server's handlers
-    are in place. After ``shutdown_delay`` the app's WebSocket connections are
-    closed (``app.close_websockets()``), then the server's own handler is called,
-    which stops the server and with it the app. A second signal reaches the
-    server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
-    handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
-    is left alone, with a ``RuntimeWarning``.
+    are in place. After ``shutdown_delay`` the app's WebSocket connections and
+    endless streams (``on_shutdown="end"``) are ended (``app.close_connections()``),
+    then the server's own handler is called, which stops the server and with it
+    the app. A second signal reaches the server at once. Without an earlier
+    handler ``app.shutdown()`` runs as usual; a handler set with
+    ``loop.add_signal_handler`` cannot be called and is left alone, with a
+    ``RuntimeWarning``: use ``lauren.servers.serve_hypercorn`` for hypercorn.
 
     Without ``hand_over`` the handlers of a server are replaced: the app stops and
     the server keeps running. A ``RuntimeWarning`` says so.
@@ -932,7 +1084,7 @@ def install_signal_handlers(
 
     async def _hand_over(signum: int) -> None:
         try:
-            await app.close_websockets()
+            await app.close_connections()
         finally:
             if not server_knows:  # a second signal is an order to hurry
                 _tell_server(signum)
@@ -1001,17 +1153,17 @@ def install_signal_handlers(
     if left:
         warnings.warn(
             f"install_signal_handlers(hand_over=True): the {', '.join(left)} handler belongs to the event "
-            "loop (hypercorn sets it there) and cannot be called; it was left in place. Await "
-            "app.close_websockets() in the server's shutdown trigger instead.",
+            "loop (hypercorn sets it there) and cannot be called; it was left in place. Start hypercorn with "
+            "lauren.servers.serve_hypercorn(), or await app.close_connections() in the server's shutdown trigger.",
             RuntimeWarning,
             stacklevel=2,
         )
     if replaced:
         owners = sorted({owner for _, owner in replaced if owner})
         fix = (
-            "Pass hand_over=True to call them after the app has closed its WebSocket connections."
+            "Pass hand_over=True to call them after the app has closed its connections."
             if owners
-            else "Leave the signals to the server and await app.close_websockets() in its shutdown trigger."
+            else "Leave the signals to the server and await app.close_connections() in its shutdown trigger."
         )
         warnings.warn(
             f"install_signal_handlers() replaced the {', '.join(name for name, _ in replaced)} handlers of "

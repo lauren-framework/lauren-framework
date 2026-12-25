@@ -35,7 +35,7 @@ from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
 from ._http._disposition import content_disposition
-from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_field
+from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_cookie, check_field
 from ._http._early_hints import Link, check_links
 from ._http._validators import (
     CONDITIONAL_HEADERS,
@@ -1367,6 +1367,11 @@ class Response:
     ``bytes`` blob or an async iterable for streaming responses.
     """
 
+    #: ``on_shutdown=`` of a streaming response; ``None``: its media type decides.
+    _on_shutdown: str | None = None
+    #: A stream known never to end by itself (``channels.stream()``).
+    _endless: bool = False
+
     def __init__(
         self,
         body: bytes | str | None = b"",
@@ -1513,14 +1518,31 @@ class Response:
         status: int = 200,
         media_type: str = "application/octet-stream",
         headers: Headers | None = None,
+        on_shutdown: str | None = None,
     ) -> "Response":
-        return cls(
+        """Stream the chunks of ``iterable``.
+
+        ``on_shutdown`` says what happens when the app shuts down meanwhile:
+        ``"finish"`` lets the stream run on (at most ``drain_timeout`` seconds),
+        ``"end"`` closes the iterable and completes the body, for a stream that
+        never ends by itself. Default: what ``StreamShutdown(event_streams=)`` says
+        for ``text/event-stream``, else ``"finish"``. A body with a
+        ``Content-Length`` always finishes.
+        """
+        response = cls(
             b"",
             status=status,
             headers=headers,
             media_type=media_type,
             stream=iterable,
         )
+        response._set_on_shutdown(on_shutdown)
+        return response
+
+    def _set_on_shutdown(self, value: str | None) -> None:
+        if value not in (None, "end", "finish"):
+            raise ValueError(f"on_shutdown must be 'end' or 'finish', got {value!r}")
+        self._on_shutdown = value
 
     @classmethod
     async def file(
@@ -1530,7 +1552,7 @@ class Response:
         media_type: str | None = None,
         filename: str | None = None,
         inline: bool = False,
-        chunk_size: int = 65536,
+        chunk_size: int = 262144,
         headers: "Headers | None" = None,
         etag: Any = True,
         last_modified: bool = True,
@@ -1539,7 +1561,7 @@ class Response:
     ) -> "Response":
         """Stream a file from the filesystem asynchronously.
 
-        Uses ``anyio.open_file`` for non-blocking reads and one non-blocking
+        Reads in worker threads and takes one non-blocking
         ``stat`` so the event loop is never blocked, even for large files.
         MIME type is auto-detected from the file extension when
         ``media_type`` is omitted. The response carries ``Content-Length``, a
@@ -1559,7 +1581,7 @@ class Response:
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
             (``Content-Disposition: attachment``).
-        :param chunk_size: Read buffer size in bytes.  Default is 64 KB.
+        :param chunk_size: Bytes read at a time, and so held in memory per response.  Default is 256 KB.
         :param headers: Extra response headers merged before the
             Content-Type and Content-Disposition headers are applied.
         :param etag: ``True`` (default) for a strong stat-based ``ETag``
@@ -1700,6 +1722,10 @@ class Response:
         new._body = self._body if body is None else body
         new._stream = self._stream if stream is ... else stream
         new._media_type = self._media_type
+        if self._on_shutdown is not None:
+            new._on_shutdown = self._on_shutdown
+        if self._endless:
+            new._endless = True
         return new
 
     def with_status(self, status: int) -> "Response":
@@ -1781,6 +1807,15 @@ class Response:
         http_only: bool = False,
         same_site: str | None = None,
     ) -> "Response":
+        """Return a copy that also sets the cookie ``key``.
+
+        ``value`` is sent as written. Raises ``ValueError`` for input that would
+        change the cookie's meaning: a ``;`` in the value, path or domain, a
+        ``=``, ``;`` or whitespace in the name, an empty name, a ``max_age`` that
+        is not a whole number, or an unknown ``same_site``. Percent-encode a
+        value that can contain ``;``.
+        """
+        check_cookie(key, value, max_age=max_age, path=path, domain=domain, same_site=same_site)
         parts = [f"{key}={value}"]
         if max_age is not None:
             parts.append(f"Max-Age={max_age}")
@@ -1818,16 +1853,19 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     app handling the current request; outside an app its public attributes
     are dumped (the historical behaviour).
     """
-    import enum
-    import dataclasses
+    # Pydantic v2 models
+    if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):
+        return obj.model_dump(mode="json")
+    # msgspec.Struct — detected without importing msgspec. Converted to a plain dict so
+    # orjson / stdlib encoders can handle the value. Asked first: a body can hold hundreds.
+    cls = type(obj)
+    if hasattr(cls, "__struct_config__") and hasattr(cls, "__struct_fields__"):
+        return {field: getattr(obj, field) for field in cls.__struct_fields__}
     import datetime
     import decimal
     import pathlib
     import uuid
 
-    # Pydantic v2 models
-    if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):
-        return obj.model_dump(mode="json")
     if isinstance(obj, enum.Enum):
         return obj.value
     if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
@@ -1849,10 +1887,11 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     # leak; checked after the common rich types so they pay nothing for it.
     if is_secret(obj):
         return REDACTED
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    # msgspec.Struct — detected via __struct_fields__ without importing msgspec.
-    # Converts to a plain dict so orjson / stdlib encoders can handle the value.
+    if hasattr(cls, "__dataclass_fields__"):
+        from .serialization import dataclass_dict
+
+        return dataclass_dict(obj)
+    # Any other object that describes itself like a msgspec.Struct.
     if hasattr(obj, "__struct_fields__"):
         return {field: getattr(obj, field) for field in obj.__struct_fields__}
     if hasattr(obj, "__dict__"):

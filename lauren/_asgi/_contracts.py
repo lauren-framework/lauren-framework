@@ -39,7 +39,7 @@ from .._schema._issues import ValidationIssue, _Invalid, make_issue
 from ..decorators import RouteMeta
 from ..exceptions import DecoratorUsageError, UnresolvableParameterError
 from ..responses import RESULT_TYPES, Accepted, Created, NoContent, Status
-from ..serialization import JSONEncoder
+from ..serialization import JSONEncoder, writes_plain_json
 from ..types import Response
 
 _NoneType = type(None)
@@ -406,6 +406,7 @@ class ResponsePlan:
         headers: Any = None
         location: str | None = None
         projector: Projector | None
+        written: bytes | None = None
         if type(raw) is tuple and len(raw) in (2, 3) and isinstance(raw[1], int):
             body, status = raw[0], raw[1]
             headers = raw[2] if len(raw) == 3 else None
@@ -432,14 +433,20 @@ class ResponsePlan:
             response = Response(b"", status=status)
         else:
             if projector is not None:
-                body = self.project(projector, body)
+                to_json = getattr(projector, "to_json", None)
+                written = to_json(body) if to_json is not None and writes_plain_json(encoder) else None
+                if written is None:
+                    body = self.project(projector, body)
             elif self._reject_bare and not isinstance(raw, RESULT_TYPES):
                 issue = make_issue(
                     "value_error",
                     ctx={"error": "the route declares only typed results; return one of them"},
                 )
                 raise self._violation([issue])
-            response = _body_response(body, status, encoder, self._coerce)
+            if written is not None:
+                response = Response(written, status=status, media_type="application/json")
+            else:
+                response = _body_response(body, status, encoder, self._coerce)
         if headers:
             response = response.with_headers(dict(headers))
         if location:

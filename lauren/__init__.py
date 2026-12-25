@@ -271,6 +271,7 @@ from .sse import (
     format_sse_event,
     last_event_id,
 )
+from ._stream_shutdown import StreamShutdown
 from .streaming import (
     Stream,
     StreamReader,
@@ -705,6 +706,7 @@ __all__ = [
     "StreamingResponse",
     # server-sent events
     "EventStream",
+    "StreamShutdown",
     "ServerSentEvent",
     "format_sse_event",
     "last_event_id",

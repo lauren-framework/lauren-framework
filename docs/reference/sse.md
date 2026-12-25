@@ -6,6 +6,8 @@ Server-Sent Events, typed streaming responses, and raw byte streams.
 
 ::: lauren.EventStream
 
+::: lauren.StreamShutdown
+
 ::: lauren.ServerSentEvent
 
 ::: lauren.format_sse_event
