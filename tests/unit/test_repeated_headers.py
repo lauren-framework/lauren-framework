@@ -37,6 +37,14 @@ def test_a_header_is_parsed_until_it_repeats(choice: RepeatedChoice, calls: list
     assert calls == [BROWSER, "", BROWSER, ""]
 
 
+def test_headers_that_take_turns_are_all_kept(choice: RepeatedChoice, calls: list[str]) -> None:
+    headers = [f"header-{number}" for number in range(100)]  # enough for hashes with equal last digits
+    for _ in range(5):
+        for header in headers:
+            choice(header, ("br",))
+    assert calls == headers * 2
+
+
 def test_offers_are_kept_apart(choice: RepeatedChoice) -> None:
     for _ in range(3):
         assert (choice(BROWSER, ("br", "gzip")), choice(BROWSER, ("gzip", "br"))) == ("br", "gzip")

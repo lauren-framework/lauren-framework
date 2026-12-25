@@ -29,6 +29,12 @@ the pluggable store Protocol, and the built-in backends.
 
 ::: lauren.InMemoryRevocationStore
 
+## Contract suites
+
+::: lauren.testing.sessions_contract.run_session_store_contract
+
+::: lauren.testing.sessions_contract.run_revocation_store_contract
+
 ## Errors
 
 ::: lauren.SessionConfigError
