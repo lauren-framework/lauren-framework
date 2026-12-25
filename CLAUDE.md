@@ -164,6 +164,7 @@ lauren/                      — framework package
 ├── metrics.py               — MetricsModule, MetricsRegistry (Prometheus; loaded only when imported; internals in _metrics/)
 ├── health.py                — HealthModule, @health_check, HealthResult, HealthStatus (liveness/readiness probes)
 ├── pagination.py            — OffsetPagination, PageNumberPagination, CursorPagination, PaginationConfig, Page, CursorPage, paginate_sequence
+├── servers.py               — `serve_hypercorn` (graceful shutdown under hypercorn; not imported by `lauren`)
 ├── signals.py               — POSIX signal integration + on_shutdown hooks
 ├── streaming.py             — StreamingResponse[T], Stream, StreamReader
 ├── sse.py                   — EventStream, ServerSentEvent, last_event_id

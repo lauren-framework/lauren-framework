@@ -58,6 +58,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
   chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
   follow that pace too (`docs/guides/server-sent-events.md`).
+- `lauren.servers.serve_hypercorn(app, config, shutdown_delay=0.0)` runs an app under hypercorn and stops it gracefully:
+  WebSockets and endless streams are ended first, other requests have `config.graceful_timeout` seconds, and a second
+  signal skips the waiting. On Python 3.12.1 and newer, hypercorn alone waits for open connections without a limit.
+  hypercorn stays an optional dependency (`docs/guides/websockets.md`).
 - `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
   streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
   `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).

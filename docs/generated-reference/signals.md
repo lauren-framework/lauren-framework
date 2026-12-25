@@ -314,3 +314,27 @@ class JobSkipped(timestamp: float = time.monotonic(), name: str = '', reason: st
 ```
 
 Emitted when a fire does not run: ``reason`` is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``.
+
+## Running under hypercorn
+
+### `serve_hypercorn`
+
+```python
+def serve_hypercorn(app: LaurenApp | Lauren, config: Any = None, shutdown_delay: float = 0.0, signals: Iterable[int] = DEFAULT_SIGNALS) -> None
+```
+
+Serve ``app`` with hypercorn until a signal arrives, then stop it gracefully.
+
+``config`` is a ``hypercorn.config.Config`` (default: ``Config()``, port 8000 of
+localhost). Use it as ``asyncio.run(serve_hypercorn(app, config))``.
+
+On the first of ``signals`` readiness fails while everything is served for
+``shutdown_delay`` more seconds. Then ``app.close_connections()`` ends WebSockets
+and endless streams, and hypercorn stops accepting connections. Other requests
+may finish within ``config.graceful_timeout`` seconds (hypercorn's default is 3)
+and are cancelled afterwards; hypercorn alone would wait for them without a limit
+on Python 3.12.1 and newer. ``app.shutdown()`` runs last, through the lifespan.
+
+A second signal skips what is left of the waiting and cancels the open requests
+at once; ``app.shutdown()`` still runs. ``config.max_requests`` stops the server
+in the same way as a signal. Raises :class:`ImportError` without hypercorn.

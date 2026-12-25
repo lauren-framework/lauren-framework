@@ -4936,8 +4936,27 @@ listener: after `shutdown_delay` it awaits `app.close_connections()` instead of
 `app.shutdown()`, then calls uvicorn's own signal handler, which stops the
 server. Without it the server keeps running, and a `RuntimeWarning` says so. A
 handler set with `loop.add_signal_handler` (hypercorn) is left alone, with a
-`RuntimeWarning`: await `app.close_connections()` in hypercorn's `shutdown_trigger`.
-On Python 3.12.1+ hypercorn 0.18 otherwise never stops while a client stays connected.
+`RuntimeWarning`. On Python 3.12.1+ hypercorn 0.18 never stops while a client stays
+connected; start it from Python with the helper:
+
+```python
+import asyncio
+
+from hypercorn.config import Config
+from lauren.servers import serve_hypercorn   # hypercorn is imported when it is called
+
+config = Config()
+config.bind = ["0.0.0.0:8000"]
+config.graceful_timeout = 20                 # seconds for requests that may finish (default 3)
+asyncio.run(serve_hypercorn(app, config, shutdown_delay=5))
+```
+
+`await serve_hypercorn(app, config=None, *, shutdown_delay=0.0, signals=(SIGINT, SIGTERM))`
+— first signal: `begin_draining()`, `shutdown_delay`, `app.close_connections()`,
+hypercorn stops accepting, open requests get `config.graceful_timeout` seconds and are
+then cancelled, `app.shutdown()` runs. A second signal skips the waiting and cancels
+open requests at once. `config.max_requests` stops it the same way. One process; `app`
+must be the Lauren app itself. Without hypercorn installed it raises `ImportError`.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
 server already delivers SIGTERM to the lifespan protocol, so you typically
@@ -4965,7 +4984,7 @@ apps (each with its own setting) are included.
   `begin_draining()` alone they are still accepted.
 * uvicorn closes WebSockets itself (`1012`) before it sends `lifespan.shutdown`:
   use `install_signal_handlers(app, hand_over=True)` there, or await
-  `app.close_connections()` in your own runner or hypercorn's `shutdown_trigger`.
+  `app.close_connections()` in your own runner (`serve_hypercorn` does it for hypercorn).
 
 ```python run
 from lauren import LaurenFactory, WsShutdown, module, on_message, ws_controller
@@ -5010,9 +5029,10 @@ off. One with `on_shutdown="end"` ends between two events instead: the producer 
   `EventSource` retries after that, but not after an error status.
 * uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
   event stream keeps them running. Use `install_signal_handlers(app,
-  hand_over=True)`, or await `app.close_connections()` before the server stops; both
-  end WebSockets too. Neither waits for streams that may finish: uvicorn does, up to
-  its `timeout_graceful_shutdown`.
+  hand_over=True)` or `serve_hypercorn(app, config)`, or await
+  `app.close_connections()` before the server stops; all
+  end WebSockets too. Streams that may finish still hold the server up: uvicorn until
+  its `timeout_graceful_shutdown`, `serve_hypercorn` until `config.graceful_timeout`.
 * With `debug=` the log names each route whose event stream was cut off without a setting.
 
 ```python run

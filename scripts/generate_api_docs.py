@@ -351,6 +351,8 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.JobCompleted",
         "lauren.JobFailed",
         "lauren.JobSkipped",
+        ("## Running under hypercorn", ""),
+        "lauren.servers.serve_hypercorn",
     ],
     "events.md": [
         (
