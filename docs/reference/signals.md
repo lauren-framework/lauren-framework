@@ -65,3 +65,11 @@ POSIX signal integration and application shutdown hooks.
 ::: lauren.LifecycleStateChanged
 
 ::: lauren.HealthChanged
+
+## Running under hypercorn
+
+::: lauren.servers.serve_hypercorn
+
+Import it from `lauren.servers`; it is not part of `import lauren`, and hypercorn is only
+imported when it is called. See
+[Servers that close the connections first](../guides/websockets.md#servers-that-close-the-connections-first).
