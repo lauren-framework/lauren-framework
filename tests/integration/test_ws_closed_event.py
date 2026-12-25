@@ -200,7 +200,7 @@ async def test_a_connection_in_a_cancelled_task_group() -> None:
 
     with anyio.fail_after(5):
         async with anyio.create_task_group() as group:
-            group.start_soon(Connection(app, "/room").run)
+            group.start_soon(Connection(app, "/slow-goodbye").run)
             await settle()
             group.cancel_scope.cancel()
 
