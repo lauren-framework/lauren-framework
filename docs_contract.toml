@@ -251,6 +251,7 @@
 ]
 "lauren.PathConverter" = ["name", "python_type", "matches", "to_python", "to_url", "openapi_schema", "spec"]
 "lauren.extractors.HostParam" = ["source"]
+"lauren.MergePatch" = ["apply", "fields_set", "fields_removed"]
 "lauren.websockets.WsControllerMeta" = ["host"]
 "lauren.PaginationConfig" = [
     "default_limit", "max_limit", "max_offset", "limit_param", "offset_param", "page_param",

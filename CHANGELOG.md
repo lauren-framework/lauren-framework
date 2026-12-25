@@ -9,6 +9,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
+  `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
+  from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
+  `application/merge-patch+json` and `application/json`, and OpenAPI describes a `<Model>Patch` body.
 - Socket.IO binary events and acks (`docs/guides/socketio.md`). Buffers from the client reach `@on_socketio_event`
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
