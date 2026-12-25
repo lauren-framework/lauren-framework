@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -169,10 +169,14 @@ async def test_the_length_of_a_claim(add: Any, ttl: float) -> None:
 
 
 async def test_a_claim_lasts_an_hour_longer_when_the_clocks_go_back() -> None:
+    try:
+        paris = ZoneInfo("Europe/Paris")
+    except ZoneInfoNotFoundError:  # pragma: no cover - Windows without tzdata
+        pytest.skip("time-zone data for Europe/Paris is not installed")
     clock = ManualClock(start=datetime(2025, 10, 25, 12, tzinfo=timezone.utc))
     lock = StoreLock(MemoryStore(max_entries=100, clock=clock.monotonic))
     h = Harness(lock=lock, clock=clock)
-    h.registry.add_cron("job", lambda: None, "0 0 * * *", tz=ZoneInfo("Europe/Paris"), exclusive=True)
+    h.registry.add_cron("job", lambda: None, "0 0 * * *", tz=paris, exclusive=True)
     await h.start()
     await clock.advance(hours=12)  # the 26th has 25 hours in Paris
     assert lock.ttls == [25 * 3600 + 60 + 300]
