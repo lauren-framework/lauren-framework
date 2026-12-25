@@ -9,97 +9,43 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [1.16.2] - 2026-12-25
 
+**What to do when you upgrade.** Only one change can break an app that works today: `ProxyConfig` no longer reads the host
+and port that a proxy forwards. If your proxy replaces the `Host` header and sends the public name in `X-Forwarded-Host`
+(or as `host=` in `Forwarded`), check that it overwrites that header on every request, then pass
+`ProxyConfig(trusted=[...], trust_host=True)`. If the public port comes only in `X-Forwarded-Port`, pass
+`trust_port=True` on the same condition. Without these options, `trusted_hosts` answers `400`, routes with `host=` answer
+`404`, and links and `https_redirect` show the internal name or lack the port; lauren logs one warning with both names.
+Nothing changes for proxies that pass `Host` on.
+
 ### Security
 
-- Pydantic models and `msgspec.Struct` types inside another type (`Json[list[Model]]`, `Json[Model | None]`,
-  `dict[str, Model]`, a union, a tuple, a field of a dataclass or `TypedDict`) were not validated under the default
-  `ValidationPolicy(stdlib_models="warn")`: an invalid value was logged and still reached the handler. It is now refused
-  with a `422`, like a body that is the model itself. The same goes for WebSocket payloads and `Stream[T]` items with a
-  `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts.
-  `stdlib_models="legacy"` still checks nothing inside such types. Affected: 1.0.0 to 1.16.1. Before 1.11.0 there was no
-  `ValidationPolicy` to turn this check on. Not affected: `stdlib_models="enforce"`, and types that are the model itself.
-  For a Pydantic model that holds in every version, for a Struct since 1.1.0 (`Json[Struct]` bodies) and since 1.5.0
-  (WebSocket payloads and stream items).
-- Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
-  `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
-  logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
-  handler as before, unconverted. What Pydantic accepts is not refused, such as a Unix timestamp for a `datetime` or
-  `true` for an `int`. With Pydantic installed too, this check now applies to payloads and items that Pydantic does not
-  validate:
-    - `Discriminated[A | B, "key"]`, where only the tag was checked.
-    - Types that contain a `msgspec.Struct`, in all their fields. For a dataclass with a Struct and a field
-      `when: datetime`, `"when": "tomorrow"` reached the handler and is now refused.
-    - Other types that Pydantic cannot handle and lauren can.
-
-  `stdlib_models="legacy"` keeps the old behaviour. Affected: 1.0.0 to 1.16.1, `Discriminated` since 1.5.0, which added
-  it. Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under
-  the default policy; `stdlib_models="enforce"` refuses them.
-- Emptying a session of the `SignedCookieSessionStore`, with `session.clear()` or by deleting its last key, had no
-  effect: the browser kept its cookie, and the next request had the old data again. **An app that logs users out this way
-  did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
-  refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`. Affected: 1.8.0
-  to 1.16.1, without `rolling=True`. Not affected: `session.invalidate()` and server-side stores.
-- `revoke_user()` ("log out everywhere") had no effect for some user ids, and gave no error: **the user's other sessions
-  stayed logged in.** This concerned ids that are not strings, such as `42`, with the default `InMemoryRevocationStore`,
-  and the id `0` with every revocation store. Ids are now compared as text. `revoke_user(None)` raises a `TypeError`. If
-  you wrote a revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`. Affected:
-  1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on a `Store` such as Redis.
-- **`ProxyConfig` no longer reads the host and port that a proxy forwards. If your proxy replaces the `Host` header and
-  sends the public name in `X-Forwarded-Host` (or as `host=` in `Forwarded`), do this when you upgrade: check that it
-  overwrites that header on every request, then pass `ProxyConfig(trusted=[...], trust_host=True)`.** Without it,
-  `trusted_hosts` answers `400`, routes with `host=` answer `404`, and links and `https_redirect` show the internal
-  name. lauren logs one warning with both names. If the public port comes only in `X-Forwarded-Port`, pass
-  `trust_port=True` on the same condition; without it, links lack the port. Nothing changes for proxies that pass `Host`
-  on.
-    - Why: most proxies pass on headers they do not set, so clients could send `X-Forwarded-Host`, `X-Forwarded-Port` or
-      `host=` through them and choose the host in links, redirects and host routing. lauren cannot see who wrote a
-      header. The nginx example in the guide had this gap; it now removes these headers
-      (`docs/guides/urls-and-proxies.md`).
-    - Affected: 1.12.0 to 1.16.1 with `ProxyConfig`. Until you can upgrade, let the proxy overwrite or remove
-      `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`.
-    - `ProxyConfig(headers="both")` logs a warning at startup: a client can choose its own address with whichever header
-      the proxy does not set. Name the one it sets. `server_applied=True` without a `trust_` option logs one too, as it
-      now reads nothing.
-- `@cache_response` did not include the host in its key. A route with `host="{tenant}.example.com"` could send one
-  tenant the cached response of another, and on any cached route a request with a forged `Host` header could put links
-  to that host (`url_for`, `request.host`) into the response that others received. The key now has the scheme, host, port
-  and `root_path` of the request, also with `key=`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass
-  `key=lambda ctx: ctx.request.host`, combined with your own key. What apps notice:
+- **`@cache_response` mixed up hosts.** You are affected if you use it in an app that answers under several host names,
+  such as `host="{tenant}.example.com"`, or whose cached responses contain links (`url_for`, `request.host`). One tenant
+  could get the cached response of another, and a request with a forged `Host` header could put links to that host into
+  the response that others received. The key now has the scheme, host, port and `root_path`, also with `key=`. Affected:
+  1.12.0 to 1.16.1. Until you can upgrade, pass `key=lambda ctx: ctx.request.host`, combined with your own key. What apps
+  notice:
     - Responses cached before the upgrade are not used any more.
     - Every host name of an app has its own entries. Clients can create entries with made-up `Host` headers; use
       `trusted_hosts` against that (`docs/guides/caching.md`).
-- `@idempotent` without `scope=` sent the stored response of one host to a retry at another, for callers with the same
-  credentials (or none), key and payload. Such a retry now gets a `422` (`idempotency_caller_mismatch`) and the handler
-  does not run. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`.
-  What apps notice:
+- **`@idempotent` mixed up hosts.** You are affected if you use it without `scope=` in an app that serves several tenants
+  by host name. A retry at another host got the stored response of the first, for callers with the same credentials (or
+  none), key and payload. It now gets a `422` (`idempotency_caller_mismatch`), and the handler does not run. Affected:
+  1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`. What apps notice:
     - 1.16.1 did not store the host. A retry of a request that it finished gets the same `422` until the stored response
       expires (`ttl`, one day by default). While workers with both versions share a store, no retry runs the handler a
       second time; a 1.16.1 worker still answers retries at any host.
     - `scope=` works as before: its result alone decides who shares a key. If ids are only unique per tenant, add
       `ctx.request.host` to it.
-- Two redirects could lead to another site. `StaticFilesModule` at the prefix `/` answered
-  `//evil.example/..%2fdocs` with `Location: //evil.example/../docs/` if `docs` was a directory with an index file
-  (1.14.0 to 1.16.1); a prefix such as `/static` is not affected. `RoutingConfig(trailing_slash="redirect",
-  match_raw_path=True)` answered `/\evil.example/` with `Location: /\evil.example` (1.12.0 to 1.16.1). Now `Location`
-  starts with a single `/`, and a backslash is encoded. Until you can upgrade, pass `index=None` or use a prefix for the
-  files, and leave out one of the two routing options.
-- With `ProxyConfig(headers="forwarded")` or `"both"`, a client could send a `Forwarded` header that cannot be parsed,
-  for example with an open quote, and `request.client` was then the address of the proxy, even if the proxy had added
-  the right one. Guards that let internal addresses in and rate limits per client took the client for the proxy. The
-  header is now read from the right, so nothing a client sends hides what the proxy adds. If the proxy's own element
-  cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let the proxy
-  replace `Forwarded` instead of adding to it, or use the default `headers="x-forwarded"` if it sets those headers.
-- WebSockets: a client that left while `@on_connect` ran, or before the handshake was finished, was never cleaned up. Its
-  socket stayed in its `BroadcastGroup`s and channel topics, its user stayed listed in presence, and its request-scoped
-  providers (such as a database session) were not closed, all until the worker stopped. Affected are all versions up to
-  1.16.1, on ASGI servers that raise when a message is sent to a client that is gone; uvicorn does with `wsproto` and
-  `websockets-sansio`, its default when `websockets` is installed. An attacker only needs to connect and drop the
-  connection again and again, without logging in, if the gateway opens a resource or joins a group before it turns them
-  away. What such a connection holds is now released however it ends: refused by a guard or a policy, failed in
-  `@on_connect` or in the gateway's constructor, cancelled, or cut off by a shutdown. The log shows the error of the
-  application, not the one from telling the client.
-
-    Without an upgrade, wrap the app you give to the server:
+- **WebSocket connections that were never cleaned up.** You are affected if you have a WebSocket gateway on an ASGI
+  server that raises when a message is sent to a client that is gone; uvicorn does with `wsproto` and
+  `websockets-sansio`, its default when `websockets` is installed. When a client left while `@on_connect` ran, or before
+  the handshake was finished, its socket stayed in its `BroadcastGroup`s and channel topics, its user stayed listed in
+  presence, and its request-scoped providers (such as a database session) stayed open, all until the worker stopped. An
+  attacker only needs to connect and drop the connection again and again, without logging in, if the gateway opens a
+  resource or joins a group before it turns them away. All of it is now released however the connection ends. The log
+  shows the error of the application, not the one from telling the client. Affected: all versions up to 1.16.1. Without
+  an upgrade, wrap the app you give to the server:
 
     ```python
     def ignore_failed_close(app):
@@ -116,26 +62,90 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
         return wrapped
     ```
 
-- Server-sent events: text with line breaks could forge events for the clients that read the stream, with any name, data,
-  `id` and `retry`. Affected are all versions up to 1.16.1:
+- **A client could appear as the proxy itself.** You are affected if you use `ProxyConfig(headers="forwarded")` or
+  `"both"` together with guards that let internal addresses in, or with rate limits per client. When a client sent a
+  `Forwarded` header that cannot be parsed, for example with an open quote, `request.client` was the address of the
+  proxy, even if the proxy had added the right one. The header is now read from the right, so nothing a client sends hides
+  what the proxy adds. If the proxy's own element cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0
+  to 1.16.1. Until you can upgrade, let the proxy replace `Forwarded` instead of adding to it, or use the default
+  `headers="x-forwarded"` if it sets those headers.
+- **Clients could choose the public host.** You are affected if you use `ProxyConfig` and your proxy does not overwrite
+  or remove `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`. Most proxies pass on headers they do not set, and
+  lauren cannot see who wrote one, so a client could choose the host in links, redirects and host routing. The nginx
+  example in the guide had this gap; it now removes these headers (`docs/guides/urls-and-proxies.md`). The host and port
+  are now read only with `trust_host` and `trust_port`, see above. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let
+  the proxy overwrite or remove the three headers. Two settings now log a warning at startup:
+    - `headers="both"`: a client can choose its own address with whichever header the proxy does not set. Name the one it
+      sets.
+    - `server_applied=True` without a `trust_` option, as it now reads nothing.
+- **Emptying a cookie session did not log out.** You are affected if you use `SignedCookieSessionStore` without
+  `rolling=True` and end sessions with `session.clear()` or by deleting the last key. The browser kept its cookie, and the
+  next request had the old data again. The response now deletes the cookie, and with a `revocation_store` a copy of the
+  old cookie is refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`.
+  Affected: 1.8.0 to 1.16.1. Not affected: `session.invalidate()` and server-side stores.
+- **"Log out everywhere" did nothing for some user ids.** You are affected if you call `revoke_user()` with ids that are
+  not strings, such as `42`, and use the default `InMemoryRevocationStore`; or if a user has the id `0`, with any
+  revocation store. The user's other sessions stayed logged in, without an error. Ids are now compared as text, and
+  `revoke_user(None)` raises a `TypeError`. If you wrote a revocation store of your own, convert the id with `str()` in
+  `revoke_user` and `user_cutoff`. Affected: 1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on
+  a `Store` such as Redis.
+- **Models inside other types were not validated.** You are affected if you take JSON as `Json[list[Model]]`,
+  `Json[Model | None]`, `dict[str, Model]`, a union, a tuple, or a dataclass or `TypedDict` with a model in a field, where
+  the model is a Pydantic model or a `msgspec.Struct`. Under the default `ValidationPolicy(stdlib_models="warn")` an
+  invalid value was logged and still reached the handler. It now gets a `422`, like a body that is the model itself. The
+  same goes for WebSocket payloads and `Stream[T]` items with a Struct inside another type. Valid values reach the
+  handler as before, as plain dicts. Affected: 1.0.0 to 1.16.1; before 1.11.0 there was no `ValidationPolicy` to turn
+  this check on. Not affected:
+    - `stdlib_models="enforce"`. (`"legacy"` still checks nothing inside such types.)
+    - Types that are the model itself. For a Pydantic model that holds in every version, for a Struct since 1.1.0
+      (`Json[Struct]` bodies) and since 1.5.0 (WebSocket payloads and stream items).
+
+    Still not checked are models in types that lauren cannot validate itself, such as `deque[Model]`, `Iterable[Model]`,
+    `Collection[Model]`, `defaultdict[str, Model]` and `OrderedDict[str, Model]`. A warning at startup names the
+    parameter; use `list` or `dict` instead.
+- **WebSocket payloads and stream items were not validated without Pydantic.** You are affected if Pydantic is not
+  installed and you use `body: Json[T]` in a gateway or `Stream[T]` with dataclasses, `TypedDict`, `NamedTuple`, scalars,
+  enums or containers. Under the default policy, invalid values were logged and reached the handler. They are now
+  refused, as they are with Pydantic. Valid values reach the handler as before, unconverted. What Pydantic accepts is not
+  refused, such as a Unix timestamp for a `datetime` or `true` for an `int`. Affected: 1.0.0 to 1.16.1, except with
+  `"enforce"`; `"legacy"` keeps the old behaviour. With Pydantic installed you are affected too for types that it does
+  not validate:
+    - `Discriminated[A | B, "key"]`, since 1.5.0, which added it. Only the tag was checked.
+    - Types that contain a `msgspec.Struct`, in all their fields. For a dataclass with a Struct and a field
+      `when: datetime`, `"when": "tomorrow"` reached the handler and is now refused.
+    - Other types that Pydantic cannot handle and lauren can.
+
+    Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under the
+    default policy; `stdlib_models="enforce"` refuses them.
+- **Text could forge server-sent events.** You are affected if you send text from users to other clients in an event
+  stream and not as JSON, or take event names, ids or `kind` from users. Text with line breaks could add events with any
+  name, data, `id` and `retry`. Affected: all versions up to 1.16.1, in these places:
     - `EventStream`, `ServerSentEvent` and `format_sse_event` with `str` or `bytes` as data or comment did not treat a
       carriage return (`\r`) as a line end. `channels.stream()` did the same with text sent by
       `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was safe.
     - `Response.sse(...)` wrote strings, and `event` and `id` of mappings, without looking for any line break.
     - `StreamingResponse[T]` wrote the item's `kind` into the `event:` line in the same way.
 
-    An attacker needs a way to get text of their own into the stream of somebody else, such as a chat message. Now
-    `\r\n` and `\r` in data and comments count as line ends like `\n`, and the client reads each of them as `\n`. In
-    event names and ids they are replaced or removed. Text that needs its `\r` must be sent as JSON.
-
-    Without an upgrade, send text from users inside of JSON (`{"data": {"text": text}}`), or use `EventStream` and
-    replace the line breaks first: `text.replace("\r\n", "\n").replace("\r", "\n")`. For `Response.sse(...)` replacing
-    them does not help. Take event names, ids and `kind` from a fixed set of values.
+    Now `\r\n` and `\r` in data and comments count as line ends like `\n`, and the client reads each of them as `\n`. In
+    event names and ids they are replaced or removed. Text that needs its `\r` must be sent as JSON. Without an upgrade,
+    send text from users inside of JSON (`{"data": {"text": text}}`), or use `EventStream` and replace the line breaks
+    first: `text.replace("\r\n", "\n").replace("\r", "\n")`. For `Response.sse(...)` replacing them does not help. Take
+    event names, ids and `kind` from a fixed set of values.
+- **Two redirects could lead to another site.** You are affected if you use `StaticFilesModule` at the prefix `/`, or
+  `RoutingConfig(trailing_slash="redirect", match_raw_path=True)`. `Location` now starts with a single `/`, and a
+  backslash is encoded.
+    - `StaticFilesModule` answered `//evil.example/..%2fdocs` with `Location: //evil.example/../docs/` if `docs` was a
+      directory with an index file. Affected: 1.14.0 to 1.16.1. A prefix such as `/static` is not affected. Until you can
+      upgrade, pass `index=None` or use a prefix.
+    - The routing options answered `/\evil.example/` with `Location: /\evil.example`. Affected: 1.12.0 to 1.16.1. Until
+      you can upgrade, leave out one of the two.
 
 ### Fixed
 
-- A WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict` accepts `null` also without
-  Pydantic installed, and when the type contains a `msgspec.Struct`.
+- With a revocation store, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the guide for
+  "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
+  the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
+  revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
 - One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
   lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
   with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
@@ -144,10 +154,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
     - Until every worker has this version, a fire that an older worker claimed can still run twice.
     - The scheduling guide lists what `exclusive` guarantees and what it does not.
-- With a revocation store, `session.regenerate_id()` keeps this device logged in after `revoke_user()`, as the guide for
-  "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
-  the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
-  revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
+- A WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict` accepts `null` also without
+  Pydantic installed, and when the type contains a `msgspec.Struct`.
 - `StreamingResponse[T]`: when the response could not be started because the client had left, the producer's `finally`
   block did not run right away.
 
