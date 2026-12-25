@@ -68,9 +68,9 @@ def reject_bare_usage(decorator_name: str, arg: Any) -> None:
     creates a broken registration). Call this with the factory's first
     argument to surface the mistake at decoration time::
 
-        def auth(*roles: str):
-            reject_bare_usage("auth", roles[0] if roles else None)
-            return compose(use_guards(JwtGuard), Roles(*roles), name="auth")
+        def auth(*role_names: str):
+            reject_bare_usage("auth", role_names[0] if role_names else None)
+            return compose(use_guards(JwtGuard), roles(*role_names), name="auth")
     """
     if isinstance(arg, type) or callable(arg):
         raise DecoratorUsageError(
@@ -289,9 +289,9 @@ class _MetadataKeyBase(_Frozen):
 class MetadataKey(_MetadataKeyBase, Generic[T]):
     """A typed scalar route-metadata key: a decorator and a typed lookup handle.
 
-    ``IsPublic = MetadataKey[bool]("app.is_public", default=False)`` declares
-    the key; ``@IsPublic(True)`` attaches a value to a controller, route or
-    WebSocket gateway; ``ctx.get_metadata(IsPublic)`` reads it back as ``bool``
+    ``is_public = MetadataKey[bool]("app.is_public", default=False)`` declares
+    the key; ``@is_public(True)`` attaches a value to a controller, route or
+    WebSocket gateway; ``ctx.get_metadata(is_public)`` reads it back as ``bool``
     (the ``default`` when no level set it). Stacking the key twice on one
     target with different values raises :class:`DecoratorUsageError` at
     decoration time. Across levels (controller ⟵ route) ``merge`` decides:
@@ -365,8 +365,8 @@ class MetadataKey(_MetadataKeyBase, Generic[T]):
 class MetadataSetKey(_MetadataKeyBase, Generic[T]):
     """A typed collection route-metadata key whose items accumulate.
 
-    ``Roles = MetadataSetKey[str]("app.roles")`` declares the key;
-    ``@Roles("admin", "auditor")`` adds items; ``ctx.get_metadata(Roles)``
+    ``roles = MetadataSetKey[str]("app.roles")`` declares the key;
+    ``@roles("admin", "auditor")`` adds items; ``ctx.get_metadata(roles)``
     reads ``tuple[str, ...]`` (``()`` when no level set it). Stacked
     decorators on one target accumulate (de-duplicated, application order,
     like ``@use_guards``). Across levels ``merge="union"`` (default) gives the
@@ -865,9 +865,9 @@ def compose(*decorators: Callable[[Any], Any], name: str | None = None) -> Calla
     :class:`DecoratorUsageError` naming it. Each application is recorded on
     the target (``lauren.reflect.reflect_composed``)::
 
-        def auth(*roles: str):
-            reject_bare_usage("auth", roles[0] if roles else None)
-            return compose(use_guards(JwtGuard, RolesGuard), Roles(*roles), name="auth")
+        def auth(*role_names: str):
+            reject_bare_usage("auth", role_names[0] if role_names else None)
+            return compose(use_guards(JwtGuard, RolesGuard), roles(*role_names), name="auth")
     """
     if not decorators:
         raise DecoratorUsageError(

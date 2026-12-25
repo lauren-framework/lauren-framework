@@ -27,9 +27,9 @@ the key across levels:
 ```python
 from lauren import MetadataKey, MetadataSetKey
 
-Roles = MetadataSetKey[str]("app.roles")                                   # collection
-IsPublic = MetadataKey[bool]("app.is_public", default=False)               # scalar
-RateLimit = MetadataKey[int | None]("app.rate_limit", default=None)        # scalar, absence meaningful
+roles = MetadataSetKey[str]("app.roles")                                   # collection
+is_public = MetadataKey[bool]("app.is_public", default=False)              # scalar
+rate_limit = MetadataKey[int | None]("app.rate_limit", default=None)       # scalar, absence meaningful
 ```
 
 The key's *name* is what is stored — `ctx.get_metadata("app.roles")` still
@@ -38,7 +38,7 @@ your package name (`"acme-auth.is_public"`) to avoid collisions.
 
 ## Metadata keys
 
-A key is a decorator: `@Roles("admin")` adds items, `@IsPublic(True)` sets a
+A key is a decorator: `@roles("admin")` adds items, `@is_public(True)` sets a
 value. It works on controllers, route methods, WebSocket gateways and
 `@on_message` handlers, above or below the other decorators.
 
@@ -49,30 +49,30 @@ from lauren import ExecutionContext, controller, get, use_guards
 
 class RolesGuard:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        if ctx.get_metadata(IsPublic):             # bool
+        if ctx.get_metadata(is_public):            # bool
             return True
-        required = ctx.get_metadata(Roles)         # tuple[str, ...]
+        required = ctx.get_metadata(roles)         # tuple[str, ...]
         granted = set(ctx.request.headers.get("x-roles", "").split(","))
         return set(required) <= granted
 
 
-@Roles("admin")
+@roles("admin")
 @use_guards(RolesGuard)
 @controller("/admin")
 class AdminController:
     @get("/audit")
-    @Roles("auditor")                              # effective: ("admin", "auditor")
+    @roles("auditor")                              # effective: ("admin", "auditor")
     async def audit(self) -> dict:
         return {"ok": True}
 
     @get("/health")
-    @IsPublic(True)
+    @is_public(True)
     async def health(self) -> dict:
         return {"ok": True}
 ```
 
-`@set_metadata(Roles, ("admin",))` is the same as `@Roles("admin")`, and
-`@set_metadata(IsPublic, True)` the same as `@IsPublic(True)`.
+`@set_metadata(roles, ("admin",))` is the same as `@roles("admin")`, and
+`@set_metadata(is_public, True)` the same as `@is_public(True)`.
 
 ### Stacking on one target
 
@@ -111,8 +111,8 @@ handler's metadata merges with it for `WsMessageContext`.
   `MetadataKey[int | None](..., default=None)` when absence matters.
 - **`validate=True`** checks each decorated value against `T` at decoration
   time: `MetadataKey[int]("app.limit", default=60, validate=True)` rejects
-  `@Limit("60")` (and `True`) with `DecoratorUsageError`.
-- **Bare usage** (`@IsPublic` without a value) is rejected. A key whose values
+  `@limit("60")` (and `True`) with `DecoratorUsageError`.
+- **Bare usage** (`@is_public` without a value) is rejected. A key whose values
   are classes or functions must say so: `MetadataKey[type[Serializer]](...)`.
 - **Name collisions**: two different key objects with the same name meeting on
   one target or in one route raise `DecoratorUsageError`, naming the
@@ -131,7 +131,7 @@ parent's values deliberately with [`@propagate_metadata`](propagate-metadata.md)
 
 ### Reading metadata outside a request
 
-`lauren.reflect.reflect_user_metadata(obj, Roles)` returns what one class or
+`lauren.reflect.reflect_user_metadata(obj, roles)` returns what one class or
 function declares (the key's default when absent); with a string key or no key
 it behaves as before.
 
@@ -276,13 +276,13 @@ from lauren.reflect import reflect_composed
 from lauren.testing import TestClient
 
 
-def auth(*roles: str):
+def auth(*role_names: str):
     """Require a JWT and every listed role."""
-    reject_bare_usage("auth", roles[0] if roles else None)    # rejects bare @auth
-    return compose(use_guards(JwtGuard, RolesGuard), Roles(*roles), name="auth")
+    reject_bare_usage("auth", role_names[0] if role_names else None)    # rejects bare @auth
+    return compose(use_guards(JwtGuard, RolesGuard), roles(*role_names), name="auth")
 
 
-public = compose(IsPublic(True), name="public")
+public = compose(is_public(True), name="public")
 
 
 @controller("/stats")

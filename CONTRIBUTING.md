@@ -167,14 +167,14 @@ Declare one typed metadata key and read it in every guard:
 ```python
 from lauren import MetadataKey, get
 
-IsPublic = MetadataKey[bool]("app.is_public", default=False)
+is_public = MetadataKey[bool]("app.is_public", default=False)
 
 @get("/health")
-@IsPublic(True)          # stored in the route metadata
+@is_public(True)          # stored in the route metadata
 async def health(self) -> dict: ...
 ```
 
-Any guard that returns `True` early when `ctx.get_metadata(IsPublic)` is set
+Any guard that returns `True` early when `ctx.get_metadata(is_public)` is set
 skips its check for public routes, so unrelated guards cooperate without
 coupling their implementations.
 
