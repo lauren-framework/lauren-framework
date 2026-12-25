@@ -1019,6 +1019,8 @@ server → {"event": "generate", "ref": "17", "ok": false, "error": {"code": "ca
 * Up to `max_in_flight` frames run at once. When the limit is reached the
   reader stops reading (it looks ahead by at most `max_in_flight` frames), so a
   slow server pushes back on the transport instead of buffering without bound.
+* On Python 3.12+ a handler starts as its frame is read and runs up to its first
+  `await` that has to wait; one that never waits has answered before the next frame is read.
 * `$cancel` cancels the frame with that `ref`, running or still queued: the
   handler sees `asyncio.CancelledError`, the client gets a `cancelled` error reply
   (nothing for a `reply="never"` handler). An unknown `ref` is ignored.

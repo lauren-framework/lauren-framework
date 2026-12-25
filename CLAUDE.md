@@ -99,6 +99,7 @@ lauren/                      — framework package
 ├── _asgi/                   — ASGI adapter, OpenAPI, docs, RFC 9457 rendering (_problem.py), debug pages (_debug.py)
 ├── _deadline.py             — Deadline (the injectable time budget) + the timeout= option helpers
 ├── _disconnect.py           — client-disconnect watcher, request.shield(), per-request RequestLife
+├── _eager.py                — start_task: a task that runs up to its first suspension at once (3.12+), scheduled on 3.11
 ├── _config/                 — typed configuration: coercion, sources, loader, ConfigModule (Phase 2b), Secret
 ├── _di/                     — dependency injection container + custom providers; _scope.py = shared scope finaliser; _advanced.py = ModuleRef, Lazy, Factory, Keyed, optional / keyed-map dependency specs, single-flight
 ├── _context.py              — request context: `RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope` (private; public surface `lauren.observability`)

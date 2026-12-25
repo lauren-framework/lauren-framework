@@ -130,6 +130,18 @@ async def test_running_handlers_finish_first(path: str, answers: int) -> None:
     assert kinds == ["websocket.accept", *["websocket.send"] * answers, "websocket.close"]
 
 
+async def test_frames_waiting_for_a_free_slot_run_before_the_close() -> None:
+    app = LaurenFactory.create(AppModule)
+    async with connected(app, "/concurrent") as (connection,):
+        for _ in range(7):  # four run, three wait
+            connection.event("work")
+        await settle()
+        await app.shutdown()
+
+    kinds = [message["type"] for message in connection.sent]
+    assert kinds == ["websocket.accept", *["websocket.send"] * 7, "websocket.close"]
+
+
 async def test_a_handler_that_outlives_the_grace_is_cancelled() -> None:
     app = LaurenFactory.create(AppModule, ws_shutdown=WsShutdown(code=1012, reason="r", grace=0.05))
     async with connected(app, "/room") as (connection,):

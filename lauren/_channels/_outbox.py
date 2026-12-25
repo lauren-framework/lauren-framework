@@ -1,8 +1,10 @@
 """Bounded per-connection delivery (private module).
 
-A publisher only appends to each member's :class:`Outbox`; a short-lived task
-per connection with something to send does the writing. A slow client costs its
-own buffer, never the publisher or the other members.
+A publisher appends to each member's :class:`Outbox`; a short-lived writer task
+per connection with something to send does the writing. On Python 3.12+ the
+writer's first step runs inside ``put``, so a frame the server takes at once
+needs no turn of the event loop. A slow client costs its own buffer, never the
+publisher or the other members, and an idle connection holds no task.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine
 from typing import Any
 
+from .._eager import start_task
 from ..websockets import WebSocket
 
 logger = logging.getLogger("lauren")
@@ -102,15 +105,27 @@ class Outbox:
             self._frames.popleft()
             self._dropped += 1
         self._frames.append(frame)
-        self.kick()
+        if self._task is None and self._ws.connected:
+            self._started(start_task(self._drain(), context=contextvars.Context()))
         return True
 
     def kick(self) -> None:
-        """Start the writer when there is something to write and the socket is open."""
+        """Start the writer when there is something to write and the socket is open.
+
+        Called by ``accept()``: what waited for the handshake goes out after the
+        caller's own next sends, so this writer does not start at once.
+        """
         if self._task is None and self._frames and not self._closed and self._ws.connected:
-            self._task = spawn_detached(self._drain())
+            self._started(spawn_detached(self._drain()))
+
+    def _started(self, task: asyncio.Task[None]) -> None:
+        # A writer that already ran set ``_task`` itself, and cleared it if it is done.
+        if self._task is None and not task.done():
+            self._task = task
 
     async def _drain(self) -> None:
+        # Set here too: a frame put while an eager writer is in its first step must only be queued.
+        self._task = writer = asyncio.current_task()
         try:
             while self._frames and self._ws.connected:
                 if self._dropped:
@@ -130,7 +145,7 @@ class Outbox:
             logger.debug("channels: delivery to %s stopped: %r", self._ws.connection_id, exc)
             self._stop()
         finally:
-            if self._task is asyncio.current_task():  # ``_fail`` may have replaced it
+            if self._task is writer:  # ``_fail`` may have replaced it
                 self._task = None
 
     async def _send(self, frame: Frame) -> None:
