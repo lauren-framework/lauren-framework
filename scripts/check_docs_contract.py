@@ -12,7 +12,8 @@ user code. This script checks, with the standard library only:
 2. **Run** — blocks marked ``run`` execute, in order, in one module namespace
    per file (later blocks may use names from earlier ones, like a doctest
    session) with ``from __future__ import annotations`` in effect. A top-level
-   ``await`` runs under ``asyncio.run``.
+   ``await`` runs under ``asyncio.run``. A block that hangs is interrupted and
+   reported as ``[timeout]``; one that is only slow, on a busy machine, is not.
 3. **Attributes** — every name listed under ``[attributes]`` in
    ``docs_contract.toml`` exists on its class.
 4. **Structure** — ``lauren/llms-full.txt`` has exactly one ``_End of
@@ -42,10 +43,14 @@ import importlib
 import inspect
 import io
 import re
+import signal
 import sys
+import threading
+import time
 import tomllib
 import traceback
 import types
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,8 +69,16 @@ EXCLUDED_PREFIXES: tuple[str, ...] = ("docs/generated-reference/",)
 PYTHON_LANGUAGES = frozenset({"python", "py", "python3"})
 MARKERS = frozenset({"fragment", "skip", "run"})
 END_MARKER = "_End of reference._"
-#: A ``run`` block with top-level ``await`` that takes longer fails instead of hanging CI.
-RUN_TIMEOUT_S = 20.0
+
+#: A ``run`` block hangs when it goes this long with (almost) no CPU time ...
+IDLE_LIMIT_S = 20.0
+#: ... or when it has used this much CPU time.
+CPU_LIMIT_S = 20.0
+#: Backstop for a block that keeps doing a little, such as a polling loop.
+WALL_LIMIT_S = 300.0
+#: Share of a CPU below which a process waits for something. A process that waits for
+#: a CPU gets more, even on a machine that is overloaded many times over.
+IDLE_CPU_SHARE = 0.005
 
 _FENCE_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 _COMMENT_MARKER_RE = re.compile(r"^\s*<!--\s*docs-contract:\s*(?P<marker>[a-z]+)\s*-->\s*$")
@@ -201,6 +214,76 @@ def check_compile(blocks: list[Block]) -> list[Violation]:
     return violations
 
 
+class BlockTimeout(Exception):
+    """A ``run`` block did not come to an end."""
+
+
+def _hang_detector() -> Callable[[float, float], str | None]:
+    """Judge a block by the clock and by the CPU time of this process.
+
+    The clock alone cannot tell a block that waits for an event that never comes from
+    one that waits for its turn on a busy machine.
+    """
+    window: list[tuple[float, float]] = [(0.0, 0.0)]
+
+    def verdict(wall: float, cpu: float) -> str | None:
+        window.append((wall, cpu))
+        while len(window) > 1 and wall - window[1][0] >= IDLE_LIMIT_S:
+            window.pop(0)
+        since, cpu_then = window[0]
+        used = f"{cpu:.1f} s of CPU time in {wall:.0f} s"
+        if cpu >= CPU_LIMIT_S:
+            return f"still running after {used}"
+        if wall - since >= IDLE_LIMIT_S and cpu - cpu_then < IDLE_CPU_SHARE * (wall - since):
+            return f"waited for {IDLE_LIMIT_S:g} s without doing anything ({used})"
+        if wall >= WALL_LIMIT_S:
+            return f"not finished after {used}"
+        return None
+
+    return verdict
+
+
+@contextlib.contextmanager
+def _watchdog() -> Iterator[None]:
+    """Interrupt the block that runs inside when it hangs, whether it awaits, sleeps or loops."""
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread can be interrupted
+        return
+    verdict = _hang_detector()
+    finished = threading.Event()
+    reasons: list[str] = []
+    wall, cpu = time.monotonic(), time.process_time()
+
+    def watch() -> None:
+        while not finished.wait(min(1.0, IDLE_LIMIT_S / 10)):
+            reason = verdict(time.monotonic() - wall, time.process_time() - cpu)
+            if reason is not None or reasons:
+                # Again every time: asyncio turns the first one into a cancellation, which
+                # a block may ignore.
+                reasons.append(reason or reasons[0])
+                if sys.platform == "win32":
+                    signal.raise_signal(signal.SIGINT)
+                else:
+                    signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
+
+    # A process started in the background may have been told to ignore SIGINT.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    watcher = threading.Thread(target=watch, name="docs-contract-watchdog", daemon=True)
+    watcher.start()
+    try:
+        try:
+            yield
+        finally:
+            finished.set()
+            watcher.join()
+    except BaseException as exc:
+        if reasons:
+            raise BlockTimeout(reasons[0]) from exc
+        raise
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def run_blocks(blocks: list[Block], module_name: str) -> list[Violation]:
     """Execute the ``run`` blocks of one file in a shared, importable module."""
     runnable = [b for b in blocks if b.is_python and "run" in b.markers]
@@ -216,19 +299,23 @@ def run_blocks(blocks: list[Block], module_name: str) -> list[Violation]:
             try:
                 # Examples may print or log; keep the report readable and
                 # show the captured output only when the block fails.
-                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), _watchdog():
                     code = compile_block(block)
                     if code.co_flags & inspect.CO_COROUTINE:
                         coroutine = eval(code, module.__dict__)  # noqa: S307 - executing our own docs
-                        asyncio.run(asyncio.wait_for(coroutine, RUN_TIMEOUT_S))
+                        asyncio.run(coroutine)
                     else:
                         exec(code, module.__dict__)  # noqa: S102 - executing our own docs
             except Exception as exc:  # noqa: BLE001 - every failure is a violation
-                detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+                timed_out = isinstance(exc, BlockTimeout)
+                if timed_out:
+                    detail = f"the block hangs: {exc}"
+                else:
+                    detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
                 captured = output.getvalue().strip()
                 if captured:
                     detail += "\n    output: " + captured[-500:].replace("\n", "\n    ")
-                violations.append(Violation(block.location, "run", detail))
+                violations.append(Violation(block.location, "timeout" if timed_out else "run", detail))
                 break  # later blocks usually depend on this one
     finally:
         sys.modules.pop(module_name, None)

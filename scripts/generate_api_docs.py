@@ -481,7 +481,10 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.logging.OpenTelemetryProcessor",
     ],
     "middlewares.md": [
-        ("# Middlewares\n\nCORS, rate limits, compression, security headers and the other built-in middlewares.", ""),
+        (
+            "# Middlewares\n\nCORS, rate limits, compression, security headers and the other built-in middlewares.",
+            "",
+        ),
         ("## Factories", ""),
         "lauren.middlewares.cors",
         "lauren.middlewares.rate_limit",
