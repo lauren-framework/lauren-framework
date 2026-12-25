@@ -89,6 +89,48 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   header is now read from the right, so nothing a client sends hides what the proxy adds. If the proxy's own element
   cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let the proxy
   replace `Forwarded` instead of adding to it, or use the default `headers="x-forwarded"` if it sets those headers.
+- WebSockets: a client that left while `@on_connect` ran, or before the handshake was finished, was never cleaned up. Its
+  socket stayed in its `BroadcastGroup`s and channel topics, its user stayed listed in presence, and its request-scoped
+  providers (such as a database session) were not closed, all until the worker stopped. Affected are all versions up to
+  1.16.1, on ASGI servers that raise when a message is sent to a client that is gone; uvicorn does with `wsproto` and
+  `websockets-sansio`, its default when `websockets` is installed. An attacker only needs to connect and drop the
+  connection again and again, without logging in, if the gateway opens a resource or joins a group before it turns them
+  away. What such a connection holds is now released however it ends: refused by a guard or a policy, failed in
+  `@on_connect` or in the gateway's constructor, cancelled, or cut off by a shutdown. The log shows the error of the
+  application, not the one from telling the client.
+
+    Without an upgrade, wrap the app you give to the server:
+
+    ```python
+    def ignore_failed_close(app):
+        async def wrapped(scope, receive, send):
+            async def tolerant(message):
+                try:
+                    await send(message)
+                except Exception:
+                    if message["type"] != "websocket.close":
+                        raise
+
+            await app(scope, receive, tolerant if scope["type"] == "websocket" else send)
+
+        return wrapped
+    ```
+
+- Server-sent events: text with line breaks could forge events for the clients that read the stream, with any name, data,
+  `id` and `retry`. Affected are all versions up to 1.16.1:
+    - `EventStream`, `ServerSentEvent` and `format_sse_event` with `str` or `bytes` as data or comment did not treat a
+      carriage return (`\r`) as a line end. `channels.stream()` did the same with text sent by
+      `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was safe.
+    - `Response.sse(...)` wrote strings, and `event` and `id` of mappings, without looking for any line break.
+    - `StreamingResponse[T]` wrote the item's `kind` into the `event:` line in the same way.
+
+    An attacker needs a way to get text of their own into the stream of somebody else, such as a chat message. Now
+    `\r\n` and `\r` in data and comments count as line ends like `\n`, and the client reads each of them as `\n`. In
+    event names and ids they are replaced or removed. Text that needs its `\r` must be sent as JSON.
+
+    Without an upgrade, send text from users inside of JSON (`{"data": {"text": text}}`), or use `EventStream` and
+    replace the line breaks first: `text.replace("\r\n", "\n").replace("\r", "\n")`. For `Response.sse(...)` replacing
+    them does not help. Take event names, ids and `kind` from a fixed set of values.
 
 ### Fixed
 
@@ -106,6 +148,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   "log out everywhere" says. Before, this device was logged out too. A login in a browser with a session from before
   the last `revoke_user()` now works as well; it had no effect. The lifetime of the session stays the same. With a
   revocation store class of your own, `revoke_user()` still logs out this device; pass a `Store` to avoid that.
+- `StreamingResponse[T]`: when the response could not be started because the client had left, the producer's `finally`
+  block did not run right away.
 
 ## [1.16.1] - 2026-12-25
 

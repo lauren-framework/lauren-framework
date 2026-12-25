@@ -208,6 +208,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import PATH_SAFE, URL, parse_authority as _parse_authority, same_site_location
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._sse_wire import data_lines, event_line
 from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
@@ -4006,10 +4007,10 @@ async def _coerce_streaming_response(
     def _frame(item: Any) -> list[bytes]:
         body = _dump(item)
         if fmt == "sse":
-            event = b"data: " + body + b"\n\n"
+            event = data_lines(body) + b"\n\n"
             kind = getattr(item, "kind", None)
             if isinstance(kind, str) and kind:
-                event = f"event: {kind}\n".encode("utf-8") + event
+                event = f"{event_line(kind)}\n".encode("utf-8") + event
             return [event]  # whole events only: the app may end the stream between two chunks
         return [body + b"\n"]
 
@@ -4047,7 +4048,7 @@ async def _coerce_streaming_response(
             payload = json_encoder.encode_compact(exc.to_payload())
             if fmt == "sse":
                 yield b"event: error\n"
-                yield b"data: " + payload + b"\n\n"
+                yield data_lines(payload) + b"\n\n"
             else:
                 yield payload + b"\n"
         except ResponseContractViolation as violation:
@@ -4059,7 +4060,7 @@ async def _coerce_streaming_response(
             payload = json_encoder.encode_compact(envelope)
             if fmt == "sse":
                 yield b"event: error\n"
-                yield b"data: " + payload + b"\n\n"
+                yield data_lines(payload) + b"\n\n"
             else:
                 yield payload + b"\n"
         finally:
@@ -4280,13 +4281,17 @@ async def _send_response(
         )
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
-        )
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": response.status,
+                    "headers": raw_headers,
+                }
+            )
+        except BaseException:  # its producer may have begun already (``StreamingResponse[T]``)
+            await _close_unread_stream(stream)
+            raise
         if head:
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
