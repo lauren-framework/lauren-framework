@@ -289,7 +289,7 @@ Reads ``obj.__dict__`` for classes (own-class rule) and attribute lookup
 for functions; entries are in application order (an inner composition
 precedes the one that contains it)::
 
-    admin = compose(use_guards(JwtGuard), Roles("admin"), name="admin")
+    admin = compose(use_guards(JwtGuard), roles("admin"), name="admin")
 
     @controller("/stats")
     class Stats:

@@ -485,7 +485,7 @@ def reflect_composed(obj: Any) -> tuple[ReflectedComposition, ...]:
     for functions; entries are in application order (an inner composition
     precedes the one that contains it)::
 
-        admin = compose(use_guards(JwtGuard), Roles("admin"), name="admin")
+        admin = compose(use_guards(JwtGuard), roles("admin"), name="admin")
 
         @controller("/stats")
         class Stats:

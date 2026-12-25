@@ -38,7 +38,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
     "viewer": {"read"},
 }
 
-PERMISSION = MetadataKey[str | None]("app.required_permission", default=None)
+permission = MetadataKey[str | None]("app.required_permission", default=None)
 ROLE = StateKey[str]("app.role")
 ROLE_HEADER = "x-role"
 
@@ -48,7 +48,7 @@ class RBACGuard:
     """Validates that the request's role has the required permission."""
 
     async def can_activate(self, ctx: ExecutionContext) -> bool:
-        required = ctx.get_metadata(PERMISSION)
+        required = ctx.get_metadata(permission)
         if not required:
             return True  # no permission declared → open endpoint
 
@@ -69,17 +69,17 @@ class RBACGuard:
 @controller("/api")
 class ResourceController:
     @get("/items")
-    @PERMISSION("read")
+    @permission("read")
     async def list_items(self) -> dict:
         return {"items": ["a", "b", "c"]}
 
     @get("/items/manage")
-    @PERMISSION("write")
+    @permission("write")
     async def manage_items(self) -> dict:
         return {"status": "managed"}
 
     @get("/items/delete")
-    @PERMISSION("delete")
+    @permission("delete")
     async def delete_items(self) -> dict:
         return {"status": "deleted"}
 
@@ -99,7 +99,7 @@ simplicity the examples above use a custom `X-Role` header. Replace the
 
 ## Key Points
 
-- `@PERMISSION("read")` attaches metadata at the *route level*.
+- `@permission("read")` attaches metadata at the *route level*.
   `ctx.get_metadata()` reads it inside the guard.
 - Returning `False` from `can_activate` → 403. Raising `ForbiddenError` → 403 with a body.
 - `ROLE_PERMISSIONS` is a plain dict — swap it for a database-backed lookup in production.
