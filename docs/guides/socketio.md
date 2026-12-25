@@ -88,6 +88,7 @@ Mounts a class as a Socket.IO endpoint.
     max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
     max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
     namespace="/",             # Socket.IO namespace the class serves (default: the root)
+    recovery=None,             # SocketIORecovery(): restore clients that lost their connection
 )
 class MyGateway:
     ...
@@ -189,7 +190,7 @@ A few things to know:
 * The ping, payload and attachment options and `WsLimits` apply to the connection, so controllers
   that share a path must declare the same values. Otherwise startup fails.
 * Two controllers with the same path and namespace fail startup with `RouterConflictError`.
-* An endpoint that serves only `/` sends the `CONNECT` answer as soon as the socket opens, and its
+* An endpoint that serves only `/`, without [`recovery=`](#connection-state-recovery), sends the `CONNECT` answer as soon as the socket opens, and its
   guards run during the WebSocket handshake. Once a path has another namespace, the server waits for the
   client's `CONNECT`, as the protocol specifies, and guards run then, also for `/`. Official clients
   work with both.
@@ -203,6 +204,81 @@ A few things to know:
 * The `WebSocketConnected` and `WebSocketClosed` signals, and the connection counts of
   [`lauren.metrics`](metrics.md), count every joined namespace: a client in two namespaces is two connections, and
   one that has joined none is not counted.
+
+### Connection state recovery
+
+A client that loses its network for a moment normally comes back as a new connection: it has a new `sid`, is in no
+room, and has missed what was sent in between. With `recovery=`, Lauren does what the official server does with
+[`connectionStateRecovery`](https://socket.io/docs/v4/connection-state-recovery) and restores the client:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, module
+from lauren.channels import Channels, ChannelsModule
+from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
+
+@socketio_controller("/socket.io/", recovery=SocketIORecovery(max_disconnection=120))
+class NewsGateway:
+    def __init__(self, channels: Channels) -> None:
+        self._channels = channels
+
+    @on_socketio_event("connect")
+    async def on_connect(self, conn: SocketIOConnection) -> None:
+        if not conn.recovered:  # otherwise it is in its rooms, and has what it missed
+            await self._channels.join(conn, "news")
+            await conn.emit("snapshot", {"headlines": []})
+
+@module(controllers=[NewsGateway], imports=[ChannelsModule.for_root()])
+class AppModule: ...
+
+app = LaurenFactory.create(AppModule)
+```
+
+```javascript
+socket.on("connect", () => console.log(socket.recovered));  // true: nothing to load again
+```
+
+What a recovered client gets back:
+
+* its `sid` and `conn.websocket.state` (a value that a guard has just set wins over the old one),
+* its Channels topics and `BroadcastGroup` groups. [Topic policies](channels.md) decide again, and a topic they now
+  refuse is left out,
+* the events it missed, in order and before any newer one: events for its rooms, and `conn.emit` on the old connection.
+
+The `"disconnect"` handler runs when the connection is lost, and `"connect"` when the client is back, always in that order.
+While the client is away it is not counted as a member of its rooms. [Presence](channels.md) ends with the connection, so
+track it in the `"connect"` handler, recovered or not.
+
+**Always handle a client that is not recovered.** Recovery saves work, but does not guarantee delivery. The client gets a
+plain new connection (`conn.recovered` is `False`) when:
+
+| Reason | Detail |
+|---|---|
+| It was away too long | `max_disconnection`, 120 seconds by default |
+| It missed too much | More than `max_events` (500) or `max_bytes` (256 000) have to be sent again |
+| Too many clients are away | `max_sessions` (10 000) per namespace; the one that has been away longest goes first |
+| One side ended the connection | `socket.disconnect()`, `conn.disconnect()`, `conn.websocket.close()`, a limit or a slow consumer |
+| Its credentials changed | The `auth` payload or the `Authorization` or `Cookie` header differs from last time |
+| The server does not know it | The process was restarted, or another one answers |
+| The server has not noticed the loss yet | The old connection still counts as open, until the heartbeat times out |
+
+Things to know before you turn it on:
+
+* **One process.** The state is in memory. With several workers, a client is only recovered if the load balancer leads
+  it back to the same worker. A shutdown forgets everybody.
+* **Memory.** The latest events are kept for connected clients too, because the server cannot know what a lost connection
+  still delivered. Plan with up to `max_bytes` for every client, connected or away.
+* **An extra argument.** As with the official server, every event without an acknowledgement carries its offset as an
+  additional last argument. Client handlers with a fixed number of parameters do not notice; `(...args)` does.
+* **The private id.** The `CONNECT` answer contains a random `pid`, which the client sends back. Treat it like a session
+  cookie: it does not appear in `conn.auth`, is never logged, and works once for every lost connection, together with
+  the same credentials. `pid` and `offset` are therefore reserved keys in the `auth` payload.
+* **Guards always run**, also for a recovered client, before anything is restored. (The official server skips its
+  middlewares by default.)
+* An `auth` payload that changes with every connection, such as a fresh token each time, prevents recovery.
+* `conn.call`, acknowledgements and frames other than Socket.IO events are not kept.
+* An endpoint that serves only `/` waits for the client's `CONNECT`, like one with several
+  [namespaces](#namespaces), because the client sends its private id there. `recovery=` is set per namespace.
 
 ### Strict inheritance
 
@@ -315,6 +391,7 @@ The per-connection facade passed to every event handler.
 | `conn.sid` | `str` | Stable session identifier, generated at handshake time. |
 | `conn.namespace` | `str` | Socket.IO namespace: the controller's `namespace=` (`"/"` by default). |
 | `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called. |
+| `conn.recovered` | `bool` | `True` when the client is back after a lost connection and was [restored](#connection-state-recovery). |
 | `conn.connected` | `bool` | `True` while the client is in the namespace and the transport is open. |
 | `conn.websocket` | `WebSocket` | Escape hatch to the Lauren `WebSocket` (one per [namespace](#namespaces)). |
 | `conn.app_state` | `State` | App-level state (sealed after startup). |
@@ -502,6 +579,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
+| Recovery in another process or after a restart | Not supported — [recovery](#connection-state-recovery) keeps its state in one process |
 | Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 

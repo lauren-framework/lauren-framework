@@ -28,6 +28,7 @@ from .._discovery import DiscoveryIndex, build_discovery_index, registered_marke
 from .._events import EventBus, compile_events, install_events
 from .._http._early_hints import EXTENSION as _EARLY_HINTS, track_hints as _track_hints
 from .._http._file import FileResponse
+from .._http._file_body import OpenFile
 from .._http._policy import (
     compile_http_policies,
     finalize_response as _finalize_http,
@@ -189,6 +190,7 @@ from ..types import (
     DebugConfig,
     ExecutionContext,
     Headers,
+    MutableHeaders,
     Request,
     Response,
     ServerInfo,
@@ -1981,6 +1983,7 @@ class LaurenApp:
         apps = self._with_mounted()
         for app in apps:
             app._ws_open.closing = app._streams_open.closing = True
+            app._ws_open.forget_clients()
         if draining or any(app._in_flight for app in apps):
             draining.append(asyncio.ensure_future(self.close_connections(timeout=drain_timeout)))
         elif self._channels is not None:
@@ -2054,6 +2057,7 @@ class LaurenApp:
             # Background listeners of that last event.
             await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         for app in self._with_mounted():
+            app._ws_open.forget_clients()  # those that left while the app was stopping
             app._ws_open.closing = app._streams_open.closing = (
                 False  # a stopped app answers whoever still calls it, as for HTTP
             )
@@ -3417,14 +3421,26 @@ class LaurenApp:
                 _cancel_background_tasks(request)
                 return
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
+            pathsend = "http.response.pathsend" in (scope.get("extensions") or ())
+            _file: OpenFile | None = None
             try:
                 _t_send = time.perf_counter() if _tm is not None else 0.0
+                if (
+                    isinstance(response, FileResponse)
+                    and not head
+                    and not (pathsend and response.pathsend_path() is not None)
+                ):
+                    # Before anything is sent, so that a changed or unreadable file still
+                    # gets headers of its own.
+                    response = await self._open_file(request, response, _ctx)
+                    if isinstance(response.stream_body, OpenFile):
+                        _file = response.stream_body
                 await _send_response(
                     response,
                     send,
                     head=head,
                     request=request,
-                    pathsend="http.response.pathsend" in (scope.get("extensions") or ()),
+                    pathsend=pathsend,
                     streams=self._streams_open,
                 )
                 if _tm is not None:
@@ -3442,6 +3458,9 @@ class LaurenApp:
                     path=request.path,
                 )
                 return
+            finally:
+                if _file is not None:
+                    await _close_unread_stream(_file)
             _response_sent = True
             _life = request._life
             if _life is not None:
@@ -3530,6 +3549,41 @@ class LaurenApp:
                 await _life.aclose()
                 if not _life.no_pool:  # an abandoned sync thread may still read it
                     self._arena.release_request(request)
+
+    async def _open_file(self, request: Request, response: FileResponse, ctx: Any) -> Response:
+        """``response`` with its file open, or the error response when it cannot be read.
+
+        The error is handled like one from a global middleware: logged, and offered to the
+        global exception handlers. Headers that do not describe the file, such as those of a
+        CORS middleware, are kept.
+        """
+        try:
+            return await response._open()
+        except Exception as exc:
+            ctx._error = exc
+            request_cache: dict[type, Any] = {}
+            try:
+                error = await self._render_outer_error(
+                    exc,
+                    request=request,
+                    request_cache=request_cache,
+                    framework_values={Request: request, type(request): request},
+                    origin="reading the file of a response",
+                )
+            finally:
+                if request_cache:
+                    await self._finalize_request_scope(request_cache)
+            if isinstance(error, FileResponse):  # an exception handler's error page
+                try:
+                    error = await error._open()
+                except Exception as page_exc:
+                    self._log_unhandled(page_exc, request, origin="reading the file of an error response")
+                    error = self._internal_error_response(page_exc, request=request)
+            headers = MutableHeaders._of(error.headers.raw())
+            for name, value in response._other_headers().raw():
+                if name not in error.headers:
+                    headers.append(name, value)
+            return error._clone(headers=headers)
 
     async def _start_lazily(self) -> None:
         """Run :meth:`startup` once for a driver that never sent lifespan events.

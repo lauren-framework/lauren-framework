@@ -145,5 +145,7 @@ Uvicorn only sends `lifespan.shutdown` after it has stopped listening, so a
 readiness flip inside `shutdown()` comes too late for load balancers. Fail
 readiness earlier with `app.begin_draining()` (`READY → DRAINING`, requests are
 still served) — from a Kubernetes `preStop` window, or with
-`install_signal_handlers(app, shutdown_delay=10)` in a custom runner. See the
+`install_signal_handlers(app, shutdown_delay=10)` in a custom runner. Under hypercorn use
+`lauren.servers.serve_hypercorn(app, config, shutdown_delay=10)`: its own command never stops
+while a WebSocket or stream stays open. See the
 `health-check-probes` skill.

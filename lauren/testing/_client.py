@@ -120,6 +120,9 @@ class _Driver:
         self.started = False
         #: Set when the app is told to shut down; what the requests in flight see changes then.
         self.stopping = asyncio.Event()
+        #: What a server would still have open: the tasks of requests, and accepted WebSockets.
+        self.requests: set[asyncio.Task[None]] = set()
+        self.sockets: set[WebSocketTestSession] = set()
         self.closed = False
         self.foreign: ForeignLifespan | None = None
         self.error_bus: Any = None
@@ -190,12 +193,34 @@ class _Driver:
         if self.kind == "lauren" and self.lifespan != "off":
             await self.app._ensure_started()
 
-    async def stop_app(self, drain_timeout: float) -> None:
+    def start_exchange(self, exchange: Exchange) -> None:
+        exchange.start()
+        assert exchange.task is not None
+        self.requests.add(exchange.task)
+        exchange.task.add_done_callback(self.requests.discard)
+
+    async def stop_app(self, drain_timeout: float, server: str | None) -> None:
         """Shut the app down on a test's request, with its connections still open."""
+        if server not in (None, "uvicorn"):
+            raise ValueError(f"server must be None or 'uvicorn', got {server!r}")
         if self.kind == "asgi":
             raise TypeError(f"shutdown() needs a Lauren app, got {_describe_app(self.app)}")
         self.stopping.set()
+        if server == "uvicorn":
+            await self._stop_like_uvicorn(drain_timeout)
         await self.app.shutdown(drain_timeout=drain_timeout)
+
+    async def _stop_like_uvicorn(self, timeout: float) -> None:
+        """What ``uvicorn.Server.shutdown()`` does before it sends ``lifespan.shutdown``."""
+        tasks = set(self.requests)
+        for session in self.sockets:
+            if session._server_task is not None:
+                session._cut(1012)
+                tasks.add(session._server_task)
+        if tasks:
+            _, late = await asyncio.wait(tasks, timeout=timeout)
+            for task in late:
+                task.cancel()
 
     async def shutdown(self, *, timeout: float | None) -> None:
         self.stopping.set()
@@ -459,7 +484,7 @@ class _ClientBase:
             driver.app, scope, spec.body, disconnect_after=disconnect_after, stopping=driver.stopping
         )
         started = time.perf_counter()
-        exchange.start()
+        driver.start_exchange(exchange)
         await exchange.wait(timeout, what=f"{spec.method} {spec.target.url}")
         status = exchange.status if exchange.status is not None else (None if exchange.aborted else 500)
         response = TestResponse(
@@ -490,7 +515,7 @@ class _ClientBase:
             streaming=True,
             stopping=driver.stopping,
         )
-        exchange.start()
+        driver.start_exchange(exchange)
         await exchange.wait_started(timeout, what=f"{spec.method} {spec.target.url}")
         self._store_cookies(spec.target, ResponseHeaders(exchange.headers))
         return exchange, slot, sent
@@ -912,20 +937,28 @@ class TestClient(_ClientBase):
     def __exit__(self, *exc_info: Any) -> None:
         self.close()
 
-    def shutdown(self, *, drain_timeout: float = 10.0) -> None:
+    def shutdown(self, *, drain_timeout: float = 10.0, server: Literal["uvicorn"] | None = None) -> None:
         """Shut the app down while WebSockets and streams of this client are still open.
 
         Runs ``app.shutdown(drain_timeout=...)`` as a server does when it stops, and
         returns when that is done. The open sessions then show what clients see:
         :meth:`WebSocketSession.wait_closed` gives the close code, and a stream can be
-        read to its end (it goes on arriving meanwhile, however long). ``response.aborted`` is ``True`` afterwards when
-        ``drain_timeout`` cut the stream off, ``False`` when it was completed.
+        read to its end (it goes on arriving meanwhile, however long).
+        ``response.aborted`` is ``True`` afterwards when ``drain_timeout`` cut the stream
+        off, ``False`` when it was completed.
+
+        ``server="uvicorn"`` first does what uvicorn does on SIGTERM when the app has not
+        installed ``install_signal_handlers(hand_over=True)``: it closes every WebSocket
+        with code ``1012`` itself, and waits for the open responses. The app hears of the
+        shutdown only then, so ``ws_shutdown=`` and ``on_shutdown="end"`` come too late.
+        A response still open after ``drain_timeout`` seconds is cut off, as with
+        uvicorn's ``--timeout-graceful-shutdown``; without that, uvicorn waits forever.
 
         Call it once, inside the blocks of the connections; leaving the client's own
         block then has nothing left to shut down.
         """
         driver = self._driver
-        self._call(lambda: driver.stop_app(drain_timeout))
+        self._call(lambda: driver.stop_app(drain_timeout, server))
 
     def close(self) -> None:
         """Shut the app down (owning client only) and stop the event loop.
@@ -1169,12 +1202,15 @@ class TestClient(_ClientBase):
                 server=server,
                 client=self.client_address,
             )
-            return await session.__aenter__()
+            await session.__aenter__()
+            driver.sockets.add(session)
+            return session
 
         session = self._call(_open)
         try:
             yield WebSocketSession(self._portal, session, timeout)
         finally:
+            driver.sockets.discard(session)
             self._call(lambda: session.__aexit__(None, None, None))
 
     # -- app access --------------------------------------------------------------------
@@ -1329,10 +1365,12 @@ class AsyncTestClient(_ClientBase):
     async def __aexit__(self, *exc_info: Any) -> None:
         await self.aclose()
 
-    async def shutdown(self, *, drain_timeout: float = 10.0) -> None:
+    async def shutdown(
+        self, *, drain_timeout: float = 10.0, server: Literal["uvicorn"] | None = None
+    ) -> None:
         """Shut the app down with connections still open — see :meth:`TestClient.shutdown`."""
         driver = await self._ready_driver()
-        await driver.stop_app(drain_timeout)
+        await driver.stop_app(drain_timeout, server)
 
     async def aclose(self) -> None:
         """Shut the app down (owning client only); later calls are no-ops."""
@@ -1509,7 +1547,11 @@ class AsyncTestClient(_ClientBase):
             client=self.client_address,
         )
         async with session as ws:
-            yield ws
+            driver.sockets.add(session)
+            try:
+                yield ws
+            finally:
+                driver.sockets.discard(session)
 
     async def resolve(self, token: Any) -> Any:
         """Resolve ``token`` from the app's DI container."""

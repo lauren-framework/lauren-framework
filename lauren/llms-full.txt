@@ -611,12 +611,12 @@ Immutable value object. All `with_*` methods return new instances.
 - `Response.redirect(location, *, status=307)`
 - `Response.stream(async_iterable, *, status=200, media_type=..., headers=None)`
 - `Response.sse(async_iterable_of_events)`
-- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
+- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=262144, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
 
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
 - Every way to set a response header (`Headers` given to a `Response`, builders, cookies, `redirect`, `response.headers.set`, `WebSocket.accept`) raises `ValueError` for a name that is not a token and for a value with a control character (CR, LF, NUL, ...) or a character outside latin-1. Nothing is stripped: percent-encode user input, e.g. `Response.redirect(quote(target))`
-- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)`
+- `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)` — the value is sent as written; `ValueError` for `;` in value, path or domain, for `=`, `;` or whitespace in the name (or an empty one), for a `max_age` that is not a whole number and for an unknown `same_site`. Percent-encode values that can contain `;`
 - `delete_cookie(key, *, path="/")`
 - `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
 
@@ -4264,6 +4264,13 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
   close frame; earlier frames can still be received), and after `response.read()`
   `response.aborted` is `False` for a stream that was completed, `True` for one
   `drain_timeout` cut off. `AsyncTestClient`: the same, awaited.
+  `client.shutdown(server="uvicorn")` imitates uvicorn without
+  `install_signal_handlers(hand_over=True)`: every WebSocket is closed with `1012`
+  first (a handler that still sends gets `OSError`), open responses may finish for
+  `drain_timeout` seconds, and the app hears of the shutdown last.
+- **Incomplete responses**: `response.aborted` is `True` whenever the body was not
+  completed, also when the producer failed midway or sent less than its
+  `Content-Length`; the status stays `200`. `raise_for_status()` raises for it.
 - **Diagnostics**: `raise_server_exceptions=True` re-raises errors that became a
   500 (not `HTTPError`s) via a `lauren.testing` scope extension
   (`request.extensions`); `with client.capture(RequestComplete) as events:`
@@ -4936,8 +4943,27 @@ listener: after `shutdown_delay` it awaits `app.close_connections()` instead of
 `app.shutdown()`, then calls uvicorn's own signal handler, which stops the
 server. Without it the server keeps running, and a `RuntimeWarning` says so. A
 handler set with `loop.add_signal_handler` (hypercorn) is left alone, with a
-`RuntimeWarning`: await `app.close_connections()` in hypercorn's `shutdown_trigger`.
-On Python 3.12.1+ hypercorn 0.18 otherwise never stops while a client stays connected.
+`RuntimeWarning`. On Python 3.12.1+ hypercorn 0.18 never stops while a client stays
+connected; start it from Python with the helper:
+
+```python
+import asyncio
+
+from hypercorn.config import Config
+from lauren.servers import serve_hypercorn   # hypercorn is imported when it is called
+
+config = Config()
+config.bind = ["0.0.0.0:8000"]
+config.graceful_timeout = 20                 # seconds for requests that may finish (default 3)
+asyncio.run(serve_hypercorn(app, config, shutdown_delay=5))
+```
+
+`await serve_hypercorn(app, config=None, *, shutdown_delay=0.0, signals=(SIGINT, SIGTERM))`
+— first signal: `begin_draining()`, `shutdown_delay`, `app.close_connections()`,
+hypercorn stops accepting, open requests get `config.graceful_timeout` seconds and are
+then cancelled, `app.shutdown()` runs. A second signal skips the waiting and cancels
+open requests at once. `config.max_requests` stops it the same way. One process; `app`
+must be the Lauren app itself. Without hypercorn installed it raises `ImportError`.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
 server already delivers SIGTERM to the lifespan protocol, so you typically
@@ -4965,7 +4991,7 @@ apps (each with its own setting) are included.
   `begin_draining()` alone they are still accepted.
 * uvicorn closes WebSockets itself (`1012`) before it sends `lifespan.shutdown`:
   use `install_signal_handlers(app, hand_over=True)` there, or await
-  `app.close_connections()` in your own runner or hypercorn's `shutdown_trigger`.
+  `app.close_connections()` in your own runner (`serve_hypercorn` does it for hypercorn).
 
 ```python run
 from lauren import LaurenFactory, WsShutdown, module, on_message, ws_controller
@@ -5010,9 +5036,10 @@ off. One with `on_shutdown="end"` ends between two events instead: the producer 
   `EventSource` retries after that, but not after an error status.
 * uvicorn and hypercorn wait for open responses before `lifespan.shutdown`, so one
   event stream keeps them running. Use `install_signal_handlers(app,
-  hand_over=True)`, or await `app.close_connections()` before the server stops; both
-  end WebSockets too. Neither waits for streams that may finish: uvicorn does, up to
-  its `timeout_graceful_shutdown`.
+  hand_over=True)` or `serve_hypercorn(app, config)`, or await
+  `app.close_connections()` before the server stops; all
+  end WebSockets too. Streams that may finish still hold the server up: uvicorn until
+  its `timeout_graceful_shutdown`, `serve_hypercorn` until `config.graceful_timeout`.
 * With `debug=` the log names each route whose event stream was cut off without a setting.
 
 ```python run
@@ -5848,7 +5875,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/", recovery=None)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6506,6 +6533,22 @@ app = LaurenFactory.create(AppModule)
   handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
+
+**Connection state recovery.** `@socketio_controller(path, recovery=SocketIORecovery())`
+(from `lauren.socketio`; off by default; per namespace) restores a client that lost its
+connection: `sid`, `conn.websocket.state`, Channels topics (policies are asked again),
+`BroadcastGroup` groups and the missed events, in order. `conn.recovered` is then `True`
+in the `connect` handler, which runs either way, like the client's `socket.recovered`.
+
+* Limits: `max_disconnection=120.0` seconds, `max_events=500` and `max_bytes=256_000` per
+  client (kept for connected clients too), `max_sessions=10_000` absent clients.
+* A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
+  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
+  handle `conn.recovered == False`.
+* Guards run again. Presence is not restored: track it in `connect`.
+* Events without an acknowledgement carry an offset as an extra last argument. `pid` and
+  `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
+* A path that serves only `/` then waits for the client's `CONNECT`.
 
 JS client::
 
@@ -7661,7 +7704,7 @@ A `304` keeps `ETag`, `Last-Modified`, `Cache-Control`, `Expires`, `Vary`, `Cont
 
 ### `Response.file` — length, validators, ranges, dispositions
 
-`await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=65536, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` returns a `FileResponse` (`path`, `size`) built from **one non-blocking `stat`**: `Content-Length`, a strong stat-based `ETag` (`etag="weak"`, `False`, or a callable `(path, stat) -> str` for a content hash), `Last-Modified`, `Accept-Ranges: bytes`, `Cache-Control: max-age=<max_age>`. A conditional request is a `304` before the file is opened; `HEAD` never opens it. A `GET` with one `Range` (`bytes=0-499`, `500-`, `-500`; overlapping ranges merge) is a `206` with `Content-Range`; an unsatisfiable one is a `416` with `Content-Range: bytes */size`; `If-Range` (strong tag or the exact date) that no longer matches, another unit or bad syntax get the full `200`. Several ranges (`bytes=0-99,200-299`) left after merging are a `206` with `Content-Type: multipart/byteranges; boundary=...`: one part per range in request order, each with `Content-Range` and the file's `Content-Type`, and no top-level `Content-Range`. They get the full `200` instead when the parts would be at least as large as the file, when the header lists more than 50 ranges, or when the file has a `Content-Encoding` (precompressed static files; a single range of those is still a `206`). When the server advertises the ASGI `http.response.pathsend` extension an untouched full-file `200` is handed to it by path.
+`await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=262144, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` returns a `FileResponse` (`path`, `size`) built from **one non-blocking `stat`**: `Content-Length`, a strong stat-based `ETag` (`etag="weak"`, `False`, or a callable `(path, stat) -> str` for a content hash), `Last-Modified`, `Accept-Ranges: bytes`, `Cache-Control: max-age=<max_age>`. A conditional request is a `304` before the file is opened; `HEAD` never opens it. A `GET` with one `Range` (`bytes=0-499`, `500-`, `-500`; overlapping ranges merge) is a `206` with `Content-Range`; an unsatisfiable one is a `416` with `Content-Range: bytes */size`; `If-Range` (strong tag or the exact date) that no longer matches, another unit or bad syntax get the full `200`. Several ranges (`bytes=0-99,200-299`) left after merging are a `206` with `Content-Type: multipart/byteranges; boundary=...`: one part per range in request order, each with `Content-Range` and the file's `Content-Type`, and no top-level `Content-Range`. They get the full `200` instead when the parts would be at least as large as the file, when the header lists more than 50 ranges, or when the file has a `Content-Encoding` (precompressed static files; a single range of those is still a `206`). When the server advertises the ASGI `http.response.pathsend` extension an untouched full-file `200` is handed to it by path. A file that changed between that `stat` and the read is sent whole as it is now, with its own length and validators (a custom `ETag` is dropped); one that is gone is an empty `404`, and one that cannot be opened or read (first chunk) a logged `500` that a global exception handler can replace. `chunk_size` is read per trip to a worker thread and is the memory one response holds; a file that fits takes one trip.
 
 `Content-Disposition` follows RFC 6266 / 8187: a plain ASCII name is `filename="a.txt"`; anything else (quotes, `%`, accents, CJK, emoji) adds an ASCII fallback plus `filename*=UTF-8''...`, so any Unicode name downloads with a `200` (it used to be a `500`). A control character in `filename` raises `ValueError`. A missing path or a directory still raises `FileNotFoundError`.
 
@@ -7706,7 +7749,7 @@ from lauren.static_files import StaticFilesModule
 class AssetsModule: ...
 ```
 
-`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn")`.
+`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn", cache=None)`.
 Files are **streamed** (never read whole into memory) as a `FileResponse`
 (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)):
 `Content-Length`, a stat-based `ETag` and `Last-Modified`, `Accept-Ranges`,
@@ -7722,6 +7765,7 @@ or a `\` detour is judged like its `/` form); missing file → empty 404.
 - `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
 - `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
 - `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
+- `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. Same headers, `304` and ranges. Off by default.
 - `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
 
 **Dotfiles are not served by default:** any path segment starting with `.`

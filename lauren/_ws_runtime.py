@@ -1987,6 +1987,8 @@ async def _serve_shared(
         connection=connection,
     )
     app._ws_open.add(ws)
+    if shared.endpoint.forget is not None:
+        app._ws_open.forget_at_shutdown(shared.endpoint.forget)
     stop = asyncio.Event()
     session = shared.endpoint.connect(ws, serve, stop)
     ws._protocol = session
@@ -2195,6 +2197,7 @@ async def _heartbeat_loop(
                 await asyncio.wait_for(ack.wait(), timeout)
             except asyncio.TimeoutError:
                 if not ws._busy:
+                    ws._lost = True
                     await ws.close(code=1001, reason="heartbeat_timeout")
                     if stop is not None:
                         stop.set()

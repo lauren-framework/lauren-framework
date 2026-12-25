@@ -631,6 +631,10 @@ class WebSocket(UrlAccess):
         self._ending: tuple[int, str] | None = None
         #: Called when the server starts to end the connection (:meth:`_end`, :meth:`close`).
         self._on_ending: Callable[[], None] | None = None
+        #: The peer went away, or stopped answering heartbeats; the server did not decide to close.
+        self._lost = False
+        #: Keeps what the client misses until it reconnects (``lauren._socketio_recovery.Recovery``).
+        self._recovery: Any = None
         #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
         self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
@@ -809,6 +813,7 @@ class WebSocket(UrlAccess):
         mtype = msg.get("type")
         if mtype == "websocket.disconnect":
             code = msg.get("code", 1005)
+            self._lost = True
             self._state_code = self.STATE_CLOSED
             self.close_code = code
             raise WebSocketDisconnect(f"peer closed: {code}", close_code=code)
@@ -1095,6 +1100,8 @@ class BroadcastGroup:
         self._members: dict[str, set[WebSocket]] = {}
         #: The groups of each member, so a disconnect does not scan every group.
         self._joined: dict[WebSocket, set[str]] = {}
+        #: Members that lost their connection and may come back to their groups.
+        self._away: dict[str, set[WebSocket]] = {}
         self._lock = asyncio.Lock()
 
     # -- Membership -------------------------------------------------------
@@ -1103,7 +1110,9 @@ class BroadcastGroup:
         """Add ``ws`` to ``group``. Idempotent; a no-op once ``ws`` has disconnected."""
         async with self._lock:
             add_hook = getattr(ws, "_add_close_hook", None)
-            if add_hook is not None and not add_hook(self, lambda: self.unsubscribe_all(ws)):
+            if add_hook is not None and not add_hook(
+                self, lambda: self.unsubscribe_all(ws) if ws._recovery is None else self._disconnected(ws)
+            ):
                 return
             self._members.setdefault(group, set()).add(ws)
             self._joined.setdefault(ws, set()).add(group)
@@ -1137,6 +1146,27 @@ class BroadcastGroup:
             for group in tuple(self._joined.get(ws, ())):
                 self._discard(group, ws)
 
+    async def _disconnected(self, ws: WebSocket) -> None:
+        """Close hook of a member: it leaves its groups, or keeps its places while it may come back."""
+        recovery = ws._recovery
+        if not recovery.away:
+            await self.unsubscribe_all(ws)
+            return
+        async with self._lock:
+            groups = tuple(self._joined.get(ws, ()))
+            for group in groups:
+                self._discard(group, ws)
+                self._away.setdefault(group, set()).add(ws)
+        if groups:
+            recovery.parked.append(_ParkedGroups(self, ws, groups))
+
+    def _drop_away(self, group: str, ws: WebSocket) -> None:
+        bucket = self._away.get(group)
+        if bucket is not None:
+            bucket.discard(ws)
+            if not bucket:
+                del self._away[group]
+
     # -- Fan-out ----------------------------------------------------------
 
     async def broadcast(
@@ -1160,6 +1190,10 @@ class BroadcastGroup:
         """
         async with self._lock:
             targets = list(self._members.get(group, ()))
+            away = list(self._away.get(group, ())) if self._away else ()
+        for ws in away:
+            if ws is not exclude:
+                await ws._recovery.send_late(message)
         if not targets:
             return 0
         sent = 0
@@ -1178,6 +1212,9 @@ class BroadcastGroup:
                     await ws.send_json(message)
                 sent += 1
             except Exception:
+                recovery = getattr(ws, "_recovery", None)
+                if recovery is not None and await recovery.send_late(message):
+                    continue  # its client gets the message when it is back
                 # The sender errored — likely a closed socket. Collect
                 # for post-loop eviction (so we don't mutate the group
                 # while iterating) and continue.
@@ -1198,6 +1235,25 @@ class BroadcastGroup:
 
     def member_count(self, group: str) -> int:
         return len(self._members.get(group, ()))
+
+
+class _ParkedGroups:
+    """The groups of a client that is away (see ``lauren._socketio_recovery.ParkedRooms``)."""
+
+    def __init__(self, rooms: BroadcastGroup, ws: WebSocket, groups: tuple[str, ...]) -> None:
+        self._rooms = rooms
+        self._ws = ws
+        self._groups = groups
+
+    async def resume(self, ws: WebSocket) -> None:
+        for group in self._groups:
+            await self._rooms.subscribe(group, ws)
+            # Never in neither set; in both, a broadcast would reach the client twice.
+            self._rooms._drop_away(group, self._ws)
+
+    def drop(self) -> None:
+        for group in self._groups:
+            self._rooms._drop_away(group, self._ws)
 
 
 # ---------------------------------------------------------------------------

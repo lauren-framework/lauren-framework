@@ -9,6 +9,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `StaticFilesModule.for_root(cache=StaticFileCache(...))` keeps small static files in memory. `max_bytes` bounds the
+  memory, and `check_interval` how long a change can go unnoticed (one second by default). Off by default
+  (`docs/guides/proxy-and-static-files.md`).
 - `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
   `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
   from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
@@ -36,6 +39,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   startup.
   At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
   their namespaces.
+- Socket.IO connection state recovery (`docs/guides/socketio.md`), off by default:
+  `@socketio_controller(path, recovery=SocketIORecovery())`. A client that lost its connection for up to
+  `max_disconnection` seconds gets back its `sid`, state, rooms and the events it missed, and `conn.recovered` is
+  `True`. What is kept is limited by `max_events`, `max_bytes` and `max_sessions`, in one process. Guards run again, and
+  a client with other credentials, or one that would miss something, gets a plain new connection.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -58,9 +66,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   finish until `drain_timeout`, as before. `stream_shutdown=StreamShutdown(event_streams="end", grace=5.0, spread=0.0)`
   chooses it for all event streams, and sets the pace. `channels.stream()` responses, which already ended at shutdown,
   follow that pace too (`docs/guides/server-sent-events.md`).
+- `lauren.servers.serve_hypercorn(app, config, shutdown_delay=0.0)` runs an app under hypercorn and stops it gracefully:
+  WebSockets and endless streams are ended first, other requests have `config.graceful_timeout` seconds, and a second
+  signal skips the waiting. On Python 3.12.1 and newer, hypercorn alone waits for open connections without a limit.
+  hypercorn stays an optional dependency (`docs/guides/websockets.md`).
 - `client.shutdown(drain_timeout=10.0)` on `TestClient` and `AsyncTestClient` shuts the app down while WebSockets and
   streams are open, to test `@on_disconnect` and stream cleanup. `ws.wait_closed()` returns the close code, and
   `response.aborted` tells a stream that was cut off from a completed one (`docs/guides/testing.md`).
+- `client.shutdown(server="uvicorn")` imitates uvicorn without `install_signal_handlers(hand_over=True)`: it closes every
+  WebSocket with `1012` and waits for open responses before the app hears of the shutdown.
 - `app.close_connections()` ends WebSocket connections and these streams before the server stops. uvicorn and hypercorn
   wait for open responses before they send `lifespan.shutdown`, so one open feed kept them running.
   `install_signal_handlers(app, hand_over=True)` calls it.
@@ -74,6 +88,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `response.aborted` of the test clients is `True` whenever the body was not completed, also when the producer failed
+  midway or sent less than its `Content-Length`; `raise_for_status()` then raises. Such a response used to look complete.
+- Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
+  three. `Response.file` reads 256 KiB at a time instead of 64 KiB, which is also what one response holds in memory;
+  `chunk_size=` still sets it. Under Uvicorn, a 50 MB file costs about 70 % less CPU time and a 1 KB file about a third less.
 - JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
   them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
   built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
@@ -164,6 +183,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
+  and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
+  gone by then is a `404`, and one that cannot be opened or read a logged `500`, instead of a broken response
+  (`docs/guides/file-responses.md`).
+- The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
+  item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
+- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
+  because the server answered its `CONNECT` packet a second time.
+- User input in a cookie can no longer add attributes to it, such as `Domain`. `with_cookie` and `delete_cookie` raise
+  `ValueError` for a `;` in the value, path or domain, for `=`, `;` or whitespace in the name, for an empty name, a
+  `max_age` that is not a whole number and an unknown `same_site`. A `SessionConfig` with such a cookie name, path or
+  domain fails at startup (`docs/core-concepts/request-response.md`).
 - Whether a strict Pydantic model accepts a JSON body no longer depends on `msgspec` being installed. JSON has no dates,
   so a `strict=True` model (or field) now takes the JSON form of `date`, `datetime`, `time`, `timedelta`, `Decimal`,
   `UUID`, enums, `bytes`, sets, tuples and non-string dict keys, as `model_validate_json` does. For apps without
@@ -176,10 +207,6 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
 - Strict Pydantic models take the JSON form of dates, UUIDs, enums, sets, ... from WebSocket messages too, also inside
   unions, lists and dataclasses. Such messages were refused before, whatever was installed.
-- The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
-  item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
-- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
-  because the server answered its `CONNECT` packet a second time.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client

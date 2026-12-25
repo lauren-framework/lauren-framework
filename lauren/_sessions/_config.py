@@ -18,6 +18,7 @@ from typing import Any, Sequence
 from .._config._secret import Secret
 from .._stores._protocol import Store
 from ..exceptions import SessionConfigError
+from ..types import Response
 from ._adapters import adapt_revocation_store, adapt_session_store
 from ._revocation import RevocationStore
 from ._serializer import JSONSessionSerializer, SessionSerializer
@@ -147,6 +148,13 @@ def resolve_session_config(config: SessionConfig) -> ResolvedSessionConfig:
             cookie_name=name,
             secure=config.secure,
         )
+
+    try:
+        Response(b"").with_cookie(name, "", path=config.path, domain=config.domain)
+    except ValueError as exc:
+        raise _fail(
+            f"invalid session cookie: {exc}", cookie_name=name, path=config.path, domain=config.domain
+        ) from exc
 
     # --- lifetimes ---------------------------------------------------
     for label, value in (("max_age", config.max_age), ("idle_timeout", config.idle_timeout)):

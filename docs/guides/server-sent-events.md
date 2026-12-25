@@ -263,7 +263,7 @@ app = LaurenFactory.create(AppModule, stream_shutdown=StreamShutdown(event_strea
 A stream that is to end and starts during the shutdown, or has no first item yet, answers with an empty `200`. `EventSource` retries after that, but gives up for good after an error status.
 
 !!! warning "The server waits for open streams"
-    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `await app.close_connections()` in hypercorn's `shutdown_trigger`. Both also close WebSockets. They only end the streams that are to end: uvicorn still waits for the others, up to `--timeout-graceful-shutdown`. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
+    uvicorn and hypercorn send `lifespan.shutdown` only after every response has ended, so one open event stream keeps them running. uvicorn waits without a limit unless you set `--timeout-graceful-shutdown`. End the streams before the server stops: `install_signal_handlers(app, hand_over=True)` under uvicorn, `serve_hypercorn(app, config)` for hypercorn. Both also close WebSockets. They only end the streams that are to end: uvicorn still waits for the others, up to `--timeout-graceful-shutdown`. See [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first).
 
 ## Heterogeneous vs typed streams
 
