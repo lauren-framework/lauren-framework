@@ -23,6 +23,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts. Not affected were
   `Json[Model]`, implicit model bodies and `stdlib_models="enforce"`. `stdlib_models="legacy"` still checks nothing
   inside such types.
+- The same goes for models inside types lauren itself cannot validate: `deque`, `Iterable`, `Collection`,
+  `OrderedDict` and `defaultdict` of models, generic dataclasses such as `Page[Model]`, and dataclasses with a model
+  beside a field of an unsupported type. Not checked are models that only another library's or your own container type
+  holds (`MyBox[Model]`), and models in a union with a type that nobody can validate (`Model | MyClass`). At startup the
+  log names every parameter of such a type with the words "is not validated natively"; `stdlib_models="enforce"` refuses
+  to start with one.
+- Values nested so deeply that the check hits Python's recursion limit are refused with a `422`: in bodies where unions
+  with a model stand in each other from about 150 levels, and in WebSocket payloads and stream items that Pydantic does
+  not validate. Such a value cannot be judged, and accepting it would let a client switch the check off. Other bodies are
+  checked at any depth.
 - Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
   `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
   logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
