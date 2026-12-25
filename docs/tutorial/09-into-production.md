@@ -114,6 +114,9 @@ granian --interface asgi hero_hq.main:app --host 0.0.0.0 --port 8000
 hypercorn hero_hq.main:app --bind 0.0.0.0:8000
 ```
 
+With WebSockets or endless streams, a server needs a hint to stop gracefully: see
+[Servers that close the connections first](../guides/websockets.md#servers-that-close-the-connections-first).
+
 !!! danger "💥 Villainous Pitfall"
     With multiple workers, your `SINGLETON`s are per-*worker*, not per-*cluster*. The
     in-memory `HeroRepository`, `MissionLog`, and the default session store each live in one

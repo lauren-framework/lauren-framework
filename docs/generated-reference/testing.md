@@ -34,7 +34,7 @@ attaches it to that client's loop (it shares the lifecycle, like
 #### `TestClient.shutdown`
 
 ```python
-def shutdown(self, drain_timeout: float = 10.0) -> None
+def shutdown(self, drain_timeout: float = 10.0, server: Literal['uvicorn'] | None = None) -> None
 ```
 
 Shut the app down while WebSockets and streams of this client are still open.
@@ -42,8 +42,16 @@ Shut the app down while WebSockets and streams of this client are still open.
 Runs ``app.shutdown(drain_timeout=...)`` as a server does when it stops, and
 returns when that is done. The open sessions then show what clients see:
 :meth:`WebSocketSession.wait_closed` gives the close code, and a stream can be
-read to its end (it goes on arriving meanwhile, however long). ``response.aborted`` is ``True`` afterwards when
-``drain_timeout`` cut the stream off, ``False`` when it was completed.
+read to its end (it goes on arriving meanwhile, however long).
+``response.aborted`` is ``True`` afterwards when ``drain_timeout`` cut the stream
+off, ``False`` when it was completed.
+
+``server="uvicorn"`` first does what uvicorn does on SIGTERM when the app has not
+installed ``install_signal_handlers(hand_over=True)``: it closes every WebSocket
+with code ``1012`` itself, and waits for the open responses. The app hears of the
+shutdown only then, so ``ws_shutdown=`` and ``on_shutdown="end"`` come too late.
+A response still open after ``drain_timeout`` seconds is cut off, as with
+uvicorn's ``--timeout-graceful-shutdown``; without that, uvicorn waits forever.
 
 Call it once, inside the blocks of the connections; leaving the client's own
 block then has nothing left to shut down.
