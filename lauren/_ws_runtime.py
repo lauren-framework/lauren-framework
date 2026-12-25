@@ -29,6 +29,7 @@ surface (decorators, :class:`WebSocket`, :class:`BroadcastGroup`).
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect as _inspect
 import logging as _stdlib_logging
 import time as _time
@@ -1817,31 +1818,78 @@ class _Reader:
     :class:`WebSocketDisconnect`, as ``ws.receive()`` does.
     """
 
-    __slots__ = ("_ws", "_stop", "_idle", "_stopper")
+    __slots__ = ("_ws", "_idle", "_stopper", "_wake", "_deadline", "_timer")
 
     def __init__(self, ws: WebSocket, stop: asyncio.Event, idle_timeout: float | None) -> None:
         self._ws = ws
-        self._stop = stop
         self._idle = idle_timeout
         self._stopper: asyncio.Future[Any] = asyncio.ensure_future(stop.wait())
+        self._stopper.add_done_callback(self._rouse)
+        #: What ``next`` waits on: resolved by an arrived message, ``stop`` or the idle timer.
+        self._wake: asyncio.Future[None] | None = None
+        self._deadline = 0.0
+        #: One timer serves every wait: when it fires early for the current one, it is set again.
+        self._timer: asyncio.TimerHandle | None = None
 
     async def next(self) -> Any:
-        receiving = asyncio.ensure_future(self._ws.receive())
+        if self._stopper.done():
+            return None
+        # The message is received in a task of its own: a timeout that races an arriving
+        # message only wakes this one, and finds the message there.
+        receiving = start_task(self._ws.receive())
+        if receiving.done():
+            return receiving.result()
+        loop = asyncio.get_running_loop()
+        self._wake = wake = loop.create_future()
+        # Bound to this wait: run late, it must not wake the next one.
+        receiving.add_done_callback(functools.partial(self._resolve, wake))
+        if self._idle is not None:
+            self._deadline = loop.time() + self._idle
+            if self._timer is None:
+                self._timer = loop.call_at(self._deadline, self._check_idle)
         try:
-            done, _ = await asyncio.wait(
-                {receiving, self._stopper}, timeout=self._idle, return_when=asyncio.FIRST_COMPLETED
-            )
+            await wake
+            if not receiving.done() and not self._stopper.done():
+                await asyncio.sleep(0)  # timed out: a message arriving this very moment still counts
         except BaseException:
             receiving.cancel()
             raise
-        if receiving in done:
+        finally:
+            self._wake = None
+        if receiving.done():
             return receiving.result()
         receiving.cancel()
         await asyncio.gather(receiving, return_exceptions=True)
-        return None if self._stopper in done else _IDLE
+        if self._stopper.done():
+            return None
+        if not receiving.cancelled() and receiving.exception() is None:
+            return receiving.result()  # it arrived after all
+        return _IDLE
+
+    @staticmethod
+    def _resolve(wake: asyncio.Future[None], _done: Any) -> None:
+        if not wake.done():
+            wake.set_result(None)
+
+    def _rouse(self, _done: Any = None) -> None:
+        if self._wake is not None:
+            self._resolve(self._wake, _done)
+
+    def _check_idle(self) -> None:
+        self._timer = None
+        if self._wake is None:
+            return  # a frame is being handled: the next wait sets a new timer
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._deadline:
+            self._timer = loop.call_at(self._deadline, self._check_idle)
+        else:
+            self._rouse()
 
     def close(self) -> None:
         self._stopper.cancel()
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
 
 
 async def _heartbeat_loop(

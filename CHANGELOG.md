@@ -86,12 +86,23 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   the next frame is read, so a `$cancel` sent right behind such a frame finds nothing to cancel. Order, limits,
   `send_timeout`, slow-consumer handling and shutdown are unchanged, and an idle connection still holds no writer task.
 
+- WebSocket connections with `WsLimits(idle_timeout=...)`, or whose protocol waits for heartbeat acknowledgements
+  (Socket.IO), cost less CPU per message: one timer and one future replace an `asyncio.wait` per frame. Median of 12
+  interleaved runs of `benches/ws_throughput.py` with an idle timeout, Python 3.13 (8 runs on 3.11):
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | the frame arrives while the server waits for it | 26.7 us | 17.4 us | -35% | 29.4 us | 18.7 us | -36% |
+  | the frame is already there | 23.0 us | 9.0 us | -61% | 24.7 us | 16.2 us | -34% |
+
 ### Fixed
 
 - A gateway with `WsConcurrency(ordering_key=...)` kept a lock for every key a client had used until the connection
   closed, so a client sending ever new keys grew the server's memory. A lane now ends with its last frame.
 - With `WsConcurrency`, `$cancel` for a `ref` that the client had reused while its first frame was still running could
   cancel the second frame too and leave the first one unanswered. It now cancels the older frame only.
+- A WebSocket frame that arrived at the very moment `idle_timeout` ran out was dropped and the connection closed. It
+  is now handled, and the connection stays open.
 - `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
   `asyncio.eager_task_factory`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
