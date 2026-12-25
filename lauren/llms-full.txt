@@ -6779,6 +6779,8 @@ Two mechanisms, both automatic once enabled:
   rejected (works for the cookie store *and* server-side stores). Ids are compared
   as text (`42` and `"42"` are the same user); `None` raises `TypeError`. A store of
   your own must convert ids with `str()` in `revoke_user` and `user_cutoff`.
+  To keep this device logged in, call `session.regenerate_id()` after
+  `revoke_user()` (not with a revocation store of your own class: pass a `Store`).
 
 `InMemoryRevocationStore(*, max_entries=100_000, sweep_interval=60.0, clock=None)`
 is the dev default: TTL-pruned and bounded (an entry evicted beyond

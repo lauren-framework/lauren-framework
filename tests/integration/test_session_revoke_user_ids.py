@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -36,8 +37,11 @@ stores = pytest.mark.parametrize("make", REVOCATION_STORES.values(), ids=REVOCAT
 @pytest.mark.parametrize("session_store", [InMemorySessionStore, SignedCookieSessionStore])
 @pytest.mark.parametrize("user_id", ["u-42", "42", 42, 0, -1, True])
 def test_log_out_everywhere_as_in_the_guide(
-    user_id: Any, session_store: Any, make: Callable[[], Any]
+    user_id: Any, session_store: Any, make: Callable[[], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
     @controller("/s")
     class Api:
         @post("/login")
@@ -63,6 +67,7 @@ def test_log_out_everywhere_as_in_the_guide(
         phone.post("/s/login")
         laptop.post("/s/login")
         assert laptop.get("/s/").json() == {"user_id": user_id}
+        now[0] += 1  # a coarse system clock may not tell the login from the revocation
         phone.post("/s/everywhere")
         assert laptop.get("/s/").json() == {"user_id": None}
 

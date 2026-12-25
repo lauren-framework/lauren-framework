@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextvars import ContextVar
 from typing import Callable, ClassVar, Protocol, runtime_checkable
 
 from .._stores._memory import DEFAULT_MAX_ENTRIES, TTLMap
@@ -38,6 +39,22 @@ def user_key(user_id: object) -> str:
     if user_id is None:
         raise TypeError("a user id is required to log a user out everywhere; got None")
     return str(user_id)
+
+
+#: The cutoffs the current request has set: user -> (the cutoff before that, its own). Two requests
+#: can overlap, and only its own ``revoke_user()`` may spare a session (see ``_SessionEngine``).
+own_cutoffs: ContextVar[dict[str, tuple[float | None, float]] | None] = ContextVar(
+    "lauren_own_cutoffs", default=None
+)
+
+
+def note_own_cutoff(key: str, previous: float | None, cutoff: float) -> None:
+    own = own_cutoffs.get()
+    if own is None:
+        return
+    if key in own and previous == own[key][1]:  # nobody else in between
+        previous = own[key][0]
+    own[key] = (previous, cutoff)
 
 
 @runtime_checkable
@@ -124,6 +141,8 @@ class InMemoryRevocationStore:
         at = cutoff if cutoff is not None else time.time()
         key = user_key(user_id)
         with self._lock:
+            entry = self._users.get(key, self._users.clock())
+            note_own_cutoff(key, None if entry is None else entry[0], at)
             self._put(self._users, key, at, ttl)
 
     async def user_cutoff(self, user_id: str) -> float | None:
