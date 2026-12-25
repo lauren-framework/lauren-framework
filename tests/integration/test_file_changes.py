@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import logging
 import os
 import threading
+from io import FileIO
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from lauren import LaurenFactory, Request, Response, controller, get, middleware, module, use_middlewares
+from lauren import (
+    LaurenFactory,
+    Request,
+    Response,
+    controller,
+    exception_handler,
+    get,
+    middleware,
+    module,
+    use_middlewares,
+)
 from lauren._http import _file_body
 from lauren._http._file_body import CHUNK_SIZE, FileBody, FileChangedError
 from lauren.testing import TestClient
@@ -93,6 +106,96 @@ def test_a_file_that_is_gone_is_a_404(tmp_path: Path) -> None:
     for name in ("etag", "last-modified", "cache-control", "content-disposition", "accept-ranges"):
         assert response.header(name) is None, name
     assert response.header("x-kept") == "1"
+
+
+def _failing_file(monkeypatch: pytest.MonkeyPatch, error: OSError, *, in_read: bool) -> None:
+    """Make opening the file of a response, or its first read, raise ``error``."""
+
+    class Unreadable(FileIO):
+        def read(self, size: int = -1, /) -> bytes:
+            raise error
+
+    def fail(path: str, *args: Any, **kwargs: Any) -> FileIO:
+        if in_read:
+            return Unreadable(path)
+        raise error
+
+    monkeypatch.setattr(_file_body, "open", fail, raising=False)
+
+
+def _os_error(number: int) -> OSError:
+    return OSError(number, os.strerror(number))
+
+
+@pytest.mark.parametrize("in_read", [False, True], ids=["open", "first read"])
+@pytest.mark.parametrize("asked", [None, "bytes=0-9"])
+@pytest.mark.parametrize("number", [errno.EACCES, errno.EMFILE, errno.EIO])
+def test_a_file_that_cannot_be_read_is_a_logged_500(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    number: int,
+    asked: str | None,
+    in_read: bool,
+) -> None:
+    client = _client(tmp_path / "a.txt", lambda: None, max_age=3600)
+    _failing_file(monkeypatch, _os_error(number), in_read=in_read)
+    response = client.get("/", headers={"range": asked} if asked else {})
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+    assert response.header("content-length") == str(len(response.body))
+    assert str(response.header("content-type")).startswith("application/json")
+    for name in ("etag", "last-modified", "cache-control", "content-disposition", "content-range"):
+        assert response.header(name) is None, name
+    assert response.header("x-kept") == "1"  # a middleware's headers stay, such as those for CORS
+    logged = [r for r in caplog.records if r.levelno >= logging.ERROR and r.exc_info]
+    assert [type(r.exc_info[1]) for r in logged if r.exc_info] == [type(_os_error(number))]
+
+
+@pytest.mark.parametrize("number", [errno.ENOENT, errno.ENOTDIR, errno.EISDIR])
+def test_a_path_that_is_no_file_any_more_is_a_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    client = _client(tmp_path / "a.txt", lambda: None)
+    _failing_file(monkeypatch, _os_error(number), in_read=False)
+    response = client.get("/")
+    assert (response.status_code, response.body) == (404, b"")
+
+
+@pytest.mark.parametrize("page_is_readable", [True, False])
+def test_an_exception_handler_answers_for_a_file_that_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_is_readable: bool
+) -> None:
+    path, page = tmp_path / "a.txt", tmp_path / "error.txt"
+    path.write_bytes(OLD)
+    page.write_bytes(b"come back later")
+
+    @exception_handler(PermissionError)
+    async def unreadable(exc: PermissionError, request: Request) -> Response:
+        return (await Response.file(page)).with_status(503)
+
+    @controller("/")
+    class Files:
+        @get("/")
+        async def read(self) -> Response:
+            return await Response.file(path)
+
+    @module(controllers=[Files])
+    class App: ...
+
+    def fail(name: str, *args: Any, **kwargs: Any) -> FileIO:
+        if name == str(path) or not page_is_readable:
+            raise _os_error(errno.EACCES)
+        return FileIO(name)
+
+    monkeypatch.setattr(_file_body, "open", fail, raising=False)
+    client = TestClient(LaurenFactory.create(App, global_exception_handlers=[unreadable]))
+    response = client.get("/")
+    if page_is_readable:
+        assert (response.status_code, response.body) == (503, b"come back later")
+    else:
+        assert response.status_code == 500 and response.json()["error"]["code"] == "internal_error"
 
 
 def _body(path: Path, content: bytes, *pieces: Any, chunk_size: int = CHUNK_SIZE) -> FileBody:

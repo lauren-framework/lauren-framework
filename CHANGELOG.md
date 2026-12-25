@@ -165,7 +165,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
   and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
-  gone by then is a `404` instead of a broken response (`docs/guides/file-responses.md`).
+  gone by then is a `404`, and one that cannot be opened or read a logged `500`, instead of a broken response
+  (`docs/guides/file-responses.md`).
 - The producer of a `StreamingResponse[T]` is closed as soon as its response ends early. When the client left while an
   item was being sent, or for a `HEAD` request, its cleanup used to wait for the garbage collector.
 - The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,

@@ -174,15 +174,16 @@ class FileResponse(Response):
         The headers were made from an earlier ``stat``. If the file has changed
         since, the current one is sent whole with its own length and
         validators: ignoring ``Range`` is always allowed, while a slice could
-        mix two versions. If it is gone, the answer is a ``404``.
+        mix two versions. If it is gone, the answer is a ``404``. Any other error
+        in opening it or reading its first chunk is raised.
         """
         body = self._stream
         if not isinstance(body, FileBody):  # a middleware replaced it
-            return self._sent(self._status, self._headers, body)
+            return self
         try:
             opened = await body.open()
-        except FileNotFoundError:
-            return self._sent(404, self._headers_without(*_FILE_HEADERS), None)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):  # as ``Response.file`` sees it
+            return self._sent(404, self._other_headers(), None)
         if opened.changed is None:
             return self._sent(self._status, self._headers, opened)
         stat = opened.changed
@@ -197,6 +198,10 @@ class FileResponse(Response):
         if "last-modified" in self._headers:
             headers.set("last-modified", format_http_date(stat.st_mtime))
         return self._sent(200 if self._status == 206 else self._status, headers, opened)
+
+    def _other_headers(self) -> MutableHeaders:
+        """The headers that do not describe the file."""
+        return self._headers_without(*_FILE_HEADERS)
 
     def _headers_without(self, *names: str) -> MutableHeaders:
         return MutableHeaders._of([(k, v) for k, v in self._headers.raw() if k not in names])

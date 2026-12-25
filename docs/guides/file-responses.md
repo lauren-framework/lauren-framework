@@ -149,6 +149,11 @@ to in between, the current file is sent whole, with its own `Content-Length`,
 of your own is left out, because it named the old content. If the file is gone,
 the client gets an empty `404`.
 
+If the file cannot be opened or its first bytes cannot be read (no permission, too
+many open files, a disk error), the client gets a `500` and the error is logged.
+A global exception handler for `OSError` can answer instead. A later read error
+cuts the response off, because its headers have been sent.
+
 A file that is written to while it is being read can still arrive as a mix of
 both versions. Replace files atomically (write a temporary file, then
 `os.replace`) to rule that out.

@@ -187,6 +187,7 @@ from ..types import (
     DebugConfig,
     ExecutionContext,
     Headers,
+    MutableHeaders,
     Request,
     Response,
     ServerInfo,
@@ -3545,7 +3546,39 @@ class LaurenApp:
                     self._arena.release_request(request)
 
     async def _open_file(self, request: Request, response: FileResponse, ctx: Any) -> Response:
-        return await response._open()
+        """``response`` with its file open, or the error response when it cannot be read.
+
+        The error is handled like one from a global middleware: logged, and offered to the
+        global exception handlers. Headers that do not describe the file, such as those of a
+        CORS middleware, are kept.
+        """
+        try:
+            return await response._open()
+        except Exception as exc:
+            ctx._error = exc
+            request_cache: dict[type, Any] = {}
+            try:
+                error = await self._render_outer_error(
+                    exc,
+                    request=request,
+                    request_cache=request_cache,
+                    framework_values={Request: request, type(request): request},
+                    origin="reading the file of a response",
+                )
+            finally:
+                if request_cache:
+                    await self._finalize_request_scope(request_cache)
+            if isinstance(error, FileResponse):  # an exception handler's error page
+                try:
+                    error = await error._open()
+                except Exception as page_exc:
+                    self._log_unhandled(page_exc, request, origin="reading the file of an error response")
+                    error = self._internal_error_response(page_exc, request=request)
+            headers = MutableHeaders._of(error.headers.raw())
+            for name, value in response._other_headers().raw():
+                if name not in error.headers:
+                    headers.append(name, value)
+            return error._clone(headers=headers)
 
     async def _start_lazily(self) -> None:
         """Run :meth:`startup` once for a driver that never sent lifespan events.
