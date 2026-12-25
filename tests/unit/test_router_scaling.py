@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import sys
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -23,7 +24,8 @@ def _bytecodes(call: Callable[[], object]) -> int:
     """How many bytecode instructions ``call()`` executes: a number no other load on the machine changes.
 
     Counts the second call: the first one of a process also fills caches, and Python 3.12
-    reports instructions only after a frame has asked for them once.
+    reports instructions only after a frame has asked for them once. The garbage collector must not
+    run meanwhile: the weak references to what other tests left behind call back into Python code.
     """
     count = 0
 
@@ -33,7 +35,8 @@ def _bytecodes(call: Callable[[], object]) -> int:
         count += event == "opcode"
         return trace
 
-    previous = sys.gettrace()
+    previous, collecting = sys.gettrace(), gc.isenabled()
+    gc.disable()
     try:
         for _ in range(2):
             count = 0
@@ -43,6 +46,8 @@ def _bytecodes(call: Callable[[], object]) -> int:
             sys.settrace(None)
     finally:
         sys.settrace(previous)
+        if collecting:
+            gc.enable()
     return count
 
 
