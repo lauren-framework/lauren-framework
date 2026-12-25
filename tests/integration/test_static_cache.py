@@ -12,7 +12,6 @@ import pytest
 from lauren import LaurenFactory, module
 from lauren import _static_cache, _staticfiles
 from lauren.exceptions import StartupError
-from lauren.middlewares import compression
 from lauren.static_files import StaticFileCache, StaticFilesModule
 from lauren.testing import TestClient
 
@@ -95,13 +94,9 @@ def _headers(response: Any) -> list[tuple[str, str]]:
         {"accept-encoding": "gzip"},
     ],
 )
-@pytest.mark.parametrize("compressed", [False, True])
-def test_a_cached_file_is_answered_like_any_other(
-    site: Site, method: str, headers: dict[str, str], compressed: bool
-) -> None:
-    middlewares = [compression()] if compressed else []
-    plain = site.client(None, *middlewares).request(method, "/a.txt", headers=headers)
-    client = site.client(StaticFileCache(), *middlewares)
+def test_a_cached_file_is_answered_like_any_other(site: Site, method: str, headers: dict[str, str]) -> None:
+    plain = site.client(None).request(method, "/a.txt", headers=headers)
+    client = site.client()
     for _ in range(2):
         response = client.request(method, "/a.txt", headers=headers)
         assert (response.status_code, _headers(response)) == (plain.status_code, _headers(plain))

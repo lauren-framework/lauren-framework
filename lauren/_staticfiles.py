@@ -79,7 +79,7 @@ from urllib.parse import quote
 from ._http._encoding import accepted_codings
 from ._http._file import FileResponse
 from ._modules.configurable import ConfigurableModule, ModuleParts
-from ._static_cache import FileStore, Identity, StaticFileCache, identity, read_small_file
+from ._static_cache import FileStore, Identity, StaticFileCache, StoredFile, identity, read_small_file
 from .decorators import controller, get, module
 from .exceptions import StartupError
 from .extractors import Path as PathParam
@@ -359,7 +359,7 @@ async def _find(
         read = read_small_file(found.path, found.stat, store.options.max_file_size)
         if read is not None:
             content, keep = read
-            response._hold(content)
+            response._hold(content, StoredFile(store, current, content) if keep else None)
             if keep:
                 store.put(key, response, current, looked_at, key_size=len(relative) * 4)
         return response
