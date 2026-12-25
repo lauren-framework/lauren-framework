@@ -51,13 +51,16 @@ from .._optional import (
     prepare_scheduling,
     resolve_pagination as _resolve_pagination,
 )
+from .._encoders._models import model_json, models_json
 from ..serialization import (
     _ACTIVE_FALLBACK,
     JSON_FALLBACK_POLICIES,
     JSONEncoder,
     StdlibJSONEncoder,
     _FallbackPolicy,
+    dataclass_dict,
     get_active_encoder,
+    writes_plain_json,
 )
 from ..signals import (
     AppLifecycleState,
@@ -3884,21 +3887,23 @@ def _coerce_to_response(
     # serialized as strings automatically.
     if hasattr(value, "model_dump") and callable(getattr(value, "model_dump")):
         try:
+            if writes_plain_json(encoder) and (body := model_json(value)) is not None:
+                return Response(body, media_type="application/json")
             return Response.json(value.model_dump(mode="json"), encoder=encoder)
         except TypeError:
             pass  # fall through to generic JSON path
     # Sequence of Pydantic models (common: return list of DTOs).
     if isinstance(value, list) and value and all(hasattr(v, "model_dump") for v in value):
+        if writes_plain_json(encoder) and (body := models_json(value)) is not None:
+            return Response(body, media_type="application/json")
         return Response.json([v.model_dump(mode="json") for v in value], encoder=encoder)
     # Typed results are dataclasses: unwrap them before the dataclass branch.
     if isinstance(value, _RESULT_TYPES):
         return _coerce_result(value, encoder=encoder, coerce=_coerce_to_response)
     # Dataclass instance?
     try:
-        import dataclasses
-
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            return Response.json(dataclasses.asdict(value), encoder=encoder)
+        if hasattr(type(value), "__dataclass_fields__"):
+            return Response.json(dataclass_dict(value), encoder=encoder)
     except Exception:  # pragma: no cover - defensive
         pass
     if isinstance(value, (dict, list, int, float, bool)):
