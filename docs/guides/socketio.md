@@ -327,6 +327,89 @@ Two names map to lifecycle hooks rather than inbound events:
 
 Excess inbound args are silently dropped. Missing declared args are padded with `None`.
 
+**Annotations alone check nothing.** With `payload: dict` or `payload: ChatIn` the handler gets whatever the client sent.
+Mark a parameter with `Json[...]` to have it validated.
+
+### Validated arguments
+
+`Json[...]` works as in a [plain gateway](websockets.md): the argument is validated and converted before the handler runs.
+
+<!-- docs-contract: run -->
+```python
+import asyncio
+from dataclasses import dataclass
+
+from lauren import Json, LaurenFactory, module
+from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
+from lauren.testing import WsTestClient
+
+@dataclass
+class ChatIn:
+    room: str
+    text: str
+
+@socketio_controller("/socket.io/")
+class ChatGateway:
+    @on_socketio_event("chat")
+    async def chat(self, conn: SocketIOConnection, body: Json[ChatIn], reply_to: Json[int] | None) -> str:
+        return f"{body.room}: {body.text}"
+
+@module(controllers=[ChatGateway])
+class ChatModule: ...
+
+async def main() -> None:
+    async with WsTestClient(LaurenFactory.create(ChatModule)).connect("/socket.io/") as ws:
+        await ws.receive_text()  # the Engine.IO handshake
+        await ws.receive_text()  # the CONNECT answer
+        await ws.send_text('421["chat",{"room":"lobby","text":"hi"}]')
+        assert await ws.receive_text() == '431["lobby: hi"]'
+        await ws.send_text('422["chat",{"room":"lobby"}]')
+        assert (await ws.receive_text()).startswith('432[{"error":"validation error",')
+
+asyncio.run(main())
+```
+
+Any type that works in `Json[...]` elsewhere does here: Pydantic models, `msgspec.Struct`, dataclasses, `TypedDict`,
+unions, `Discriminated[...]`, lists, `bytes`. Each parameter is marked on its own, and the others keep getting what the
+client sent.
+
+| The client sends | The handler |
+|---|---|
+| A value that is not valid | Does not run |
+| Fewer arguments | Gets the parameter's default, or `None` for `Json[T] \| None`. Otherwise it does not run (issue type `missing`) |
+| More arguments | Runs; the surplus is dropped |
+| `null` or `undefined` (they arrive the same) | Runs only if the type allows `None`; a default is not used |
+
+**A refused event** is reported like a handler that raises, and the connection stays open:
+
+* With an acknowledgement callback, the callback gets
+  `{"error": "validation error", "code": "websocket_validation_error", "detail": {"event", "issues", "errors"}}`.
+* With or without one, the client gets an `error` event with `{"code", "message", "detail"}`.
+
+`detail.issues` lists the issues of all arguments. Each `loc` starts with the argument's position:
+`["args", 0, "text"]`. As for HTTP, the refused values themselves are only included in debug mode. If a validator breaks,
+the callback gets `{"error": "internal error"}` and the reason is only logged.
+
+```javascript
+socket.emit("chat", { room: "lobby" }, (answer) => {
+    if (answer?.error) console.log(answer.detail.issues);  // [{ loc: ["args", 0, "text"], type: "missing", ... }]
+});
+```
+
+Things to know:
+
+* `ValidationPolicy` applies as everywhere: by default, a dataclass or `TypedDict` value that only the stricter rules would
+  refuse is logged and accepted, and with `stdlib_models="enforce"` it is refused.
+* Strict Pydantic models take the JSON form of dates, UUIDs, ... An argument that contains binary data is not JSON, so there
+  a strict model needs native types: send the binary data as an argument of its own, or give the other fields
+  `Field(strict=False)`.
+* `"connect"` and `"disconnect"` carry no arguments, so `Json[...]` there fails startup. The client's `auth` payload is
+  `conn.auth`, which is not validated.
+* `Json[...]` on `*args` or a keyword-only parameter, with a name that cannot be resolved, or combined with a pipe or
+  `QueryField(...)`-style constraints also fails startup. Put constraints into the type.
+* The [AsyncAPI document](asyncapi.md) lists every event with a marked argument as the array
+  `[event, *arguments]`. Other events are not listed one by one.
+
 ### ACKs (automatic)
 
 Return a value from the handler and Lauren forwards it as the ACK args when the client
@@ -611,7 +694,8 @@ async def on_connect(self, conn: SocketIOConnection) -> None:
 ### Event handler errors
 
 Exceptions from event handlers (other than `"connect"`) are caught by the adapter. If
-the event had an ACK callback, the error is forwarded as `{"error": str(exc)}`. The
+the event had an ACK callback, the error is forwarded as `{"error": str(exc)}`. (For refused arguments see
+[Validated arguments](#validated-arguments).) The
 framework's `@on_error` hook on the underlying `@ws_controller` is not automatically
 fired — the Socket.IO adapter manages its own error lifecycle.
 

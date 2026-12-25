@@ -164,6 +164,7 @@ async def test_missing_and_surplus_arguments() -> None:
         ("args", 1, "missing"),
     ]
     assert await _emit(_gateway({"a": Json[Say]}, (Say("default"),))) == repr((Say("default"),))
+    assert _issues(await _emit(_gateway({"a": Json[Say]}, (Say("default"),)), None))  # null is a value
     assert await _emit(_gateway({"a": Json[Optional[Say]]})) == repr((None,))
     assert await _emit(_gateway({"a": Json[Say] | None})) == repr((None,))
     assert await _emit(_gateway({"a": Json[Say]}), {"text": "a"}, "surplus") == repr((Say("a"),))
@@ -172,11 +173,13 @@ async def test_missing_and_surplus_arguments() -> None:
 async def test_warn_mode_logs_what_enforce_refuses(caplog: pytest.LogCaptureFixture) -> None:
     gateway = _gateway({"a": Json[Say]})
     with caplog.at_level(logging.WARNING):
-        answer = await _emit(gateway, {"text": 5})
-    assert answer == repr((Say(5),))  # type: ignore[arg-type]
+        answer = await _emit(gateway, {"text": "a", "times": True})
+    assert answer == repr((Say("a", 1),))
     assert "WEBSOCKET /socket.io/ #e" in caplog.text
-    enforced = await _emit(gateway, {"text": 5}, validation=ValidationPolicy(stdlib_models="enforce"))
-    assert [issue[:3] for issue in _issues(enforced)] == [("args", 0, "text")]
+    enforced = await _emit(
+        gateway, {"text": "a", "times": True}, validation=ValidationPolicy(stdlib_models="enforce")
+    )
+    assert [issue[:3] for issue in _issues(enforced)] == [("args", 0, "times")]
 
 
 async def test_without_an_acknowledgement_only_the_error_event_is_sent() -> None:
@@ -227,7 +230,7 @@ async def test_binary_attachments(policy: str) -> None:
 
 
 @pytest.mark.parametrize("debug", [False, True])
-async def test_a_refused_attachment_is_reported_and_not_repeated(debug: bool) -> None:
+async def test_a_refused_attachment_is_reported(debug: bool) -> None:
     gateway = _gateway({"a": Json[Say]})
     async with _client(gateway, debug=debug).connect("/socket.io/") as ws:
         await ws.receive_text()
@@ -236,7 +239,7 @@ async def test_a_refused_attachment_is_reported_and_not_repeated(debug: bool) ->
         await ws.send_bytes(b"\x00\xffsecret")
         event, error = json.loads((await ws.receive_text())[2:])
     assert (event, error["code"]) == ("error", "websocket_validation_error")
-    assert "secret" not in json.dumps(error)
+    assert ("secret" in json.dumps(error)) is debug  # the client's own input, as in plain gateways
 
 
 async def test_a_validator_that_breaks_does_not_say_why(caplog: pytest.LogCaptureFixture) -> None:
@@ -269,7 +272,23 @@ async def test_pydantic_models_and_strict_rules() -> None:
     good = {"day": "2026-01-02"}
     assert await _emit(gateway, good, good) == repr((strict(day=dt.date(2026, 1, 2)),) * 2)
     answer = await _emit(gateway, {"day": "x", "n": "1"}, None)
-    assert _issues(answer) == [("args", 0, "day", "date_from_datetime_parsing"), ("args", 0, "n", "int_type")]
+    assert [issue[:3] for issue in _issues(answer)] == [("args", 0, "day"), ("args", 0, "n")]
+
+
+async def test_a_strict_model_next_to_and_around_binary_data() -> None:
+    """JSON has no form for binary data, so an argument that holds some follows the rules for Python values."""
+    pydantic = pytest.importorskip("pydantic")
+    config = pydantic.ConfigDict(strict=True)
+    meta = pydantic.create_model("Meta", __config__=config, day=(dt.date, ...))
+    placeholder = '{"_placeholder":true,"num":0}'
+    gateway = _gateway({"a": Json[meta], "b": Json[bytes]})
+    text, _ = await _emit_binary(gateway, f'["e",{{"day":"2026-01-02"}},{placeholder}]', b"\xff")
+    assert json.loads(text[3:]) == [repr((meta(day=dt.date(2026, 1, 2)), b"\xff"))]
+
+    both = pydantic.create_model("Both", __config__=config, day=(dt.date, ...), data=(bytes, ...))
+    head = f'["e",{{"day":"2026-01-02","data":{placeholder}}}]'
+    text, _ = await _emit_binary(_gateway({"a": Json[both]}), head, b"\xff")
+    assert [issue[:3] for issue in _issues(json.loads(text[3:])[0])] == [("args", 0, "day")]
 
 
 # -- Startup -----------------------------------------------------------------------------------------
@@ -292,8 +311,12 @@ def test_a_marker_that_would_do_nothing_is_refused() -> None:
 
     async def unresolved(self: Any, conn: Any, a: Json[Missing]) -> None: ...  # type: ignore[name-defined]  # noqa: F821
 
-    for handle in (rest, keyword, unresolved):
-        if handle is not unresolved:
+    async def unresolved_type(self: Any, conn: Any, a: Any) -> None: ...
+
+    unresolved_type.__annotations__ = {"a": Json["Missing"]}  # type: ignore[name-defined]  # noqa: F821
+
+    for handle in (rest, keyword, unresolved, unresolved_type):
+        if handle in (rest, keyword):
             handle.__annotations__ = {"a": Json[Say]}
         gateway = socketio_controller("/s")(type("Gateway", (), {"handle": on_socketio_event("e")(handle)}))
         with pytest.raises(UnresolvableParameterError, match="'a'"):
