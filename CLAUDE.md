@@ -106,7 +106,7 @@ lauren/                      — framework package
 ├── _trace.py                — W3C Trace Context (`TraceContext`: parse / child / to_headers) (private)
 ├── _discovery.py            — startup discovery pass over provider methods/classes (Phase 6a, private)
 ├── _discriminated.py        — Discriminated[A|B,"key"] runtime (detection, validation, OpenAPI)
-├── _encoders/               — optional encoder backends (pydantic)
+├── _encoders/               — optional encoder backends (pydantic); _models.py = pydantic models written straight to JSON when that yields the same bytes
 ├── _events/                 — application event bus: @on_event marker, handler plans + dispatch table, EventBus/EventPublisher
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`), `103 Early Hints` (`_early_hints`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule

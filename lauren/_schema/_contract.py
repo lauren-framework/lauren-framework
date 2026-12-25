@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, cast
 
+from .._encoders._models import writes_same_json
 from ._compiler import _Explicit
 from ._issues import MISSING, ValidationIssue, _Invalid, invalid, make_issue
 from ._nodes import (
@@ -457,6 +458,21 @@ class _Builder:
                 raise _Invalid(translate_pydantic(exc)) from None
             return dump(converted, mode="json", by_alias=True, warnings=False)
 
+        if cls is not None and not strict and writes_same_json(adapter.core_schema):
+            dump_json = adapter.dump_json
+
+            def project_json(value: Any) -> bytes | None:
+                if not isinstance(value, cls):
+                    return None
+                try:
+                    body = cast(bytes, dump_json(value, by_alias=True, warnings="error"))
+                except Exception:  # noqa: BLE001 — ``project`` decides what its failure means
+                    return None
+                # A root model may project to a bare string or ``None``, which are not JSON responses.
+                return body if body[:1] in (b"{", b"[") else None
+
+            #: The JSON of ``project(value)`` in one step, or ``None`` to call ``project``.
+            project.to_json = project_json  # type: ignore[attr-defined]
         return project
 
     def _msgspec(self, node: Node) -> Projector:

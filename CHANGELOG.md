@@ -48,6 +48,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- JSON request bodies and model responses cost less CPU, with the same bytes on the wire. A Pydantic model (or a list of
+  them) whose fields hold no floats or untyped values is written to JSON in one step (Pydantic 2.7+ and one of the
+  built-in encoders); dataclasses and `msgspec.Struct` values are converted faster; and `Json[...]` parameters look up
+  how to validate their type once instead of on every request.
 - `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
   used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request

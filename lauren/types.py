@@ -1785,16 +1785,19 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     app handling the current request; outside an app its public attributes
     are dumped (the historical behaviour).
     """
-    import enum
-    import dataclasses
+    # Pydantic v2 models
+    if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):
+        return obj.model_dump(mode="json")
+    # msgspec.Struct — detected without importing msgspec. Converted to a plain dict so
+    # orjson / stdlib encoders can handle the value. Asked first: a body can hold hundreds.
+    cls = type(obj)
+    if hasattr(cls, "__struct_config__") and hasattr(cls, "__struct_fields__"):
+        return {field: getattr(obj, field) for field in cls.__struct_fields__}
     import datetime
     import decimal
     import pathlib
     import uuid
 
-    # Pydantic v2 models
-    if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):
-        return obj.model_dump(mode="json")
     if isinstance(obj, enum.Enum):
         return obj.value
     if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
@@ -1816,10 +1819,11 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     # leak; checked after the common rich types so they pay nothing for it.
     if is_secret(obj):
         return REDACTED
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    # msgspec.Struct — detected via __struct_fields__ without importing msgspec.
-    # Converts to a plain dict so orjson / stdlib encoders can handle the value.
+    if hasattr(cls, "__dataclass_fields__"):
+        from .serialization import dataclass_dict
+
+        return dataclass_dict(obj)
+    # Any other object that describes itself like a msgspec.Struct.
     if hasattr(obj, "__struct_fields__"):
         return {field: getattr(obj, field) for field in obj.__struct_fields__}
     if hasattr(obj, "__dict__"):

@@ -953,7 +953,8 @@ Built in: `JsonEnvelopeProtocol(ref_field="ref")`, `RawTextProtocol()` and
 for MessagePack or another framing: a protocol is shared by every connection, so
 keep per-connection state on `ws.state`. An object that is not a valid protocol
 fails startup (`detail.reason="ws_protocol_invalid"`). Parameters annotated
-`InboundFrame` receive the decoded frame (`event`, `data`, `ref`, `raw`).
+`InboundFrame` receive the decoded frame (`event`, `data`, `ref`, `raw`). The `ref` your `decode` sets must be
+a string, an integer or `None` (the client expects no reply); `$cancel` finds a frame by comparing it with `==`.
 
 **Subprotocols.** When the client sends `Sec-WebSocket-Protocol`, `accept()`
 selects the first of the protocol's `subprotocols` that the client offered (the
