@@ -9,13 +9,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [1.16.2] - 2026-12-25
 
-**What to do when you upgrade.** Only one change can break an app that works today: `ProxyConfig` no longer reads the host
-and port that a proxy forwards. If your proxy replaces the `Host` header and sends the public name in `X-Forwarded-Host`
-(or as `host=` in `Forwarded`), check that it overwrites that header on every request, then pass
+**What to do when you upgrade.** Only one change can break an app that works today: `ProxyConfig` no longer reads the
+host and port that a proxy forwards. If your proxy replaces the `Host` header and sends the public name in
+`X-Forwarded-Host` (or as `host=` in `Forwarded`), check that it overwrites that header on every request, then pass
 `ProxyConfig(trusted=[...], trust_host=True)`. If the public port comes only in `X-Forwarded-Port`, pass
-`trust_port=True` on the same condition. Without these options, `trusted_hosts` answers `400`, routes with `host=` answer
-`404`, and links and `https_redirect` show the internal name or lack the port; lauren logs one warning with both names.
-Nothing changes for proxies that pass `Host` on.
+`trust_port=True` on the same condition. Without these options, `trusted_hosts` answers `400`, routes with `host=`
+answer `404`, and links and `https_redirect` show the internal name or lack the port; lauren logs one warning with both
+names. Nothing changes for proxies that pass `Host` on.
 
 ### Security
 
@@ -23,15 +23,16 @@ Nothing changes for proxies that pass `Host` on.
   such as `host="{tenant}.example.com"`, or whose cached responses contain links (`url_for`, `request.host`). One tenant
   could get the cached response of another, and a request with a forged `Host` header could put links to that host into
   the response that others received. The key now has the scheme, host, port and `root_path`, also with `key=`. Affected:
-  1.12.0 to 1.16.1. Until you can upgrade, pass `key=lambda ctx: ctx.request.host`, combined with your own key. What apps
-  notice:
+  1.12.0 to 1.16.1. Until you can upgrade, pass `key=lambda ctx: ctx.request.host`, combined with your own key. What
+  apps notice:
     - Responses cached before the upgrade are not used any more.
     - Every host name of an app has its own entries. Clients can create entries with made-up `Host` headers; use
       `trusted_hosts` against that (`docs/guides/caching.md`).
-- **`@idempotent` mixed up hosts.** You are affected if you use it without `scope=` in an app that serves several tenants
-  by host name. A retry at another host got the stored response of the first, for callers with the same credentials (or
-  none), key and payload. It now gets a `422` (`idempotency_caller_mismatch`), and the handler does not run. Affected:
-  1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`. What apps notice:
+- **`@idempotent` mixed up hosts.** You are affected if you use it without `scope=` in an app that serves several
+  tenants by host name. A retry at another host got the stored response of the first, for callers with the same
+  credentials (or none), key and payload. It now gets a `422` (`idempotency_caller_mismatch`), and the handler does not
+  run. Affected: 1.12.0 to 1.16.1. Until you can upgrade, pass a `scope=` that contains `ctx.request.host`. What apps
+  notice:
     - 1.16.1 did not store the host. A retry of a request that it finished gets the same `422` until the stored response
       expires (`ttl`, one day by default). While workers with both versions share a store, no retry runs the handler a
       second time; a 1.16.1 worker still answers retries at any host.
@@ -65,35 +66,35 @@ Nothing changes for proxies that pass `Host` on.
 - **A client could appear as the proxy itself.** You are affected if you use `ProxyConfig(headers="forwarded")` or
   `"both"` together with guards that let internal addresses in, or with rate limits per client. When a client sent a
   `Forwarded` header that cannot be parsed, for example with an open quote, `request.client` was the address of the
-  proxy, even if the proxy had added the right one. The header is now read from the right, so nothing a client sends hides
-  what the proxy adds. If the proxy's own element cannot be read, `request.client.host` is `"unknown"`. Affected: 1.12.0
-  to 1.16.1. Until you can upgrade, let the proxy replace `Forwarded` instead of adding to it, or use the default
+  proxy, even if the proxy had added the right one. The header is now read from the right, so nothing a client sends
+  hides what the proxy adds. If the proxy's own element cannot be read, `request.client.host` is `"unknown"`. Affected:
+  1.12.0 to 1.16.1. Until you can upgrade, let the proxy replace `Forwarded` instead of adding to it, or use the default
   `headers="x-forwarded"` if it sets those headers.
 - **Clients could choose the public host.** You are affected if you use `ProxyConfig` and your proxy does not overwrite
   or remove `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`. Most proxies pass on headers they do not set, and
   lauren cannot see who wrote one, so a client could choose the host in links, redirects and host routing. The nginx
   example in the guide had this gap; it now removes these headers (`docs/guides/urls-and-proxies.md`). The host and port
-  are now read only with `trust_host` and `trust_port`, see above. Affected: 1.12.0 to 1.16.1. Until you can upgrade, let
-  the proxy overwrite or remove the three headers. Two settings now log a warning at startup:
-    - `headers="both"`: a client can choose its own address with whichever header the proxy does not set. Name the one it
-      sets.
+  are now read only with `trust_host` and `trust_port`, see above. Affected: 1.12.0 to 1.16.1. Until you can upgrade,
+  let the proxy overwrite or remove the three headers. Two settings now log a warning at startup:
+    - `headers="both"`: a client can choose its own address with whichever header the proxy does not set. Name the one
+      it sets.
     - `server_applied=True` without a `trust_` option, as it now reads nothing.
 - **Emptying a cookie session did not log out.** You are affected if you use `SignedCookieSessionStore` without
-  `rolling=True` and end sessions with `session.clear()` or by deleting the last key. The browser kept its cookie, and the
-  next request had the old data again. The response now deletes the cookie, and with a `revocation_store` a copy of the
-  old cookie is refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`.
-  Affected: 1.8.0 to 1.16.1. Not affected: `session.invalidate()` and server-side stores.
+  `rolling=True` and end sessions with `session.clear()` or by deleting the last key. The browser kept its cookie, and
+  the next request had the old data again. The response now deletes the cookie, and with a `revocation_store` a copy of
+  the old cookie is refused as well. Without one, a copy works until it expires, as it does after
+  `session.invalidate()`. Affected: 1.8.0 to 1.16.1. Not affected: `session.invalidate()` and server-side stores.
 - **"Log out everywhere" did nothing for some user ids.** You are affected if you call `revoke_user()` with ids that are
   not strings, such as `42`, and use the default `InMemoryRevocationStore`; or if a user has the id `0`, with any
   revocation store. The user's other sessions stayed logged in, without an error. Ids are now compared as text, and
   `revoke_user(None)` raises a `TypeError`. If you wrote a revocation store of your own, convert the id with `str()` in
-  `revoke_user` and `user_cutoff`. Affected: 1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on
-  a `Store` such as Redis.
+  `revoke_user` and `user_cutoff`. Affected: 1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation
+  on a `Store` such as Redis.
 - **Models inside other types were not validated.** You are affected if you take JSON as `Json[list[Model]]`,
-  `Json[Model | None]`, `dict[str, Model]`, a union, a tuple, or a dataclass or `TypedDict` with a model in a field, where
-  the model is a Pydantic model or a `msgspec.Struct`. Under the default `ValidationPolicy(stdlib_models="warn")` an
-  invalid value was logged and still reached the handler. It now gets a `422`, like a body that is the model itself. The
-  same goes for WebSocket payloads and `Stream[T]` items with a Struct inside another type. Valid values reach the
+  `Json[Model | None]`, `dict[str, Model]`, a union, a tuple, or a dataclass or `TypedDict` with a model in a field,
+  where the model is a Pydantic model or a `msgspec.Struct`. Under the default `ValidationPolicy(stdlib_models="warn")`
+  an invalid value was logged and still reached the handler. It now gets a `422`, like a body that is the model itself.
+  The same goes for WebSocket payloads and `Stream[T]` items with a Struct inside another type. Valid values reach the
   handler as before, as plain dicts. Affected: 1.0.0 to 1.16.1; before 1.11.0 there was no `ValidationPolicy` to turn
   this check on. Not affected:
     - `stdlib_models="enforce"`. (`"legacy"` still checks nothing inside such types.)
@@ -104,25 +105,26 @@ Nothing changes for proxies that pass `Host` on.
     `Collection[Model]`, `defaultdict[str, Model]` and `OrderedDict[str, Model]`. A warning at startup names the
     parameter; use `list` or `dict` instead.
 - **WebSocket payloads and stream items were not validated without Pydantic.** You are affected if Pydantic is not
-  installed and you use `body: Json[T]` in a gateway or `Stream[T]` with dataclasses, `TypedDict`, `NamedTuple`, scalars,
-  enums or containers. Under the default policy, invalid values were logged and reached the handler. They are now
-  refused, as they are with Pydantic. Valid values reach the handler as before, unconverted. What Pydantic accepts is not
-  refused, such as a Unix timestamp for a `datetime` or `true` for an `int`. Affected: 1.0.0 to 1.16.1, except with
-  `"enforce"`; `"legacy"` keeps the old behaviour. With Pydantic installed you are affected too for types that it does
-  not validate:
+  installed and you use `body: Json[T]` in a gateway or `Stream[T]` with dataclasses, `TypedDict`, `NamedTuple`,
+  scalars, enums or containers. Under the default policy, invalid values were logged and reached the handler. They are
+  now refused, as they are with Pydantic. Valid values reach the handler as before, unconverted. What Pydantic accepts
+  is not refused, such as a Unix timestamp for a `datetime` or `true` for an `int`. Affected: 1.0.0 to 1.16.1, except
+  with `"enforce"`; `"legacy"` keeps the old behaviour. With Pydantic installed you are affected too for types that it
+  does not validate:
     - `Discriminated[A | B, "key"]`, since 1.5.0, which added it. Only the tag was checked.
     - Types that contain a `msgspec.Struct`, in all their fields. For a dataclass with a Struct and a field
       `when: datetime`, `"when": "tomorrow"` reached the handler and is now refused.
     - Other types that Pydantic cannot handle and lauren can.
 
-    Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under the
-    default policy; `stdlib_models="enforce"` refuses them.
+    Unchanged: JSON bodies made only of dataclasses, `TypedDict` and scalars are still only logged when invalid under
+    the default policy; `stdlib_models="enforce"` refuses them.
 - **Text could forge server-sent events.** You are affected if you send text from users to other clients in an event
   stream and not as JSON, or take event names, ids or `kind` from users. Text with line breaks could add events with any
   name, data, `id` and `retry`. Affected: all versions up to 1.16.1, in these places:
     - `EventStream`, `ServerSentEvent` and `format_sse_event` with `str` or `bytes` as data or comment did not treat a
       carriage return (`\r`) as a line end. `channels.stream()` did the same with text sent by
-      `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was safe.
+      `BroadcastGroup.broadcast(str)`. Data that is encoded as JSON, such as that of `channels.broadcast(...)`, was
+      safe.
     - `Response.sse(...)` wrote strings, and `event` and `id` of mappings, without looking for any line break.
     - `StreamingResponse[T]` wrote the item's `kind` into the `event:` line in the same way.
 
@@ -135,8 +137,8 @@ Nothing changes for proxies that pass `Host` on.
   `RoutingConfig(trailing_slash="redirect", match_raw_path=True)`. `Location` now starts with a single `/`, and a
   backslash is encoded.
     - `StaticFilesModule` answered `//evil.example/..%2fdocs` with `Location: //evil.example/../docs/` if `docs` was a
-      directory with an index file. Affected: 1.14.0 to 1.16.1. A prefix such as `/static` is not affected. Until you can
-      upgrade, pass `index=None` or use a prefix.
+      directory with an index file. Affected: 1.14.0 to 1.16.1. A prefix such as `/static` is not affected. Until you
+      can upgrade, pass `index=None` or use a prefix.
     - The routing options answered `/\evil.example/` with `Location: /\evil.example`. Affected: 1.12.0 to 1.16.1. Until
       you can upgrade, leave out one of the two.
 
