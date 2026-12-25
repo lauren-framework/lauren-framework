@@ -248,6 +248,12 @@ def test_socketio_protocol_validates_its_numbers(field: str, value: Any) -> None
         SocketIOProtocol(**{field: value})
 
 
+@pytest.mark.parametrize("value", [0, -1, True, "5", 1.5])
+def test_socketio_protocol_validates_max_attachments(value: Any) -> None:
+    with pytest.raises(DecoratorUsageError, match="max_attachments"):
+        SocketIOProtocol(max_attachments=value)
+
+
 def test_socketio_protocol_framing() -> None:
     protocol = SocketIOProtocol()
     encode = json.dumps
@@ -293,7 +299,7 @@ async def test_a_handler_without_parameters_is_called_bare() -> None:
 
 def test_socketio_protocol_repr() -> None:
     assert repr(SocketIOProtocol(ping_interval=1, ping_timeout=2, max_payload=3)) == (
-        "SocketIOProtocol(ping_interval=1.0, ping_timeout=2.0, max_payload=3)"
+        "SocketIOProtocol(ping_interval=1.0, ping_timeout=2.0, max_payload=3, max_attachments=10)"
     )
 
 

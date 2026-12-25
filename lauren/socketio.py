@@ -68,8 +68,6 @@ Out of scope
 
 * HTTP long-polling fallback. The JS client uses WebSocket-only mode
   (``transports: ["websocket"]``) for every modern deployment.
-* Binary attachments (``BINARY_EVENT`` / ``BINARY_ACK``). Plain JSON
-  is enough for the use cases this adapter targets.
 * Multi-namespace routing within one controller. Each
   :func:`socketio_controller` serves the root namespace ``/``;
   parallel controllers at different paths give the same effect.
@@ -157,6 +155,7 @@ class SocketIOControllerMeta:
     ping_interval_ms: int
     ping_timeout_ms: int
     max_payload_bytes: int
+    max_attachments: int = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +278,9 @@ class SocketIOConnection:
         JS client's ``socket.emit(event, ...args)`` signature. Any
         JSON-able value is acceptable: lauren's permissive default
         handler turns Pydantic models, dataclasses, datetimes, etc.
-        into wire-friendly JSON.
+        into wire-friendly JSON. ``bytes``, ``bytearray`` and
+        ``memoryview`` values, at any depth, are sent as binary
+        attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
         """
         self._ensure_open("emit")
         packet = _proto.SocketIOPacket(
@@ -287,9 +288,7 @@ class SocketIOConnection:
             namespace=self._namespace,
             data=[event, *args],
         )
-        frame = _proto.encode_message(packet)
-        async with self._send_lock:
-            await self._ws.send_text(frame)
+        await self._send_packet(packet)
 
     async def send_ack(self, ack_id: int, *args: Any) -> None:
         """Send an ACK packet for an event the client previously emitted.
@@ -297,7 +296,8 @@ class SocketIOConnection:
         Most user code doesn't call this directly: returning a value
         from an event handler triggers an automatic ACK reply. Exposed
         for cases where the ack must be sent asynchronously (e.g.
-        after kicking off a background task).
+        after kicking off a background task). Binary values are sent
+        as attachments, as in :meth:`emit`.
         """
         self._ensure_open("send_ack")
         packet = _proto.SocketIOPacket(
@@ -306,9 +306,7 @@ class SocketIOConnection:
             ack_id=ack_id,
             data=list(args),
         )
-        frame = _proto.encode_message(packet)
-        async with self._send_lock:
-            await self._ws.send_text(frame)
+        await self._send_packet(packet)
 
     # ---- Termination -----------------------------------------------------
 
@@ -340,12 +338,53 @@ class SocketIOConnection:
 
     # ---- Internal --------------------------------------------------------
 
+    async def _send_packet(self, packet: _proto.SocketIOPacket) -> None:
+        text, attachments = _proto.encode_frames(packet)
+        async with self._send_lock:
+            if attachments:
+                await _send_together(self._ws, text, attachments)
+            else:
+                await self._ws.send_text(text)
+
     def _ensure_open(self, op: str) -> None:
         if self._closed or not self._ws.connected:
             raise SocketIOError(
                 f"cannot {op}() on a closed Socket.IO connection",
                 detail={"sid": self._sid},
             )
+
+
+async def _send_together(ws: WebSocket, text: str, attachments: list[bytes]) -> None:
+    """Send a binary packet's header and attachments with no other frame in between.
+
+    The socket's own send lock is held throughout, so heartbeats, error events
+    and ``ws.send_*`` calls wait too. Once the header is on its way the packet is
+    finished even if the caller is cancelled: a client left waiting for an
+    attachment would reject every later packet.
+    """
+    lock = ws._send_lock
+    if lock is None:
+        lock = ws._send_lock = asyncio.Lock()
+    await lock.acquire()
+    try:
+        ws._ensure_open("emit")
+    except BaseException:
+        lock.release()
+        raise
+
+    async def send_all() -> None:
+        await ws._send({"type": "websocket.send", "text": text})
+        for attachment in attachments:
+            await ws._send({"type": "websocket.send", "bytes": attachment})
+
+    def finished(task: asyncio.Task[None]) -> None:
+        lock.release()
+        if not task.cancelled():
+            task.exception()  # retrieved here in case the caller was cancelled
+
+    sending = asyncio.create_task(send_all())
+    sending.add_done_callback(finished)
+    await asyncio.shield(sending)
 
 
 # ---------------------------------------------------------------------------
@@ -370,8 +409,10 @@ class SocketIOProtocol:
       as an :class:`~lauren.websockets.InboundFrame` whose ``raw`` is the decoded
       Engine.IO packet.
 
-    ``max_payload`` is advertised to the client in the handshake; enforce it
-    server-side with ``WsLimits(max_message_bytes=...)``.
+    ``max_payload`` is advertised to the client in the handshake; enforce it on
+    each frame with ``WsLimits(max_message_bytes=...)``. ``@socketio_controller``
+    also closes a connection whose binary packet has more than ``max_attachments``
+    attachments (1003) or more than ``max_payload`` bytes of them in total (1009).
     """
 
     name: ClassVar[str] = "socket.io.v5"
@@ -383,6 +424,7 @@ class SocketIOProtocol:
         ping_interval: float = 25.0,
         ping_timeout: float = 20.0,
         max_payload: int = 1_000_000,
+        max_attachments: int = 10,
     ) -> None:
         for field_name, value in (
             ("ping_interval", ping_interval),
@@ -394,9 +436,15 @@ class SocketIOProtocol:
                     f"SocketIOProtocol({field_name}=...) must be a positive number, got {value!r}",
                     detail={"decorator": "SocketIOProtocol", "field": field_name},
                 )
+        if isinstance(max_attachments, bool) or not isinstance(max_attachments, int) or max_attachments < 1:
+            raise DecoratorUsageError(
+                f"SocketIOProtocol(max_attachments=...) must be a positive integer, got {max_attachments!r}",
+                detail={"decorator": "SocketIOProtocol", "field": "max_attachments"},
+            )
         self.ping_interval = float(ping_interval)
         self.ping_timeout = float(ping_timeout)
         self.max_payload = int(max_payload)
+        self.max_attachments = max_attachments
         #: The runtime sends :meth:`heartbeat` this often and waits this long for the ack.
         self.heartbeat_interval: float | None = self.ping_interval
         self.heartbeat_timeout: float | None = self.ping_timeout
@@ -404,7 +452,8 @@ class SocketIOProtocol:
     def __repr__(self) -> str:
         return (
             f"SocketIOProtocol(ping_interval={self.ping_interval}, "
-            f"ping_timeout={self.ping_timeout}, max_payload={self.max_payload})"
+            f"ping_timeout={self.ping_timeout}, max_payload={self.max_payload}, "
+            f"max_attachments={self.max_attachments})"
         )
 
     async def on_open(self, ws: WebSocket) -> None:
@@ -424,6 +473,12 @@ class SocketIOProtocol:
             _proto.encode_message(_proto.SocketIOPacket(type=_proto.SIO_CONNECT, data={"sid": sid}))
         )
         ws.state.set("__sio_conn__", SocketIOConnection(ws, sid=sid))
+        ws.state.set(
+            "__sio_decoder__",
+            _proto.PacketDecoder(max_attachments=self.max_attachments, max_bytes=self.max_payload),
+        )
+        if ws._send_lock is None:  # a binary packet's frames must stay together on the wire
+            ws._send_lock = asyncio.Lock()
 
     def decode(self, message: str | bytes) -> InboundFrame | ControlFrame | None:
         if isinstance(message, bytes):
@@ -499,7 +554,7 @@ def on_socketio_event(
     * ``self`` -- the controller instance (DI-built).
     * ``conn: SocketIOConnection`` -- the per-connection facade.
     * **Positional payload args** -- the JSON args the client sent,
-      in order. ``async def chat(self, conn, payload)`` matches a
+      in order, with binary values as ``bytes``. ``async def chat(self, conn, payload)`` matches a
       ``socket.emit("chat", {...})`` call from JS.
     * **Return value** -- if the client supplied an ack callback, the
       handler's return value is forwarded as the ack args. Returning
@@ -593,12 +648,20 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
 
     # @on_message wildcard: the protocol delivers every Engine.IO MESSAGE
     # packet here as an InboundFrame (its PING / PONG / CLOSE packets are
-    # control frames the runtime handles itself).
+    # control frames the runtime handles itself), and every binary frame, which
+    # is an attachment of the binary packet before it.
     @on_message("*")
     async def _sio_on_message(self: Any, ws: WebSocket, frame: InboundFrame) -> None:
-        eio = frame.raw
+        decoder: _proto.PacketDecoder = ws.state.get("__sio_decoder__")
         try:
-            pkt = _proto.decode_socketio(eio.inner)
+            pkt = (
+                decoder.add_text(frame.raw.inner)
+                if isinstance(frame.raw, _proto.EngineIOPacket)
+                else decoder.add_binary(frame.raw)
+            )
+        except _proto.SocketIOBinaryError as exc:
+            await ws.close(code=exc.close_code, reason=str(exc))
+            return
         except _proto.SocketIOProtocolError as exc:
             # Malformed Socket.IO payload: reply with a non-fatal
             # CONNECT_ERROR so the client surfaces the error
@@ -610,6 +673,8 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             await ws.send_text(_proto.encode_message(err_packet))
             return
 
+        if pkt is None:  # a binary packet that still waits for attachments
+            return
         if pkt.type == _proto.SIO_DISCONNECT:
             await ws.close(code=1000)
             return
@@ -659,6 +724,9 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
 
     # @on_disconnect: invoke the user's handler if any.
     async def _sio_on_disconnect(self: Any, ws: WebSocket) -> None:
+        decoder = ws.state.get("__sio_decoder__")
+        if decoder is not None:
+            decoder.reset()  # the handler may keep ``conn``, but not half a packet
         conn = ws.state.get("__sio_conn__")
         if disconnect_hook is None or conn is None:
             return
@@ -677,6 +745,7 @@ def socketio_controller(
     ping_interval_ms: int = 25_000,
     ping_timeout_ms: int = 20_000,
     max_payload_bytes: int = 1_000_000,
+    max_attachments: int = 10,
 ) -> Callable[[type], type]:
     """Mount a class as a Socket.IO endpoint at ``path``.
 
@@ -689,6 +758,9 @@ def socketio_controller(
     3. applies ``@ws_controller`` with the :class:`SocketIOProtocol`, so the
        WebSocket runtime (DI, lifecycle, heartbeat, limits) mounts the route
        like any hand-written gateway.
+
+    An inbound binary packet may carry up to ``max_attachments`` attachments and
+    ``max_payload_bytes`` of them in total; a connection that sends more is closed.
 
     The class gains metadata only, no methods. At startup the framework reads the
     event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -720,6 +792,7 @@ def socketio_controller(
             ping_interval_ms=ping_interval_ms,
             ping_timeout_ms=ping_timeout_ms,
             max_payload_bytes=max_payload_bytes,
+            max_attachments=max_attachments,
         )
         setattr(cls, SOCKETIO_CONTROLLER_META, sio_meta)
         setattr(cls, WS_HOOK_PROVIDER, _SocketIODispatch(events))
@@ -728,6 +801,7 @@ def socketio_controller(
             ping_interval=ping_interval_ms / 1000,
             ping_timeout=ping_timeout_ms / 1000,
             max_payload=max_payload_bytes,
+            max_attachments=max_attachments,
         )
 
         # Finally apply @ws_controller so the routing layer mounts us.
