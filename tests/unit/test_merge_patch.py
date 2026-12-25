@@ -9,7 +9,6 @@ import enum
 import uuid
 from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypedDict
 
-import msgspec
 import pydantic
 import pytest
 
@@ -17,6 +16,13 @@ from lauren import Discriminated, ExtractorError, MergePatch
 from lauren._schema._compiler import CompileError, TypeCompiler
 from lauren._schema._merge_patch import MAX_PATCH_DEPTH, PatchCompiler, exceeds_depth, merge_patch
 from lauren.validation import Alias, Ge, ValidationPolicy, validation_config
+
+try:
+    import msgspec
+except ImportError:  # an optional extra: only its own cases are skipped without it
+    msgspec = None  # type: ignore[assignment]
+
+needs_msgspec = pytest.mark.skipif(msgspec is None, reason="msgspec is not installed")
 
 #: RFC 7396, appendix A: (original, patch, result).
 RFC_CASES: list[tuple[Any, Any, Any]] = [
@@ -98,16 +104,26 @@ class PdUser(pydantic.BaseModel):
     tags: list[str] = []
 
 
-class MsAddress(msgspec.Struct):
-    city: str
-    zip: str | None = None
+if msgspec is None:
+    MsAddress = MsUser = MsAliased = ArrayPoint = None
+else:
 
+    class MsAddress(msgspec.Struct):
+        city: str
+        zip: str | None = None
 
-class MsUser(msgspec.Struct):
-    name: str
-    age: Annotated[int, msgspec.Meta(ge=0)] = 18
-    address: MsAddress | None = None
-    tags: list[str] = []
+    class MsUser(msgspec.Struct):
+        name: str
+        age: Annotated[int, msgspec.Meta(ge=0)] = 18
+        address: MsAddress | None = None
+        tags: list[str] = []
+
+    class MsAliased(msgspec.Struct, rename="camel", tag="user", forbid_unknown_fields=True):
+        first_name: str
+        last_name: str = ""
+
+    class ArrayPoint(msgspec.Struct, array_like=True):
+        x: int
 
 
 class TdAddress(TypedDict):
@@ -133,7 +149,7 @@ class PdcUser:
 KINDS = [
     pytest.param(DcUser, DcAddress, id="dataclass"),
     pytest.param(PdUser, PdAddress, id="pydantic"),
-    pytest.param(MsUser, MsAddress, id="msgspec"),
+    pytest.param(MsUser, MsAddress, id="msgspec", marks=needs_msgspec),
     pytest.param(TdUser, TdAddress, id="typeddict"),
     pytest.param(PdcUser, PdAddress, id="pydantic-dataclass"),
 ]
@@ -197,7 +213,7 @@ def test_an_empty_patch_gives_an_equal_new_instance(user: Any, address: Any) -> 
     assert new == current and new is not current
 
 
-@pytest.mark.parametrize("user", [DcUser, PdUser, MsUser, TdUser])
+@pytest.mark.parametrize("user", [DcUser, PdUser, pytest.param(MsUser, marks=needs_msgspec), TdUser])
 def test_apply_refuses_another_type(user: Any) -> None:
     with pytest.raises(TypeError, match=rf"takes a {user.__name__}, got int"):
         _patch(user, {}).apply(5)
@@ -243,7 +259,7 @@ class Color(enum.Enum):
     RED = "red"
 
 
-@pytest.mark.parametrize("base", ["dataclass", "pydantic", "msgspec"])
+@pytest.mark.parametrize("base", ["dataclass", "pydantic", pytest.param("msgspec", marks=needs_msgspec)])
 def test_typed_mapping_keys_match_their_json_form(base: str) -> None:
     key = uuid.UUID(int=1)
     annotations = {
@@ -347,11 +363,7 @@ def test_pydantic_validation_aliases_are_the_member_names() -> None:
     assert by_name.apply(PdByName(firstName="Ada")).model_dump() == {"first_name": "Cy", "zip_code": "3"}
 
 
-class MsAliased(msgspec.Struct, rename="camel", tag="user", forbid_unknown_fields=True):
-    first_name: str
-    last_name: str = ""
-
-
+@needs_msgspec
 def test_msgspec_renames_and_tags() -> None:
     current = MsAliased("Ada", "L")
     assert _patch(MsAliased, {"firstName": "Bob"}).apply(current) == MsAliased("Bob", "L")
@@ -488,11 +500,17 @@ def test_named_tuples_merge_and_tuples_are_replaced() -> None:
     assert new == Shape(Point(1, 5), (2, 3))
 
 
-class ArrayPoint(msgspec.Struct, array_like=True):
-    x: int
-
-
-@pytest.mark.parametrize("tp", [int, dict[str, int], list[DcUser], DcUser | None, DcUser | Card, ArrayPoint])
+@pytest.mark.parametrize(
+    "tp",
+    [
+        int,
+        dict[str, int],
+        list[DcUser],
+        DcUser | None,
+        DcUser | Card,
+        pytest.param(ArrayPoint, marks=needs_msgspec),
+    ],
+)
 def test_only_one_object_model_can_be_the_target(tp: Any) -> None:
     with pytest.raises(CompileError) as info:
         _patch(tp, {})
