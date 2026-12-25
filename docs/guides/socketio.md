@@ -85,7 +85,8 @@ Mounts a class as a Socket.IO endpoint.
     "/socket.io/",
     ping_interval_ms=25_000,   # Engine.IO ping interval (default 25 s)
     ping_timeout_ms=20_000,    # Engine.IO ping timeout (default 20 s)
-    max_payload_bytes=1_000_000,  # Max incoming frame size (default 1 MB)
+    max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
+    max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
 )
 class MyGateway:
     ...
@@ -168,6 +169,7 @@ Two names map to lifecycle hooks rather than inbound events:
 1. `self` — the controller instance (DI-built, request-scoped).
 2. `conn: SocketIOConnection` — the per-connection facade.
 3. **Positional payload args** — the JSON arguments the client sent with `socket.emit(event, ...args)`.
+   Binary values arrive as `bytes` (see [Binary data](#binary-data)).
 
 Excess inbound args are silently dropped. Missing declared args are padded with `None`.
 
@@ -191,6 +193,36 @@ async def echo(self, conn: SocketIOConnection, value: str) -> tuple:
 ```
 
 Returning `None` sends a single `null` arg to the ACK callback.
+
+### Binary data
+
+A `Buffer`, `ArrayBuffer`, typed array or `Blob` that the client emits, at any depth of the
+payload, reaches the handler as `bytes`. In the other direction, `bytes`, `bytearray` and
+`memoryview` values in an ACK or an `emit` are sent as Socket.IO binary attachments:
+
+```python
+@on_socketio_event("upload")
+async def upload(self, conn: SocketIOConnection, file: dict) -> dict:
+    data: bytes = file["data"]
+    await conn.emit("preview", {"name": file["name"], "head": data[:16]})
+    return {"size": len(data), "sha256": hashlib.sha256(data).digest()}
+```
+
+One inbound packet may carry up to `max_attachments` attachments and `max_payload_bytes` of
+them in total. Lauren closes the connection when a packet exceeds a limit or breaks the
+protocol, as the reference server does:
+
+| Client sends | Close code |
+|---|---|
+| More than `max_payload_bytes` of attachments in one packet | `1009` |
+| Too many attachments, a malformed binary packet or an invalid placeholder | `1003` |
+| Another packet before the last attachment, or a binary frame that belongs to no packet | `1003` |
+
+`WsLimits` also applies to each frame. Every attachment counts towards `messages_per_second`,
+and dropping one breaks its packet, so leave room for them in `burst`.
+
+The official JS client refuses packets with more than 10 attachments by default. `ws.emit(...)`
+and [Channels](channels.md) carry JSON only: use `conn.emit` for binary data.
 
 ---
 
@@ -218,7 +250,8 @@ await conn.emit("batch", item1, item2, item3)   # multiple args
 ```
 
 Outbound emits go through a per-connection `asyncio.Lock` so concurrent calls from
-different coroutines never interleave frames.
+different coroutines never interleave frames. A binary packet and its attachments are
+always sent together, with no other frame in between.
 
 ### `send_ack(ack_id, *args)`
 
@@ -343,7 +376,6 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Binary attachments (`BINARY_EVENT` / `BINARY_ACK`) | Not supported |
 | Multiple Socket.IO namespaces per controller | Not supported — use multiple `@socketio_controller` classes at different paths |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 

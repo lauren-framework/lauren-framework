@@ -45,11 +45,10 @@ Socket.IO packet types (nested inside ``MESSAGE``)
 ``ACK``           ``3`` ``[...args]`` keyed by an integer ``id`` field
                         that follows the packet type.
 ``CONNECT_ERROR`` ``4`` Server -> client error during ``CONNECT``.
-``BINARY_EVENT``  ``5`` Same shape as ``EVENT`` but payload contains
-                        binary placeholders. Not implemented (the JS
-                        client gracefully degrades).
-``BINARY_ACK``    ``6`` Same shape as ``ACK`` for binary payloads.
-                        Not implemented.
+``BINARY_EVENT``  ``5`` ``EVENT`` whose payload holds placeholders
+                        (``{"_placeholder":true,"num":0}``) for the
+                        binary WebSocket frames that follow it.
+``BINARY_ACK``    ``6`` Same as ``BINARY_EVENT``, for an ``ACK``.
 ================  ====  ==================================================
 
 Wire shape examples
@@ -68,6 +67,7 @@ On wire                            Meaning
 ``421["ping"]``                      EVENT \"ping\" expecting ack id 1
 ``431["pong"]``                      ACK id=1 with args
 ``41``                               Socket.IO DISCONNECT
+``451-["f",{"_placeholder":true,"num":0}]``  BINARY_EVENT, 1 attachment follows
 ================================  =================================
 
 Namespaces
@@ -95,7 +95,7 @@ References
 from __future__ import annotations
 
 import json as _jsonlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -122,6 +122,11 @@ SIO_ACK = 3
 SIO_CONNECT_ERROR = 4
 SIO_BINARY_EVENT = 5
 SIO_BINARY_ACK = 6
+
+_BINARY_TYPES = frozenset({SIO_BINARY_EVENT, SIO_BINARY_ACK})
+
+#: Digits read as an attachment count; a longer number is malformed.
+_MAX_COUNT_DIGITS = 9
 
 
 #: Default namespace. When the wire form omits a namespace, this is the
@@ -165,6 +170,8 @@ class SocketIOPacket:
       for events expecting an ack callback.
     * ``data`` is the parsed JSON payload (for EVENT/ACK) or the
       handshake dict (for CONNECT). Empty for DISCONNECT.
+    * ``attachments`` is the number of binary frames that follow the
+      header of a BINARY_EVENT / BINARY_ACK, and 0 for every other type.
 
     The dataclass is frozen because packets flow through asyncio queues;
     immutability prevents accidental cross-coroutine mutation.
@@ -174,6 +181,7 @@ class SocketIOPacket:
     namespace: str = DEFAULT_NAMESPACE
     ack_id: int | None = None
     data: Any = None
+    attachments: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +204,7 @@ def encode_engineio(packet: EngineIOPacket) -> str:
 def encode_socketio(packet: SocketIOPacket) -> str:
     """Render a :class:`SocketIOPacket` as the inner string of an Engine.IO MESSAGE.
 
-    Wire shape: ``<type><namespace,><ack_id>?<json_payload>``.
+    Wire shape: ``<type><attachments->?<namespace,>?<ack_id>?<json_payload>``.
 
     Examples::
 
@@ -208,20 +216,54 @@ def encode_socketio(packet: SocketIOPacket) -> str:
         SocketIOPacket(type=SIO_EVENT, namespace="/admin",
                        data=["evt", 1])                     -> '2/admin,["evt",1]'
     """
+    return _packet_head(packet) + (
+        "" if packet.data is None else _jsonlib.dumps(packet.data, separators=(",", ":"))
+    )
+
+
+def _packet_head(packet: SocketIOPacket) -> str:
+    """Everything of an encoded packet that precedes its JSON payload."""
     parts: list[str] = [str(packet.type)]
+    if packet.type in _BINARY_TYPES:
+        parts.append(f"{packet.attachments}-")
     if packet.namespace != DEFAULT_NAMESPACE:
         parts.append(packet.namespace)
         parts.append(",")
     if packet.ack_id is not None:
         parts.append(str(packet.ack_id))
-    if packet.data is not None:
-        parts.append(_jsonlib.dumps(packet.data, separators=(",", ":")))
     return "".join(parts)
 
 
 def encode_message(packet: SocketIOPacket) -> str:
     """Convenience: produce the full ``4<sio>`` Engine.IO MESSAGE frame."""
     return EIO_MESSAGE + encode_socketio(packet)
+
+
+def encode_frames(packet: SocketIOPacket) -> tuple[str, list[bytes]]:
+    """Encode an EVENT / ACK as its text frame plus the attachments that must follow it.
+
+    Each ``bytes`` / ``bytearray`` / ``memoryview`` in ``packet.data``, at any
+    depth, becomes a placeholder and an attachment, and the packet is sent as
+    BINARY_EVENT / BINARY_ACK. Without one, the frame is exactly
+    :func:`encode_message`'s and the list is empty.
+    """
+    attachments: list[bytes] = []
+
+    def placeholder(value: Any) -> dict[str, Any]:
+        # ``json`` calls this for each value it cannot serialise itself, in document order.
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            attachments.append(bytes(value))
+            return {"_placeholder": True, "num": len(attachments) - 1}
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+    payload = _jsonlib.dumps(packet.data, separators=(",", ":"), default=placeholder)
+    if attachments:
+        packet = replace(
+            packet,
+            type=SIO_BINARY_EVENT if packet.type == SIO_EVENT else SIO_BINARY_ACK,
+            attachments=len(attachments),
+        )
+    return EIO_MESSAGE + _packet_head(packet) + payload, attachments
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +279,18 @@ class SocketIOProtocolError(ValueError):
     Surfacing a typed error keeps the dispatch path branching tidy and
     lets unit tests assert on grammar-violation modes precisely.
     """
+
+
+class SocketIOBinaryError(SocketIOProtocolError):
+    """The header / attachment sequence is broken: the stream cannot be trusted any more.
+
+    Unlike other grammar errors this one ends the connection, as the reference
+    server does; ``close_code`` is the WebSocket code to close with.
+    """
+
+    def __init__(self, message: str, *, close_code: int = 1003) -> None:
+        super().__init__(message)
+        self.close_code = close_code
 
 
 def decode_engineio(frame: str) -> EngineIOPacket:
@@ -290,6 +344,16 @@ def decode_socketio(payload: str) -> SocketIOPacket:
         raise SocketIOProtocolError(f"unknown Socket.IO packet type: {packet_type}")
     cursor = 1
 
+    # Binary packets announce how many attachments follow: ``<digits>-``.
+    attachments = 0
+    if packet_type in _BINARY_TYPES:
+        dash = payload.find("-", cursor, cursor + _MAX_COUNT_DIGITS + 1)
+        count = payload[cursor:dash] if dash != -1 else ""
+        if not (count.isascii() and count.isdigit()) or int(count) < 1:
+            raise SocketIOProtocolError("illegal attachment count in Socket.IO payload")
+        attachments = int(count)
+        cursor = dash + 1
+
     # 2. Optional namespace, prefixed with ``/`` and terminated by ``,``.
     namespace = DEFAULT_NAMESPACE
     if cursor < len(payload) and payload[cursor] == "/":
@@ -318,7 +382,97 @@ def decode_socketio(payload: str) -> SocketIOPacket:
         except _jsonlib.JSONDecodeError as exc:
             raise SocketIOProtocolError(f"invalid JSON in Socket.IO payload: {exc}") from exc
 
-    return SocketIOPacket(type=packet_type, namespace=namespace, ack_id=ack_id, data=data)
+    return SocketIOPacket(
+        type=packet_type, namespace=namespace, ack_id=ack_id, data=data, attachments=attachments
+    )
+
+
+#: Nesting allowed around a placeholder (``socket.io-parser``'s ``maxBinaryDepth``).
+_MAX_BINARY_DEPTH = 100
+
+
+class PacketDecoder:
+    """Turns one connection's Socket.IO text and binary frames into packets.
+
+    Follows ``socket.io-parser``: a BINARY_EVENT / BINARY_ACK header is held
+    until its attachments arrived, then comes out as a plain EVENT / ACK whose
+    placeholders are ``bytes``. At most one packet is pending, with at most
+    ``max_attachments`` attachments of ``max_bytes`` in total. Any violation
+    drops what is pending and raises :class:`SocketIOBinaryError`.
+    """
+
+    __slots__ = ("_max_attachments", "_max_bytes", "_pending", "_buffers", "_size")
+
+    def __init__(self, *, max_attachments: int, max_bytes: int) -> None:
+        self._max_attachments = max_attachments
+        self._max_bytes = max_bytes
+        self._pending: SocketIOPacket | None = None
+        self._buffers: list[bytes] = []
+        self._size = 0
+
+    def reset(self) -> None:
+        """Forget the pending packet and its attachments."""
+        self._pending = None
+        self._buffers = []
+        self._size = 0
+
+    def add_text(self, payload: str) -> SocketIOPacket | None:
+        """Decode a text packet; ``None`` when it is a header waiting for its attachments."""
+        if self._pending is not None:
+            self.reset()
+            raise SocketIOBinaryError("got a text packet while waiting for attachments")
+        try:
+            packet = decode_socketio(payload)
+        except SocketIOProtocolError as exc:
+            if payload[:1] in ("5", "6"):
+                # Its attachments may follow, and nothing could claim them.
+                raise SocketIOBinaryError("malformed binary packet") from exc
+            raise
+        if packet.type not in _BINARY_TYPES:
+            return packet
+        if packet.attachments > self._max_attachments:
+            raise SocketIOBinaryError("too many attachments")
+        if not isinstance(packet.data, list):
+            raise SocketIOBinaryError("malformed binary packet")
+        self._pending = packet
+        return None
+
+    def add_binary(self, data: bytes) -> SocketIOPacket | None:
+        """Take one attachment; return the packet once it was the last one."""
+        packet = self._pending
+        if packet is None:
+            raise SocketIOBinaryError("got a binary frame without a binary packet")
+        self._size += len(data)
+        if self._size > self._max_bytes:
+            self.reset()
+            raise SocketIOBinaryError("attachments too big", close_code=1009)
+        self._buffers.append(bytes(data))
+        if len(self._buffers) < packet.attachments:
+            return None
+        buffers = self._buffers
+        self.reset()
+        return replace(
+            packet,
+            type=SIO_EVENT if packet.type == SIO_BINARY_EVENT else SIO_ACK,
+            data=_fill_placeholders(packet.data, buffers, 0),
+            attachments=0,
+        )
+
+
+def _fill_placeholders(data: Any, buffers: list[bytes], depth: int) -> Any:
+    """Replace every placeholder in decoded JSON ``data`` with its attachment."""
+    if depth > _MAX_BINARY_DEPTH:
+        raise SocketIOBinaryError("binary packet is nested too deeply")
+    if isinstance(data, list):
+        return [_fill_placeholders(item, buffers, depth + 1) for item in data]
+    if isinstance(data, dict):
+        if data.get("_placeholder") is True:
+            index = data.get("num")
+            if type(index) is not int or not 0 <= index < len(buffers):
+                raise SocketIOBinaryError("illegal placeholder index")
+            return buffers[index]
+        return {key: _fill_placeholders(value, buffers, depth + 1) for key, value in data.items()}
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +552,7 @@ __all__ = [
     "EngineIOPacket",
     "EventRegistry",
     "HandshakeConfig",
+    "PacketDecoder",
     "SIO_ACK",
     "SIO_BINARY_ACK",
     "SIO_BINARY_EVENT",
@@ -405,11 +560,13 @@ __all__ = [
     "SIO_CONNECT_ERROR",
     "SIO_DISCONNECT",
     "SIO_EVENT",
+    "SocketIOBinaryError",
     "SocketIOPacket",
     "SocketIOProtocolError",
     "decode_engineio",
     "decode_socketio",
     "encode_engineio",
+    "encode_frames",
     "encode_message",
     "encode_socketio",
 ]

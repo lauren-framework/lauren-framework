@@ -17,6 +17,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   codings get a `415` that lists the supported ones.
 - Extras `brotli` and `zstd` install the libraries for both (Python 3.14 has Zstandard built in). There is no new
   required dependency.
+- Socket.IO binary events and acks (`docs/guides/socketio.md`). Buffers from the client reach `@on_socketio_event`
+  handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
+  ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
+  inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
 
 ### Fixed
 

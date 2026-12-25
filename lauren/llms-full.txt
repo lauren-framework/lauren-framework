@@ -5610,7 +5610,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6114,8 +6114,15 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
 
+Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
+`bytearray` / `memoryview` at any depth of an `emit` or an ack go out as
+attachments (`ws.emit` and `Channels` stay JSON only).
+`@socketio_controller(max_attachments=10, max_payload_bytes=1_000_000)` bounds
+the attachments of one inbound packet; a packet over the size closes the
+connection with 1009, one with too many attachments or broken framing with 1003.
+
 The adapter implements the **WebSocket transport** subset (no
-long-polling, no binary attachments, root namespace only). It layers
+long-polling, root namespace only). It layers
 on `@ws_controller` internally so DI, lifecycle, and middleware all
 work identically to a hand-written WS gateway.
 
