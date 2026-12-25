@@ -339,7 +339,8 @@ Typed [state keys](typed-metadata-and-state.md#state-keys) behave like
 A `@on_message` handler with `body: Json[T]` and a `Stream[T]` parameter use
 the same compiled validator as an HTTP body of type `T`, so one payload gives
 the same issues on every transport, with or without pydantic installed. Under
-`"warn"`, pydantic converts or refuses these payloads. Without it, the native
+`"warn"`, pydantic converts or refuses these payloads. Without it, and for
+`Discriminated[A | B, "key"]`, the native
 validator refuses the invalid ones, and valid ones arrive as sent: nested objects
 are dicts, dates are strings. `"enforce"` converts them in both cases. Under
 `"legacy"` without pydantic, hardly anything is checked. A bad

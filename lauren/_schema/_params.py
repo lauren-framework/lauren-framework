@@ -30,7 +30,6 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .._codecs._media import is_json_media, media_type_of
-from .._discriminated import is_native_discriminated_union
 from .._json_rules import from_json
 from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 from ..exceptions import BadRequestError, ExtractorError, ExtractorFieldError, HTTPError
@@ -761,9 +760,9 @@ class ItemPlan:
         self.refusal: ModelCheck | None = None
         if strategy == WARN and node is not None:
             # The pre-engine value of an item comes from Pydantic, which refuses invalid ones. Where
-            # Pydantic is missing, or cannot handle the type, the native validator has to: the
-            # shallow fallback accepts nearly everything.
-            checked = getattr(legacy_adapter, "by_pydantic", False) or is_native_discriminated_union(tp)
+            # Pydantic is missing, or does not handle the type (``Discriminated``), the native
+            # validator has to: the other adapters are shallow and accept nearly everything.
+            checked = getattr(legacy_adapter, "by_pydantic", False)
             self.refusal = compile_model_check(node) if checked else whole_check(node)
         #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
         self.has_strict_model = node is not None and has_strict_model(node)
