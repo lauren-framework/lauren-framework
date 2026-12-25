@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import lauren._ws_runtime as runtime
 from lauren import (
     Depends,
     ForbiddenError,
+    InboundFrame,
     Json,
     LaurenFactory,
     Query,
@@ -105,6 +108,33 @@ async def test_a_handler_with_only_frame_arguments_answers_like_one_with_extract
 
     assert len(set(local)) >= 5  # successes and several kinds of failure
     assert local == await answers("general") == await answers("chained")
+
+
+def test_a_validator_that_breaks_is_not_reported_as_a_validation_error() -> None:
+    class Broken:
+        strategy = "native"
+
+        def validate(self, payload: Any) -> Any:
+            raise RuntimeError("bug in the validator")
+
+    compiled: Any = SimpleNamespace(payload_adapter=Broken())
+    with pytest.raises(RuntimeError, match="bug in the validator"):
+        runtime._validate_payload(compiled, InboundFrame("x", {}))
+
+
+async def test_a_socket_without_an_app_encoder_uses_the_active_one() -> None:
+    sent: list[Any] = []
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    async def receive() -> Any: ...
+
+    ws = WebSocket(scope={}, receive=receive, send=send, path_template="/", path_params={})
+    await ws.accept()
+    await ws.send_json({"a": 1})
+
+    assert sent[-1] == {"type": "websocket.send", "text": '{"a":1}'}
 
 
 # -- Guards: a kept instance is reused, anything else is resolved per frame --------------------------
