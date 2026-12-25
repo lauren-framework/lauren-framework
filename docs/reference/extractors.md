@@ -12,6 +12,7 @@ Typed extractors for decomposing HTTP requests into strongly-typed Python values
 | `Header[T]` | Request header | Coerces header values to `T` |
 | `Cookie[T]` | Cookie header | Coerces cookie values to `T` |
 | `Json[T]` | Request body (JSON) | Parses JSON body into Pydantic model, struct, dataclass, TypedDict, or `Discriminated` union |
+| `MergePatch[T]` | Request body (JSON Merge Patch) | A patch to `apply()` to the current `T`; tells absent members from `null` |
 | `Form[T]` | URL-encoded or multipart body | Scalar/list/optional or dataclass, `TypedDict`, Pydantic, msgspec model; always validated; file fields require multipart |
 | `Form[FormData]` | URL-encoded text or multipart text/files | Immutable ordered multi-mapping; another file binding makes the route multipart-only |
 | `Bytes` | Request body | Buffers entire body as `bytes` |
@@ -36,6 +37,10 @@ Typed extractors for decomposing HTTP requests into strongly-typed Python values
 ## Body extractors
 
 ::: lauren.Json
+
+::: lauren.MergePatch
+
+See [Partial Updates](../guides/merge-patch.md) for the rules and the supported models.
 
 ::: lauren.Form
 

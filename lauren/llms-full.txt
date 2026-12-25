@@ -665,6 +665,7 @@ Extractors convert request data into typed Python values. Built-in:
 | `Cookie[T]` | cookie | no |
 | `Json[T]` | JSON body, validated (see [Validation](#validation)) | yes |
 | `Json[Discriminated[A \| B, "key"]]` | discriminated union body | yes |
+| `MergePatch[T]` | JSON Merge Patch body (see [below](#json-merge-patch-rfc-7396)) | yes |
 | `Form[T]` | URL-encoded or multipart fields; typed scalar/list/optional/model, raw `dict` or `FormData` | yes |
 | `Bytes` | raw body bytes (buffered) | yes |
 | `ByteStream` | streaming body chunks (zero-copy) | yes |
@@ -726,6 +727,66 @@ Validation errors are raised as `ExtractorError` and mapped to HTTP 422. Every
 (pydantic errors translated field for field, `url` dropped) — next to the 1.x
 `detail.field` / `detail.errors` keys, and all failing parameters of a request
 are reported in one response (see [Validation](#validation)).
+
+### JSON Merge Patch (RFC 7396)
+
+`changes: MergePatch[Model]` reads a `PATCH` body. Absent members keep their
+value, `null` removes one, objects merge, arrays are replaced whole.
+
+```python run
+from dataclasses import dataclass
+
+from lauren import LaurenFactory, MergePatch, controller, module, patch
+from lauren.testing import TestClient
+
+
+@dataclass
+class Profile:
+    name: str
+    nickname: str | None = None
+
+
+PROFILES = {1: Profile("Ada", "ada")}
+
+
+@controller("/profiles")
+class ProfileController:
+    @patch("/{id}")
+    async def update(self, id: int, changes: MergePatch[Profile]) -> Profile:
+        PROFILES[id] = changes.apply(PROFILES[id])
+        return PROFILES[id]
+
+
+@module(controllers=[ProfileController])
+class ProfileModule: ...
+
+
+client = TestClient(LaurenFactory.create(ProfileModule))
+merge = {"content-type": "application/merge-patch+json"}
+assert client.patch("/profiles/1", content=b'{"nickname": null}', headers=merge).json() == {
+    "name": "Ada",
+    "nickname": None,
+}
+assert client.patch("/profiles/1", content=b'{"name": null}', headers=merge).status_code == 422
+```
+
+- `changes.apply(current) -> Model`: a new instance validated as a whole; `current`
+  is not changed. An invalid result raises `ExtractorError` (422) with `["body", ...]`
+  locations. A removed field takes its default; without one it is `missing`.
+- `changes.fields_set` / `changes.fields_removed`: frozensets of the Python names of the
+  top-level fields the client sent / sent as `null`. Unknown members are in neither.
+- Member names are those of a `Json[Model]` body, aliases included; unknown members
+  follow the model's `extra` policy.
+- `Model` is one class: Pydantic model or dataclass, `msgspec.Struct`, dataclass,
+  `TypedDict`, `NamedTuple`. Always validated, whatever `stdlib_models` says. A root union,
+  collection, `array_like` struct or `RootModel`, a Pydantic field with only an
+  `AliasPath`, or a required `InitVar` fails startup (`UnresolvableParameterError`).
+- Accepts `application/merge-patch+json` and `application/json`, always checked: 415 with
+  `Accept-Patch` otherwise. `consumes=` can narrow it and may name JSON types only
+  (`reason="invalid_merge_patch_consumes"`). `max_body_size` applies; more than 64
+  nested levels, or a body that is not an object, is a 422 at `["body"]`.
+- OpenAPI: a `<Model>Patch` schema, optional and nullable at every level. HTTP only; a
+  WebSocket handler that declares it fails startup.
 
 ### Discriminated union body
 
@@ -6985,6 +7046,7 @@ the supported types. `Request.json()` called inside a handler is not gated.
 | Body parameter | Accepted without `consumes=` | Checked |
 |---|---|---|
 | `Json[T]`, implicit model, `Discriminated[...]` | `application/json`, `application/*+json` | under `strict_content_type` |
+| `MergePatch[T]` | `application/merge-patch+json`, `application/json` | always |
 | `Form[T]` without file fields (scalar/list/optional/model) | `application/x-www-form-urlencoded`, `multipart/form-data` | always |
 | `Form[Model]` with any file field; `UploadFile` / `list[UploadFile]` (also optional) | `multipart/form-data` | always, even for defaulted file fields |
 | `Form[FormData]` without another file binding | `application/x-www-form-urlencoded` (text), `multipart/form-data` (text/files) | always |

@@ -341,6 +341,17 @@ def plan_from_handler(method: str, ch: Any, name: str | None, *, app: Any = None
                 name=ext.name,
                 check=_checker(ext.compiled),
             )
+        elif source == "merge_patch":
+            # A client sends the patch document as it is: read as the model, a
+            # partial mapping would be invalid and its nulls could be lost.
+            body = BodyPlan(
+                "json",
+                tuple(ch.consumes),
+                dict[str, Any],
+                not ext.has_default,
+                name=ext.name,
+                check=_checker(ext.compiled),
+            )
         elif source in ("bytes", "byte_stream"):
             body = BodyPlan(
                 "bytes",

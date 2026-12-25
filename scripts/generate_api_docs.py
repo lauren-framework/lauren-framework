@@ -167,6 +167,7 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.Cookie",
         ("## Body extractors", ""),
         "lauren.Json",
+        "lauren.MergePatch",
         "lauren.Form",
         "lauren.FormField",
         "lauren.UploadField",

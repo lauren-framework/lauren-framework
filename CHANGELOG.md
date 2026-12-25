@@ -9,6 +9,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
+  `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
+  from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
+  `application/merge-patch+json` and `application/json`, and OpenAPI describes a `<Model>Patch` body.
 - `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
   `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
   flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.

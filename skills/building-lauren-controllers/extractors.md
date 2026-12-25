@@ -13,7 +13,7 @@
 ## Built-in extractors
 
 ```python
-from lauren import Path, Query, Header, Cookie, Json, Form, Bytes, Depends, State
+from lauren import Path, Query, Header, Cookie, Json, MergePatch, Form, Bytes, Depends, State
 ```
 
 | Extractor | Source | Notes |
@@ -23,6 +23,7 @@ from lauren import Path, Query, Header, Cookie, Json, Form, Bytes, Depends, Stat
 | `Header[T]` | request header | key lookup is case-insensitive |
 | `Cookie[T]` | cookie | by name |
 | `Json[T]` | JSON request body | T may be Pydantic `BaseModel`, `msgspec.Struct`, dataclass, `TypedDict`, or `Discriminated[A\|B,"key"]`; 422 on failure |
+| `MergePatch[T]` | JSON Merge Patch body (RFC 7396) | `changes.apply(current)` returns a new validated `T`; `changes.fields_set` / `changes.fields_removed` name what the client sent / sent as `null` |
 | `Form[T]` | URL-encoded or multipart fields | Scalar/list/optional or dataclass, `TypedDict`, Pydantic, msgspec model; always validates; file fields require multipart |
 | `Form[FormData]` | URL-encoded text or multipart text/file parts | Immutable ordered multi-mapping; `getall` / `multi_items` preserve repetitions; another file binding requires multipart |
 | `UploadFile` / `list[UploadFile]` | multipart file parts | Seekable temporary spools; `UploadField` constraints |
