@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -31,11 +31,27 @@ from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_cont
 from .test_ws_closed_event import Connection, settle
 
 log: list[Any] = []
+#: The connections whose slow handlers have started, one entry per handler.
+running: list[WebSocket] = []
 
 
 @pytest.fixture(autouse=True)
-def _clear_log() -> None:
+def _clear_logs() -> None:
     log.clear()
+    running.clear()
+
+
+async def until(condition: Callable[[], Any]) -> None:
+    """Let the other tasks run until ``condition()`` holds."""
+    async with asyncio.timeout(30):
+        while not condition():
+            await asyncio.sleep(0)
+
+
+async def run_until_told_to_close(ws: WebSocket) -> None:
+    """What a slow handler does here: it is still running when the shutdown reaches its connection."""
+    running.append(ws)
+    await until(lambda: ws._ending is not None)
 
 
 class Hooks:
@@ -45,7 +61,7 @@ class Hooks:
 
     @on_message("work")
     async def work(self, ws: WebSocket) -> None:
-        await asyncio.sleep(0.1)
+        await run_until_told_to_close(ws)
         await ws.emit("done")
 
     @on_message("hang")
@@ -68,8 +84,8 @@ class Concurrent(Hooks): ...
 @ws_controller("/slow-hello")
 class SlowHello(Hooks):
     @on_connect
-    async def hello(self) -> None:
-        await asyncio.sleep(0.1)
+    async def hello(self, ws: WebSocket) -> None:
+        await run_until_told_to_close(ws)
 
 
 @module(controllers=[Room, Limited, Concurrent, SlowHello])
@@ -98,11 +114,10 @@ async def test_shutdown_closes_connections_with_the_default(path: str) -> None:
     closed: list[Any] = []
     app.signals.on(WebSocketClosed)(closed.append)
     async with connected(app, path) as (connection,):
-        started = time.monotonic()
         await app.shutdown()
 
-    assert time.monotonic() - started < 5  # it used to wait for the whole drain timeout
     assert closes(connection) == [(1001, "server shutting down")]
+    # With its code: nothing waited until a timeout cancelled the connection.
     assert log == [("on_disconnect", 1001, "server shutting down")]
     assert [event.close_code for event in closed] == [1001]
     assert app.lifecycle_state is AppLifecycleState.STOPPED
@@ -124,6 +139,7 @@ async def test_running_handlers_finish_first(path: str, answers: int) -> None:
         for _ in range(3):
             connection.event("work")
         await settle()
+        assert len(running) == answers
         await app.shutdown()
 
     kinds = [message["type"] for message in connection.sent]
@@ -136,6 +152,7 @@ async def test_frames_waiting_for_a_free_slot_run_before_the_close() -> None:
         for _ in range(7):  # four run, three wait
             connection.event("work")
         await settle()
+        assert len(running) == 4
         await app.shutdown()
 
     kinds = [message["type"] for message in connection.sent]
@@ -161,7 +178,7 @@ async def test_the_drain_timeout_bounds_spread_and_grace() -> None:
         started = time.monotonic()
         await app.shutdown(drain_timeout=0.2)
 
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 30  # not the 60 seconds of either setting
     assert all(closes(connection) == [(1001, "server shutting down")] for connection in connections)
 
 
@@ -245,11 +262,10 @@ async def test_a_handler_may_close_the_connections(trigger: str) -> None:
     @module(controllers=[Room, Admin])
     class AdminModule: ...
 
-    app = LaurenFactory.create(AdminModule)
+    app = LaurenFactory.create(AdminModule, ws_shutdown=WsShutdown(grace=60))
     async with connected(app, "/room", "/admin") as (room, admin):
         admin.event("stop")
-        await settle()
-        assert "the others are closed" in log  # without waiting for the grace of its own connection
+        await until(lambda: "the others are closed" in log)  # not after the grace of its own connection
         assert len(closes(room)) == 1
         assert closes(admin) == []
         await app.shutdown()
