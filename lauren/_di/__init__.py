@@ -333,6 +333,10 @@ class DIContainer:
         #: Instance-cache key -> provider, for scope teardown. Built by
         #: :meth:`compile` and rebuilt lazily after a late registration.
         self._instance_index: dict[Any, Provider] | None = None
+        #: ``(token, owning_module)`` -> the one provider :meth:`resolve` picked
+        #: for it. Bindings and visibility only change through registration, so
+        #: the choice is made once; every registration path clears this map.
+        self._resolved_providers: dict[tuple[Any, type | None], Provider] = {}
         #: Build-time overrides (``lauren.testing.Test``); ``None`` in production.
         #: Every registration path consults it, so an override replaces its
         #: target wherever — and whenever — the target would be registered.
@@ -494,6 +498,7 @@ class DIContainer:
         self._token_bindings.setdefault(token, []).append(provider)
         self._registered.setdefault(id(provider), provider)
         self._instance_index = None
+        self._resolved_providers.clear()
 
     def _index_keyed(self, token: KeyedToken, provider: Provider) -> None:
         """Record a keyed binding; one key may name one provider per base token."""
@@ -570,6 +575,7 @@ class DIContainer:
         for row in rows:
             self._providers[token] = row
             self._token_bindings.setdefault(token, []).append(row)
+            self._resolved_providers.clear()
             if row.provider_kind == "value":
                 key: Any = id(row) if row.multi else token
                 self._singletons[key] = row.factory() if row.factory is not None else None
@@ -1015,6 +1021,7 @@ class DIContainer:
         are restricted to bindings whose provider class is in that set.
         """
         self._visible[module_cls] = frozenset(tokens)
+        self._resolved_providers.clear()
 
     def _is_visible(self, provider: Provider, owning_module: type | None) -> bool:
         """Return True if ``provider`` is visible from ``owning_module``."""
@@ -1550,6 +1557,9 @@ class DIContainer:
         framework_values = framework_values or {}
         if token in framework_values:
             return framework_values[token]
+        known = self._resolved_providers.get((token, owning_module))
+        if known is not None:
+            return await self._instantiate(known, request_cache, framework_values)
         if token is ModuleRef:
             return self.module_ref(owning_module)
         # ``list[T]`` tokens expand to every visible multi-binding for
@@ -1575,7 +1585,7 @@ class DIContainer:
                 return await self._resolve_keyed_map(
                     keyed_base, request_cache, framework_values, owning_module
                 )
-        bindings = self._token_bindings.get(token)
+        bindings = declared = self._token_bindings.get(token)
         if not bindings and getattr(token, "_is_runtime_protocol", False):
             bindings = _structural_protocol_providers(
                 token,
@@ -1604,6 +1614,8 @@ class DIContainer:
             return results
         if len(visible_bindings) > 1:
             raise ProtocolAmbiguityError(f"Multiple bindings for {_describe(token)}")
+        if declared:  # a structural match depends on ``issubclass``, so it is looked up every time
+            self._resolved_providers[(token, owning_module)] = visible_bindings[0]
         return await self._instantiate(visible_bindings[0], request_cache, framework_values)
 
     async def _resolve_multi_list(
@@ -2078,6 +2090,10 @@ class DIContainer:
 
     def singletons(self) -> dict[type, Any]:
         return dict(self._singletons)
+
+    def holds(self, cls: type, instance: Any, request_cache: dict[type, Any]) -> bool:
+        """Whether ``instance`` is what this container or ``request_cache`` keeps for ``cls``."""
+        return self._singletons.get(cls) is instance or request_cache.get(cls) is instance
 
     def set_singleton(self, cls: type, instance: Any) -> None:
         self._singletons[cls] = instance

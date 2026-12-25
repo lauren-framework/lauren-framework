@@ -80,7 +80,9 @@ def pydantic_installed() -> bool:
     if "pydantic" in sys.modules:
         return sys.modules["pydantic"] is not None
     # What ``importlib.util.find_spec`` does; that module is not worth loading for one question.
-    return any(finder.find_spec("pydantic", None) is not None for finder in sys.meta_path)
+    # Like the import system, pass over a finder without ``find_spec``.
+    finders = [find for finder in sys.meta_path if (find := getattr(finder, "find_spec", None)) is not None]
+    return any(find("pydantic", None) is not None for find in finders)
 
 
 def is_pydantic_model(tp: Any) -> bool:

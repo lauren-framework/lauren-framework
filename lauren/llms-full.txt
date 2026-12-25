@@ -52,22 +52,23 @@ common mistakes.
 41. [Typed Streaming](#typed-streaming)
 42. [Request Deadlines & Client Disconnects](#request-deadlines--client-disconnects)
 43. [Request Context & Observability](#request-context--observability)
-44. [Socket.IO Compatibility](#socketio-compatibility)
-45. [Sessions](#sessions)
-46. [Real-Time Channels](#real-time-channels)
-47. [Stores & Caching](#stores--caching)
-48. [Codecs & content negotiation](#codecs--content-negotiation)
-49. [Configuration](#configuration)
-50. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
-51. [Static Files](#static-files)
-52. [Request Arena](#request-arena)
-53. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
-54. [AI Documentation Access](#ai-documentation-access)
-55. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
-56. [Plugins & Application Options](#plugins--application-options)
-57. [Configurable & Global Modules](#configurable--global-modules)
-58. [Extension Packages](#extension-packages)
-59. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
+44. [Prometheus Metrics](#prometheus-metrics)
+45. [Socket.IO Compatibility](#socketio-compatibility)
+46. [Sessions](#sessions)
+47. [Real-Time Channels](#real-time-channels)
+48. [Stores & Caching](#stores--caching)
+49. [Codecs & content negotiation](#codecs--content-negotiation)
+50. [Configuration](#configuration)
+51. [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)
+52. [Static Files](#static-files)
+53. [Request Arena](#request-arena)
+54. [Reflect — Metadata Introspection API](#reflect--metadata-introspection-api)
+55. [AI Documentation Access](#ai-documentation-access)
+56. [Common Patterns & Anti-Patterns](#common-patterns--anti-patterns)
+57. [Plugins & Application Options](#plugins--application-options)
+58. [Configurable & Global Modules](#configurable--global-modules)
+59. [Extension Packages](#extension-packages)
+60. [Appendix: Cheat Sheet](#appendix-cheat-sheet)
 
 ---
 
@@ -555,6 +556,39 @@ Body methods (async): `await request.body() -> bytes`, `await request.text()`,
 (URL-encoded, unchanged), `await request.multipart() -> FormData` (shared
 multipart text/file cache), `request.stream()`. Parsed uploads remain open
 through response streaming and `BackgroundTasks`, then close automatically.
+
+Early hints (`103`, RFC 8297): `await request.send_early_hints(*links)` sends `Link` headers
+before the final response, from a handler, guard, interceptor or middleware.
+`@early_hints(*links)` on a route, controller or module sends fixed links after the guards
+(closest module, controller, route; not inherited by subclasses). `Link.preload(url, *, as_, crossorigin=None,
+type=None, fetchpriority=None)`, `Link.preconnect(origin, *, crossorigin=None)` and
+`Link(url, *, rel, ...)` build the values; strings are refused (`TypeError`), invalid
+arguments raise `ValueError`, and `as_="font"` implies `crossorigin`. `str(link)` is the
+header value. It needs a server with the ASGI extension `http.response.early_hint`
+(Hypercorn over HTTP/2 or HTTP/3; Uvicorn over HTTP/2 with `zttp`). Otherwise, for HTTP/1.0,
+after the response started or after a disconnect, nothing is sent and nothing fails. In
+tests: `response.early_hints` (`list[str]`).
+
+```python run
+from lauren import LaurenFactory, Link, Request, controller, early_hints, get, module
+from lauren.testing import TestClient
+
+@controller("/")
+class PageController:
+    @get("/")
+    @early_hints(Link.preload("/app.css", as_="style"))
+    async def index(self, request: Request) -> dict:
+        await request.send_early_hints(Link.preconnect("https://cdn.example.com"))
+        return {"ok": True}
+
+@module(controllers=[PageController])
+class HintsModule: ...
+
+assert TestClient(LaurenFactory.create(HintsModule)).get("/").early_hints == [
+    "</app.css>; rel=preload; as=style",
+    "<https://cdn.example.com>; rel=preconnect",
+]
+```
 
 Introspection: `get_handler_class()`, `get_route_handler_func()`, `get_route_template()`, `get_matched_route()`.
 
@@ -4238,7 +4272,7 @@ with TestClient(app) as c:             # startup() on enter, shutdown() on exit
 `headers_all(name)`, `cookies`, `is_success`/`is_redirect`/`is_client_error`/
 `is_server_error`, `raise_for_status()` (raises
 `HTTPStatusAssertionError(AssertionError)`), `aborted`, `url`, `request`,
-`elapsed`, `history`.
+`elapsed`, `history`, `early_hints`.
 
 `AsyncTestClient` has the same keywords and methods, awaited, on the caller's
 loop (`async with AsyncTestClient(app) as client`, `await client.get(...)`,
@@ -6125,7 +6159,7 @@ an outgoing call or a persisted job. Core never creates spans (use the OpenTelem
 | `BackgroundTaskStarted` / `Complete` / `Failed` | around a task | `task_id`, `func`, `context` (a `"background"` child of the request's) |
 | `WebSocketConnected` | the connection was accepted | `context`, `subprotocol` |
 | `WebSocketMessageHandled` | after each inbound frame | `context` (a child with `baggage["event"]`), `event`, `duration_s`, `error` |
-| `WebSocketClosed` | after `@on_disconnect` and teardown | `context`, `close_code`, `duration_s` |
+| `WebSocketClosed` | once per `WebSocketConnected`, after `@on_disconnect` and teardown; `close_code` is `1001` when the connection's task was cancelled | `context`, `close_code`, `duration_s` |
 
 `RequestFinished.status` follows request deadlines: `499` (never sent) with `client_disconnected=True` when the client left
 before the response started; the status already sent with `client_disconnected=True` when it left mid-stream; `504` with
@@ -6143,7 +6177,95 @@ headers were sent). A Lauren sub-app mounted with `mounts=` keeps the parent's r
 the mount prefix; a foreign ASGI mount sees `route == "<mount:/prefix>"`. `ModuleRef.resolve` of a `Scope.REQUEST` token works
 inside a request or WebSocket connection (the request's own instance); elsewhere it still raises
 `LifecycleViolationError` (`reason="request_scope_unavailable"`). `client.capture(...)` (`TestClient`, `AsyncTestClient`,
-`WsTestClient`) records the events in tests. Exporters (OpenTelemetry spans, Prometheus) are not in core.
+`WsTestClient`) records the events in tests. An OpenTelemetry span exporter is not in core; for
+Prometheus see [Prometheus Metrics](#prometheus-metrics).
+
+---
+
+## Prometheus Metrics
+
+Request metrics, a scrape endpoint and a registry for application metrics, in
+`lauren.metrics` (`MetricsModule`, `MetricsRegistry`, `Counter`, `Gauge`,
+`Histogram`, `DEFAULT_BUCKETS`, `OVERFLOW`). The names are not re-exported from
+`lauren`; nothing is loaded or measured unless the module is imported. No extra
+package is needed.
+
+```python run
+from lauren import LaurenFactory, Scope, controller, get, injectable, module
+from lauren.metrics import MetricsModule, MetricsRegistry
+from lauren.testing import TestClient
+
+
+@injectable(scope=Scope.SINGLETON)
+class PmMetrics:
+    def __init__(self, metrics: MetricsRegistry) -> None:
+        self.reads = metrics.counter("pm_reads", "Items read.", labels=["source"])   # -> pm_reads_total
+        self.depth = metrics.gauge("pm_queue_depth", "Jobs waiting.")
+        self.wait = metrics.histogram("pm_wait_seconds", "Wait.", buckets=[0.1, 1, 10])
+
+
+@controller("/pm-items")
+class PmItems:
+    def __init__(self, metrics: PmMetrics) -> None:
+        self._metrics = metrics
+
+    @get("/{item_id}")
+    async def read(self, item_id: int) -> dict:
+        self._metrics.reads.labels(source="db").inc()
+        return {"id": item_id}
+
+
+@module(imports=[MetricsModule.for_root()], providers=[PmMetrics], controllers=[PmItems])
+class PmApp: ...
+
+
+with TestClient(LaurenFactory.create(PmApp)) as client:
+    client.get("/pm-items/1")
+    client.get("/pm-items/2")
+    client.get("/nowhere")
+    text = client.get("/metrics").text
+
+assert 'http_requests_total{method="GET",route="/pm-items/{item_id}",status="200"} 2.0' in text
+assert 'http_requests_total{method="GET",route="<unmatched>",status="404"} 1.0' in text
+assert 'pm_reads_total{source="db"} 2.0' in text
+```
+
+### `MetricsModule.for_root(*, path="/metrics", guards=(), buckets=DEFAULT_BUCKETS, max_series=1000, is_global=False)`
+
+* Series: `http_requests_total`, `http_request_duration_seconds` (histogram) and
+  `http_response_body_bytes_total` by `method`, `route`, `status`;
+  `http_requests_in_flight` by `method`; `websocket_connections_total` and
+  `websocket_connections_open` by `route`.
+* `route` is the template, `"<unmatched>"` for 404 / 405 / redirects; a
+  non-standard method is `"<other>"`; status `499` is a client that left before the
+  response. Duration and size include a streamed body.
+* The endpoint is not measured and not in OpenAPI. Global guards apply to it;
+  `guards=` adds more. It answers `text/plain; version=0.0.4`, or OpenMetrics 1.0
+  when `Accept` prefers it.
+* `MetricsRegistry` is exported: import the configured module where you inject it,
+  or pass `is_global=True`. One configuration per application. Invalid options →
+  `DecoratorUsageError` / `GuardConfigError`.
+* Measuring starts with the application's startup (lifespan).
+
+### `MetricsRegistry`
+
+* `counter(name, help, *, labels=(), max_series=None)` → `.inc(amount=1)`;
+  `gauge(...)` → `.set(v)` / `.inc()` / `.dec()`;
+  `histogram(..., buckets=DEFAULT_BUCKETS)` → `.observe(v)`. With labels, call
+  `.labels(name=value, ...)` first; its result may be kept.
+* An identical definition returns the existing metric; a clashing one, an invalid
+  name or wrong labels raise `ValueError`. Thread-safe.
+* `max_series` bounds the label combinations of each metric. Later ones are recorded
+  in one series whose labels are all `"<overflow>"`, with one logged warning.
+* `render(openmetrics=False)` returns the text; `MetricsRegistry()` works without an
+  app.
+
+**Rules:**
+
+* Never put an id, a raw path or user input in a label.
+* Each process has its own numbers and nothing merges them: behind
+  `uvicorn --workers N` a scrape reaches one random worker and rates are wrong. Give
+  Prometheus one target per process.
 
 ---
 

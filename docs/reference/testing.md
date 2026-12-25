@@ -116,6 +116,7 @@ event loop: `async with AsyncTestClient(app) as client`, `await client.get(...)`
 | `request` | `SentRequest` | `method`, `url`, `headers`, `content` actually sent |
 | `elapsed` | `timedelta` | Time from start to completion |
 | `history` | `list[TestResponse]` | Redirect hops, oldest first |
+| `early_hints` | `list[str]` | `Link` values of the `103 Early Hints` sent before the response |
 
 ## ResponseHeaders
 

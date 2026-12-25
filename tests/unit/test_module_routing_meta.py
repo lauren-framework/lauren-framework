@@ -168,9 +168,9 @@ def test_metadata_is_attached_as_set_metadata_and_declared_on_the_meta() -> None
 
 
 def test_metadata_accepts_typed_keys_and_validates_the_mapping() -> None:
-    Public = MetadataKey("test.module_public", default=False)
+    public = MetadataKey("test.module_public", default=False)
 
-    @module(metadata={Public: True})
+    @module(metadata={public: True})
     class Typed: ...
 
     assert reflect_module(Typed).metadata == {"test.module_public": True}  # type: ignore[union-attr]
@@ -178,7 +178,7 @@ def test_metadata_accepts_typed_keys_and_validates_the_mapping() -> None:
 
     values, keys = own_metadata(Typed)
     assert values == {"test.module_public": True}
-    assert keys["test.module_public"] is Public
+    assert keys["test.module_public"] is public
     with pytest.raises(DecoratorUsageError) as info:
         module(metadata={1: "x"})(type("Bad", (), {}))  # type: ignore[dict-item]
     assert info.value.detail["option"] == "metadata"

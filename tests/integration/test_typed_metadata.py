@@ -31,8 +31,8 @@ from lauren import (
 from lauren.testing import TestClient, WsTestClient
 from lauren.types import ExecutionContext
 
-Roles = MetadataSetKey[str]("it.roles")
-RateLimit = MetadataKey[int | None]("it.rate_limit", default=None)
+roles = MetadataSetKey[str]("it.roles")
+rate_limit = MetadataKey[int | None]("it.rate_limit", default=None)
 
 
 def _app(*controllers: type, **kwargs: Any) -> Any:
@@ -51,8 +51,8 @@ class Recorder:
     async def can_activate(self, ctx: ExecutionContext) -> bool:
         Recorder.seen.append(
             {
-                "roles": ctx.get_metadata(Roles),
-                "limit": ctx.get_metadata(RateLimit),
+                "roles": ctx.get_metadata(roles),
+                "limit": ctx.get_metadata(rate_limit),
                 "legacy": ctx.get_metadata("legacy"),
                 "metadata": ctx.metadata,
             }
@@ -66,12 +66,12 @@ def _reset_recorder() -> None:
 
 
 def test_collection_key_accumulates_controller_and_route() -> None:
-    @Roles("admin")
+    @roles("admin")
     @use_guards(Recorder)
     @controller("/m")
     class Admin:
         @get("/")
-        @Roles("auditor")
+        @roles("auditor")
         async def audit(self) -> dict:
             return {}
 
@@ -98,7 +98,7 @@ def test_string_keys_keep_override_semantics() -> None:
 
 
 def test_scalar_key_default_and_route_override() -> None:
-    @RateLimit(100)
+    @rate_limit(100)
     @use_guards(Recorder)
     @controller("/m")
     class Limited:
@@ -107,7 +107,7 @@ def test_scalar_key_default_and_route_override() -> None:
             return {}
 
         @get("/b")
-        @RateLimit(5)
+        @rate_limit(5)
         async def b(self) -> dict:
             return {}
 
@@ -190,7 +190,7 @@ def test_key_name_collision_across_levels_fails_create() -> None:
 
 
 def test_metadata_is_shared_read_only_across_requests() -> None:
-    @Roles("admin")
+    @roles("admin")
     @use_guards(Recorder)
     @controller("/m")
     class Admin:
@@ -209,11 +209,11 @@ def test_metadata_is_shared_read_only_across_requests() -> None:
 
 
 def test_compiled_handler_holds_the_merged_mapping() -> None:
-    @Roles("admin")
+    @roles("admin")
     @controller("/m")
     class Admin:
         @get("/")
-        @Roles("auditor")
+        @roles("auditor")
         async def h(self) -> dict:
             return {}
 
@@ -227,9 +227,9 @@ def test_lauren_app_routes_keep_typed_keys() -> None:
     app = Lauren(openapi_url=None, docs_url=None, redoc_url=None)
 
     @app.get("/x")
-    @Roles("viewer")
+    @roles("viewer")
     async def handler(ctx: ExecutionContext) -> dict:
-        return {"roles": list(ctx.get_metadata(Roles))}
+        return {"roles": list(ctx.get_metadata(roles))}
 
     assert TestClient(app).get("/x").json() == {"roles": ["viewer"]}
 
@@ -244,10 +244,10 @@ async def test_ws_gateway_reads_typed_metadata_at_connect_and_per_message() -> N
 
     class RoleGuard:
         async def can_activate(self, ctx: Any) -> bool:
-            seen.append((type(ctx).__name__, ctx.get_metadata(Roles)))
+            seen.append((type(ctx).__name__, ctx.get_metadata(roles)))
             return True
 
-    @Roles("member")
+    @roles("member")
     @use_guards(RoleGuard)
     @ws_controller("/chat")
     class Chat:
@@ -257,7 +257,7 @@ async def test_ws_gateway_reads_typed_metadata_at_connect_and_per_message() -> N
 
         @on_message("admin.kick")
         @use_guards(RoleGuard)
-        @Roles("moderator")
+        @roles("moderator")
         async def kick(self, ws: WebSocket) -> None:
             await ws.send_json({"event": "kicked"})
 

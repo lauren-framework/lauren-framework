@@ -656,3 +656,7 @@ def test_first_access_from_many_threads(seed):
         assert all(r[name] is results[0][name] for r in results for name in r)
         """
     )
+
+
+def test_an_import_hook_without_find_spec_does_not_break_the_import():
+    _run("import sys\nsys.meta_path.insert(0, object())\nimport lauren")

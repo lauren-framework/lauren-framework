@@ -7,16 +7,24 @@ import dataclasses
 import datetime
 import enum
 import uuid
-from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NamedTuple, NewType, NotRequired, TypedDict
 
-import msgspec
 import pydantic
 import pytest
+import typing_extensions
 
 from lauren import Discriminated, ExtractorError, MergePatch
 from lauren._schema._compiler import CompileError, TypeCompiler
+from lauren._schema._jsonschema import SchemaContext
 from lauren._schema._merge_patch import MAX_PATCH_DEPTH, PatchCompiler, exceeds_depth, merge_patch
 from lauren.validation import Alias, Ge, ValidationPolicy, validation_config
+
+try:
+    import msgspec
+except ImportError:  # an optional extra: only its own cases are skipped without it
+    msgspec = None  # type: ignore[assignment]
+
+needs_msgspec = pytest.mark.skipif(msgspec is None, reason="msgspec is not installed")
 
 #: RFC 7396, appendix A: (original, patch, result).
 RFC_CASES: list[tuple[Any, Any, Any]] = [
@@ -98,16 +106,26 @@ class PdUser(pydantic.BaseModel):
     tags: list[str] = []
 
 
-class MsAddress(msgspec.Struct):
-    city: str
-    zip: str | None = None
+if msgspec is None:
+    MsAddress = MsUser = MsAliased = ArrayPoint = None
+else:
 
+    class MsAddress(msgspec.Struct):
+        city: str
+        zip: str | None = None
 
-class MsUser(msgspec.Struct):
-    name: str
-    age: Annotated[int, msgspec.Meta(ge=0)] = 18
-    address: MsAddress | None = None
-    tags: list[str] = []
+    class MsUser(msgspec.Struct):
+        name: str
+        age: Annotated[int, msgspec.Meta(ge=0)] = 18
+        address: MsAddress | None = None
+        tags: list[str] = []
+
+    class MsAliased(msgspec.Struct, rename="camel", tag="user", forbid_unknown_fields=True):
+        first_name: str
+        last_name: str = ""
+
+    class ArrayPoint(msgspec.Struct, array_like=True):
+        x: int
 
 
 class TdAddress(TypedDict):
@@ -133,7 +151,7 @@ class PdcUser:
 KINDS = [
     pytest.param(DcUser, DcAddress, id="dataclass"),
     pytest.param(PdUser, PdAddress, id="pydantic"),
-    pytest.param(MsUser, MsAddress, id="msgspec"),
+    pytest.param(MsUser, MsAddress, id="msgspec", marks=needs_msgspec),
     pytest.param(TdUser, TdAddress, id="typeddict"),
     pytest.param(PdcUser, PdAddress, id="pydantic-dataclass"),
 ]
@@ -197,7 +215,7 @@ def test_an_empty_patch_gives_an_equal_new_instance(user: Any, address: Any) -> 
     assert new == current and new is not current
 
 
-@pytest.mark.parametrize("user", [DcUser, PdUser, MsUser, TdUser])
+@pytest.mark.parametrize("user", [DcUser, PdUser, pytest.param(MsUser, marks=needs_msgspec), TdUser])
 def test_apply_refuses_another_type(user: Any) -> None:
     with pytest.raises(TypeError, match=rf"takes a {user.__name__}, got int"):
         _patch(user, {}).apply(5)
@@ -243,7 +261,7 @@ class Color(enum.Enum):
     RED = "red"
 
 
-@pytest.mark.parametrize("base", ["dataclass", "pydantic", "msgspec"])
+@pytest.mark.parametrize("base", ["dataclass", "pydantic", pytest.param("msgspec", marks=needs_msgspec)])
 def test_typed_mapping_keys_match_their_json_form(base: str) -> None:
     key = uuid.UUID(int=1)
     annotations = {
@@ -347,11 +365,7 @@ def test_pydantic_validation_aliases_are_the_member_names() -> None:
     assert by_name.apply(PdByName(firstName="Ada")).model_dump() == {"first_name": "Cy", "zip_code": "3"}
 
 
-class MsAliased(msgspec.Struct, rename="camel", tag="user", forbid_unknown_fields=True):
-    first_name: str
-    last_name: str = ""
-
-
+@needs_msgspec
 def test_msgspec_renames_and_tags() -> None:
     current = MsAliased("Ada", "L")
     assert _patch(MsAliased, {"firstName": "Bob"}).apply(current) == MsAliased("Bob", "L")
@@ -488,11 +502,17 @@ def test_named_tuples_merge_and_tuples_are_replaced() -> None:
     assert new == Shape(Point(1, 5), (2, 3))
 
 
-class ArrayPoint(msgspec.Struct, array_like=True):
-    x: int
-
-
-@pytest.mark.parametrize("tp", [int, dict[str, int], list[DcUser], DcUser | None, DcUser | Card, ArrayPoint])
+@pytest.mark.parametrize(
+    "tp",
+    [
+        int,
+        dict[str, int],
+        list[DcUser],
+        DcUser | None,
+        DcUser | Card,
+        pytest.param(ArrayPoint, marks=needs_msgspec),
+    ],
+)
 def test_only_one_object_model_can_be_the_target(tp: Any) -> None:
     with pytest.raises(CompileError) as info:
         _patch(tp, {})
@@ -518,3 +538,124 @@ def test_depth_is_bounded() -> None:
 
     assert not exceeds_depth(nested(MAX_PATCH_DEPTH), MAX_PATCH_DEPTH)
     assert exceeds_depth(nested(MAX_PATCH_DEPTH + 1), MAX_PATCH_DEPTH)
+
+
+# -- plain classes that pydantic validates, and less common annotations -------
+
+
+@dataclasses.dataclass
+class PlainSpot:
+    city: str
+    zip_code: Annotated[str, pydantic.Field(alias="zip")] = "0"
+
+
+class PlainPrefs(typing_extensions.TypedDict):  # what pydantic takes before Python 3.12
+    theme: str
+    font_size: NotRequired[Annotated[int, pydantic.Field(alias="fontSize")]]
+
+
+class PdHolder(pydantic.BaseModel):
+    spot: PlainSpot
+    prefs: PlainPrefs
+    spots: list[PlainSpot] = []
+
+
+def test_plain_classes_inside_a_pydantic_model_merge_by_the_names_pydantic_reads() -> None:
+    # Pydantic 2.0 ignores the alias of a stdlib dataclass field (not of a TypedDict one).
+    zip_code = "zip_code" if pydantic.VERSION.startswith("2.0.") else "zip"
+    current = PdHolder.model_validate(
+        {
+            "spot": {"city": "Turin", zip_code: "1"},
+            "prefs": {"theme": "dark", "fontSize": 12},
+            "spots": [{"city": "Rome", zip_code: "2"}],
+        }
+    )
+    new = _patch(PdHolder, {"spot": {"city": "Pisa"}, "prefs": {"theme": "light"}}).apply(current)
+    assert (new.spot.city, new.spot.zip_code) == ("Pisa", "1")  # the untouched member survives
+    assert new.prefs == {"theme": "light", "font_size": 12}
+    assert [(spot.city, spot.zip_code) for spot in new.spots] == [("Rome", "2")]
+    assert _patch(PdHolder, {"spot": {zip_code: "9"}}).apply(current).spot.zip_code == "9"
+    assert _patch(PdHolder, {"spot": {zip_code: None}}).apply(current).spot.zip_code == "0"
+
+
+@dataclasses.dataclass
+class Circle:
+    kind = "circle"  # a class attribute, not a field
+    radius: int
+
+
+@dataclasses.dataclass
+class Square:
+    kind = "square"
+    side: int
+
+
+@dataclasses.dataclass
+class Drawing:
+    main: Discriminated[Circle | Square, "kind"]  # noqa: F821
+    note: str = ""
+
+
+def test_a_tag_that_is_not_a_field_is_kept_or_replaced() -> None:
+    current = Drawing(Square(2))
+    assert _patch(Drawing, {"note": "x"}).apply(current) == Drawing(Square(2), "x")
+    assert _patch(Drawing, {"main": {"side": 3}}).apply(current) == Drawing(Square(3))
+    switched = _patch(Drawing, {"main": {"kind": "circle", "side": None, "radius": 1}}).apply(current)
+    assert switched == Drawing(Circle(1))
+
+
+UserId = NewType("UserId", int)
+
+
+@dataclasses.dataclass
+class Mixed:
+    owner: UserId
+    pair: tuple[DcAddress, int]
+    either: DcAddress | dict[str, DcAddress] | None = None
+    scratch: dataclasses.InitVar[int] = 0
+
+
+def test_new_types_fixed_tuples_and_mixed_unions() -> None:
+    current = Mixed(UserId(1), (DcAddress("Turin", "1"), 2), {"home": DcAddress("Rome", "2")})
+    new = _patch(Mixed, {"owner": 7}).apply(current)
+    assert (new.owner, new.pair, new.either) == (7, current.pair, current.either)
+    new = _patch(Mixed, {"either": {"home": {"zip": "3"}}}).apply(current)
+    assert new.either == {"home": DcAddress("Rome", "3")}
+
+
+class StrictInner(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    on: datetime.date
+    n: int = 0
+
+
+class StrictOuter(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    inner: StrictInner | None = None
+    only: StrictInner
+
+
+def test_a_strict_model_takes_new_nested_models_in_their_json_form() -> None:
+    day = datetime.date(2026, 1, 2)
+    current = StrictOuter(only=StrictInner(on=day))
+    new = _patch(StrictOuter, {"inner": {"on": "2026-01-03"}, "only": {"n": 2}}).apply(current)
+    assert new.inner == StrictInner(on=datetime.date(2026, 1, 3))
+    assert new.only == StrictInner(on=day, n=2)
+
+
+@dataclasses.dataclass
+class Directory:
+    people: dict[str, DcAddress]
+
+
+def test_the_schema_of_a_mapping_lets_null_remove_an_entry() -> None:
+    _, node = PatchCompiler(TypeCompiler(ValidationPolicy())).target(Directory)
+    context = SchemaContext("#/$defs/{model}")
+    node.schema(context)
+    people = context.defs["DirectoryPatch"]["properties"]["people"]
+    (values,) = [
+        option["additionalProperties"]
+        for option in people.get("anyOf", [people])
+        if "additionalProperties" in option
+    ]
+    assert values == {"anyOf": [{"$ref": "#/$defs/DcAddressPatch"}, {"type": "null"}]}

@@ -34,6 +34,12 @@ Validators, conditional requests and ranges — see
 
 ::: lauren.http_caching.Preconditions
 
+## Early hints
+
+Guide: [103 Early Hints](../guides/early-hints.md).
+
+::: lauren.Link
+
 ## Body types
 
 ::: lauren.ByteStream

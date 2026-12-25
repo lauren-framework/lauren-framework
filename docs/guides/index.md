@@ -85,6 +85,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
     ---
     `with_etag` / `with_last_modified` give automatic `304`s, `@cache_control` / `@etag` declare caching policy, `IfMatch` + `@require_if_match()` stop lost updates with `412` / `428`.
 
+-   :material-flash-outline: [__103 Early Hints__](early-hints.md)
+
+    ---
+    `request.send_early_hints(...)` and `@early_hints(...)` tell the browser what to load while the response is still being prepared.
+
 -   :material-shape-plus: [__Custom Responses__](custom-responses.md)
 
     ---
@@ -154,6 +159,11 @@ Step-by-step recipes for the things you'll do most often as you build a real Lau
 
     ---
     `current_context()` and the injectable `RequestContext` (request id, route template, trace, baggage), `ObservabilityConfig`, `RequestRouted` / `RequestFinished` and WebSocket events, W3C trace propagation, phase timings and `Server-Timing`.
+
+-   :material-chart-line: [__Prometheus Metrics__](metrics.md)
+
+    ---
+    `MetricsModule.for_root()` from `lauren.metrics`: request count, latency, size and in-flight by route template, a scrape endpoint, and an injectable registry with bounded cardinality. No dependency.
 
 -   :material-signal: [__Signals & Lifecycle Events__](signals.md)
 
