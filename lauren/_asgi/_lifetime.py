@@ -17,6 +17,7 @@ route's policy is resolved once at startup (:func:`compile_policy`) into a
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import math
@@ -279,7 +280,7 @@ async def send_stream(
     opened = endable.add() if endable is not None else None
     finished = False
     progress = Sending()
-    progress.begin(request, send)
+    progress.request, progress.send, progress.context = request, send, contextvars.copy_context()
     token = SENDING.set(progress)
     turn = time.monotonic()  # when the event loop last ran something else, at the latest
     try:
@@ -316,7 +317,7 @@ async def send_stream(
             finally:
                 watcher.discard(scope.cancel)
     finally:
-        progress.end()
+        progress.request = progress.send = progress.context = None
         SENDING.reset(token)
         try:
             if not finished:

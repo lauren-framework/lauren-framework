@@ -5742,6 +5742,9 @@ injectable.
 | `await group.emit(name, event, *args, exclude=None)` | Send a named event in each member's wire format, encoded once; see [Socket.IO Compatibility](#socketio-compatibility). |
 | `group.groups()` / `group.members(name)` / `group.member_count(name)` | Introspection. |
 
+Members are sent to at the same time. One that has not taken a message after `send_timeout` seconds
+(class attribute, `20.0`) is disconnected with `1013`; set it in a subclass, `None` waits without a limit.
+
 A member that subscribed before `accept()` stays a member and gets what is sent after it
 (with `ChannelsModule`, earlier messages wait for it).
 

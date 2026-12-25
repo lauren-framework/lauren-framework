@@ -6,7 +6,7 @@ connection. Whoever gives up on such a client calls :func:`drop_connection`.
 
 from __future__ import annotations
 
-from contextvars import Context, ContextVar, copy_context
+from contextvars import Context, ContextVar
 from typing import Any
 
 #: The response body that is being sent, for its producer; see :class:`Sending`.
@@ -21,12 +21,6 @@ class Sending:
     context: Context | None = None
     #: Counts the messages handed to the server; odd while it has not taken the last one.
     steps = 0
-
-    def begin(self, request: Any, send: Any) -> None:
-        self.request, self.send, self.context = request, send, copy_context()
-
-    def end(self) -> None:
-        self.request = self.send = self.context = None
 
     def give_up(self) -> None:
         """Treat the client as gone: its producer is closed and the request ends."""
