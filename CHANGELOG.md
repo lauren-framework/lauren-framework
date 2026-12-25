@@ -23,6 +23,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   no longer does once the signature was read.
 - Building a request-scoped instance makes no `asyncio` future unless a second task asks for the same instance
   meanwhile, which saves about another quarter of the time.
+- Middleware, guards and interceptors that are singletons, the default, cost less per request. With five global ones of
+  each kind a small request takes about a fifth less time. Order, short-circuits and error handling are unchanged.
 
 ## [1.16.0] - 2026-12-25
 

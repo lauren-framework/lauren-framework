@@ -1577,6 +1577,14 @@ class DIContainer:
             return framework_values[token]
         known = self._resolved_providers.get((token, owning_module))
         if known is not None:
+            if (
+                known.scope is Scope.REQUEST
+                and request_cache is not None
+                and known.provider_kind != "existing"
+                and (key := id(known) if known.multi else known.cls) not in request_cache
+            ):
+                # What ``_instantiate`` does for the first use in a request, one coroutine less.
+                return await self._single_flight(known, key, request_cache, framework_values)
             return await self._instantiate(known, request_cache, framework_values)
         if token is ModuleRef:
             return self.module_ref(owning_module)
@@ -1635,6 +1643,20 @@ class DIContainer:
         if declared:  # a structural match depends on ``issubclass``, so it is looked up every time
             self._resolved_providers[(token, owning_module)] = visible_bindings[0]
         return await self._instantiate(visible_bindings[0], request_cache, framework_values)
+
+    def _built(self, token: Any, framework_values: Mapping[Any, Any], owning_module: type | None) -> Any:
+        """What :meth:`resolve` would return, when that needs no work; else :data:`MISS`.
+
+        For singletons that exist and were resolved from ``owning_module`` before. It looks at
+        what :meth:`resolve` looks at, every time, but without its two coroutines.
+        """
+        if token in framework_values:
+            return framework_values[token]
+        provider = self._resolved_providers.get((token, owning_module))
+        if provider is None or provider.scope is not Scope.SINGLETON or provider.provider_kind == "existing":
+            return MISS
+        built = self._singletons.get(id(provider) if provider.multi else provider.cls, MISS)
+        return built.value if isinstance(built, _GeneratorContextWrapper) else built
 
     async def _resolve_multi_list(
         self,
