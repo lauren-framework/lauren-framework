@@ -43,12 +43,14 @@ from ._nodes import (
     UnionNode,
     UUIDNode,
 )
+from ._scalars import parse_iso_duration
 
 _NUMBER = re.compile(r"[+-]?\d+(\.\d+)?")
 _DURATION = re.compile(
     r"(?P<sign>[+-])?((?P<days>\d+) ?d(ays?)?,? ?)?(?P<hours>\d\d?):(?P<minutes>[0-5]\d)(:(?P<seconds>[0-5]\d(\.\d+)?))?",
     re.IGNORECASE,
 )
+_ISO_YEARS = re.compile(r"(?P<sign>[+-]?)P((?P<years>\d+)Y)?((?P<months>\d+)M)?(?P<rest>.*)", re.IGNORECASE)
 _UTC = datetime.timezone.utc
 
 # A converter raises ``ValueError``, ``TypeError`` or ``OverflowError`` for a value Pydantic refuses as well.
@@ -60,6 +62,12 @@ def _number(value: Any) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     raise ValueError
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError
+    return value.strip().upper()
 
 
 def _int(node: Any, value: Any) -> Any:
@@ -85,24 +93,27 @@ def _bool(node: Any, value: Any) -> Any:
 
 
 def _datetime(node: Any, value: Any) -> Any:
-    seconds = _number(value)
+    try:
+        seconds = _number(value)
+    except ValueError:
+        return datetime.datetime.fromisoformat(_text(value))  # ``2024-01-01t10:00:00z``
     if abs(seconds) > 2e10:  # milliseconds
         seconds /= 1000
     return datetime.datetime(1970, 1, 1, tzinfo=_UTC) + datetime.timedelta(seconds=seconds)
 
 
 def _date(node: Any, value: Any) -> Any:
-    try:
-        moment = _datetime(node, value)
-    except ValueError:
-        moment = datetime.datetime.fromisoformat(value)
+    moment = _datetime(node, value)
     if moment.time() != datetime.time():
         raise ValueError
     return moment.date()
 
 
 def _time(node: Any, value: Any) -> Any:
-    seconds = _number(value)
+    try:
+        seconds = _number(value)
+    except ValueError:
+        return datetime.time.fromisoformat(_text(value))
     if not 0 <= seconds < 86400:
         raise ValueError
     return (datetime.datetime(1970, 1, 1, tzinfo=_UTC) + datetime.timedelta(seconds=seconds)).timetz()
@@ -111,6 +122,13 @@ def _time(node: Any, value: Any) -> Any:
 def _timedelta(node: Any, value: Any) -> Any:
     if isinstance(value, bool):
         return datetime.timedelta(seconds=value)
+    iso = _ISO_YEARS.fullmatch(value)
+    if iso is not None and (iso["years"] or iso["months"]):  # a year has 365 days, a month 30
+        days = 365 * int(iso["years"] or 0) + 30 * int(iso["months"] or 0)
+        rest = datetime.timedelta() if iso["rest"] in ("", "T") else parse_iso_duration("P" + iso["rest"])
+        if rest is None:
+            raise ValueError
+        return (datetime.timedelta(days=days) + rest) * (-1 if iso["sign"] == "-" else 1)
     match = _DURATION.fullmatch(value)
     if match is None:
         raise ValueError
@@ -214,6 +232,13 @@ def _scalar(node: Node) -> Node:
     return node if converter is None else _LenientScalar(node, lambda value: converter(node, value))
 
 
+def accepts_more(node: Node) -> bool:
+    """Whether :func:`lenient` changes anything in ``node``."""
+    copies: dict[int, Node] = {}
+    lenient(node, copies)
+    return any(isinstance(made, _LenientScalar) for made in copies.values())
+
+
 def lenient(node: Node, _known: dict[int, Node] | None = None) -> Node:
     """A copy of ``node`` that accepts what Pydantic accepts for stdlib types."""
     known: dict[int, Node] = {} if _known is None else _known
@@ -252,4 +277,4 @@ def lenient(node: Node, _known: dict[int, Node] | None = None) -> Node:
     return made  # type: ignore[no-any-return]
 
 
-__all__ = ["lenient"]
+__all__ = ["accepts_more", "lenient"]

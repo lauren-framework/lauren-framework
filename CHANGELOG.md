@@ -105,9 +105,17 @@ names. Nothing changes for proxies that pass `Host` on.
     - Types that are the model itself. For a Pydantic model that holds in every version, for a Struct since 1.1.0
       (`Json[Struct]` bodies) and since 1.5.0 (WebSocket payloads and stream items).
 
-    Still not checked are models in types that lauren cannot validate itself, such as `deque[Model]`, `Iterable[Model]`,
-    `Collection[Model]`, `defaultdict[str, Model]` and `OrderedDict[str, Model]`. A warning at startup names the
-    parameter; use `list` or `dict` instead.
+    This includes types that lauren cannot validate itself: `deque`, `Iterable`, `Collection`, `OrderedDict` and
+    `defaultdict` of models, generic dataclasses such as `Page[Model]`, and dataclasses with a model beside a field of an
+    unsupported type. Still not checked are models that only a container class of your own or of another library holds
+    (`MyBox[Model]`), models in a union with a type that nobody can validate (`Model | MyClass`), and generic classes
+    nested more than 10 deep. At startup the log names every parameter of such a type with the words "is not validated
+    natively"; `stdlib_models="enforce"` refuses to start with one.
+
+    A value nested so deeply that it cannot be checked now gets a `422`, even if it is valid: in bodies, where unions
+    with a model stand directly in each other from about 150 levels; in WebSocket payloads and stream items that Pydantic
+    does not validate, at Python's recursion limit. Accepting it would let a client switch the check off. Other bodies
+    are checked at any depth.
 - **WebSocket payloads and stream items were not validated without Pydantic.** You are affected if Pydantic is not
   installed and you use `body: Json[T]` in a gateway or `Stream[T]` with dataclasses, `TypedDict`, `NamedTuple`,
   scalars, enums or containers. Under the default policy, invalid values were logged and reached the handler. They are

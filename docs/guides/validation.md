@@ -318,7 +318,15 @@ validated by their own library in every mode, also inside another type
 (`Json[list[Model]]`, `Json[Model | None]`, a dataclass field): an invalid one is
 refused with the same 422 as under `"enforce"`. Under `"warn"` a valid one inside
 another type reaches the handler as sent, a `dict`; `"enforce"` makes it a model
-instance. `"legacy"` checks only a body that is itself a model. Structured `issues`, collect-all
+instance. `"legacy"` checks only a body that is itself a model.
+
+A type that lauren cannot validate itself, such as `deque[Model]` or a generic
+dataclass `Page[Model]`, starts with the warning "is not validated natively".
+Models in it are still checked under `"warn"`, unless they are only in a
+container class lauren does not know (`MyBox[Model]`) or in a union with such a
+class (`Model | MyClass`).
+
+Structured `issues`, collect-all
 and WebSocket/HTTP parity also
 apply in every mode, because they only change requests that already fail.
 Under `"warn"`, `__post_init__` of a dataclass body may run twice per request

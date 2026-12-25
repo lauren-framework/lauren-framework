@@ -45,7 +45,7 @@ from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type
 from ._fits import Fits, compile_fits
 from ._issues import ValidationIssue, _Invalid, make_issue
 from ._model_parts import ModelCheck, compile_model_check, whole_check
-from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode
+from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode, UnionNode
 from ._nodes import OptionalNode as _OptionalNode
 
 NATIVE, LEGACY, WARN, ENFORCE = "native", "legacy", "warn", "enforce"
@@ -261,6 +261,21 @@ def _legacy_call(fn: Callable[[], Any], name: str, source: str) -> Any:
         ) from exc
 
 
+def _quick_check(node: Node) -> Fits | None:
+    """``compile_fits``, unless that is the validator itself: it runs next anyway and also names the issues."""
+    inner = node.inner if isinstance(node, _OptionalNode) else node
+    return None if isinstance(inner, (UnionNode, DiscriminatedNode)) else compile_fits(node)
+
+
+def _judged(runtime: ValidationRuntime, tp: Any, flavor: int) -> Node | None:
+    """A validator for a type :func:`_compile_node` has none for, to refuse invalid models in it in warn mode."""
+    if runtime.policy.stdlib_models != WARN:
+        return None
+    from ._tolerant import TolerantCompiler
+
+    return TolerantCompiler(runtime.policy).node(tp, flavor)
+
+
 def _fits(fits: Fits | None, value: Any) -> bool:
     try:
         return fits is not None and fits(value)
@@ -367,11 +382,16 @@ class ParamPlan:
             if shadow != [] and self.refusal is not None:
                 # Models are validated by their library in every mode. If one of their validators
                 # broke, it breaks here again, as it does for a body that is the model itself.
-                refused = self.refusal(nraw)
+                complete = shadow is not None and len(shadow) < self.runtime.max_issues
+                refused = self.refusal(nraw, shadow, skip=len(self.loc), complete=complete)
                 if refused:
                     raise self._error(None, shadow or self._absolute(refused))
             if shadow:
                 self.runtime.warn(self.route, shadow)
+        elif self.refusal is not None:  # the native validator does not know the type
+            refused = self.refusal(nraw)
+            if refused:
+                raise self._error(None, self._absolute(refused))
         return value
 
     def _missing(self, ext: Any, message: str, field: str) -> Any:
@@ -464,20 +484,23 @@ class JsonPlan(ParamPlan):
 
     __slots__ = ("inner", "single_decode", "typed_json", "has_strict_model", "decoding", "_validator")
 
-    def __init__(self, *args: Any, inner: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, inner: Any, judged: Node | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         from ..extractors import json_validator
 
         self.inner = inner
         if self.strategy == WARN and self.node is not None:
-            self.fits = compile_fits(self.node)
+            self.fits = _quick_check(self.node)
             self.refusal = compile_model_check(self.node)
+        elif judged is not None:
+            self.refusal = compile_model_check(judged)
         #: The pre-engine validator of ``inner``; ``None`` when it accepts any JSON.
         self._validator = json_validator(inner)
         #: msgspec ``Struct`` bodies decode and validate in one ``msgspec.json.decode``.
         self.single_decode = isinstance(self.node, MsgspecStructNode) and self.strategy == NATIVE
         #: Decoded JSON has to be validated by the rules of JSON (:mod:`lauren._json_rules`).
-        self.has_strict_model = self.node is not None and has_strict_model(self.node)
+        rules = self.node if self.refusal is None else self.node or judged
+        self.has_strict_model = rules is not None and has_strict_model(rules)
         #: pydantic bodies validate in one ``model_validate_json``, unless the app's own codec decodes them.
         self.typed_json = isinstance(self.node, (PydanticModelNode, PydanticAdapterNode)) and (
             self.strategy == NATIVE
@@ -749,6 +772,7 @@ class ItemPlan:
         legacy_adapter: Any,
         route: str,
         tp: Any,
+        judged: Node | None = None,
     ) -> None:
         self.runtime = runtime
         self.node = node
@@ -756,15 +780,23 @@ class ItemPlan:
         self.legacy_adapter = legacy_adapter
         self.route = route
         self.type = tp
-        self.fits = compile_fits(node) if strategy == WARN and node is not None else None
+        self.fits = _quick_check(node) if strategy == WARN and node is not None else None
         self.refusal: ModelCheck | None = None
         if strategy == WARN and node is not None:
+            judged = node
+        by_pydantic = getattr(legacy_adapter, "by_pydantic", False)
+        if by_pydantic and node is None and judged is not None:
+            # Pydantic validates an ``Iterable[Model]`` only while it is read, and leaves the ``T`` of
+            # ``class Models(Page[Model])`` open. What it checked at once passes here again.
+            self.refusal = compile_model_check(judged)
+        elif judged is not None and not by_pydantic:
             # The pre-engine value of an item comes from Pydantic, which refuses invalid ones. Where
             # Pydantic is missing, or does not handle the type (``Discriminated``, a ``Struct`` in it),
             # the native validator has to: the other adapters are shallow and accept nearly everything.
-            self.refusal = None if getattr(legacy_adapter, "by_pydantic", False) else whole_check(node)
+            self.refusal = whole_check(judged)
         #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
-        self.has_strict_model = node is not None and has_strict_model(node)
+        rules = node if self.refusal is None or by_pydantic else judged
+        self.has_strict_model = rules is not None and has_strict_model(rules)
 
     def _legacy(self, data: Any) -> Any:
         adapter = self.legacy_adapter
@@ -808,12 +840,15 @@ class ItemPlan:
                     make_issue("value_error", ctx={"error": str(exc)}, msg=str(exc) or type(exc).__name__)
                 ]
             raise ItemFailure(found, _legacy_errors(exc), exc) from exc
+        if _fits(self.fits, data):
+            return value
+        # See ``ParamPlan.run``. Without Pydantic most of what comes here is refused, so that is checked first.
+        if self.refusal is not None:
+            refused = self.refusal(data)
+            if refused:
+                raise ItemFailure(refused[: self.runtime.max_issues], None, None)
         if strategy == WARN and self.node is not None:
-            shadow = [] if _fits(self.fits, data) else self._native_issues(data)
-            if shadow != [] and self.refusal is not None:  # see ``ParamPlan.run``
-                refused = self.refusal(data)
-                if refused:
-                    raise ItemFailure((shadow or refused)[: self.runtime.max_issues], None, None)
+            shadow = self._native_issues(data)
             if shadow:
                 self.runtime.warn(self.route, shadow)
         return value
@@ -987,7 +1022,8 @@ def build_param_plan(
         )
 
     if source == "json":
-        node = _compile_node(runtime, _target_with(inner, extra), _json_flavor(runtime), where)
+        target, flavor = _target_with(inner, extra), _json_flavor(runtime)
+        node = _compile_node(runtime, target, flavor, where)
         equivalent = node is not None and _is_backend_node(node)
         strategy = runtime.strategy(node, equivalent=equivalent)
         return JsonPlan(
@@ -998,6 +1034,7 @@ def build_param_plan(
             field=ext.name,
             error_cls=ExtractorError,
             inner=inner,
+            judged=_judged(runtime, target, flavor) if node is None else None,
             **common,
         )
 
@@ -1137,7 +1174,8 @@ def build_item_plan(
     equivalent = node is not None and _is_backend_node(node)
     strategy = runtime.strategy(node, equivalent=equivalent)
     legacy_adapter = None if strategy == ENFORCE else _build_adapter(inner)
-    return ItemPlan(runtime, node, strategy, legacy_adapter, route, inner)
+    judged = _judged(runtime, inner, _json_flavor(runtime)) if node is None else None
+    return ItemPlan(runtime, node, strategy, legacy_adapter, route, inner, judged)
 
 
 __all__ = [
