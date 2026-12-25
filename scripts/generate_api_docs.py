@@ -351,6 +351,8 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.JobCompleted",
         "lauren.JobFailed",
         "lauren.JobSkipped",
+        ("## Running under hypercorn", ""),
+        "lauren.servers.serve_hypercorn",
     ],
     "events.md": [
         (
@@ -481,7 +483,10 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.logging.OpenTelemetryProcessor",
     ],
     "middlewares.md": [
-        ("# Middlewares\n\nCORS, rate limits, compression, security headers and the other built-in middlewares.", ""),
+        (
+            "# Middlewares\n\nCORS, rate limits, compression, security headers and the other built-in middlewares.",
+            "",
+        ),
         ("## Factories", ""),
         "lauren.middlewares.cors",
         "lauren.middlewares.rate_limit",

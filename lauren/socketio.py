@@ -107,6 +107,14 @@ from typing import Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
 from ._metadata import StateKey
+from ._socketio_recovery import (
+    Recovery,
+    RecoveryStore,
+    SocketIORecovery,
+    fingerprint,
+    restore_rooms,
+    restore_state,
+)
 from ._wsproto import ControlFrame, Encode, ErrorObject, InboundFrame
 from .decorators import USE_GUARDS, USE_INTERCEPTORS, USE_MIDDLEWARES
 from .exceptions import (
@@ -212,6 +220,7 @@ class SocketIOControllerMeta:
     max_payload_bytes: int
     max_attachments: int = 10
     namespace: str = _proto.DEFAULT_NAMESPACE
+    recovery: SocketIORecovery | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +280,7 @@ class SocketIOConnection:
         "_calls",
         "_inbox",
         "_over",
+        "_greeted",
     )
 
     def __init__(
@@ -294,6 +304,8 @@ class SocketIOConnection:
         self._inbox: _Inbox | None = None
         #: The connection has ended for the gateway: no acknowledgement can arrive.
         self._over = False
+        #: The client's own CONNECT arrived, on an endpoint that serves only ``/``.
+        self._greeted = False
 
     # ---- Identity --------------------------------------------------------
 
@@ -321,6 +333,15 @@ class SocketIOConnection:
         """
         auth: dict[str, Any] = self._ws.state.get(SocketIOAuth.name, None) or {}
         return auth
+
+    @property
+    def recovered(self) -> bool:
+        """``True`` when the client is back after a lost connection, with its state and rooms restored.
+
+        Always ``False`` without ``@socketio_controller(recovery=...)``. The ``"connect"``
+        handler runs either way; it can skip what a client that was here before needs no more.
+        """
+        return self._member is not None and self._member.recovered
 
     @property
     def websocket(self) -> WebSocket:
@@ -362,8 +383,12 @@ class SocketIOConnection:
         into wire-friendly JSON. ``bytes``, ``bytearray`` and
         ``memoryview`` values, at any depth, are sent as binary
         attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
+
+        With ``recovery=``, a client that lost its connection gets the event when it is back.
         """
-        self._ensure_open("emit")
+        member = self._member
+        if member is None or member.recovery is None or not member.recovery.away:
+            self._ensure_open("emit")
         packet = _proto.SocketIOPacket(
             type=_proto.SIO_EVENT,
             namespace=self._namespace,
@@ -454,6 +479,8 @@ class SocketIOConnection:
             return
         self._closed = True
         if self._member is not None:
+            if self._member.recovery is not None:
+                self._member.recovery.end()
             await self._ws.close(code=1000)  # the member says DISCONNECT
             return
         try:
@@ -516,6 +543,10 @@ class SocketIOConnection:
 
     async def _send_packet(self, packet: _proto.SocketIOPacket) -> None:
         text, attachments = _proto.encode_frames(packet)
+        recovery = self._member.recovery if self._member is not None else None
+        if recovery is not None and recovery.is_event(text, attachments):
+            await recovery.send(text, tuple(attachments))
+            return
         async with self._send_lock:
             if attachments:
                 wire = self._ws if self._member is None else self._member.session.ws
@@ -812,7 +843,13 @@ class SocketIOProtocol:
         max_payload: int = 1_000_000,
         max_attachments: int = 10,
         namespace: str = _proto.DEFAULT_NAMESPACE,
+        recovery: SocketIORecovery | None = None,
     ) -> None:
+        if recovery is not None and not isinstance(recovery, SocketIORecovery):
+            raise DecoratorUsageError(
+                f"SocketIOProtocol(recovery=...) must be a SocketIORecovery, got {recovery!r}",
+                detail={"decorator": "SocketIOProtocol", "field": "recovery"},
+            )
         if not isinstance(namespace, str) or not namespace.startswith("/") or set(namespace) & {",", "?"}:
             raise DecoratorUsageError(
                 f"SocketIOProtocol(namespace=...) must start with '/' and contain no ',' or '?', got {namespace!r}",
@@ -838,6 +875,7 @@ class SocketIOProtocol:
         self.max_payload = int(max_payload)
         self.max_attachments = max_attachments
         self.namespace = namespace
+        self.recovery = recovery
         #: Gateways on one path with different keys share its connections.
         self.share_key = namespace
         self._prefix = "" if namespace == _proto.DEFAULT_NAMESPACE else f"{namespace},"
@@ -850,12 +888,17 @@ class SocketIOProtocol:
             f"SocketIOProtocol(ping_interval={self.ping_interval}, "
             f"ping_timeout={self.ping_timeout}, max_payload={self.max_payload}, "
             f"max_attachments={self.max_attachments}"
-            + (f", namespace={self.namespace!r})" if self._prefix else ")")
+            + (f", namespace={self.namespace!r}" if self._prefix else "")
+            + (f", recovery={self.recovery!r})" if self.recovery is not None else ")")
         )
 
     def share(self, path: str, protocols: Mapping[str, SocketIOProtocol]) -> _NamespaceEndpoint | None:
-        """Join the namespaces of ``path``; ``None`` when ``/`` is the only one."""
-        if list(protocols) == [_proto.DEFAULT_NAMESPACE]:
+        """Join the namespaces of ``path``; ``None`` when ``/`` is the only one.
+
+        With recovery ``/`` alone is served like several: the server must see the client's
+        ``CONNECT``, which names the session to restore, before it answers.
+        """
+        if list(protocols) == [_proto.DEFAULT_NAMESPACE] and self.recovery is None:
             return None
         return _NamespaceEndpoint(path, protocols)
 
@@ -956,7 +999,9 @@ class _NamespaceProtocol(SocketIOProtocol):
             max_payload=protocol.max_payload,
             max_attachments=protocol.max_attachments,
             namespace=protocol.namespace,
+            recovery=protocol.recovery,
         )
+        self.store = RecoveryStore(self.recovery, self._prefix) if self.recovery is not None else None
         self.heartbeat_interval = self.heartbeat_timeout = None
 
     def bind(self, ws: WebSocket) -> None:
@@ -969,6 +1014,8 @@ class _NamespaceProtocol(SocketIOProtocol):
         conn = SocketIOConnection(ws, sid=member.sid, namespace=self.namespace)
         conn._member = member
         ws.state.set("__sio_conn__", conn)
+        if member.recovery is not None:
+            await member.restore(member.recovery, ws)
 
     def decode(self, message: Any) -> InboundFrame:
         return InboundFrame("*", message, None, False, message)
@@ -989,6 +1036,16 @@ class _NamespaceEndpoint:
                     )
         self.transport = first
         self.members = {namespace: _NamespaceProtocol(protocol) for namespace, protocol in protocols.items()}
+
+        #: Set when there is something to forget at shutdown.
+        self.forget: Callable[[], None] | None = None
+        if any(member.store is not None for member in self.members.values()):
+            self.forget = self._forget
+
+    def _forget(self) -> None:
+        for member in self.members.values():
+            if member.store is not None:
+                member.store.clear()
 
     def member(self, key: str) -> _NamespaceProtocol:
         return self.members[key]
@@ -1082,6 +1139,8 @@ class _NamespaceSession:
                 await member.acknowledge()
         elif packet.type == _proto.SIO_DISCONNECT and member is not None:
             member.rejoin = None
+            if member.recovery is not None:
+                member.recovery.end()  # it left on purpose
             member.leave(1000)
         elif packet.type == _proto.SIO_ACK and member is not None and member.calls is not None:
             # Not through the queue: the handler that waits for it holds up the queue.
@@ -1105,6 +1164,8 @@ class _NamespaceSession:
             self._timer.cancel()
         tasks = []
         for member in self.members.values():
+            if member.recovery is not None and member.recovery.away and not cancel:
+                member.park(member.recovery)
             member.leave(code)
             if cancel:
                 if member.ws is not None and member.ending is not None:
@@ -1161,6 +1222,8 @@ class _NamespaceSession:
         finally:
             member.leave(1000)  # wakes a reader that waits for room in the queue
             member.finished.set()
+            if member.recovery is not None and not member.parked:
+                member.recovery.end()
             del self.members[member.namespace]
             if not self._closed:
                 if member.rejoin is not None:
@@ -1195,7 +1258,11 @@ class _NamespaceMember:
         "ending",
         "finished",
         "calls",
+        "recovery",
+        "recovered",
+        "parked",
         "behind",
+        "_claim",
         "_code",
         "_queue",
     )
@@ -1205,6 +1272,16 @@ class _NamespaceMember:
     def __init__(self, session: _NamespaceSession, namespace: str, auth: dict[str, Any]) -> None:
         self.session = session
         self.namespace = namespace
+        #: What the client missed and how to restore it, when the namespace has ``recovery=``.
+        self.recovery: Recovery | None = None
+        self.recovered = False
+        #: The client may come back: the state outlives this connection.
+        self.parked = False
+        #: The private session id and the offset the client sent. Handlers do not see them.
+        self._claim: tuple[Any, Any] | None = None
+        if session._namespaces[namespace].store is not None:
+            self._claim = (auth.get("pid"), auth.get("offset"))
+            auth = {key: value for key, value in auth.items() if key not in ("pid", "offset")}
         self.auth = auth
         #: The gateway's virtual WebSocket, once the runtime has made it.
         self.ws: WebSocket | None = None
@@ -1253,8 +1330,41 @@ class _NamespaceMember:
         if self.calls is not None:
             self.calls.fail("shutdown" if self.ending is not None else "disconnected")
 
+    async def _recover(self, store: RecoveryStore, pid: Any, offset: Any) -> None:
+        """Take up the client's previous session, or start one that can be recovered."""
+        transport = self.session.ws
+        identity = fingerprint(self.auth, transport.headers)
+        claimed = await store.claim(pid, offset, identity)
+        if claimed is None:
+            self.recovery = Recovery(store, self.sid, identity, transport)
+            self.recovery.attach(transport, self)
+            self._claim = None
+            return
+        self.recovery, position = claimed
+        self._claim = (None, position)
+        self.sid = self.recovery.sid
+        self.recovered = True
+        self.recovery.attach(transport, self)
+
+    async def restore(self, recovery: Recovery, ws: WebSocket) -> None:
+        """After the CONNECT answer and before the ``connect`` handler."""
+        ws._recovery = recovery
+        restore_state(recovery, ws, lambda key: key == SocketIOAuth.name or key.startswith("__sio_"))
+        if self._claim is not None:
+            await restore_rooms(recovery, ws)
+            await recovery.replay(self._claim[1])
+
+    def park(self, recovery: Recovery) -> None:
+        store = self.session._namespaces[self.namespace].store
+        assert store is not None
+        self.parked = True
+        store.park(recovery)
+
     async def acknowledge(self) -> None:
-        ack = _proto.SocketIOPacket(type=_proto.SIO_CONNECT, namespace=self.namespace, data={"sid": self.sid})
+        data = {"sid": self.sid}
+        if self.recovery is not None:
+            data["pid"] = self.recovery.pid
+        ack = _proto.SocketIOPacket(type=_proto.SIO_CONNECT, namespace=self.namespace, data=data)
         await self.session.ws.send_text(_proto.encode_message(ack))
 
     async def receive(self) -> dict[str, Any]:
@@ -1278,12 +1388,24 @@ class _NamespaceMember:
         if message["type"] == "websocket.close":
             await self._close(message)
             return
+        recovery = self.recovery
+        if recovery is not None and not recovery.ended and recovery.is_event(message.get("text")):
+            await recovery.send(message["text"])
+            return
         if self.left or not self.transport_open:
             raise WebSocketDisconnect("the client has left the namespace", close_code=self._code)
         if message["type"] == "websocket.accept":
             if self.leaving:
                 self.left = True
                 raise WebSocketDisconnect("the client left before it was accepted", close_code=self._code)
+            store = self.session._namespaces[self.namespace].store
+            if store is not None and self._claim is not None:
+                await self._recover(store, *self._claim)
+                if self.leaving:  # gone again, which takes nothing from a restored session
+                    if self.recovered and self.recovery is not None and self.recovery.away:
+                        self.park(self.recovery)
+                    self.left = True
+                    raise WebSocketDisconnect("the client left again", close_code=self._code)
             self.joined = True
             self.session.joined()
             await self.acknowledge()
@@ -1295,6 +1417,8 @@ class _NamespaceMember:
         """The gateway ends the connection: tell the client, on a transport that stays open."""
         if self.left:
             return
+        if self.recovery is not None and not self.recovery.away:
+            self.recovery.end()  # the server ends it
         client_left = self.leaving and self.ending is None
         # At shutdown the client is told by the transport's close: after a DISCONNECT packet
         # official clients do not reconnect.
@@ -1501,13 +1625,16 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             await ws.close(code=1000)
             return
         if pkt.type == _proto.SIO_CONNECT:
-            # Some clients re-send CONNECT after a transport
-            # upgrade; tolerate it by re-emitting the ack. Official
-            # clients send it once, with their ``auth`` payload.
+            # Official clients send it once, with their ``auth`` payload. It was
+            # answered when the socket opened, and the JS client fires ``connect``
+            # for every answer. Some clients re-send CONNECT after a transport
+            # upgrade; tolerate it by re-emitting the ack.
             if isinstance(pkt.data, dict):
                 ws.state.set(SocketIOAuth.name, pkt.data)
             conn = ws.state.get("__sio_conn__")
-            if conn is not None:
+            if conn is not None and not conn._greeted:
+                conn._greeted = True
+            elif conn is not None:
                 ack_packet = _proto.SocketIOPacket(
                     type=_proto.SIO_CONNECT,
                     data={"sid": conn.sid},
@@ -1583,6 +1710,7 @@ def socketio_controller(
     ping_timeout_ms: int = 20_000,
     max_payload_bytes: int = 1_000_000,
     max_attachments: int = 10,
+    recovery: SocketIORecovery | None = None,
 ) -> Callable[[type], type]:
     """Mount a class as a Socket.IO endpoint at ``path``.
 
@@ -1605,6 +1733,10 @@ def socketio_controller(
     ``connect`` / ``disconnect`` events. They must agree on the options below, which
     belong to the connection. Two controllers with the same path and namespace fail
     startup with :class:`~lauren.exceptions.RouterConflictError`.
+
+    ``recovery=SocketIORecovery()`` restores a client that lost its connection for a short
+    time: its ``sid``, ``ws.state``, rooms, and the events it missed (Socket.IO's connection
+    state recovery). ``conn.recovered`` tells the ``"connect"`` handler.
 
     The class gains metadata only, no methods. At startup the framework reads the
     event table and supplies the ``@on_connect`` / ``@on_message("*")`` /
@@ -1638,6 +1770,7 @@ def socketio_controller(
             max_payload_bytes=max_payload_bytes,
             max_attachments=max_attachments,
             namespace=namespace,
+            recovery=recovery,
         )
         setattr(cls, SOCKETIO_CONTROLLER_META, sio_meta)
         setattr(cls, WS_HOOK_PROVIDER, _SocketIODispatch(events))
@@ -1648,6 +1781,7 @@ def socketio_controller(
             max_payload=max_payload_bytes,
             max_attachments=max_attachments,
             namespace=namespace,
+            recovery=recovery,
         )
 
         # Finally apply @ws_controller so the routing layer mounts us.
@@ -1731,6 +1865,7 @@ __all__ = [
     "SocketIOError",
     "SocketIOEventMeta",
     "SocketIOProtocol",
+    "SocketIORecovery",
     "RESERVED_EVENT_NAMES",
     "on_socketio_event",
     "socketio_controller",

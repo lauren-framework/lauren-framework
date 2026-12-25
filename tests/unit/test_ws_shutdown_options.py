@@ -64,8 +64,8 @@ class _App:
         self.calls.append("begin_draining")
         return True
 
-    async def close_websockets(self) -> None:
-        self.calls.append("close_websockets")
+    async def close_connections(self) -> None:
+        self.calls.append("close_connections")
 
     async def shutdown(self, *, drain_timeout: float) -> None:
         self.calls.append("shutdown")
@@ -102,7 +102,7 @@ async def test_the_servers_own_handler_takes_over(
     loop.handlers[signal.SIGTERM]()
     await loop.work[0]
 
-    ends = ["close_websockets", f"server {int(signal.SIGTERM)}"] if server_handles_it else ["shutdown"]
+    ends = ["close_connections", f"server {int(signal.SIGTERM)}"] if server_handles_it else ["shutdown"]
     assert app.calls == ["begin_draining", *ends]
     loop.handlers[signal.SIGTERM]()  # again: the server decides, at once
     assert app.calls.count(f"server {int(signal.SIGTERM)}") == (2 if server_handles_it else 0)
@@ -121,7 +121,7 @@ async def test_a_second_signal_reaches_the_server_at_once_and_only_once(
     assert app.calls == ["begin_draining", "server"]
     await loop.work[0]
 
-    assert app.calls == ["begin_draining", "server", "close_websockets"]
+    assert app.calls == ["begin_draining", "server", "close_connections"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
@@ -133,7 +133,7 @@ def test_a_handler_of_the_event_loop_is_left_alone(module: str) -> None:
     async def main() -> None:
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGUSR1, calls.append, "server")
-        with pytest.warns(RuntimeWarning, match=r"SIGUSR1 .*left in place.*app\.close_websockets\(\)"):
+        with pytest.warns(RuntimeWarning, match=r"SIGUSR1 .*left in place.*app\.close_connections\(\)"):
             install_signal_handlers(app, signals=[signal.SIGUSR1], hand_over=True)  # type: ignore[arg-type]
         signal.raise_signal(signal.SIGUSR1)
         await asyncio.sleep(0.05)
@@ -177,7 +177,7 @@ def test_replacing_a_handler_of_the_event_loop_warns_with_the_fix_that_works() -
     async def main() -> None:
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGUSR1, print)
-        with pytest.warns(RuntimeWarning, match=r"SIGUSR1.*app\.close_websockets\(\)") as caught:
+        with pytest.warns(RuntimeWarning, match=r"SIGUSR1.*app\.close_connections\(\)") as caught:
             install_signal_handlers(_App(), signals=[signal.SIGUSR1])  # type: ignore[arg-type]
         assert "hand_over" not in str(caught[0].message)
         loop.remove_signal_handler(signal.SIGUSR1)

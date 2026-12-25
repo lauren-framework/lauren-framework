@@ -715,6 +715,11 @@ class Lauren:
         if self._compiled is not None:
             await self._compiled.close_websockets(timeout=timeout)
 
+    async def close_connections(self, *, timeout: float | None = None) -> None:
+        """Same as :meth:`LaurenApp.close_connections`; does nothing before the app has compiled."""
+        if self._compiled is not None:
+            await self._compiled.close_connections(timeout=timeout)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers

@@ -76,7 +76,8 @@ code. Every fenced `python` block in `lauren/llms-full.txt`, `lauren/llms.txt`,
 `README.md`, `docs/**/*.md` and `skills/**/*.md` must **compile**; blocks marked
 `run` **execute** (in order, one namespace per file, `from __future__ import
 annotations` in effect — so `LaurenFactory.create(...)` and `TestClient`
-assertions really run). Mark blocks like this:
+assertions really run). A block that hangs is interrupted and reported as
+`[timeout]`; one that is only slow on a busy machine is not. Mark blocks like this:
 
 | File kind | Runnable example | Intentional excerpt (not compiled) |
 |---|---|---|

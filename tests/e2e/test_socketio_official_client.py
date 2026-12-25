@@ -1,23 +1,32 @@
-"""The official ``socket.io-client`` v4 against a real uvicorn server: heartbeat and binary round trip.
+"""The official ``socket.io-client`` v4 against a real uvicorn server.
+
+Covers the heartbeat, binary data, acknowledgements in both directions, namespaces, and
+reconnecting after the server was stopped and started again.
 
 Engine.IO v4 has the **server** send ``PING`` every ``pingInterval``; a client that sees none within
 ``pingInterval + pingTimeout`` disconnects ("ping timeout"). This is the end-to-end check of that
 behaviour, with a short interval so it needs seconds, not minutes.
 
-Opt in: set ``LAUREN_E2E_NODE_MODULES`` to a directory holding ``node_modules/socket.io-client`` (v4),
-and have ``node``, ``uvicorn`` and ``websockets`` available. Otherwise the test is skipped.
+To run it, install the pinned client once (``npm ci --prefix tests/e2e/socketio_js``) and have ``node``,
+``uvicorn`` and ``websockets`` available. Without them the tests are skipped. With
+``LAUREN_E2E_NODE_MODULES`` set to a directory that holds ``node_modules/socket.io-client`` that one is
+used, and the tests fail when something is missing: this is what CI does.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +44,7 @@ SERVER = textwrap.dedent(
     from lauren.socketio import SocketIOConnection, on_socketio_event, socketio_controller
 
 
-    @socketio_controller("/socket.io/", ping_interval_ms=200, ping_timeout_ms=200)
+    @socketio_controller("/socket.io/", ping_interval_ms=300, ping_timeout_ms=900)
     class Gateway:
         @on_socketio_event("hello")
         async def hello(self, conn: SocketIOConnection, name: str) -> dict:
@@ -46,6 +55,17 @@ SERVER = textwrap.dedent(
             assert type(body["file"]) is bytes and type(tail) is bytes
             await conn.emit("binary-push", {"parts": [body["file"], bytearray(tail)]}, body["name"])
             return {"joined": body["file"] + tail}
+
+        @on_socketio_event("quiz")
+        async def quiz(self, conn: SocketIOConnection) -> dict:
+            none = await conn.call("nothing", timeout=2)
+            two = await conn.call("add", 1, 2, timeout=2)
+            binary = await conn.call("reverse", {"data": bytes([1, 2, 255])}, timeout=2)
+            assert type(binary["data"]) is bytes
+            try:
+                await conn.call("too slow", timeout=0.05)
+            except TimeoutError:
+                return {"none": none, "two": list(two), "binary": binary["data"].hex()}
 
 
     @module(controllers=[Gateway])
@@ -71,6 +91,13 @@ CLIENT = textwrap.dedent(
       socket.timeout(2000).emit("binary", body, new Uint8Array([7, 8]), (err, ack) =>
         log.push(err ? "binary-ack-error" : "binary-ack:" + Buffer.from(ack.joined).toString("hex")));
     });
+    socket.on("nothing", (callback) => callback());
+    socket.on("add", (a, b, callback) => callback(a + b, "sum"));
+    socket.on("reverse", (body, callback) => callback({ data: Buffer.from(body.data).reverse() }));
+    socket.on("too slow", (callback) => setTimeout(() => callback("late"), 300));
+    socket.on("connect", () =>
+      socket.timeout(2500).emit("quiz", (err, answers) =>
+        log.push(err ? "quiz-error" : "quiz:" + JSON.stringify(answers))));
     socket.on("binary-push", (body, name) =>
       log.push(`binary-push:${name}:` + body.parts.map((part) => Buffer.from(part).toString("hex")).join()));
     socket.on("disconnect", (reason) => log.push("disconnect:" + reason));
@@ -102,7 +129,7 @@ NAMESPACES_SERVER = textwrap.dedent(
         class Gateway:
             @on_socketio_event("hello")
             async def hello(self, conn: SocketIOConnection) -> str:
-                return conn.namespace
+                return conn.namespace + " " + await conn.call("name", timeout=2)
 
             @on_socketio_event("kick")
             async def kick(self, conn: SocketIOConnection) -> None:
@@ -129,6 +156,7 @@ NAMESPACES_CLIENT = textwrap.dedent(
     manager.on("open", () => (opened += 1));
     const join = (label, namespace, auth) => {
       const socket = manager.socket(namespace, { auth });
+      socket.on("name", (callback) => callback(label));
       socket.on("connect", () =>
         socket.timeout(5000).emit("hello", (err, ack) => {
           log.push(err ? `${label}:ack-error` : `${label}:ack:${ack}`);
@@ -154,6 +182,163 @@ NAMESPACES_CLIENT = textwrap.dedent(
 )
 
 
+RECONNECT_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import LaurenFactory, WsShutdown, module, use_guards
+    from lauren.signals import StartupComplete, install_signal_handlers
+    from lauren.socketio import SocketIOAuth, SocketIOConnection, on_socketio_event, socketio_controller
+
+
+    class HasToken:
+        async def can_activate(self, ctx) -> bool:
+            return ctx.request.state[SocketIOAuth].get("token") == "ok"
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            @on_socketio_event("hello")
+            async def hello(self, conn: SocketIOConnection) -> str:
+                return conn.namespace + " " + await conn.call("name", timeout=10)
+
+            @on_socketio_event("disconnect")
+            async def bye(self, conn: SocketIOConnection) -> None:
+                print("disconnect", conn.namespace, conn.websocket.close_code, flush=True)
+
+        return socketio_controller("/socket.io/", namespace=namespace)(Gateway)
+
+
+    port, *namespaces = sys.argv[1:]
+    gateways = [gateway(name) if name == "/" else use_guards(HasToken)(gateway(name)) for name in namespaces]
+
+
+    @module(controllers=gateways)
+    class AppModule: ...
+
+
+    app = LaurenFactory.create(AppModule, ws_shutdown=WsShutdown(code=1012, reason="deploy", grace=5))
+
+
+    @app.signals.on(StartupComplete)
+    async def handle_signals(event):
+        install_signal_handlers(app, hand_over=True)
+
+
+    uvicorn.run(app, host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Prints what happens and ends once every namespace was greeted by two servers.
+RECONNECT_CLIENT = textwrap.dedent(
+    """
+    const { Manager } = require("socket.io-client");
+    const [port, ...namespaces] = process.argv.slice(2);
+    const manager = new Manager(`http://127.0.0.1:${port}`, {
+      transports: ["websocket"], reconnectionDelay: 100, reconnectionDelayMax: 300,
+    });
+    let greetings = 0;
+    for (const namespace of namespaces) {
+      const socket = manager.socket(namespace, { auth: { token: "ok" } });
+      socket.on("name", (callback) => callback("amy"));
+      socket.on("connect", async () => {
+        console.log("hello", await socket.emitWithAck("hello"));
+        greetings += 1;
+        if (greetings === 2 * namespaces.length) process.exit(0);
+      });
+      socket.on("disconnect", (reason) => console.log("left", namespace, reason));
+      socket.on("connect_error", (err) => {
+        if (err.data) console.log("refused", namespace, err.message);
+      });
+    }
+    """
+)
+
+
+RECOVERY_SERVER = textwrap.dedent(
+    """
+    import sys
+
+    import uvicorn
+
+    from lauren import LaurenFactory, WsShutdown, module
+    from lauren.channels import Channels, ChannelsModule
+    from lauren.signals import StartupComplete, install_signal_handlers
+    from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
+
+
+    def gateway(namespace: str) -> type:
+        class Gateway:
+            def __init__(self, channels: Channels) -> None:
+                self.channels = channels
+
+            @on_socketio_event("connect")
+            async def hello(self, conn: SocketIOConnection) -> None:
+                if not conn.recovered:
+                    conn.websocket.state.set("name", conn.auth["name"])
+                    await self.channels.join(conn, "news")
+                    await conn.emit("news", "welcome")
+
+            @on_socketio_event("disconnect")
+            async def bye(self, conn: SocketIOConnection) -> None:
+                await self.channels.broadcast("news", "missed " + conn.namespace, event="news")
+                await conn.emit("bytes", b"\\x01\\xff")
+
+            @on_socketio_event("name")
+            async def name(self, conn: SocketIOConnection) -> str:
+                await self.channels.broadcast("news", "live " + conn.namespace, event="news")
+                return conn.websocket.state.get("name")
+
+        return socketio_controller("/socket.io/", namespace=namespace, recovery=SocketIORecovery())(Gateway)
+
+
+    port, *namespaces = sys.argv[1:]
+
+
+    @module(controllers=[gateway(name) for name in namespaces], imports=[ChannelsModule.for_root()])
+    class AppModule: ...
+
+
+    app = LaurenFactory.create(AppModule, ws_shutdown=WsShutdown(code=1012, grace=5))
+
+
+    @app.signals.on(StartupComplete)
+    async def handle_signals(event):
+        install_signal_handlers(app, hand_over=True)
+
+
+    uvicorn.run(app, host="127.0.0.1", port=int(port), log_level="warning")
+    """
+)
+
+#: Drops its connection once, then prints ``ready`` and waits for a new server.
+RECOVERY_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const [port, namespace] = process.argv.slice(2);
+    const socket = io(`http://127.0.0.1:${port}${namespace}`, {
+      transports: ["websocket"], reconnectionDelay: 100, reconnectionDelayMax: 300, auth: { name: "amy" },
+    });
+    let connects = 0;
+    let first;
+    socket.on("news", (text) => console.log("news", text));
+    socket.on("bytes", (body) => console.log("bytes", Buffer.from(body).toString("hex")));
+    socket.on("connect", async () => {
+      connects += 1;
+      first = first || socket.id;
+      console.log("connect", connects, "recovered", !!socket.recovered, "same id", socket.id === first);
+      const name = await socket.emitWithAck("name");
+      console.log("name", name);
+      if (connects === 1) setTimeout(() => socket.io.engine.close(), 100);
+      if (connects === 2) console.log("ready");
+      if (connects === 3) process.exit(0);
+    });
+    """
+)
+
+
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -162,55 +347,86 @@ def _free_port() -> int:
 
 @pytest.fixture
 def node_modules() -> Path:
-    directory = os.environ.get("LAUREN_E2E_NODE_MODULES")
-    if not directory or shutil.which("node") is None:
-        pytest.skip(
-            "set LAUREN_E2E_NODE_MODULES to a directory with node_modules/socket.io-client and install node"
+    requested = os.environ.get("LAUREN_E2E_NODE_MODULES")
+    directory = Path(requested).resolve() if requested else Path(__file__).parent / "socketio_js"
+    missing = [name for name in ("uvicorn", "websockets") if importlib.util.find_spec(name) is None]
+    if shutil.which("node") is None:
+        missing.append("node")
+    if not (directory / "node_modules" / "socket.io-client").is_dir():
+        missing.append(f"socket.io-client (npm ci --prefix {directory})")
+    if missing and requested:
+        pytest.fail(f"LAUREN_E2E_NODE_MODULES is set, but these are missing: {', '.join(missing)}")
+    if missing:
+        pytest.skip(f"missing: {', '.join(missing)}")
+    return directory
+
+
+def _wait(condition: Callable[[], bool], what: str, output: Path) -> None:
+    deadline = time.monotonic() + 60
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail(f"{what} did not happen; output:\n{output.read_text(encoding='utf-8')}")
+        time.sleep(0.05)
+
+
+@contextmanager
+def _script(node_modules: Path, code: str) -> Iterator[Path]:
+    """The client script, next to the ``node_modules`` it requires from."""
+    script = node_modules / f"lauren_e2e_client_{os.getpid()}.js"
+    script.write_text(code, encoding="utf-8")
+    try:
+        yield script
+    finally:
+        script.unlink(missing_ok=True)
+
+
+@contextmanager
+def _server(
+    tmp_path: Path, code: str, port: int, *arguments: str
+) -> Iterator[tuple[subprocess.Popen[bytes], Path]]:
+    """A server that accepts connections, and the file it prints to."""
+    script, output = tmp_path / "serve.py", tmp_path / "server.log"
+    script.write_text(code, encoding="utf-8")
+    with output.open("ab") as out:
+        server = subprocess.Popen(
+            [sys.executable, str(script), str(port), *arguments],
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            stdout=out,
+            stderr=out,
         )
-    if not (Path(directory) / "node_modules" / "socket.io-client").is_dir():
-        pytest.skip(f"{directory}/node_modules/socket.io-client is missing")
-    pytest.importorskip("uvicorn")
-    pytest.importorskip("websockets")
-    return Path(directory)
+
+    def listening() -> bool:
+        with socket.socket() as probe:
+            return server.poll() is not None or probe.connect_ex(("127.0.0.1", port)) == 0
+
+    try:
+        _wait(listening, "the start of the server", output)
+        assert server.poll() is None, output.read_text(encoding="utf-8")
+        yield server, output
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
 
 
 def _outcome(node_modules: Path, tmp_path: Path, server_code: str, client_code: str) -> dict[str, Any]:
-    """Run the client against the server for three seconds and return what it printed."""
-    server_script = tmp_path / "serve.py"
-    client_script = node_modules / "lauren_e2e_client.js"
-    server_script.write_text(server_code, encoding="utf-8")
-    client_script.write_text(client_code, encoding="utf-8")
+    """Run the client against the server for four seconds and return what it printed."""
     port = _free_port()
-    server = subprocess.Popen(
-        [sys.executable, str(server_script), str(port)],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            with socket.socket() as probe:
-                if probe.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
-        else:
-            pytest.fail("the uvicorn server did not start")
-
-        # 3 s is more than seven times pingInterval + pingTimeout (0.4 s): without server PINGs the
+    with _script(node_modules, client_code) as client_script, _server(tmp_path, server_code, port):
+        # 4 s is more than three times pingInterval + pingTimeout (1.2 s): without server PINGs the
         # client would have reported "ping timeout" long before.
         done = subprocess.run(
-            ["node", str(client_script), str(port), "3000"],
+            ["node", str(client_script), str(port), "4000"],
             cwd=node_modules,
             capture_output=True,
             timeout=30,
             check=True,
         )
-        outcome: dict[str, Any] = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
-        client_script.unlink(missing_ok=True)
+    outcome: dict[str, Any] = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
     return outcome
 
 
@@ -220,10 +436,13 @@ def test_the_official_client_stays_connected_and_exchanges_binary_data(
     outcome = _outcome(node_modules, tmp_path, SERVER, CLIENT)
 
     assert outcome["connected"] is True
+    assert outcome["log"].count("connect") == 1
     assert "ack:amy" in outcome["log"]
     # A binary event with two attachments, answered by a binary event and a binary ack.
     assert "binary-push:f:0001feff,0708" in outcome["log"]
     assert "binary-ack:0001feff0708" in outcome["log"]
+    # The server's calls, acknowledged with nothing, two values and a buffer; a late one timed out.
+    assert 'quiz:{"none":null,"two":[3,"sum"],"binary":"ff0201"}' in outcome["log"]
     assert not any(entry.startswith("disconnect") for entry in outcome["log"])
 
 
@@ -235,10 +454,96 @@ def test_the_official_client_multiplexes_namespaces_over_one_connection(
     assert outcome["opened"] == 1
     assert outcome["connected"] is True
     assert sorted(outcome["log"]) == [
-        "admin:ack:/admin",
+        "admin:ack:/admin admin",
         "admin:refused:forbidden:1008",
-        "kick:ack:/kick",
+        "kick:ack:/kick kick",
         "kick:disconnect:io server disconnect",
         "nope:refused:Invalid namespace:undefined",
-        "root:ack:/",
+        "root:ack:/ root",
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("namespaces", [["/"], ["/", "/admin"]], ids=["root-only", "namespaces"])
+def test_the_official_client_reconnects_after_a_restart(
+    node_modules: Path, tmp_path: Path, namespaces: list[str]
+) -> None:
+    port, printed = _free_port(), tmp_path / "client.log"
+
+    def lines() -> list[str]:
+        return printed.read_text(encoding="utf-8").splitlines()
+
+    greetings = [f"hello {namespace} amy" for namespace in namespaces]
+    goodbyes = [f"left {namespace} transport close" for namespace in namespaces]
+    with _script(node_modules, RECONNECT_CLIENT) as script:
+        with (
+            _server(tmp_path, RECONNECT_SERVER, port, *namespaces) as (server, output),
+            printed.open("wb") as out,
+        ):
+            command = ["node", str(script), str(port), *namespaces]
+            client = subprocess.Popen(command, cwd=node_modules, stdout=out, stderr=out)
+            try:
+                _wait(lambda: len(lines()) >= len(greetings), "the first greeting", printed)
+                server.send_signal(signal.SIGTERM)
+                server.wait(timeout=30)
+                _wait(lambda: len(lines()) >= 2 * len(greetings), "the end of the connection", printed)
+                with _server(tmp_path, RECONNECT_SERVER, port, *namespaces):
+                    assert client.wait(timeout=60) == 0
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+
+    seen, count = lines(), len(namespaces)
+    assert sorted(seen[:count]) == greetings
+    # Not "io server disconnect", after which the client would stay away.
+    assert sorted(seen[count : 2 * count]) == goodbyes
+    assert sorted(seen[2 * count :]) == greetings
+    stopped = output.read_text(encoding="utf-8").splitlines()[:count]
+    assert sorted(stopped) == [f"disconnect {namespace} 1012" for namespace in namespaces]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("namespaces", [["/"], ["/admin", "/"]], ids=["root-only", "namespaces"])
+def test_the_official_client_recovers_after_a_lost_connection_but_not_after_a_restart(
+    node_modules: Path, tmp_path: Path, namespaces: list[str]
+) -> None:
+    port, printed, namespace = _free_port(), tmp_path / "client.log", namespaces[0]
+
+    def lines() -> list[str]:
+        return printed.read_text(encoding="utf-8").splitlines()
+
+    with _script(node_modules, RECOVERY_CLIENT) as script:
+        with _server(tmp_path, RECOVERY_SERVER, port, *namespaces) as (server, _), printed.open("wb") as out:
+            client = subprocess.Popen(
+                ["node", str(script), str(port), namespace], cwd=node_modules, stdout=out, stderr=out
+            )
+            try:
+                _wait(lambda: "ready" in lines() or client.poll() is not None, "the recovery", printed)
+                server.send_signal(signal.SIGTERM)
+                server.wait(timeout=30)
+                with _server(tmp_path, RECOVERY_SERVER, port, *namespaces):
+                    assert client.wait(timeout=60) == 0
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+
+    # A room's messages and direct ones take different ways, so only their connection counts.
+    stays: list[list[str]] = []
+    for line in lines():
+        if line.startswith("connect"):
+            stays.append([])
+        stays[-1].append(line)
+    assert [sorted(stay) for stay in stays] == [
+        ["connect 1 recovered false same id true", "name amy", f"news live {namespace}", "news welcome"],
+        [
+            "bytes 01ff",
+            "connect 2 recovered true same id true",
+            "name amy",
+            f"news live {namespace}",
+            f"news missed {namespace}",
+            "ready",
+        ],
+        ["connect 3 recovered false same id false", "name amy", f"news live {namespace}", "news welcome"],
     ]

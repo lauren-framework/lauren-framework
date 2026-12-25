@@ -441,6 +441,16 @@ async def test_the_timeout_must_be_a_positive_number(harness: Harness, timeout: 
         assert peer.calls == []
 
 
+async def test_a_connect_packet_is_answered_once(harness: Harness) -> None:
+    """The JS client fires ``connect`` for every answer; ``/`` alone is answered when the socket opens."""
+    async with harness.connected() as peer:
+        answers = [m["text"] for m in peer.sent if m.get("text", "").startswith("40")]
+        assert len(answers) == 1
+        peer.send(f"40{peer.prefix}")  # sent again, it is answered again, with the same sid
+        await settle()
+        assert [m["text"] for m in peer.sent if m.get("text", "").startswith("40")] == answers * 2
+
+
 async def test_a_slow_namespace_does_not_hold_up_the_call_of_another() -> None:
     release = asyncio.Event()
     log: list[Any] = []

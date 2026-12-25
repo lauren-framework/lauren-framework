@@ -1049,12 +1049,13 @@ def install_signal_handlers(
 
     ``hand_over=True`` is for a server that handles the signals itself, such as
     uvicorn; call this function while the app starts, when the server's handlers
-    are in place. After ``shutdown_delay`` the app's WebSocket connections are
-    closed (``app.close_websockets()``), then the server's own handler is called,
-    which stops the server and with it the app. A second signal reaches the
-    server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
-    handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
-    is left alone, with a ``RuntimeWarning``.
+    are in place. After ``shutdown_delay`` the app's WebSocket connections and
+    endless streams (``on_shutdown="end"``) are ended (``app.close_connections()``),
+    then the server's own handler is called, which stops the server and with it
+    the app. A second signal reaches the server at once. Without an earlier
+    handler ``app.shutdown()`` runs as usual; a handler set with
+    ``loop.add_signal_handler`` cannot be called and is left alone, with a
+    ``RuntimeWarning``: use ``lauren.servers.serve_hypercorn`` for hypercorn.
 
     Without ``hand_over`` the handlers of a server are replaced: the app stops and
     the server keeps running. A ``RuntimeWarning`` says so.
@@ -1083,7 +1084,7 @@ def install_signal_handlers(
 
     async def _hand_over(signum: int) -> None:
         try:
-            await app.close_websockets()
+            await app.close_connections()
         finally:
             if not server_knows:  # a second signal is an order to hurry
                 _tell_server(signum)
@@ -1152,17 +1153,17 @@ def install_signal_handlers(
     if left:
         warnings.warn(
             f"install_signal_handlers(hand_over=True): the {', '.join(left)} handler belongs to the event "
-            "loop (hypercorn sets it there) and cannot be called; it was left in place. Await "
-            "app.close_websockets() in the server's shutdown trigger instead.",
+            "loop (hypercorn sets it there) and cannot be called; it was left in place. Start hypercorn with "
+            "lauren.servers.serve_hypercorn(), or await app.close_connections() in the server's shutdown trigger.",
             RuntimeWarning,
             stacklevel=2,
         )
     if replaced:
         owners = sorted({owner for _, owner in replaced if owner})
         fix = (
-            "Pass hand_over=True to call them after the app has closed its WebSocket connections."
+            "Pass hand_over=True to call them after the app has closed its connections."
             if owners
-            else "Leave the signals to the server and await app.close_websockets() in its shutdown trigger."
+            else "Leave the signals to the server and await app.close_connections() in its shutdown trigger."
         )
         warnings.warn(
             f"install_signal_handlers() replaced the {', '.join(name for name, _ in replaced)} handlers of "

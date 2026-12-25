@@ -61,6 +61,7 @@ from typing import (
     overload,
 )
 
+from ._json_rules import from_json
 from ._metadata import StateKey
 from .exceptions import ExtractorError, ExtractorFieldError, MissingProviderError
 from .types import ByteStream as RequestByteStream
@@ -1765,7 +1766,11 @@ async def _extract_raw(
                 raise ExtractorError(
                     f"invalid JSON: {e}", detail={"field": extraction.name, "reason": "malformed_body"}
                 ) from e
-            return _validate_json(data, inner, extraction.name)
+            token = from_json.set(True)
+            try:
+                return _validate_json(data, inner, extraction.name)
+            finally:
+                from_json.reset(token)
 
         if source == "form":
             from ._forms._runtime import read_form_data
@@ -2026,6 +2031,23 @@ async def _extract_upload_file(
             detail={"field": field_name},
         )
     return files[0]
+
+
+def json_validator(target: Any) -> Any:
+    """:func:`_validate_json` for one target as a ``(data, field_name)`` callable; ``None`` accepts any data.
+
+    What to do with a target depends on the type alone, so a route plan asks once.
+    """
+    from ._discriminated import is_native_discriminated_union  # noqa: PLC0415
+    from ._validation import validator_for  # noqa: PLC0415
+    from .streaming import is_discriminated_union  # noqa: PLC0415
+
+    if is_native_discriminated_union(target) or is_discriminated_union(target):
+        return lambda data, field_name: _validate_json(data, target, field_name)
+    validate = validator_for(target) if isinstance(target, type) else None
+    if validate is None:
+        return None
+    return lambda data, field_name: validate(target, data, field_name)
 
 
 def _validate_json(data: object, target: object, field_name: str) -> object:

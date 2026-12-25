@@ -8,6 +8,7 @@ regenerates the fact regions. Both are plain scripts, loaded here by path.
 from __future__ import annotations
 
 import importlib.util
+import signal
 import subprocess
 import sys
 import textwrap
@@ -216,6 +217,72 @@ def test_failing_run_block_is_reported_with_its_output() -> None:
     assert violation.location == "doc.md:1"
     assert "ValueError: boom" in violation.message
     assert "about to fail" in violation.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import asyncio\nprint('begin')\nawait asyncio.Event().wait()",
+        "import time\nprint('begin')\ntime.sleep(60)",
+        "print('begin')\nwhile True: pass",
+        "import asyncio\nprint('begin')\nawait asyncio.sleep(0)\nwhile True: pass",
+        "import time\nprint('begin')\nwhile True: time.sleep(0.001)",
+    ],
+    ids=["await", "sleep", "loop", "loop in a coroutine", "polling"],
+)
+def test_a_hanging_block_is_interrupted_and_reported(source: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(contract, "IDLE_LIMIT_S", 0.5)
+    monkeypatch.setattr(contract, "CPU_LIMIT_S", 0.5)
+    monkeypatch.setattr(contract, "WALL_LIMIT_S", 2.0)
+    before = signal.getsignal(signal.SIGINT)
+    blocks = contract.extract_blocks(f"```python run\n{source}\n```\n", "doc.md")
+
+    (violation,) = contract.run_blocks(blocks, "_docs_contract_test_hang")
+
+    assert (violation.location, violation.kind) == ("doc.md:1", "timeout")
+    assert "the block hangs: " in violation.message and "s of CPU time in" in violation.message
+    assert "begin" in violation.message
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_a_timeout_error_of_the_block_itself_is_not_a_hang() -> None:
+    source = "import asyncio\nawait asyncio.wait_for(asyncio.Event().wait(), 0.01)"
+    blocks = contract.extract_blocks(f"```python run\n{source}\n```\n", "doc.md")
+
+    (violation,) = contract.run_blocks(blocks, "_docs_contract_test_own_timeout")
+
+    assert (violation.kind, violation.message) == ("run", "TimeoutError")
+
+
+def test_an_interrupt_from_the_keyboard_is_passed_on() -> None:
+    blocks = contract.extract_blocks("```python run\nraise KeyboardInterrupt\n```\n", "doc.md")
+
+    with pytest.raises(KeyboardInterrupt):
+        contract.run_blocks(blocks, "_docs_contract_test_ctrl_c")
+
+
+@pytest.mark.parametrize(
+    ("cpu_share", "seconds"),
+    [(0.0, 20), (0.001, 20), (0.03, 300), (0.5, 40), (1.0, 20)],
+    ids=["idle", "idle but for a timer", "starved", "half a cpu", "busy"],
+)
+def test_a_block_that_waits_for_a_cpu_gets_more_time_than_one_that_waits(
+    cpu_share: float, seconds: int
+) -> None:
+    """A clock of its own: 3 % of a CPU is what a machine with 40 runnable processes left us."""
+    verdict = contract._hang_detector()
+
+    hung = next(second for second in range(1, 1000) if verdict(second, second * cpu_share))
+
+    assert hung == seconds
+
+
+def test_a_block_that_stops_working_is_noticed_from_then_on() -> None:
+    verdict = contract._hang_detector()
+
+    hung = next(second for second in range(1, 1000) if verdict(second, min(second, 30) * 0.2))
+
+    assert hung == 50
 
 
 def test_run_blocks_resolve_postponed_annotations() -> None:

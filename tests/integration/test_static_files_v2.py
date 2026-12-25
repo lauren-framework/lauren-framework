@@ -102,7 +102,7 @@ def test_a_conditional_get_never_opens_the_file(tmp_path: Path, monkeypatch: pyt
     def boom(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("opened")
 
-    monkeypatch.setattr("anyio.open_file", boom)
+    monkeypatch.setattr("lauren._http._file_body.open", boom, raising=False)
     assert client.get("/static/app.js", headers={"if-none-match": etag}).status_code == 304
     assert client.head("/static/app.js").status_code == 200
 
