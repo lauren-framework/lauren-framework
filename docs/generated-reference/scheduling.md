@@ -347,7 +347,7 @@ The outcome of :meth:`SchedulerRegistry.trigger`.
 
 ``status`` is ``"completed"``, ``"failed"`` (``error`` holds the
 exception; a timeout is a ``TimeoutError``) or ``"skipped"`` (``reason``
-is ``"overlap"``, ``"locked"`` or ``"disabled"``, or ``"stopping"`` when
+is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``, or ``"stopping"`` when
 shutdown began right after an ``exclusive`` run won its lock).
 
 ## Cron expressions, locks and clocks
@@ -420,9 +420,10 @@ The scheduler calls ``acquire(f"lauren:job:{name}:{fire_time_iso}", ttl=...)``
 before an exclusive run and skips the run (``JobSkipped(reason="locked")``)
 when it returns ``False``. The key names one fire time, so the claim is
 held until ``ttl`` runs out rather than released after the run: a worker
-that wakes late must not run the same fire again. ``ttl`` is the job's
-``timeout``, else ``min(period, 3600)`` seconds, so a crashed holder blocks
-nothing for long. ``release`` is called only when a claimed run never
+that gets to a fire late must not run it again. ``ttl`` is therefore longer than
+the time to the next fire, and at least an hour (for intervals under two
+seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+when its holder crashed. ``release`` is called only when a claimed run never
 started (the scheduler was stopping, or see below), and only within ``ttl``.
 
 The claim on a fire does not keep the *next* fire from starting on another

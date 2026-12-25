@@ -207,7 +207,7 @@ async def test_a_claim_that_ran_out_is_not_handed_back() -> None:
     h = Harness(lock=SlowLock(store), clock=clock)
     h.registry.add_interval("job", lambda: None, seconds=60, exclusive=True)
     await h.start()
-    await clock.jump(61)  # the answer takes longer than the claim lasts ...
+    await clock.jump(3901)  # the answer takes longer than the claim lasts ...
     key = "lauren:job:job:2000-01-01T00:00:00+00:00"
     assert await store.set_if_absent(key, b"other worker", ttl=600)  # ... and somebody else takes it
     h.scheduler.stop_firing()
