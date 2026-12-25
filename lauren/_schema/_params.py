@@ -710,7 +710,7 @@ class ItemPlan:
         self.legacy_adapter = legacy_adapter
         self.route = route
         self.type = tp
-        #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
+        #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items, WebSocket messages).
         self.has_strict_model = node is not None and has_strict_model(node)
 
     def _legacy(self, data: Any) -> Any:

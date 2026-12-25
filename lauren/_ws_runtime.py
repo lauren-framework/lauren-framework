@@ -79,6 +79,7 @@ from .extractors import (
     parse_extractor_hint,
     prepare_state_extraction,
 )
+from ._json_rules import from_json
 from .streaming import _build_adapter
 from ._urls._url import UrlAccess
 from ._wsproto import (
@@ -2644,13 +2645,23 @@ async def _dispatch_frame_core(
 
 
 def _validate_payload(compiled: CompiledMessage, frame: InboundFrame) -> Any:
-    """Validate a decoded frame's payload against the handler's typed ``Json[...]`` parameter."""
+    """Validate a decoded frame's payload against the handler's typed ``Json[...]`` parameter.
+
+    It came in a text frame, so strict Pydantic types take the JSON form of dates, UUIDs, ... Native
+    values that a custom protocol decoded to are accepted as well (:mod:`lauren._json_rules`).
+    """
     payload = frame.data
     event = frame.event
     validator = compiled.payload_adapter
     if validator is not None and hasattr(validator, "strategy"):
         try:
-            return validator.validate(payload)
+            if not validator.has_strict_model:
+                return validator.validate(payload)
+            token = from_json.set(True)
+            try:
+                return validator.validate(payload)
+            finally:
+                from_json.reset(token)
         except Exception as failure:
             from ._schema._params import ItemFailure  # noqa: PLC0415 - only a failed frame needs it
 
@@ -2664,6 +2675,7 @@ def _validate_payload(compiled: CompiledMessage, frame: InboundFrame) -> Any:
                 include_input=validator.runtime.include_input,
             ) from failure.cause
     if validator is not None:
+        token = from_json.set(True)
         try:
             return validator.validate_python(payload if event != payload else frame.raw)
         except Exception as exc:
@@ -2675,6 +2687,8 @@ def _validate_payload(compiled: CompiledMessage, frame: InboundFrame) -> Any:
                     "errors": _errors() if callable(_errors) else [str(exc)],
                 },
             ) from exc
+        finally:
+            from_json.reset(token)
     return payload
 
 
