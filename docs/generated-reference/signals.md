@@ -14,8 +14,8 @@ The bus is owned by a :class:`LaurenApp` — there is one bus per
 application so multiple apps in the same process do not share
 listeners. The bus is thread-agnostic in that listener lookup
 is a plain dict read; concurrent emission from multiple
-coroutines is safe because each :meth:`emit` iterates its own
-listener list snapshot.
+coroutines is safe because each :meth:`emit` iterates an
+immutable snapshot of the listeners.
 
 Listener discipline
 -------------------
@@ -133,9 +133,12 @@ Synchronous variant of :meth:`emit`.
 Used from framework code paths that are not themselves async
 (startup / shutdown construction). Async listeners are
 scheduled on the running loop when one is available and
-otherwise skipped with a warning — we never create an event
+otherwise skipped — we never create an event
 loop just to run a listener, because doing so would subtly
 break applications that rely on a specific loop policy.
+The bus keeps those tasks until they finish and logs their
+failures; ``LaurenApp.shutdown`` waits for them within its
+``drain_timeout`` and cancels the rest.
 
 ## Lifecycle events
 

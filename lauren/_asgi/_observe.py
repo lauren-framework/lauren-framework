@@ -11,7 +11,7 @@ built only when ``SignalBus.wants()`` says somebody listens, and the byte-counti
 from __future__ import annotations
 
 import asyncio
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, Awaitable, Callable
 
 import anyio.to_thread
@@ -179,15 +179,16 @@ async def finish_http(
         else:
             status = CLIENT_CLOSED_STATUS
     timed_out = isinstance(error, RequestTimeoutError)
-    event = RequestFinished(
-        context=ctx,
-        status=status,
-        bytes_sent=sent,
-        streamed=streamed,
-        client_disconnected=disconnected,
-        timed_out=timed_out,
-        duration_s=duration,
-        error=None if disconnected and not timed_out else error,
+    event = RequestFinished(  # positional, in field order: half the cost of keywords
+        monotonic(),
+        ctx,
+        status,
+        sent,
+        streamed,
+        disconnected,
+        timed_out,
+        duration,
+        None if disconnected and not timed_out else error,
     )
     if cancelled:
         signals.emit_sync(event)

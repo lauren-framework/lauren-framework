@@ -58,6 +58,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
   unchanged.
 
+- Signal listeners cost less. The bus works out who listens to an event class once instead of on every event, and
+  request events are cheaper to build. A request with one listener each on `RequestReceived` and `RequestFinished`
+  runs 290 more bytecode instructions than one without listeners instead of 440 (four listeners each: 362 instead of
+  734), and 2.5 instead of 4.9 microseconds of CPU time (2.7 instead of 6.2). Without listeners nothing changes.
 - WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
   message, median of 12 interleaved runs on a busy machine, Python 3.12):
 
@@ -88,6 +92,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
+  handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
+  keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then
+  cancels them.
 - `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
   cancelled while the connection was being cleaned up, as an anyio task group does, or while a listener ran. A
   cancelled connection now closes with `1001` (going away) instead of `1000`, and the event says so. A slow
