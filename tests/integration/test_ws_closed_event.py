@@ -212,6 +212,7 @@ async def test_server_shutdown_cancels_what_does_not_drain() -> None:
     await app.startup()
     connection = Connection(app, "/room")
     task = asyncio.create_task(connection.run())
+    connection.event("work")
     await settle()
 
     await app.shutdown(drain_timeout=0.05)

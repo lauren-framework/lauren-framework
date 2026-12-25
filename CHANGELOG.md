@@ -38,9 +38,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
   needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
   `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
+- `ws_shutdown=WsShutdown(code=1001, reason=..., grace=5.0, spread=0.0)` on `LaurenFactory.create` and `Lauren(...)`:
+  how WebSocket connections end when the app shuts down. `app.close_websockets()` and
+  `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
+  (`docs/guides/websockets.md`).
 
 ### Changed
 
+- `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
+  used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
   (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
 

@@ -819,6 +819,7 @@ def install_signal_handlers(
     signals: Iterable[int] = DEFAULT_SIGNALS,
     drain_timeout: float = 10.0,
     shutdown_delay: float = 0.0,
+    hand_over: bool = False,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> asyncio.Event:
     """Install async signal handlers that shut the app down gracefully.
@@ -827,6 +828,15 @@ def install_signal_handlers(
     (``READY → DRAINING``: readiness probes answer 503 while requests are
     still served), waits ``shutdown_delay`` seconds so load balancers polling
     readiness notice, then schedules ``app.shutdown(drain_timeout=...)``.
+
+    ``hand_over=True`` is for a server that handles the signals itself, such as
+    uvicorn; call this function while the app starts, when the server's handlers
+    are in place. After ``shutdown_delay`` the app's WebSocket connections are
+    closed (``app.close_websockets()``), then the server's own handler is called,
+    which stops the server and with it the app. A second signal reaches the
+    server at once. Without an earlier handler ``app.shutdown()`` runs as usual; a
+    handler set with ``loop.add_signal_handler`` (hypercorn) cannot be called and
+    is left alone, with a warning.
 
     Returns an :class:`asyncio.Event` that fires once a handled signal has
     been received. Callers can ``await event.wait()`` to block until that
@@ -842,14 +852,33 @@ def install_signal_handlers(
     logger = app.logger
     tasks: set[asyncio.Task[Any]] = set()
 
-    def _shutdown() -> None:
-        task = loop.create_task(app.shutdown(drain_timeout=drain_timeout))
+    servers: dict[int, Callable[[int, Any], Any]] = {}
+    server_knows = False
+
+    def _tell_server(signum: int) -> None:
+        nonlocal server_knows
+        server_knows = True
+        servers[signum](signum, None)
+
+    async def _hand_over(signum: int) -> None:
+        try:
+            await app.close_websockets()
+        finally:
+            if not server_knows:  # a second signal is an order to hurry
+                _tell_server(signum)
+
+    def _shutdown(signum: int) -> None:
+        work = _hand_over(signum) if signum in servers else app.shutdown(drain_timeout=drain_timeout)
+        task = loop.create_task(work)
         tasks.add(task)  # keep a reference until it finishes
         task.add_done_callback(tasks.discard)
 
     def _handler(signum: int) -> None:
         sig_name = signal.Signals(signum).name
         if event.is_set():
+            if signum in servers:
+                _tell_server(signum)
+                return
             logger.warn(
                 f"Signal {sig_name} received during shutdown; ignoring.",
                 context="Shutdown",
@@ -869,11 +898,23 @@ def install_signal_handlers(
                 context="Shutdown",
                 shutdown_delay=shutdown_delay,
             )
-            loop.call_later(shutdown_delay, _shutdown)
+            loop.call_later(shutdown_delay, lambda: _shutdown(signum))
         else:
-            _shutdown()
+            _shutdown(signum)
 
     for sig in signals:
+        earlier = signal.getsignal(sig) if hand_over else None
+        if callable(earlier) and earlier is not signal.default_int_handler:
+            if (getattr(earlier, "__module__", None) or "").split(".")[0] in ("asyncio", "uvloop"):
+                # Installed with ``loop.add_signal_handler``: it cannot be read back, only replaced.
+                logger.warn(
+                    f"hand_over: the server's {signal.Signals(sig).name} handler belongs to the event loop "
+                    "and cannot be called; left in place. Call app.close_websockets() from the server's "
+                    "shutdown trigger instead.",
+                    context="Shutdown",
+                )
+                continue
+            servers[int(sig)] = earlier
         try:
             loop.add_signal_handler(sig, _handler, sig)
         except (NotImplementedError, RuntimeError):

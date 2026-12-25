@@ -137,7 +137,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, ws_shutdown=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -178,6 +178,7 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `asyncapi_url` | `str` | `None` | Serve the AsyncAPI document at this path (e.g. `"/asyncapi.json"`) |
 | `asyncapi_docs_url` | `str` | `None` | Serve the AsyncAPI docs page at this path (e.g. `"/asyncapi"`; the document defaults to `/asyncapi.json`) |
 | `ws_limits` | `WsLimits` | `None` | Default per-connection limits for every gateway that sets no `limits=` of its own (see [Wire protocols, limits and heartbeats](#wire-protocols-limits-and-heartbeats)) |
+| `ws_shutdown` | `WsShutdown` | `None` | How WebSocket connections end at shutdown (`None`: `WsShutdown()`; see [WebSocket connections at shutdown](#websocket-connections-at-shutdown)) |
 | `arena` | `RequestArena` | `None` | Custom arena for per-request object pooling |
 | `arena_capacity` | `int` | `None` | Override arena pool capacity |
 | `json_encoder` | `JSONEncoder` | `None` | Encoder for all JSON output (responses, errors, SSE, WS) |
@@ -282,6 +283,7 @@ Attributes & methods:
 - `await app.shutdown(drain_timeout=10.0)` — stops the scheduler firing, awaits in-flight requests and job runs, stops hosted services (reverse start order), awaits running `@on_event` handler tasks, runs `on_shutdown` callbacks, then `@pre_destruct` hooks.
 - `app.lifecycle_state: AppLifecycleState` — `CREATED` → `STARTING` → `READY` → `DRAINING` → `STOPPED`, or `FAILED` when `startup()` raised (until it is retried; see [Lifecycle state](#lifecycle-state)).
 - `app.begin_draining(*, reason="") -> bool` — `READY → DRAINING`: readiness fails while requests are still served. Synchronous, idempotent; `True` only when it changed the state.
+- `await app.close_websockets(*, timeout=None)` — end every WebSocket connection as `ws_shutdown=` says and refuse new upgrades; `shutdown()` does it itself (see [WebSocket connections at shutdown](#websocket-connections-at-shutdown)).
 - `await app(scope, receive, send)` — standard ASGI callable (HTTP + lifespan).
 - `app.mount(path, app, *, lifespan=True)` — mount a sub-ASGI application at a path prefix; a mounted `LaurenApp` / `Lauren` is started and stopped with this app and a foreign ASGI app receives the lifespan protocol (see [Mounting Sub-Applications](#mounting-sub-applications)).
 - `app.scope(name="operation", *, values=None)` — open an `OperationScope` for request-scoped providers outside a request (see [Operation scopes](#operation-scopes-appscope)).
@@ -4861,7 +4863,8 @@ Refusals follow `error_format`. Middlewares do not run for WebSocket connections
 1. Stops admitting new work and moves ``READY → DRAINING`` (a no-op when
    ``app.begin_draining()`` already did); the scheduler stops firing (hosted
    services keep running).
-2. Drains in-flight requests (up to ``drain_timeout`` seconds).
+2. Ends WebSocket connections as ``ws_shutdown=`` says and drains in-flight
+   requests (together up to ``drain_timeout`` seconds).
 3. Awaits in-flight scheduled job runs (``job_drain_timeout``, default what is
    left of ``drain_timeout``), then cancels them.
 4. Stops hosted services in reverse start order (each gets its
@@ -4895,11 +4898,17 @@ async def main():
 ```
 
 `install_signal_handlers(app, *, signals=(SIGINT, SIGTERM), drain_timeout=10.0,
-shutdown_delay=0.0, loop=None) -> asyncio.Event` — on the first handled signal
+shutdown_delay=0.0, hand_over=False, loop=None) -> asyncio.Event` — on the first handled signal
 it calls `app.begin_draining(reason="signal SIGTERM")`, waits `shutdown_delay`
 seconds (readiness answers 503 while connections are still accepted), then
 schedules `app.shutdown(drain_timeout=...)`. Later signals are logged and
 ignored; a negative or non-numeric `shutdown_delay` raises `ValueError`.
+
+Under uvicorn pass `hand_over=True` and call it from a `StartupComplete`
+listener: after `shutdown_delay` it awaits `app.close_websockets()` instead of
+`app.shutdown()`, then calls uvicorn's own signal handler, which stops the
+server. Without it the server keeps running. A handler set with
+`loop.add_signal_handler` (hypercorn) is left alone, with a warning.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
 server already delivers SIGTERM to the lifespan protocol, so you typically
@@ -4908,6 +4917,44 @@ customised runners. Note that uvicorn stops listening and drains connections
 *before* it sends ``lifespan.shutdown``: a readiness flip inside ``shutdown()``
 is invisible to load balancers, so announce termination earlier with
 ``app.begin_draining()`` (a ``preStop`` window, a signal handler, a custom runner).
+
+### WebSocket connections at shutdown
+
+`LaurenFactory.create(..., ws_shutdown=WsShutdown(code=1001, reason="server
+shutting down", grace=5.0, spread=0.0))` (the values are the defaults). At
+shutdown each connection finishes the frame it is handling (with
+`WsConcurrency`, every frame already read), gets the close frame, then
+`@on_disconnect` and teardown run. Socket.IO, channel members and mounted Lauren
+apps (each with its own setting) are included.
+
+* `code` — `1000`, `1001`, `1012` (service restart), `1013` or `3000`-`4999`;
+  `reason` — at most 123 bytes. Invalid values raise `DecoratorUsageError`.
+* `grace` — seconds per connection from the moment it is told to close; then its
+  task is cancelled. `spread` — tell the connections one after the other over
+  this many seconds. `shutdown(drain_timeout=)` bounds both.
+* Upgrades are refused from then on (`503`, or a rejected handshake). During
+  `begin_draining()` alone they are still accepted.
+* uvicorn closes WebSockets itself (`1012`) before it sends `lifespan.shutdown`:
+  use `install_signal_handlers(app, hand_over=True)` there, or await
+  `app.close_websockets()` in your own runner or hypercorn's `shutdown_trigger`.
+
+```python run
+from lauren import LaurenFactory, WsShutdown, module, on_message, ws_controller
+
+@ws_controller("/feed")
+class FeedGateway:
+    @on_message("ping")
+    async def ping(self) -> str:
+        return "pong"
+
+@module(controllers=[FeedGateway])
+class FeedModule: ...
+
+feed_app = LaurenFactory.create(FeedModule, ws_shutdown=WsShutdown(code=1012, reason="deploy", spread=3))
+await feed_app.startup()
+await feed_app.close_websockets()   # upgrades are refused from here on
+await feed_app.shutdown()
+```
 
 ### Lifecycle state
 

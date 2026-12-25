@@ -1287,6 +1287,7 @@ async def handle_websocket(
         json_encoder=app._json_encoder,
         connection=connection,
     )
+    app._ws_open.add(ws)
     if host_params:
         ws.host_params = dict(host_params)
     if gateway.version is not None:
@@ -1724,7 +1725,7 @@ async def handle_websocket(
                 _heartbeat_loop(ws, protocol, heartbeat_interval, heartbeat_timeout, stop)
             )
         with anyio.CancelScope() as ws._read_scope:  # ``ws._abort`` ends a loop waiting for its peer
-            while ws.connected:
+            while ws.connected and ws._ending is None:
                 try:
                     if reader is not None:
                         received = await reader.next()
@@ -1769,6 +1770,13 @@ async def handle_websocket(
                     await _on_frame_error(exc)
                 finally:
                     ws._busy = False
+        if ws._ending is not None and ws.connected:  # the app is shutting down
+            if runner is not None:
+                await runner.finish()
+            try:
+                await ws.close(*ws._ending)
+            except Exception:
+                pass  # the transport is gone; the connection counts as closed
     except asyncio.CancelledError:
         cancelled = True
         raise
@@ -1790,7 +1798,7 @@ async def handle_websocket(
                 # a close frame so the client doesn't hang.
                 if ws.connected:
                     try:
-                        await ws.close(code=_CANCELLED_CLOSE_CODE if cancelled else 1000)
+                        await ws.close(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
                     except Exception:
                         pass
             finally:
@@ -1802,7 +1810,7 @@ async def handle_websocket(
             # Reached even when the cleanup itself was cancelled.
             close_code = disconnect_reason.close_code if disconnect_reason is not None else ws.close_code
             if close_code is None and cancelled:
-                close_code = _CANCELLED_CLOSE_CODE
+                close_code = ws._ending[0] if ws._ending is not None else _CANCELLED_CLOSE_CODE
             # Publish the disconnect code on the app logger for observability.
             logger.log(
                 f"WebSocket closed {path} code={close_code}",
@@ -1977,12 +1985,14 @@ class _FrameRunner:
                 self._cancelled.discard(ref)
                 self._slots.release()
                 await self._reply_cancelled(frame)
+                self._queue.task_done()
                 continue
             try:
                 lane = self._concurrency.lane(frame.event, frame.data)
             except Exception as exc:
                 self._slots.release()
                 await self._on_error(exc)
+                self._queue.task_done()
                 continue
             task = asyncio.create_task(self._run(frame, self._lane_lock(lane)))
             self._tasks.add(task)
@@ -2001,6 +2011,7 @@ class _FrameRunner:
             del self._by_ref[ref]
         self._cancelled.discard(ref)
         self._slots.release()
+        self._queue.task_done()
 
     async def _run(self, frame: InboundFrame, lane: asyncio.Lock | None) -> None:
         try:
@@ -2028,6 +2039,10 @@ class _FrameRunner:
             frame,
             _coded_error("cancelled", "the frame was cancelled", {"event": frame.event}),
         )
+
+    async def finish(self) -> None:
+        """Wait until every frame read so far has run."""
+        await self._queue.join()
 
     async def close(self) -> None:
         """Cancel the pump and every running frame, then wait up to ``drain_timeout`` for them."""
