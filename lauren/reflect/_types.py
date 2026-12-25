@@ -122,6 +122,9 @@ class ReflectedRoute:
     :func:`~lauren.reflect.get_all_routes` the effective budget including the app's
     ``default_timeout``; ``None`` means no budget (or none declared, from
     :func:`~lauren.reflect.reflect_routes`)."""
+    on_shutdown: str | None = None
+    """The route's ``on_shutdown=`` (``"end"`` / ``"finish"``: what happens to a stream when the
+    app shuts down), or ``None``: the response's media type decides."""
     name: str | None = None
     """The route's full name for URL building (``"users.show"``, or the derived
     ``"UserController.show"``); ``None`` from :func:`~lauren.reflect.reflect_routes`

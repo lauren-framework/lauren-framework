@@ -441,7 +441,7 @@ Instances are constructed by the adapter once the Socket.IO
 handshake succeeds and passed to every user event handler. The
 object is intentionally small: it wraps the underlying
 :class:`~lauren.WebSocket` and adds Socket.IO-aware send helpers
-(:meth:`emit`, :meth:`send_ack`, :meth:`disconnect`).
+(:meth:`emit`, :meth:`call`, :meth:`send_ack`, :meth:`disconnect`).
 
 On an endpoint with several namespaces a client has one of these per
 namespace it joined.
@@ -481,6 +481,28 @@ handler turns Pydantic models, dataclasses, datetimes, etc.
 into wire-friendly JSON. ``bytes``, ``bytearray`` and
 ``memoryview`` values, at any depth, are sent as binary
 attachments and reach a JS client as ``Buffer`` / ``ArrayBuffer``.
+
+#### `SocketIOConnection.call`
+
+```python
+def call(self, event: str, args: Any = (), timeout: float = 10.0) -> Any
+```
+
+Emit an event and return what the client acknowledges it with.
+
+The counterpart of the JS client's ``socket.emitWithAck``. The client's handler
+gets a callback as its last argument, and what it passes to it comes back here:
+``None`` for no argument, the value for one, a ``tuple`` for several. Binary
+values arrive as ``bytes``.
+
+It may be called from any handler of this connection, or from another task: the
+acknowledgement is read while the handler waits. The client's other events
+still wait for the handler, so the client must not need an answer to one of
+them before it acknowledges.
+
+Raises :class:`SocketIOCallTimeout` (also a ``TimeoutError``) after ``timeout``
+seconds, and :class:`SocketIOCallError` as soon as no acknowledgement can arrive.
+A late one is ignored.
 
 #### `SocketIOConnection.send_ack`
 

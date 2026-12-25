@@ -107,7 +107,7 @@ async def test_streaming_head_logs_a_failing_aclose(caplog: pytest.LogCaptureFix
         await _send_response(Response.stream(_Broken()), send, head=True)
 
     assert send.messages[-1]["more_body"] is False
-    assert "HEAD" in caplog.text
+    assert "closing an unread streaming body failed" in caplog.text
 
 
 async def test_head_strips_an_error_envelope_body() -> None:
