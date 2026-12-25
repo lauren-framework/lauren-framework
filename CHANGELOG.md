@@ -27,6 +27,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
     - `scope=` functions that return `None` are treated the same way. Before, all their callers shared one set of keys.
 
+### Fixed
+
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
+
 ## [1.16.0] - 2026-12-25
 
 ### Added
