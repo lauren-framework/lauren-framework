@@ -8,10 +8,11 @@ import pytest
 
 from lauren import LaurenFactory, controller, get, middleware, module
 from lauren._asgi._debug import is_loopback
+from lauren._urls._forwarded import compile_proxy, resolve_forwarded
 from lauren.exceptions import StartupError
 from lauren.middlewares import rate_limit
 from lauren.testing import TestClient
-from lauren.types import Request, Response
+from lauren.types import Headers, Request, Response
 from lauren.urls import ProxyConfig
 
 SPOOF = {
@@ -63,7 +64,7 @@ def _app(**kwargs: object):
     return LaurenFactory.create(AppModule, global_middlewares=[SeenByMiddleware], **kwargs)
 
 
-TRUSTING = ProxyConfig(trusted=["10.0.0.0/8"], trust_prefix=True)
+TRUSTING = ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True, trust_port=True, trust_prefix=True)
 
 
 def test_without_proxy_config_forwarding_headers_are_ignored() -> None:
@@ -119,8 +120,85 @@ def test_forwarded_port_applies_to_the_host_header() -> None:
     assert body["base_url"] == "https://api.example.com:8443/"
 
 
+NGINX = {"x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "sent"),
+    [
+        ("x-forwarded", {"x-forwarded-host": "evil.example", "x-forwarded-port": "6666"}),
+        ("forwarded", {"forwarded": "for=203.0.113.9;proto=https;host=evil.example"}),
+        ("both", {"forwarded": 'for=203.0.113.9;proto=https;host="evil.example:6666"'}),
+    ],
+)
+def test_a_client_cannot_choose_host_and_port_through_a_proxy_that_passes_them_on(
+    headers: str, sent: dict
+) -> None:
+    proxy = ProxyConfig(trusted=["10.0.0.0/8"], headers=headers)  # type: ignore[arg-type]
+    with TestClient(_app(proxy=proxy), client=("10.0.0.5", 4000)) as client:
+        body = client.get("/whoami/", headers={"host": "shop.example", **NGINX, **sent}).json()
+
+    assert body["base_url"] == "https://shop.example/"
+    assert body["client"] == "203.0.113.9"
+
+
+def _ignored(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records if r.name == "lauren.proxy" and "ignored" in r.getMessage()
+    ]
+
+
+def test_an_ignored_host_is_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    proxy = ProxyConfig(trusted=["10.0.0.0/8"])
+    with TestClient(_app(proxy=proxy), client=("10.0.0.5", 4000)) as client:
+        for same in ("shop.example", "SHOP.example", "shop.example:443", "not a host"):
+            client.get("/whoami/", headers={"host": "shop.example", "x-forwarded-host": same})
+        assert _ignored(caplog) == []
+        for other in ("evil.example", "other.example"):
+            client.get("/whoami/", headers={"host": "shop.example", "x-forwarded-host": other})
+
+    (message,) = _ignored(caplog)
+    assert "X-Forwarded-Host 'evil.example'" in message and "'shop.example'" in message
+    assert "trust_host=True" in message
+
+
+def test_the_logged_host_is_short_and_on_one_line(caplog: pytest.LogCaptureFixture) -> None:
+    long = ".".join(["a" * 60] * 4)
+    sent = [("host", "x\r\nINFO forged \x1b[31m\u2028" + "b" * 5000), ("x-forwarded-host", long)]
+    resolve_forwarded(compile_proxy(ProxyConfig(trusted=["10.0.0.0/8"])), "10.0.0.5", Headers(sent))
+
+    (message,) = _ignored(caplog)
+    assert len(message) < 600 and message.isprintable()
+
+
+def test_trust_host_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    with TestClient(_app(proxy=TRUSTING), client=("10.0.0.5", 4000)) as client:
+        client.get("/whoami/", headers=PROXIED)
+    assert _ignored(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "warns"),
+    [
+        ({}, None),
+        ({"headers": "forwarded"}, None),
+        ({"headers": "both"}, 'headers="both"'),
+        ({"server_applied": True}, "server_applied=True"),
+        ({"server_applied": True, "trust_host": True}, None),
+        ({"server_applied": True, "trust_prefix": True}, None),
+    ],
+)
+def test_startup_warns_about_options_that_cannot_be_safe_or_do_nothing(
+    options: dict, warns: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    _app(proxy=ProxyConfig(trusted=["10.0.0.0/8"], **options))
+    logged = {r.getMessage() for r in caplog.records if "ProxyConfig" in r.getMessage()}
+    assert len(logged) == (0 if warns is None else 1)
+    assert warns is None or warns in logged.pop()
+
+
 def test_rfc7239_forwarded_header() -> None:
-    proxy = ProxyConfig(trusted=["10.0.0.0/8"], headers="forwarded")
+    proxy = ProxyConfig(trusted=["10.0.0.0/8"], headers="forwarded", trust_host=True)
 
     with TestClient(_app(proxy=proxy), client=("10.0.0.5", 4000)) as client:
         body = client.get(
@@ -160,7 +238,7 @@ def test_unix_socket_peer_can_be_trusted() -> None:
 
 
 def test_server_applied_proxy_headers_are_not_applied_twice() -> None:
-    proxy = ProxyConfig(trusted=["10.0.0.0/8"], server_applied=True)
+    proxy = ProxyConfig(trusted=["10.0.0.0/8"], server_applied=True, trust_host=True)
 
     with TestClient(_app(proxy=proxy), client=("10.0.0.5", 4000)) as client:
         body = client.get("/whoami/", headers=PROXIED).json()

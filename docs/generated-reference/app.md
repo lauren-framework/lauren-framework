@@ -118,8 +118,9 @@ path converters. Routing misses (404 / 405) reach the global
 exception handlers before the built-in envelope is rendered.
 ``proxy`` (a :class:`~lauren.urls.ProxyConfig`) names the trusted
 reverse proxies whose ``Forwarded`` / ``X-Forwarded-*`` headers set
-``request.client`` / ``scheme`` / ``host`` / ``root_path``; headers from
-any other peer are ignored. ``public_base_url`` (``"https://api.example.com"``)
+``request.client`` / ``scheme`` and, with ``trust_host`` / ``trust_port`` /
+``trust_prefix``, the host, port and ``root_path``; headers from any other peer
+are ignored. ``public_base_url`` (``"https://api.example.com"``)
 is the app's public URL, used by the injectable
 :class:`~lauren.urls.UrlBuilder` for absolute links outside a request
 and as the origin of pagination ``Link`` URLs. ``url_signing`` (a

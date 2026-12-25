@@ -9,6 +9,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Security
 
+- **`ProxyConfig` no longer reads the host and port that a proxy forwards. If your proxy replaces the `Host` header and
+  sends the public name in `X-Forwarded-Host` (or as `host=` in `Forwarded`), do this when you upgrade: check that it
+  overwrites that header on every request, then pass `ProxyConfig(trusted=[...], trust_host=True)`.** Without it,
+  `trusted_hosts` answers `400`, routes with `host=` answer `404`, and links and `https_redirect` show the internal
+  name. lauren logs one warning with both names. If the public port comes only in `X-Forwarded-Port`, pass
+  `trust_port=True` on the same condition; without it, links lack the port. Nothing changes for proxies that pass `Host`
+  on.
+    - Why: most proxies pass on headers they do not set, so clients could send `X-Forwarded-Host`, `X-Forwarded-Port` or
+      `host=` through them and choose the host in links, redirects and host routing. lauren cannot see who wrote a
+      header. The nginx example in the guide had this gap; it now removes these headers
+      (`docs/guides/urls-and-proxies.md`).
+    - Affected: 1.12.0 to 1.16.1 with `ProxyConfig`. Until you can upgrade, let the proxy overwrite or remove
+      `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`.
+    - `ProxyConfig(headers="both")` logs a warning at startup: a client can choose its own address with whichever header
+      the proxy does not set. Name the one it sets. `server_applied=True` without a `trust_` option logs one too, as it
+      now reads nothing.
 - `@cache_response` did not include the host in its key. A route with `host="{tenant}.example.com"` could send one
   tenant the cached response of another, and on any cached route a request with a forged `Host` header could put links
   to that host (`url_for`, `request.host`) into the response that others received. The key now has the scheme, host, port

@@ -692,7 +692,8 @@ exit).
 - ❌ Parsing `X-Forwarded-For` / `-Proto` / `-Host` in your own middleware or
   guard — every package ends up with its own trust rules, and headers from an
   untrusted peer are client-controlled. Configure `ProxyConfig(trusted=[...])`
-  once and read `request.client` / `request.scheme` / `request.host`.
+  once and read `request.client` / `request.scheme` / `request.host`. Add
+  `trust_host=True` only if the proxy always overwrites `X-Forwarded-Host`.
 - ❌ Absolute links that leave the request (password-reset emails, webhooks,
   cached responses) built with `request.url_for` — without a trusted proxy the
   `Host` header is client-chosen. Use `UrlBuilder.url_for` with
