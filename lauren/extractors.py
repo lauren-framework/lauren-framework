@@ -46,6 +46,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Generic,
     NotRequired,
     Protocol,
     TypeAlias,
@@ -291,6 +292,54 @@ class Cookie(ExtractionMarker):
 class Json(ExtractionMarker):
     source = "json"
     reads_body = True
+
+
+class MergePatch(ExtractionMarker, Generic[T]):
+    """A JSON Merge Patch (RFC 7396) request body for a model.
+
+    ``patch: MergePatch[User]`` gives the handler the patch, not a ``User``:
+    call :meth:`apply` with the current instance to get the new one::
+
+        @patch("/users/{id}")
+        async def update(self, id: int, changes: MergePatch[User]) -> User:
+            user = changes.apply(await self.repo.get(id))
+            return await self.repo.save(user)
+
+    A member the client leaves out keeps its value, ``null`` removes it (the
+    field gets its default, or a 422 when it has none), objects merge member by
+    member and arrays are replaced whole. Members use the names a
+    ``Json[User]`` body uses, aliases included.
+    """
+
+    source = "merge_patch"
+    reads_body = True
+
+    __slots__ = ("_document", "_target", "_field", "fields_set", "fields_removed")
+
+    #: Python names of the top-level fields the patch mentions, ``null`` ones included.
+    fields_set: frozenset[str]
+    #: Python names of the top-level fields the client sent as ``null``.
+    fields_removed: frozenset[str]
+
+    def __init__(self, document: Mapping[str, Any], target: Any, *, field: str = "body") -> None:
+        # Built by the framework; ``target`` is the model compiled at startup.
+        self._document = document
+        self._target = target
+        self._field = field
+        self.fields_set = target.names(iter(document))
+        self.fields_removed = target.names(key for key, value in document.items() if value is None)
+
+    def apply(self, current: T) -> T:
+        """Return a new, validated instance: ``current`` with this patch merged in.
+
+        ``current`` is never changed. A result the model rejects raises
+        :class:`~lauren.exceptions.ExtractorError`, the 422 an invalid
+        ``Json[...]`` body gets, with locations such as ``["body", "email"]``.
+        """
+        return cast(T, self._target.apply(current, self._document, field=self._field))
+
+    def __repr__(self) -> str:
+        return f"MergePatch[{self._target.cls.__name__}](fields_set={sorted(self.fields_set)})"
 
 
 class Form(ExtractionMarker):
@@ -1257,7 +1306,18 @@ def _convert_struct(
 
 #: Sources whose ``Extraction.compiled`` plan performs the whole extraction.
 _PLAN_SOURCES: frozenset[str] = frozenset(
-    {"path", "query", "header", "cookie", "json", "form", "upload_file", "pagination", "host_param"}
+    {
+        "path",
+        "query",
+        "header",
+        "cookie",
+        "json",
+        "merge_patch",
+        "form",
+        "upload_file",
+        "pagination",
+        "host_param",
+    }
 )
 
 #: Primitive Python types that can be meaningfully coerced from a query-string
@@ -2025,6 +2085,7 @@ __all__ = [
     "Header",
     "Cookie",
     "Json",
+    "MergePatch",
     "Form",
     "Bytes",
     "ByteStream",

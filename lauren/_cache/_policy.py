@@ -14,12 +14,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ..decorators import _reject_bare_usage
+from ..decorators import CACHE_RESPONSE_META, _reject_bare_usage
 from ..exceptions import DecoratorUsageError
 from ..types import ExecutionContext
 
-#: Attribute holding a :class:`CachePolicy` on a handler function.
-CACHE_RESPONSE_META = "__lauren_cache_response__"
 #: Attribute holding an :class:`IdempotencyPolicy` on a handler function.
 IDEMPOTENT_META = "__lauren_idempotent__"
 

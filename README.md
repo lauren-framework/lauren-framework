@@ -160,6 +160,9 @@ core ideas:
   Python `dataclass`, and `TypedDict` types — stdlib models are validated
   natively without pydantic (nested models, `Annotated[int, Ge(13)]`
   constraints), and a 422 lists every failing field as structured `issues`.
+* **Partial updates** — `MergePatch[Model]` reads a JSON Merge Patch (RFC 7396)
+  `PATCH` body, applies it to the current instance and validates the result, so
+  an absent field and an explicit `null` stay distinct.
 * **Pydantic-free discriminated unions** — `Discriminated[Cat | Dog, "kind"]`
   routes tagged-union JSON bodies to the correct variant class using only
   stdlib. Works with `@dataclass`, `TypedDict`, `msgspec.Struct`, and
@@ -248,6 +251,10 @@ core ideas:
   startup warning for `public` on a guarded route), and `IfMatch` +
   `@require_if_match()` stop lost updates with `412` / `428`. See
   [Conditional Requests](docs/guides/conditional-requests.md).
+* **103 Early Hints** — `await request.send_early_hints(Link.preload(...))` or
+  `@early_hints(...)` lets the browser load assets while the response is being
+  prepared, on servers that support it. See
+  [103 Early Hints](docs/guides/early-hints.md).
 * **Background tasks** — `BackgroundTasks` extractor fires work after the
   response is sent. `TaskHandle` exposes `status`, `done`, `cancel()` (before
   the task starts) and `await result()` (from another coroutine). Signals
@@ -349,6 +356,9 @@ core ideas:
   public `app.lifecycle_state` and `@health_check` methods on your singletons:
   per-check timeouts, concurrency, single-flight and caching, details hidden by
   default, and `app.begin_draining()` to fail readiness before the socket closes.
+* **Prometheus metrics** — `MetricsModule.for_root()` from `lauren.metrics` serves
+  request count, latency, size and in-flight by route *template* at `/metrics`, and
+  injects a registry with bounded cardinality for your own metrics. No extra dependency.
 * **Lifecycle signals** — `SignalBus` with `StartupBegin`, `StartupComplete`,
   `ShutdownBegin`, `RequestReceived`, `RequestRouted`, `RequestComplete`,
   `RequestFinished`, `LifecycleStateChanged`, and more.

@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 from ..exceptions import LaurenError, _error_fields
-from ..reflect._plan import ResultPlan, RoutePlan
+from ..reflect import ResultPlan, RoutePlan
 from ..responses import Accepted, Created, NoContent, Ok
 from ..sse import ServerSentEvent
 from ._encode import Wire

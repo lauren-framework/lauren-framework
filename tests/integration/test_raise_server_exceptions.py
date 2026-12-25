@@ -95,7 +95,7 @@ def test_a_failing_exception_handler_raises_its_own_error() -> None:
 def test_the_marker_travels_as_a_scope_extension_not_a_header() -> None:
     with TestClient(_app(), raise_server_exceptions=True) as client:
         response = client.get("/ok")
-    assert response.json() == {"extensions": ["lauren.testing"]}
+    assert "lauren.testing" in response.json()["extensions"]
     assert all(not k.lower().startswith("x-lauren") for k, _ in response.request.headers)
 
 

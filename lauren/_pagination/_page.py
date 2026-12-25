@@ -15,9 +15,10 @@ import math
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
 
 from ..types import Headers, Response
+from ._base import PageResponse
 from ._config import BUILTIN_DEFAULTS, ResolvedPagination
 from ._links import build_url, link_header
 from ._params import CursorPagination, OffsetPagination, PageNumberPagination, _Bound
@@ -49,23 +50,6 @@ def schema_name(item_type: Any, suffix: str) -> str:
         if base:
             base = base[0].upper() + base[1:]
     return f"{base}{suffix}"
-
-
-class PageResponse:
-    """Private base of the values the dispatcher renders as a page response."""
-
-    __slots__ = ()
-
-    #: Suffix of the OpenAPI component name (``UserOut`` + suffix).
-    _schema_suffix: ClassVar[str] = "Page"
-
-    @classmethod
-    def __lauren_schema_name__(cls, args: tuple[Any, ...]) -> str:
-        """Deterministic OpenAPI component name for ``cls[*args]`` (``UserOutPage``)."""
-        return schema_name(args[0] if args else None, cls._schema_suffix)
-
-    def _lauren_response(self, encoder: Any, defaults: ResolvedPagination | None) -> Response:
-        return render(self, encoder, defaults)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -203,6 +187,17 @@ class CursorPage(PageResponse, Generic[T]):
         )
         object.__setattr__(page, "_paging", paging)
         return page
+
+
+def page_type(annotation: Any) -> tuple[type, Any] | None:
+    """``Page[T]`` → ``(Page, T)``; ``CursorPage`` → ``(CursorPage, None)``; else ``None``."""
+    origin = get_origin(annotation)
+    if origin in (Page, CursorPage):
+        args = get_args(annotation)
+        return origin, args[0] if args else None
+    if annotation in (Page, CursorPage):
+        return annotation, None
+    return None
 
 
 def _check_offset_paging(paging: Any, where: str) -> None:
@@ -403,6 +398,7 @@ __all__ = [
     "PageResponse",
     "page_kind",
     "page_links",
+    "page_type",
     "paginate_sequence",
     "render",
     "schema_name",
