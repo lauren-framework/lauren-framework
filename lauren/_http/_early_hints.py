@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, TypeVar
+from typing import Any, Awaitable, Callable, Literal, TypeVar
 from urllib.parse import quote, urlsplit
 
 from .._metadata import _store, reject_bare_usage
 from ..exceptions import DecoratorUsageError
-
-if TYPE_CHECKING:
-    from ..types import Request
 
 EXTENSION = "http.response.early_hint"
 EARLY_HINTS_META = "__lauren_early_hints__"
@@ -202,7 +199,7 @@ class HintSender:
             self._open = False
         await self._send(message)
 
-    async def hint(self, request: Request, links: tuple[Link, ...]) -> None:
+    async def hint(self, request: Any, links: tuple[Link, ...]) -> None:
         if not self._open or request.disconnected:
             return
         try:
@@ -211,7 +208,7 @@ class HintSender:
             request._note_disconnect()
 
 
-def track_hints(request: Request, scope: dict[str, Any], send: _Send) -> _Send:
+def track_hints(request: Any, scope: dict[str, Any], send: _Send) -> _Send:
     """Let ``request`` send early hints through ``send``; returns the ``send`` to use from now on."""
     if scope.get("http_version") == "1.0":  # RFC 9110 §15.2: such a client must not get a 1xx
         return send
