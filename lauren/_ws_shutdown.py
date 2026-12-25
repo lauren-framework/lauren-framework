@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
@@ -110,6 +110,8 @@ class OpenConnections:
         self._sockets: dict[asyncio.Task[Any], _Endable] = {}
         #: A task that serves one gateway of a shared connection -> the connection's own task.
         self._carriers: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
+        #: Forget what is kept for clients that lost their connection.
+        self._forget: set[Callable[[], None]] = set()
 
     def __len__(self) -> int:
         return len(self._sockets)
@@ -133,6 +135,14 @@ class OpenConnections:
             yield
         finally:
             del self._carriers[task]
+
+    def forget_at_shutdown(self, forget: Callable[[], None]) -> None:
+        """Call ``forget`` when the app shuts down: nobody can come back to it."""
+        self._forget.add(forget)
+
+    def forget_clients(self) -> None:
+        for forget in self._forget:
+            forget()
 
     def discard(self, task: asyncio.Task[Any] | None) -> None:
         if task is not None:

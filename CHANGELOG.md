@@ -9,6 +9,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `StaticFilesModule.for_root(cache=StaticFileCache(...))` keeps small static files in memory. `max_bytes` bounds the
+  memory, and `check_interval` how long a change can go unnoticed (one second by default). Off by default
+  (`docs/guides/proxy-and-static-files.md`).
 - `MergePatch[Model]` (`docs/guides/merge-patch.md`): JSON Merge Patch (RFC 7396) request bodies.
   `changes.apply(current)` returns a new, validated instance, and `fields_set` / `fields_removed` tell absent members
   from `null`. Works with Pydantic models, `msgspec.Struct`, dataclasses and `TypedDict`. Such a route accepts
@@ -36,6 +39,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   startup.
   At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
   their namespaces.
+- Socket.IO connection state recovery (`docs/guides/socketio.md`), off by default:
+  `@socketio_controller(path, recovery=SocketIORecovery())`. A client that lost its connection for up to
+  `max_disconnection` seconds gets back its `sid`, state, rooms and the events it missed, and `conn.recovered` is
+  `True`. What is kept is limited by `max_events`, `max_bytes` and `max_sessions`, in one process. Guards run again, and
+  a client with other credentials, or one that would miss something, gets a plain new connection.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
@@ -187,6 +195,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `ValueError` for a `;` in the value, path or domain, for `=`, `;` or whitespace in the name, for an empty name, a
   `max_age` that is not a whole number and an unknown `same_site`. A `SessionConfig` with such a cookie name, path or
   domain fails at startup (`docs/core-concepts/request-response.md`).
+- Whether a strict Pydantic model accepts a JSON body no longer depends on `msgspec` being installed. JSON has no dates,
+  so a `strict=True` model (or field) now takes the JSON form of `date`, `datetime`, `time`, `timedelta`, `Decimal`,
+  `UUID`, enums, `bytes`, sets, tuples and non-string dict keys, as `model_validate_json` does. For apps without
+  `msgspec`, or with `JsonCodec(backend="stdlib")`, such bodies got a 422 before. Strict models inside lists, dicts,
+  unions, dataclasses, `Discriminated[...]` and `Stream[T]` items were refused in every installation.
+  - The 422 of a strict model lists only what JSON rules refuse, and says why (`date_parsing` instead of `date_type`,
+    `uuid_parsing` instead of `is_instance_of`). Lax models report what they did before.
+  - Apps without `msgspec` read a `Decimal` sent as a JSON number like apps with it: `1.0` becomes `Decimal("1")`,
+    not `Decimal("1.0")`, and validators see `info.mode == "json"`.
+  - The `decode` of a `JsonCodec` subclass is no longer skipped for Pydantic bodies when `msgspec` is installed.
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client

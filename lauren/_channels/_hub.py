@@ -76,11 +76,13 @@ class HubOptions:
 
 
 class _Topic:
-    __slots__ = ("members", "streams")
+    __slots__ = ("members", "streams", "away")
 
     def __init__(self) -> None:
         self.members: dict[str, Connection] = {}
         self.streams: set[_Stream] = set()
+        #: Members that lost their connection and may come back, by its id.
+        self.away: dict[str, Connection] = {}
 
 
 class _Events:
@@ -369,7 +371,7 @@ class Channels:
 
     def local_topics(self) -> list[str]:
         """The topics with a member or stream on this node."""
-        return list(self._topics)
+        return [topic for topic, entry in self._topics.items() if entry.members or entry.streams]
 
     def local_members(self, topic: str) -> list[WebSocket]:
         """The WebSockets on ``topic`` connected to this node (see ``presence.list`` for all nodes)."""
@@ -447,7 +449,7 @@ class Channels:
             self._drop_if_empty(topic, entry)
 
     def _drop_if_empty(self, topic: str, entry: _Topic) -> None:
-        if not entry.members and not entry.streams:
+        if not entry.members and not entry.streams and not entry.away:
             del self._topics[topic]
 
     async def _leave(self, connection: Connection, topics: Iterable[str] | None) -> None:
@@ -465,6 +467,11 @@ class Channels:
 
     async def _disconnected(self, connection: Connection) -> None:
         """Close hook of a WebSocket: runs after ``@on_disconnect``, however the connection ended."""
+        recovery = connection.ws._recovery
+        if recovery is not None and recovery.away and not self._closed:
+            await self._settle(self._park(connection, recovery))
+            if connection.closed:
+                return
         connection.closed = True
         self._connections.pop(connection.id, None)
         for topic in connection.topics:  # stop deliveries before anything is awaited
@@ -473,6 +480,58 @@ class Channels:
                 entry.members.pop(connection.id, None)
         await self._settle(connection.outbox.aclose())
         await self._settle(self._leave(connection, None))
+
+    async def _park(self, connection: Connection, recovery: Any) -> None:
+        """Keep the topics of a client that may come back; what is published there is kept for it."""
+        async with connection.lock:
+            frames = await connection.outbox.hand_over()
+            if frames is None:
+                recovery.end()  # messages are missing, so the client must start again
+                return
+            connection.closed = True
+            for frame in frames:
+                recovery.keep(frame)
+            self._connections.pop(connection.id, None)
+            topics = tuple(connection.topics)
+            for topic in topics:
+                entry = self._topics[topic]
+                del entry.members[connection.id]
+                entry.away[connection.id] = connection
+            recovery.parked.append(_ParkedConnection(self, connection, topics))
+            for topic in tuple(connection.presence):
+                await self.presence._forget(connection, topic)
+
+    async def _resume(self, parked: _ParkedConnection, ws: WebSocket) -> None:
+        """Put a client that is back into its topics, except those a policy now refuses."""
+        old = parked.connection
+        connection = self._connect(ws)
+        connection.user_id = old.user_id
+        refused = []
+        for topic in parked.topics:
+            try:
+                await self._authorize_client(ws, "join", topic)
+            except ForbiddenError:
+                refused.append(topic)
+        for topic in parked.topics:
+            entry = self._topics.get(topic)
+            if entry is None or entry.away.pop(old.id, None) is None:
+                continue  # the client left for good in the meantime
+            if topic not in refused:
+                entry.members[connection.id] = connection
+                connection.topics.add(topic)
+                continue
+            logger.warning("channels: a recovered connection may not join %r any more", topic)
+            self._drop_if_empty(topic, entry)
+            if topic not in self._topics:
+                self._spawn(self._release(topic))
+
+    def _forget_away(self, parked: _ParkedConnection) -> None:
+        for topic in parked.topics:
+            entry = self._topics.get(topic)
+            if entry is not None and entry.away.pop(parked.connection.id, None) is not None:
+                self._drop_if_empty(topic, entry)
+                if topic not in self._topics and not self._closed:
+                    self._spawn(self._release(topic))
 
     async def _sync_interest(self, topic: str) -> None:
         """Make the backend subscription match local interest in ``topic``."""
@@ -615,6 +674,14 @@ class Channels:
                 delivered += 1
             elif connection.outbox.put(frame):
                 delivered += 1
+        if entry.away:
+            for connection in tuple(entry.away.values()):  # a full one leaves
+                if connection.id in message.exclude:
+                    continue
+                protocol = connection.ws._protocol
+                if id(protocol) not in frames:
+                    frames[id(protocol)] = self._message_frame(protocol, message)
+                connection.ws._recovery.keep(frames[id(protocol)])
         for stream in tuple(entry.streams):
             stream.offer(message)
             delivered += 1
@@ -849,6 +916,21 @@ async def _call_optional(target: Any, name: str) -> None:
     method = getattr(target, name, None)
     if callable(method):
         await method()
+
+
+class _ParkedConnection:
+    """The topics of a client that is away (see ``lauren._socketio_recovery.ParkedRooms``)."""
+
+    def __init__(self, hub: Channels, connection: Connection, topics: tuple[str, ...]) -> None:
+        self._hub = hub
+        self.connection = connection
+        self.topics = topics
+
+    async def resume(self, ws: WebSocket) -> None:
+        await self._hub._resume(self, ws)
+
+    def drop(self) -> None:
+        self._hub._forget_away(self)
 
 
 class ChannelBroadcastGroup(BroadcastGroup):

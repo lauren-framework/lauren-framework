@@ -26,7 +26,7 @@ class FileBody:
     headers of the response were made from.
     """
 
-    __slots__ = ("path", "pieces", "size", "mtime_ns", "chunk_size", "media_type")
+    __slots__ = ("path", "pieces", "size", "mtime_ns", "chunk_size", "media_type", "content")
 
     def __init__(
         self,
@@ -37,6 +37,7 @@ class FileBody:
         mtime_ns: int | None,
         chunk_size: int,
         media_type: str | None = None,
+        content: bytes | None = None,
     ) -> None:
         self.path = path
         self.pieces = tuple(pieces)
@@ -45,10 +46,19 @@ class FileBody:
         self.chunk_size = chunk_size
         #: ``Content-Type`` of the whole file, where the response has another one.
         self.media_type = media_type
+        #: The content of the whole file, when it is in memory; the file is then never opened.
+        self.content = content
 
     @property
     def is_whole_file(self) -> bool:
         return self.pieces == ((0, self.size),)
+
+    def from_memory(self) -> bytes | None:
+        """The whole body, when the content of the file is in memory."""
+        content = self.content
+        if content is None or self.is_whole_file:
+            return content
+        return b"".join(p if isinstance(p, bytes) else content[p[0] : p[0] + p[1]] for p in self.pieces)
 
     async def open(self) -> OpenFile:
         """Open the file, compare it with ``size`` and ``mtime_ns``, and read the first chunk."""
@@ -57,6 +67,11 @@ class FileBody:
         return opened
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        content = self.from_memory()
+        if content is not None:
+            if content:
+                yield content
+            return
         opened = await self.open()
         try:
             if opened.changed is not None:

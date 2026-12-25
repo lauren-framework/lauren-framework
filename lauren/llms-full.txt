@@ -5875,7 +5875,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/")`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10, namespace="/", recovery=None)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6533,6 +6533,22 @@ app = LaurenFactory.create(AppModule)
   handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
   clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
   one per joined namespace.
+
+**Connection state recovery.** `@socketio_controller(path, recovery=SocketIORecovery())`
+(from `lauren.socketio`; off by default; per namespace) restores a client that lost its
+connection: `sid`, `conn.websocket.state`, Channels topics (policies are asked again),
+`BroadcastGroup` groups and the missed events, in order. `conn.recovered` is then `True`
+in the `connect` handler, which runs either way, like the client's `socket.recovered`.
+
+* Limits: `max_disconnection=120.0` seconds, `max_events=500` and `max_bytes=256_000` per
+  client (kept for connected clients too), `max_sessions=10_000` absent clients.
+* A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
+  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
+  handle `conn.recovered == False`.
+* Guards run again. Presence is not restored: track it in `connect`.
+* Events without an acknowledgement carry an offset as an extra last argument. `pid` and
+  `offset` are reserved keys of the `auth` payload and not in `conn.auth`.
+* A path that serves only `/` then waits for the client's `CONNECT`.
 
 JS client::
 
@@ -7374,9 +7390,11 @@ body; other exceptions propagate as 500) and `encode(value) -> bytes` (receives 
   native parser is used. A body the fast parser rejects is re-parsed by
   `json`, which decides — accepted documents and error messages never depend
   on what is installed (opt-in `"orjson"` decodes integers beyond 64 bits as
-  floats). With a fast backend pydantic bodies validate in one pass
-  (`model_validate_json`; on failure the generic path reports, so 422 bodies
-  are identical); msgspec `Struct` bodies always decode in one
+  floats). Pydantic bodies validate in one pass with every
+  backend unless a subclass overrides `decode` (`model_validate_json`; on
+  failure the generic path reports, so 422 bodies are identical). Strict
+  pydantic models, nested ones too, take the JSON form of dates, UUIDs, enums,
+  sets, ... from JSON bodies; other codecs follow `model_validate`; msgspec `Struct` bodies always decode in one
   `msgspec.json.decode`.
 - `MsgpackCodec()` — `application/msgpack` (also `application/x-msgpack`,
   `application/vnd.msgpack`); requires msgspec (`RuntimeError` with an
@@ -7731,7 +7749,7 @@ from lauren.static_files import StaticFilesModule
 class AssetsModule: ...
 ```
 
-`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn")`.
+`StaticFilesModule.for_root(path, *, directory, max_age=3600, dotfiles="allow_well_known", immutable=None, index="index.html", spa_fallback=None, precompressed=(), follow_symlinks=True, check_dir="warn", cache=None)`.
 Files are **streamed** (never read whole into memory) as a `FileResponse`
 (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery)):
 `Content-Length`, a stat-based `ETag` and `Last-Modified`, `Accept-Ranges`,
@@ -7747,6 +7765,7 @@ or a `\` detour is judged like its `/` form); missing file → empty 404.
 - `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
 - `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
 - `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
+- `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. Same headers, `304` and ranges. Off by default.
 - `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).
 
 **Dotfiles are not served by default:** any path segment starting with `.`
