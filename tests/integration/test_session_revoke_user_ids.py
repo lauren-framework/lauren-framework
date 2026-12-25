@@ -1,0 +1,88 @@
+"""``revoke_user()`` ends a user's sessions whatever the type of the id."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from lauren import (
+    InMemoryRevocationStore,
+    InMemorySessionStore,
+    LaurenFactory,
+    RevocationStore,
+    Session,
+    SessionConfig,
+    SignedCookieSessionStore,
+    controller,
+    get,
+    module,
+    post,
+)
+from lauren.stores import MemoryStore, StoreRevocationStore
+from lauren.testing import TestClient
+
+UUID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+REVOCATION_STORES: dict[str, Callable[[], Any]] = {
+    "memory": InMemoryRevocationStore,
+    "store": lambda: StoreRevocationStore(MemoryStore(max_entries=100)),
+}
+stores = pytest.mark.parametrize("make", REVOCATION_STORES.values(), ids=REVOCATION_STORES)
+
+
+@stores
+@pytest.mark.parametrize("session_store", [InMemorySessionStore, SignedCookieSessionStore])
+@pytest.mark.parametrize("user_id", ["u-42", "42", 42, 0, -1, True])
+def test_log_out_everywhere_as_in_the_guide(
+    user_id: Any, session_store: Any, make: Callable[[], Any]
+) -> None:
+    @controller("/s")
+    class Api:
+        @post("/login")
+        async def login(self, session: Session) -> dict[str, Any]:
+            session["user_id"] = user_id
+            return {}
+
+        @post("/everywhere")
+        async def everywhere(self, session: Session, revocation: RevocationStore) -> dict[str, Any]:
+            await revocation.revoke_user(session["user_id"])
+            return {}
+
+        @get("/")
+        async def show(self, session: Session) -> dict[str, Any]:
+            return {"user_id": session.get("user_id")}
+
+    @module(controllers=[Api])
+    class AppModule: ...
+
+    config = SessionConfig(secret="s" * 32, store=session_store(), revocation_store=make())
+    with TestClient(LaurenFactory.create(AppModule, sessions=config)) as phone:
+        laptop = phone.new_session()
+        phone.post("/s/login")
+        laptop.post("/s/login")
+        assert laptop.get("/s/").json() == {"user_id": user_id}
+        phone.post("/s/everywhere")
+        assert laptop.get("/s/").json() == {"user_id": None}
+
+
+@stores
+@pytest.mark.parametrize("user_id", [42, 0, UUID, b"raw", True, "42"], ids=repr)
+async def test_an_id_and_its_text_are_the_same_user(user_id: Any, make: Callable[[], Any]) -> None:
+    store = make()
+    await store.revoke_user(user_id, cutoff=5.0, ttl=60)
+    assert await store.user_cutoff(str(user_id)) == 5.0
+    assert await store.user_cutoff(user_id) == 5.0
+    await store.revoke_user(str(user_id), cutoff=6.0, ttl=60)
+    assert await store.user_cutoff(user_id) == 6.0
+
+
+@stores
+async def test_nobody_cannot_be_logged_out(make: Callable[[], Any]) -> None:
+    store = make()
+    with pytest.raises(TypeError, match="user id"):
+        await store.revoke_user(None, ttl=60)
+    with pytest.raises(TypeError, match="user id"):
+        await store.user_cutoff(None)
+    assert await store.user_cutoff("None") is None

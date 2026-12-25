@@ -24,6 +24,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
   `datetime`, `true` is not an `int`. The same goes for types that the installed Pydantic version cannot handle.
   `stdlib_models="legacy"` keeps the old behaviour.
+- Emptying a session of the `SignedCookieSessionStore`, with `session.clear()` or by deleting its last key, had no
+  effect: the browser kept its cookie, and the next request had the old data again. **An app that logs users out this way
+  did not log them out.** The response now deletes the cookie, and with a `revocation_store` a copy of the old cookie is
+  refused as well. Without one, a copy works until it expires, as it does after `session.invalidate()`. Affected: 1.8.0
+  to 1.16.1, without `rolling=True`. Not affected: `session.invalidate()` and server-side stores.
+- `revoke_user()` ("log out everywhere") had no effect for some user ids, and gave no error: **the user's other sessions
+  stayed logged in.** This concerned ids that are not strings, such as `42`, with the default `InMemoryRevocationStore`,
+  and the id `0` with every revocation store. Ids are now compared as text. `revoke_user(None)` raises a `TypeError`. If
+  you wrote a revocation store of your own, convert the id with `str()` in `revoke_user` and `user_cutoff`. Affected:
+  1.8.1 to 1.16.1. Not affected: string ids and, except for `0`, revocation on a `Store` such as Redis.
 
 ### Fixed
 
