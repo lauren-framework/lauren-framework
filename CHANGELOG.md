@@ -9,6 +9,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- `lauren.middlewares.compression` compresses responses with Zstandard, Brotli or gzip, whichever the client's
+  `Accept-Encoding` prefers; the order of `algorithms` breaks ties. Unlike `gzip`, it also compresses streams, and
+  flushes each chunk. Server-sent events and files are left alone. `gzip` is unchanged.
+- Extras `brotli` and `zstd` install the libraries for it (Python 3.14 has Zstandard built in). There is no new
+  required dependency.
+- Socket.IO binary events and acks (`docs/guides/socketio.md`). Buffers from the client reach `@on_socketio_event`
+  handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
+  ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
+  inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every

@@ -79,6 +79,8 @@ pip install "lauren[pydantic]"      # adds pydantic>=2.0
 pip install "lauren[msgspec]"       # adds msgspec>=0.18
 pip install "lauren[full]"          # pydantic + msgspec
 pip install "lauren[redis]"         # redis>=5.0: lauren.middlewares.RedisRateLimitStore
+pip install "lauren[brotli]"        # brotli>=1.1: "br" in lauren.middlewares.compression
+pip install "lauren[zstd]"          # backports.zstd>=1.0 before Python 3.14 (then stdlib): "zstd" in the same
 pip install "lauren[structlog]"     # structlog>=24.0: lauren.logging.StructlogBackend
 pip install "lauren[otel]"          # opentelemetry-api>=1.20: lauren.logging.OpenTelemetryProcessor
 ```
@@ -4743,6 +4745,7 @@ app = LaurenFactory.create(
 | `rate_limit(per_second= or per_minute=, capacity=, key=, exempt=, store=, fail_open=, name=)` | Token bucket, 429 + `Retry-After`. Key: `client_ip_key` (IPv6 by /64). Several workers: `RedisRateLimitStore.from_url(url, socket_timeout=0.5)` (`lauren[redis]`). |
 | `concurrency_limit(max_in_flight=, max_queue=, queue_timeout=1.0, key=, exempt_paths=, exempt=, retry_after=1)` | Per process: runs `max_in_flight` requests, queues `max_queue` (FIFO, default the same number), refuses the rest with 503 `overloaded` + `Retry-After`. The slot is held until the response, streams included, is over. |
 | `gzip(minimum_size=500, compresslevel=)` | Not streams, ranges, files or encoded bodies; makes ETags weak. |
+| `compression(algorithms=None, minimum_size=500, zstd_level=3, br_level=5, gzip_level=6, compressible_types=)` | Use instead of `gzip`. Negotiates `zstd`, `br`, `gzip` by `q`; the order of `algorithms` breaks ties. `None`: those installed (`lauren[brotli]`, `lauren[zstd]`); naming a missing one raises. Streams are flushed per chunk. Not SSE (unless `compressible_types` names `text/event-stream`), files, ranges or encoded bodies; makes ETags weak. |
 | `security_headers(hsts=, csp=, frame_options=, ..., extra=)` | `None` leaves a header out; a header the handler set is kept. No default CSP. |
 | `request_id(header_name=, state_attr=, generator=, trust_inbound=True)` | The id is also `current_context().request_id`. |
 | `trusted_hosts(allowed_hosts=, www_redirect=)` | 400 for other hosts; `"*.example.com"` excludes the apex. |
@@ -5607,7 +5610,7 @@ concurrency=None)`:
   the app's JSON encoder as `encode=`). Built in: `JsonEnvelopeProtocol(ref_field="ref")`
   (default), `RawTextProtocol()` (every text frame goes undecoded to
   `@on_message("*")`; declare a parameter annotated `InboundFrame` to read it) and
-  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000)`.
+  `SocketIOProtocol(ping_interval=25.0, ping_timeout=20.0, max_payload=1_000_000, max_attachments=10)`.
   A protocol that is not a `WsProtocol` fails startup (`detail.reason="ws_protocol_invalid"`).
   Protocols are shared by every connection: keep per-connection state on `ws.state`.
 * **Subprotocols** — if the client offers `Sec-WebSocket-Protocol` values,
@@ -6111,8 +6114,15 @@ Two reserved event names map to lifecycle hooks: `"connect"` and
 the matching method; the return value, if non-`None`, becomes an `ACK`
 payload when the client supplied a callback.
 
+Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
+`bytearray` / `memoryview` at any depth of an `emit` or an ack go out as
+attachments (`ws.emit` and `Channels` stay JSON only).
+`@socketio_controller(max_attachments=10, max_payload_bytes=1_000_000)` bounds
+the attachments of one inbound packet; a packet over the size closes the
+connection with 1009, one with too many attachments or broken framing with 1003.
+
 The adapter implements the **WebSocket transport** subset (no
-long-polling, no binary attachments, root namespace only). It layers
+long-polling, root namespace only). It layers
 on `@ws_controller` internally so DI, lifecycle, and middleware all
 work identically to a hand-written WS gateway.
 

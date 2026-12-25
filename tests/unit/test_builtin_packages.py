@@ -17,7 +17,7 @@ def _run(code: str) -> str:
     return result.stdout.strip()
 
 
-OPTIONAL = "('structlog', 'opentelemetry', 'redis')"
+OPTIONAL = "('structlog', 'opentelemetry', 'redis', 'brotli', 'backports')"
 
 
 def test_import_lauren_loads_neither_package():

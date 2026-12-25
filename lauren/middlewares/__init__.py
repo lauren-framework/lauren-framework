@@ -24,9 +24,12 @@ package. See ``docs/guides/middlewares.md``.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from ..exceptions import MiddlewareOptionError
 from ._redis_rate_limit import RedisRateLimitStore
 from .body_size_limit import BodySizeLimitMiddleware, body_size_limit
+from .compression import compression
 from .concurrency_limit import ConcurrencyLimitMiddleware, concurrency_limit
 from .cors import CorsMiddleware, cors
 from .gzip import GZipMiddleware, gzip
@@ -44,9 +47,28 @@ from .security_headers import SecurityHeadersMiddleware, security_headers
 from .timeout import TimeoutMiddleware, timeout
 from .trusted_hosts import TrustedHostsMiddleware, trusted_hosts
 
+if TYPE_CHECKING:
+    CompressionMiddleware: type[Any]
+
+
+def __getattr__(name: str) -> Any:
+    """Build ``CompressionMiddleware`` on first use, as it loads the compression libraries."""
+    if name != "CompressionMiddleware":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    cls = compression()
+    cls.__name__ = cls.__qualname__ = name
+    globals()[name] = cls
+    return cls
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
+
+
 __all__ = [
     "LOOPBACK_PROXIES",
     "BodySizeLimitMiddleware",
+    "CompressionMiddleware",
     "ConcurrencyLimitMiddleware",
     "CorsMiddleware",
     "GZipMiddleware",
@@ -63,6 +85,7 @@ __all__ = [
     "TrustedHostsMiddleware",
     "body_size_limit",
     "client_ip_key",
+    "compression",
     "concurrency_limit",
     "cors",
     "gzip",
