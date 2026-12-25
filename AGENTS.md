@@ -270,6 +270,9 @@ before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgsp
 follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
 them only to build something for a type of theirs.
 
+`tests/unit/test_cost_guard.py` limits the modules `import lauren` loads and the Python calls a request makes. If a
+change exceeds a limit, move the work to startup; raise the limit only when the request really needs it.
+
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
 here, check whether a middleware, guard or plugin outside the framework can do
@@ -536,6 +539,8 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="ws_reserved_event"`) | `@on_message("$x")` / `@emits(..., event="$x")` — the `$` prefix is reserved for control frames (`$cancel`, `$heartbeat`) | Rename the event |
 | `StartupError` (`reason="ws_duplicate_emit"`) | Two `@emits` share an event name, or one type is declared under two events on a gateway | Declare each event and each type once |
 | `StartupError` (`reason="ws_protocol_invalid"`) | `@ws_controller(protocol=...)` is not a `WsProtocol` (a class instead of an instance, a missing `decode` / `encode_*` / `heartbeat` / `on_open`, a bad `name` / `subprotocols`) — `detail["problem"]` says which | Pass a `JsonEnvelopeProtocol()` / `RawTextProtocol()` / `SocketIOProtocol()` or a complete protocol instance |
+| `RouterConflictError` (`detail["namespace"]`) | Two `@socketio_controller` classes serve the same path and `namespace=` | Give each its own namespace or path |
+| `StartupError` (`reason="ws_shared_path_options"`) | Socket.IO controllers on one path declare different ping / payload / attachment options, `limits=` or `heartbeat=` — they share the connection | Declare the same value on each |
 | `DecoratorUsageError` (`detail["option"]` / `["field"]`) | `@on_message(reply=...)` not `"auto"` / `"always"` / `"never"`; an invalid `WsLimits` / `WsConcurrency` / `WsShutdown` / `StreamShutdown` value; a bad `@ws_controller` option (`limits=`, `heartbeat=`, `on_message_denied=`, `concurrency=`) | Fix the value named in `detail` |
 | `OpenAPISchemaError` (`reason="conflicting_config"` / `"invalid_config"`) | `asyncapi=` mixed with `asyncapi_url=` / `asyncapi_docs_url=`, an invalid `AsyncAPIConfig`, or `AsyncAPIConfig(strict=True)` met a gateway it cannot describe (`detail["issues"]`) | Pass one form; fix the config or the undescribable type |
 | `StartupError` (`reason="duplicate_plugin"` / `"plugin_dependency"` / `"option_conflict"` / `"invalid_plugin"` / `"plugin_error"`) | Two different plugins share a `name`; `requires=` names an absent or later plugin; two plugins (or a plugin and `json_encoder=` / `error_format=` / `mounts=`) set one exclusive option; a class or non-plugin in `plugins=[...]`; an exception inside `on_app_init` / `on_app_built` (`detail["plugin"]`, `["phase"]`) | List each plugin once with a distinct name and its requirements first; set the option in one place; pass instances; fix the plugin |

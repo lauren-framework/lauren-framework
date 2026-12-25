@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol, TypeVar
@@ -107,6 +108,8 @@ class OpenConnections:
         #: Set from the start of :meth:`close_all` until the app has stopped: upgrades are refused.
         self.closing = False
         self._sockets: dict[asyncio.Task[Any], _Endable] = {}
+        #: A task that serves one gateway of a shared connection -> the connection's own task.
+        self._carriers: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
 
     def __len__(self) -> int:
         return len(self._sockets)
@@ -117,6 +120,19 @@ class OpenConnections:
             self._sockets[task] = ws
         if self.closing:  # the upgrade was already under way
             ws._end(self.policy.code, self.policy.reason)
+
+    @contextmanager
+    def carried_by(self, transport: asyncio.Task[Any] | None) -> Iterator[None]:
+        """The current task serves a part of the connection that ``transport`` serves."""
+        task = asyncio.current_task()
+        if task is None or transport is None:
+            yield
+            return
+        self._carriers[task] = transport
+        try:
+            yield
+        finally:
+            del self._carriers[task]
 
     def discard(self, task: asyncio.Task[Any] | None) -> None:
         if task is not None:
@@ -134,7 +150,8 @@ class OpenConnections:
         self.closing = True
         policy = self.policy
         grace, spread = fit(policy.grace, policy.spread, timeout)
-        targets = [(task, ws) for task, ws in self._sockets.items() if task is not caller]
+        me = self._carriers.get(caller, caller) if caller is not None else None
+        targets = [(task, ws) for task, ws in self._sockets.items() if task is not me]
         waits = []
         async for task, ws in paced(targets, spread):
             if not task.done():

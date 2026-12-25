@@ -27,24 +27,15 @@ from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, Self
 
+from ._http._fields import check_field
+
 #: Header names the framework owns on every error envelope.
 _RESERVED_ERROR_HEADERS: frozenset[str] = frozenset({"content-type", "content-length"})
-#: Characters that may never appear in a header name or value (response splitting).
-_FORBIDDEN_HEADER_CHARS: tuple[str, ...] = ("\r", "\n", "\x00")
 
 
-def _checked_header(name: object, value: object) -> tuple[str, str]:
+def _checked_header(name: str, value: str) -> tuple[str, str]:
     """Validate one ``(name, value)`` pair and return it with a lower-cased name."""
-    if not isinstance(name, str) or not isinstance(value, str):
-        raise TypeError(f"error header names and values must be str, got {name!r}: {value!r}")
-    if not name or any(ch in name for ch in (*_FORBIDDEN_HEADER_CHARS, " ", "\t", ":")):
-        raise ValueError(f"invalid header name {name!r}")
-    if any(ch in value for ch in _FORBIDDEN_HEADER_CHARS):
-        raise ValueError(f"header {name!r} contains a CR, LF or NUL character (response splitting)")
-    try:
-        value.encode("latin-1")
-    except UnicodeEncodeError:
-        raise ValueError(f"header {name!r} value is not latin-1 encodable: {value!r}") from None
+    check_field(name, value)
     lowered = name.lower()
     if lowered in _RESERVED_ERROR_HEADERS:
         raise ValueError(f"{lowered!r} is set by the framework on error responses and cannot be overridden")

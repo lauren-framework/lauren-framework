@@ -633,6 +633,14 @@ Build one instance from a :meth:`creation_plan` (not cached, not registered).
 def singletons(self) -> dict[type, Any]
 ```
 
+#### `DIContainer.holds`
+
+```python
+def holds(self, cls: type, instance: Any, request_cache: dict[type, Any]) -> bool
+```
+
+Whether ``instance`` is what this container or ``request_cache`` keeps for ``cls``.
+
 #### `DIContainer.set_singleton`
 
 ```python
