@@ -277,6 +277,8 @@ class Scheduler:
     ) -> None:
         self._clock = clock
         self._lock = lock
+        #: Optional part of a lock: keeps other workers from starting a job that still runs.
+        self._hold_running: Callable[..., Any] | None = getattr(lock, "hold_running", None)
         self._tz = timezone
         self._enabled = enabled
         self._logger = logger
@@ -620,7 +622,6 @@ class Scheduler:
             self._notify()
 
     async def _run(self, job: Job, scheduled_at: datetime) -> JobRun:
-        clock = self._clock
         fired_at = self._now().astimezone(job.tz)
         ctx = JobContext(
             name=job.name,
@@ -629,24 +630,71 @@ class Scheduler:
             log=bound_logger(self._logger, f"Job:{job.name}", job=job.name),
         )
         self._contexts[cast("asyncio.Task[Any]", asyncio.current_task())] = ctx
-        if job.meta.exclusive:
-            key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
-            try:
-                won = await self._lock.acquire(key, ttl=job.lock_ttl)
-            except Exception as exc:
-                self._logger.error(
-                    f"scheduler lock failed for job {job.name!r}: {exc}; skipping this fire",
+        if not job.meta.exclusive:
+            return await self._execute(job, ctx)
+        reason, running = await self._claim(job, scheduled_at)
+        if reason is not None:
+            if reason != "stopping":
+                await self._skip(job, reason, scheduled_at)
+            return JobRun(job.name, "skipped", scheduled_at, reason=reason)
+        if running is None:
+            return await self._execute(job, ctx)
+        try:
+            return await self._execute(job, ctx)
+        finally:
+            await self._release(job, running.release)
+            if running.lost:
+                # The run is not cancelled: half a job is worse than two, and a store that is
+                # away for a moment would stop the jobs of every worker.
+                self._logger.warn(
+                    f"job {job.name!r} lost its lock while it was running; another worker may have started it",
                     context="Scheduler",
                     job=job.name,
-                    error=type(exc).__name__,
                 )
-                won = False
-            if not won:
-                await self._skip(job, "locked", scheduled_at)
-                return JobRun(job.name, "skipped", scheduled_at, reason="locked")
-            if self._stopping:  # claimed, but shutdown began: hand the fire back
-                await self._lock.release(key)
-                return JobRun(job.name, "skipped", scheduled_at, reason="stopping")
+
+    async def _claim(self, job: Job, scheduled_at: datetime) -> tuple[str | None, Any]:
+        """Claim one fire of an exclusive job: ``(why not, None)`` or ``(None, what the run holds)``."""
+        key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
+        hold = self._hold_running if job.meta.max_instances == 1 else None
+        running: Any = None
+        asked = self._clock.monotonic()
+        try:
+            if not await self._lock.acquire(key, ttl=job.lock_ttl):
+                return "locked", None
+            if hold is not None:
+                running = await hold(f"lauren:job:{job.name}:running", ttl=job.lock_ttl)
+        except Exception as exc:
+            self._logger.error(
+                f"scheduler lock failed for job {job.name!r}: {exc}; skipping this fire",
+                context="Scheduler",
+                job=job.name,
+                error=type(exc).__name__,
+            )
+            return "locked", None
+        busy = hold is not None and running is None
+        if not self._stopping and not busy:
+            return None, running
+        # Shutdown began, or the job still runs on another worker, which has queued this fire
+        # and claims it when it gets there: hand it back, unless the claim has run out.
+        if (self._stopping or job.meta.overlap == "queue") and self._clock.monotonic() - asked < job.lock_ttl:
+            await self._release(job, functools.partial(self._lock.release, key))
+        if running is not None:
+            await self._release(job, running.release)
+        return ("stopping" if self._stopping else "overlap"), None
+
+    async def _release(self, job: Job, release: Callable[[], Any]) -> None:
+        try:
+            await release()
+        except Exception as exc:
+            self._logger.error(
+                f"could not release a lock of job {job.name!r}: {exc}; it expires by itself",
+                context="Scheduler",
+                job=job.name,
+                error=type(exc).__name__,
+            )
+
+    async def _execute(self, job: Job, ctx: JobContext) -> JobRun:
+        clock, scheduled_at, fired_at = self._clock, ctx.scheduled_at, ctx.fired_at
         started = clock.monotonic()
         await self._signals.emit(JobStarted(name=job.name, scheduled_at=scheduled_at))
         error: BaseException | None = None

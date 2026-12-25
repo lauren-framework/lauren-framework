@@ -3555,7 +3555,7 @@ friday_noon = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 assert [d.day for d in islice(nightly.iter_from(friday_noon), 3)] == [26, 27, 28]
 ```
 
-### `SchedulerLock` (Protocol), `InMemorySchedulerLock(*, clock=None)`
+### `SchedulerLock` (Protocol), `StoreSchedulerLock(store)`, `InMemorySchedulerLock(*, clock=None)`
 
 `async acquire(key, *, ttl) -> bool` / `async release(key)`. For each fire of
 an `exclusive=True` job the scheduler acquires
@@ -3563,8 +3563,19 @@ an `exclusive=True` job the scheduler acquires
 `min(period, 3600)`; a lost race emits `JobSkipped(reason="locked")`. The claim
 is held until the TTL expires (not released after the run), so a late worker
 cannot re-run the fire. The in-memory default is per process (one INFO log at
-startup says so); share a Redis / database lock across workers, or run
-scheduled work in one process.
+startup says so); share a `StoreSchedulerLock(store)` over a common `Store`
+across workers (give the same store to `StoresModule`, which starts and closes
+it), or run scheduled work in one process.
+
+Both shipped locks also have the optional `async hold_running(key, *, ttl)`:
+while a job with `max_instances=1` runs, `"lauren:job:{name}:running"` is held
+(renewed in the store, free within `ttl` after a crash), so no other worker
+starts its next fire. `overlap="skip"` then skips it with reason `"overlap"`,
+`"queue"` leaves it to the busy worker. A lost lock is logged and the job runs
+on. A custom lock with only `acquire` / `release` claims single fires: the next
+one may start elsewhere while a long run is still going. `hold_running` returns
+`None` when the key is held, else an object with `async release()` and `lost`
+(for example a `Lock(..., renew=True)`).
 
 ### Clocks: `Clock` (Protocol), `SystemClock`, `ManualClock(start=None)`
 
@@ -3604,7 +3615,7 @@ block exits.
 - Scheduled jobs require `ScheduleModule.for_root()` (or
   `ScheduleModule.for_root(enabled=False)` to disable them explicitly).
 - With several workers every job runs in each one: use `exclusive=True` with a
-  shared `SchedulerLock`, or a dedicated scheduler process.
+  shared `StoreSchedulerLock`, or a dedicated scheduler process.
 - Durable, retried jobs are out of scope: runs missed while the process was
   down are not replayed (beyond `misfire_grace`).
 

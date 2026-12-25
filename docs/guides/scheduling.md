@@ -228,7 +228,7 @@ Common options (all three decorators):
 | `jitter` | `0` | A uniform random `0..jitter` second delay per fire (spreads multi-worker load; the grid does not drift) |
 | `misfire` | `"coalesce"` | If the scheduler wakes more than `misfire_grace` late: `"coalesce"` runs once now for the latest missed fire; `"skip"` waits for the next fire (`JobSkipped(reason="misfire")`) |
 | `misfire_grace` | `min(60 s, period)` | Lateness that still counts as on time |
-| `exclusive` | `False` | Take the `SchedulerLock` for each fire so one worker runs it |
+| `exclusive` | `False` | Take the `SchedulerLock` for each fire so one worker runs it ([several workers](#multiple-workers)) |
 | `enabled` | `True` | Static switch |
 
 Seconds-valued options also accept a `datetime.timedelta`. Stacking
@@ -409,24 +409,45 @@ readiness signal for a service whose restarts are exhausted.
 * **An external scheduler** (a Kubernetes `CronJob`) running a one-off command
   for heavy or critical work.
 
-A shared lock needs only two methods. A Redis sketch until a store-backed lock
-ships:
+`StoreSchedulerLock` is a shared lock over any [`Store`](caching.md). Give the same store to `StoresModule`, which
+starts and closes it:
 
 <!-- docs-contract: fragment -->
 ```python
-class RedisSchedulerLock:
-    def __init__(self, redis) -> None:
-        self._redis = redis
+from lauren.scheduling import ScheduleModule, StoreSchedulerLock
+from lauren.stores import StoresModule
 
-    async def acquire(self, key: str, *, ttl: float) -> bool:
-        return bool(await self._redis.set(key, "1", nx=True, px=int(ttl * 1000)))
+redis_store = RedisStore("redis://redis:6379/0")     # any Store that all workers share
 
-    async def release(self, key: str) -> None:
-        await self._redis.delete(key)
-
-
-ScheduleModule.for_root(lock=RedisSchedulerLock(redis))
+@module(
+    imports=[
+        StoresModule.for_root(default=redis_store),
+        ScheduleModule.for_root(lock=StoreSchedulerLock(redis_store)),
+    ],
+    providers=[Maintenance],
+)
+class AppModule: ...
 ```
+
+### Jobs that run longer than their interval
+
+While an exclusive job runs, `StoreSchedulerLock` also keeps the other workers from starting its next fire. A job with
+`overlap="skip"` or `"queue"` then behaves across workers as it does in one:
+
+* `"skip"`: the fire is skipped with `JobSkipped(reason="overlap")`.
+* `"queue"`: the worker that is busy runs the fire when it is done.
+* With `max_instances` above 1, as with `overlap="allow"`, runs may overlap, and only the claim on each fire counts.
+
+The lock is renewed for as long as the job runs. After a crash it is free within the TTL. If it is lost, because the
+store was unreachable or the event loop blocked for that long, the job still runs to its end, and a warning says that
+another worker may have started it. Give jobs a `timeout`: a job that hangs keeps its lock.
+
+### Your own lock
+
+A `SchedulerLock` needs only `acquire(key, *, ttl)` and `release(key)`. With these two, one worker runs each fire, but
+the next fire may start on another worker while a long run is still going. To prevent that, add
+`hold_running(key, *, ttl)`. It returns `None` when another run holds the key, and otherwise an object with
+`async release()` and a `lost` attribute, such as a [`Lock(..., renew=True)`](caching.md#locks).
 
 ---
 

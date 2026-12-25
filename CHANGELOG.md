@@ -14,6 +14,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   (`docs/guides/caching.md`).
 - Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
   Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+- `StoreSchedulerLock(store)` makes `exclusive=True` jobs run on one worker when all workers share a store. While a job
+  runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
+  (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
+  method to get the same.
 
 ### Changed
 
@@ -44,6 +48,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Schedulers that share one `InMemorySchedulerLock` in a process no longer run an exclusive job twice at the same time
+  when it takes longer than its interval.
+- During shutdown, a worker no longer deletes another worker's claim on an exclusive job when its own had run out.
 - `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
     - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
       Before, the handler ran again.
