@@ -129,6 +129,7 @@ lauren/                      — framework package
 ├── _stream_shutdown.py      — `StreamShutdown` + the registry of open event streams (`app.close_connections()`)
 ├── _ws_shutdown.py          — `WsShutdown` + the open-connection registry (`app.close_websockets()`)
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
+├── _socketio_args.py        — validated `Json[...]` arguments of Socket.IO events (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
 ├── _channels/               — real-time channels: hub, bounded outboxes, topic policies, presence, PubSub protocol + in-memory backend, ChannelsModule (private)
 ├── _cache/                  — Cache service, @cache_response / @idempotent runtime, CacheModule (private)

@@ -22,6 +22,7 @@ failures of all parameters into one 422.
 
 from __future__ import annotations
 
+import dataclasses
 import json as _jsonlib
 import logging
 import sys
@@ -78,6 +79,13 @@ class ValidationRuntime:
         if sys.modules.get("msgspec") is not None:
             # ``issues_from_exception`` may meet a msgspec error raised by the app's own code.
             from . import _msgspec_errors  # noqa: F401
+
+    def enforcing(self) -> ValidationRuntime:
+        """This runtime for a feature without pre-engine values to keep: stdlib models are always enforced."""
+        if self.policy.stdlib_models == "enforce":
+            return self
+        compiler = TypeCompiler(dataclasses.replace(self.policy, stdlib_models="enforce"))
+        return ValidationRuntime(compiler, include_input=self.include_input, logger=self._logger)
 
     def warn(self, route: str, issues: list[ValidationIssue]) -> None:
         """Log issues the native validator would have rejected (warn mode), once per route and type."""
