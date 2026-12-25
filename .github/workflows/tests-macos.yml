@@ -42,4 +42,7 @@ jobs:
       - name: Install nox
         run: pip install nox
       - name: Run unit tests
+        # Without the variable the session runs on 3.12, whatever the job is called.
+        env:
+          LAUREN_PRIMARY_PYTHON: ${{ matrix.python }}
         run: nox -s tests_unit -- -q

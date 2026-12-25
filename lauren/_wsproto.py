@@ -156,6 +156,9 @@ class WsProtocol(Protocol):
 class SharedEndpoint(Protocol):
     """How a protocol serves several gateways over the connections of one path."""
 
+    #: Drops what the endpoint keeps between connections; runs when the app shuts down.
+    forget: Callable[[], None] | None
+
     def member(self, key: str) -> WsProtocol:
         """The protocol the gateway with this key runs on inside a shared connection.
 

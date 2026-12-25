@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import nox
@@ -102,19 +103,40 @@ nox.options.sessions = [
     "prek",
 ]
 nox.options.reuse_existing_virtualenvs = True
-# `error_on_missing_interpreters = False` lets contributors run only the
-# Python versions they have installed locally; CI explicitly installs all.
-nox.options.error_on_missing_interpreters = False
+# Contributors can run only the Python versions they have installed. In CI a
+# skipped session would be a green job that tested nothing.
+IN_CI = bool(os.environ.get("CI"))
+nox.options.error_on_missing_interpreters = IN_CI
 nox.options.stop_on_first_error = False
 
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+def _check_python(session: nox.Session) -> None:
+    """Fail unless the session runs on the Python version it is meant to test.
+
+    nox reuses an existing environment even if another version made it. In CI the version
+    must also be the one nox runs on, which is the one the job is named after (``setup-python``):
+    a job that forgets to set ``LAUREN_PRIMARY_PYTHON`` would test another version and pass.
+    """
+    code = "import sys; print('%d.%d' % sys.version_info[:2])"
+    actual = str(session.run("python", "-c", code, silent=True)).strip()
+    if actual != session.python:
+        session.error(
+            f"{session.name} needs Python {session.python}, its environment has {actual}; delete it"
+        )
+    running = "{}.{}".format(*sys.version_info)
+    if IN_CI and actual != running:
+        session.error(f"this job must test Python {running}, not {actual}: set LAUREN_PRIMARY_PYTHON")
+    session.log(f"testing on Python {actual}")
+
+
 @nox.session(python=SUPPORTED_PYTHONS)
 def tests(session: nox.Session) -> None:
     """Run the full test suite (unit + integration + e2e + property)."""
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     session.run("uv", "pip", "install", "hypothesis>=6.0", external=True, success_codes=[0, 1])
     args = session.posargs or ["-q", "--ignore-glob=tests/benchmarks/test*bench.py"]
     session.run("pytest", *args)
@@ -124,6 +146,7 @@ def tests(session: nox.Session) -> None:
 def tests_unit(session: nox.Session) -> None:
     """Run only unit tests under tests/unit/."""
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     args = session.posargs or ["-q"]
     session.run("pytest", str(TESTS_DIR / "unit"), *args)
 
@@ -132,6 +155,7 @@ def tests_unit(session: nox.Session) -> None:
 def tests_integration(session: nox.Session) -> None:
     """Run only integration tests under tests/integration/."""
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     args = session.posargs or ["-q"]
     session.run("pytest", str(TESTS_DIR / "integration"), *args)
 
@@ -140,6 +164,7 @@ def tests_integration(session: nox.Session) -> None:
 def tests_e2e(session: nox.Session) -> None:
     """Run only end-to-end tests under tests/e2e/."""
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     args = session.posargs or ["-q"]
     session.run("pytest", str(TESTS_DIR / "e2e"), *args)
 
@@ -148,6 +173,7 @@ def tests_e2e(session: nox.Session) -> None:
 def tests_property(session: nox.Session) -> None:
     """Run property-based tests under tests/property/ (requires hypothesis)."""
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     session.run("uv", "pip", "install", "hypothesis>=6.0", external=True)
     args = session.posargs or ["-q"]
     session.run("pytest", str(TESTS_DIR / "property"), *args)
@@ -188,6 +214,7 @@ def coverage(session: nox.Session) -> None:
         nox -s coverage -- tests/unit --cov-report=xml
     """
     session.run("uv", "sync", "--extra", "dev", "--active", external=True)
+    _check_python(session)
     # Measure the optional validator/codec paths too. Bare-runtime behavior is
     # tested separately by the extras matrix; skipped backends must not leave
     # the canonical coverage report blind to their implementation.

@@ -41,6 +41,7 @@ from typing import (
 )
 
 from .exceptions import ExtractorError
+from ._json_rules import from_json, has_strict_part, validate_decoded
 from .extractors import ExtractionMarker
 from ._validation import pydantic_installed
 
@@ -312,7 +313,13 @@ class StreamReader(Generic[T]):
             from ._schema._params import ItemFailure
 
             try:
-                return plan.validate(data)
+                if not plan.has_strict_model:
+                    return plan.validate(data)
+                token = from_json.set(True)
+                try:
+                    return plan.validate(data)
+                finally:
+                    from_json.reset(token)
             except ItemFailure as failure:
                 issues = [issue.prefixed("item", index) for issue in failure.issues]
                 err = ExtractorError.from_issues(
@@ -327,6 +334,7 @@ class StreamReader(Generic[T]):
                 raise err from failure.cause
         if self._adapter is None:
             return data
+        token = from_json.set(True)
         try:
             return self._adapter.validate_python(data)
         except Exception as exc:
@@ -339,6 +347,8 @@ class StreamReader(Generic[T]):
                     "errors": _errors() if callable(_errors) else [str(exc)],
                 },
             ) from exc
+        finally:
+            from_json.reset(token)
 
 
 def _sse_extract_data(block: bytes) -> bytes:
@@ -474,8 +484,18 @@ def _build_adapter(target: Any) -> "_ValidationAdapter | None":
             # ``target`` is only known at runtime, so the adapter's type argument has to
             # be spelled out -- inference from a dynamic value fails on pydantic >= 2.14.
             ta: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(target)
+            validate: Any = ta.validate_python
+            if has_strict_part(ta.core_schema):
+
+                def by_origin(data: Any) -> Any:
+                    if from_json.get():
+                        return validate_decoded(data, ta.validate_python, ta.validate_json)
+                    return ta.validate_python(data)
+
+                validate = by_origin
+
             adapter = _ValidationAdapter(
-                validate_fn=ta.validate_python,
+                validate_fn=validate,
                 dump_fn=lambda v, mode="json": ta.dump_python(v, mode=mode),
             )
             return adapter

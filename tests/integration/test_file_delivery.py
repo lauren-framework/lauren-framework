@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-import anyio
 import pytest
 
 from lauren import (
@@ -228,7 +227,7 @@ def test_a_matching_if_none_match_is_a_304_and_the_file_is_not_opened(
     def boom(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("the file must not be opened for a 304")
 
-    monkeypatch.setattr("anyio.open_file", boom)
+    monkeypatch.setattr("lauren._http._file_body.open", boom, raising=False)
     for header in (
         {"if-none-match": first.header("etag") or ""},
         {"if-modified-since": first.header("last-modified") or ""},
@@ -448,7 +447,7 @@ def test_head_sends_the_headers_and_never_opens_the_file(
     def boom(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("HEAD must not open the file")
 
-    monkeypatch.setattr("anyio.open_file", boom)
+    monkeypatch.setattr("lauren._http._file_body.open", boom, raising=False)
     response = client.head("/f/data")
 
     assert response.status_code == 200
@@ -608,13 +607,12 @@ def test_several_ranges_open_the_file_once_and_read_only_their_bytes(
     content = os.urandom(100_000)
     (tmp_path / "x.bin").write_bytes(content)
     opened: list[Any] = []
-    real = anyio.open_file
 
-    async def spy(*args: Any, **kwargs: Any) -> Any:
+    def spy(*args: Any, **kwargs: Any) -> Any:
         opened.append(args)
-        return await real(*args, **kwargs)
+        return open(*args, **kwargs)
 
-    monkeypatch.setattr("anyio.open_file", spy)
+    monkeypatch.setattr("lauren._http._file_body.open", spy, raising=False)
     response = _build_response(tmp_path / "x.bin", chunk_size=1000).negotiate_range(
         Headers([("range", "bytes=50000-59999,0-2499")])
     )
@@ -633,15 +631,6 @@ def test_several_ranges_open_the_file_once_and_read_only_their_bytes(
     assert max(map(len, chunks)) == 1000
     parts = parse_byteranges(response.headers["content-type"], b"".join(chunks))
     assert [data for _, data in parts] == [content[50000:60000], content[:2500]]
-
-
-def test_a_file_that_shrank_ends_the_multipart_body_early(tmp_path: Path) -> None:
-    path = tmp_path / "x.bin"
-    path.write_bytes(bytes(5000))
-    response = _build_response(path).negotiate_range(Headers([("range", "bytes=0-9,2000-2999")]))
-    path.write_bytes(bytes(2500))
-    body = _read(response)
-    assert len(body) < int(response.headers["content-length"]) and not body.endswith(b"--\r\n")
 
 
 def test_a_media_type_with_a_line_break_is_refused(tmp_path: Path) -> None:

@@ -58,6 +58,8 @@ First-class WebSocket support via `@ws_controller` gateways.
 
 ::: lauren.SocketIOConnection
 
+::: lauren.socketio.SocketIORecovery
+
 ## Guards & Interceptors
 
 See [Reference → Reflect](reflect.md) for `WsConnectionContext`,
