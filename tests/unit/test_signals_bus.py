@@ -18,12 +18,20 @@ plumbing relies on:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import gc
+import time
+from typing import Any
 
+import pytest
 
+from lauren import LaurenFactory, module
 from lauren.signals import (
     LifecycleEvent,
     RequestComplete,
+    RequestFinished,
     RequestReceived,
+    RequestRouted,
     ShutdownBegin,
     SignalBus,
     StartupBegin,
@@ -286,3 +294,241 @@ def test_emit_sync_without_running_loop_drops_async_listener() -> None:
     bus.on(StartupBegin)(al)
     # Must not raise.
     bus.emit_sync(StartupBegin())
+
+
+class _Errors:
+    """The two ``Logger`` methods the bus uses."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def error(self, message: str, **_: Any) -> None:
+        self.lines.append(message)
+
+    def warn(self, message: str, **_: Any) -> None:
+        self.lines.append(message)
+
+
+async def test_emit_sync_keeps_a_waiting_async_listener_alive() -> None:
+    """The event loop itself only refers weakly to a task."""
+    bus = SignalBus()
+    done: list[str] = []
+
+    @bus.on(StartupBegin)
+    async def later(event: LifecycleEvent) -> None:
+        await asyncio.sleep(0.02)
+        done.append("ran")
+
+    bus.emit_sync(StartupBegin())
+    await asyncio.sleep(0)
+    assert len(bus._tasks) == 1
+    gc.collect()
+    await bus._drain(5.0)
+    assert done == ["ran"]
+    await asyncio.sleep(0)
+    assert not bus._tasks
+
+
+async def test_emit_sync_logs_the_failure_of_an_async_listener() -> None:
+    log = _Errors()
+    bus = SignalBus(log)  # type: ignore[arg-type]
+
+    @bus.on(StartupBegin)
+    async def broken(event: LifecycleEvent) -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("kaboom")
+
+    bus.emit_sync(StartupBegin())
+    await bus._drain(5.0)
+    (line,) = log.lines
+    assert "broken failed on StartupBegin: kaboom" in line
+
+
+async def test_drain_cancels_what_exceeds_its_budget() -> None:
+    log = _Errors()
+    bus = SignalBus(log)  # type: ignore[arg-type]
+    seen: list[str] = []
+
+    @bus.on(StartupBegin)
+    async def endless(event: LifecycleEvent) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            seen.append("cancelled")
+
+    bus.emit_sync(StartupBegin())
+    await bus._drain(0.0)
+    assert seen == ["cancelled"]
+    assert "cancelling 1 task(s)" in log.lines[0]
+
+
+async def test_drain_ends_although_a_listener_keeps_emitting() -> None:
+    bus = SignalBus(_Errors())  # type: ignore[arg-type]
+
+    @bus.on(StartupBegin)
+    async def again(event: LifecycleEvent) -> None:
+        bus.emit_sync(StartupBegin())
+
+    bus.emit_sync(StartupBegin())
+    await asyncio.wait_for(bus._drain(0.02), timeout=30)
+    bus.clear()
+
+
+async def test_shutdown_waits_for_listeners_before_the_on_shutdown_callbacks() -> None:
+    @module()
+    class App: ...
+
+    app = LaurenFactory.create(App)
+    await app.startup()
+    order: list[str] = []
+
+    @app.signals.on(StartupBegin)
+    async def flush(event: LifecycleEvent) -> None:
+        await asyncio.sleep(0.01)
+        order.append("listener")
+
+    app.on_shutdown(lambda: order.append("on_shutdown"))
+    app.signals.emit_sync(StartupBegin())
+    await app.shutdown()
+    assert order == ["listener", "on_shutdown"]
+
+
+async def test_a_listener_may_shut_the_app_down_itself() -> None:
+    @module()
+    class App: ...
+
+    app = LaurenFactory.create(App)
+    await app.startup()
+    done = asyncio.Event()
+
+    @app.signals.on(StartupBegin)
+    async def stop(event: LifecycleEvent) -> None:
+        await app.shutdown(drain_timeout=60.0)
+        done.set()
+
+    app.signals.emit_sync(StartupBegin())
+    await asyncio.wait_for(done.wait(), timeout=30)
+
+
+# ---------------------------------------------------------------------------
+# The resolved listeners are cached per event class
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("emit", ["emit", "_emit_to_all", "emit_sync"])
+async def test_every_registration_change_reaches_the_next_event(emit: str) -> None:
+    bus = SignalBus()
+    seen: list[str] = []
+
+    async def fire() -> list[str]:
+        seen.clear()
+        result = getattr(bus, emit)(StartupBegin())
+        if result is not None:
+            await result
+        return list(seen)
+
+    def exact(event: LifecycleEvent) -> None:
+        seen.append("exact")
+
+    def base(event: LifecycleEvent) -> None:
+        seen.append("base")
+
+    assert await fire() == []
+    bus.on(LifecycleEvent)(base)
+    assert await fire() == ["base"]
+    bus.on(StartupBegin)(exact)
+    assert await fire() == ["exact", "base"]
+    assert bus.off(LifecycleEvent, base)
+    assert await fire() == ["exact"]
+    bus.clear()
+    assert await fire() == []
+    assert not bus.wants(StartupBegin)
+    bus.on(StartupBegin)(exact)
+    assert await fire() == ["exact"]
+
+
+@pytest.mark.parametrize("emit", ["emit", "_emit_to_all", "emit_sync"])
+async def test_changes_made_by_a_listener_wait_for_the_next_event(emit: str) -> None:
+    bus = SignalBus()
+    seen: list[str] = []
+
+    def second(event: LifecycleEvent) -> None:
+        seen.append("second")
+
+    def third(event: LifecycleEvent) -> None:
+        seen.append("third")
+
+    @bus.on(StartupBegin)
+    def first(event: LifecycleEvent) -> None:
+        seen.append("first")
+        bus.off(StartupBegin, second)
+        bus.on(StartupBegin)(third)
+
+    bus.on(StartupBegin)(second)
+    for expected in (["first", "second"], ["first", "third"]):
+        seen.clear()
+        result = getattr(bus, emit)(StartupBegin())
+        if result is not None:
+            await result
+        assert seen == expected
+
+
+# ---------------------------------------------------------------------------
+# Request events
+# ---------------------------------------------------------------------------
+
+
+def test_request_events_keep_their_field_order() -> None:
+    """The dispatcher builds them with positional arguments."""
+
+    def names(event_type: type) -> list[str]:
+        return [f.name for f in dataclasses.fields(event_type)]
+
+    assert names(RequestReceived) == ["timestamp", "request", "context"]
+    assert names(RequestRouted) == ["timestamp", "context", "route", "handler", "controller"]
+    assert names(RequestComplete) == [
+        "timestamp", "request", "response", "status", "duration_s", "error", "client_disconnected",
+        "context", "route",
+    ]  # fmt: skip
+    assert names(RequestFinished) == [
+        "timestamp", "context", "status", "bytes_sent", "streamed", "client_disconnected", "timed_out",
+        "duration_s", "error",
+    ]  # fmt: skip
+
+
+async def test_request_events_carry_their_values_in_the_right_fields() -> None:
+    from lauren import controller, get
+    from lauren.testing import AsyncTestClient
+
+    @controller("/items")
+    class Items:
+        @get("/{item}")
+        async def read(self, item: int) -> dict:
+            return {"item": item}
+
+    @module(controllers=[Items])
+    class App: ...
+
+    app = LaurenFactory.create(App)
+    events: list[Any] = []
+    app.signals.on(LifecycleEvent)(events.append)
+    started = time.monotonic()
+    async with AsyncTestClient(app) as client:
+        response = await client.get("/items/1")
+    received, routed, complete, finished = [
+        next(e for e in events if type(e) is t)
+        for t in (RequestReceived, RequestRouted, RequestComplete, RequestFinished)
+    ]
+    stamps = [e.timestamp for e in (received, routed, complete, finished)]
+    assert started <= stamps[0] and stamps == sorted(stamps) and stamps[-1] <= time.monotonic()
+    assert received.request is complete.request and received.request.path == "/items/1"
+    assert received.context is routed.context is complete.context is finished.context is not None
+    assert routed.route == complete.route == "/items/{item}"
+    assert routed.handler.endswith("Items.read") and "Items" in routed.controller
+    assert routed.handler == routed.context.handler and routed.controller == routed.context.controller
+    assert complete.response.status == complete.status == finished.status == 200
+    assert 0 < complete.duration_s <= finished.duration_s
+    assert complete.error is None and finished.error is None
+    assert finished.bytes_sent == len(response.content)
+    assert [complete.client_disconnected, finished.client_disconnected] == [False, False]
+    assert [finished.streamed, finished.timed_out] == [False, False]

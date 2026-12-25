@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .._urls._forwarded import ProxyConfig
     from .._urls._signing import UrlSigningConfig
     from .._wsproto import WsLimits
+    from .._ws_shutdown import WsShutdown
     from ..asyncapi import AsyncAPIConfig
     from ..logging import Logger
     from .._context import ObservabilityConfig
@@ -125,6 +126,7 @@ class AppOptions:
     default_cache_control: Mapping[str, Any] | str | None = None
     auto_etag: bool = False
     ws_limits: WsLimits | None = None
+    ws_shutdown: WsShutdown | None = None
     observability: ObservabilityConfig | None = None
     global_prefix: str | None = None
     global_prefix_exclude: Iterable[Any] | None = None

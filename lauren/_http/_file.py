@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import mimetypes
 import os
-from typing import Any, AsyncIterator, Callable, Literal
+import secrets
+from typing import Any, AsyncIterator, Callable, Literal, Sequence
 
 from ..types import Headers, MutableHeaders, Response
 from ._cache_control import build_cache_control
-from ._ranges import if_range_allows, parse_byte_ranges
+from ._ranges import ByteRange, if_range_allows, parse_byte_ranges
 from ._validators import format_etag, format_http_date, parse_http_date
 
 EtagSource = bool | Literal["weak"] | Callable[[str, os.stat_result], str]
@@ -49,6 +50,57 @@ class _FileBody:
         return _iter_file(self.path, self.start, self.length, self.chunk_size)
 
 
+class _MultipartBody:
+    """The ``multipart/byteranges`` body of several ranges of one file (RFC 9110 §14.6).
+
+    ``length`` is known without reading the file, which is opened once, when
+    the body is iterated.
+    """
+
+    __slots__ = ("path", "parts", "closing", "length", "chunk_size")
+
+    def __init__(
+        self,
+        path: str,
+        ranges: Sequence[ByteRange],
+        *,
+        size: int,
+        media_type: str | None,
+        boundary: str,
+        chunk_size: int,
+    ) -> None:
+        self.path = path
+        self.chunk_size = chunk_size
+        kind = f"Content-Type: {media_type}\r\n" if media_type else ""
+        self.parts: list[tuple[bytes, ByteRange]] = []
+        before = ""  # the line break in front of a boundary belongs to the boundary
+        for selected in ranges:
+            head = (
+                f"{before}--{boundary}\r\n{kind}"
+                f"Content-Range: bytes {selected.start}-{selected.end}/{size}\r\n\r\n"
+            )
+            self.parts.append((head.encode("latin-1"), selected))
+            before = "\r\n"
+        self.closing = f"\r\n--{boundary}--\r\n".encode("latin-1")
+        self.length = sum(len(head) + selected.length for head, selected in self.parts) + len(self.closing)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        import anyio
+
+        async with await anyio.open_file(self.path, "rb") as handle:
+            for head, selected in self.parts:
+                yield head
+                await handle.seek(selected.start)
+                remaining = selected.length
+                while remaining > 0:
+                    chunk = await handle.read(min(self.chunk_size, remaining))
+                    if not chunk:
+                        return  # the file shrank: end short, so that the client sees a broken response
+                    remaining -= len(chunk)
+                    yield chunk
+        yield self.closing
+
+
 def stat_etag(stat: os.stat_result, *, weak: bool = False) -> str:
     """The stat-based entity-tag of a file: ``"<mtime_ns hex>-<size hex>"``."""
     return format_etag(f"{stat.st_mtime_ns:x}-{stat.st_size:x}", weak=weak)
@@ -61,8 +113,8 @@ class FileResponse(Response):
     and ``Accept-Ranges: bytes``. The body is opened only when the response is
     sent, so a ``304``, a ``412`` or a ``HEAD`` never touches the file. For a
     ``GET`` the dispatcher narrows it to ``206`` / ``416`` according to the
-    request's ``Range`` and ``If-Range`` (one range; several fall back to the
-    full ``200``, which RFC 9110 §14.2 allows).
+    request's ``Range`` and ``If-Range``; several ranges are sent as
+    ``multipart/byteranges``.
     """
 
     def __init__(
@@ -172,8 +224,9 @@ class FileResponse(Response):
         """Answer the request's ``Range`` for a ``GET``: ``206``, ``416`` or this response.
 
         ``If-Range`` (a strong entity-tag or the exact ``Last-Modified``)
-        that no longer names this file, an unknown range unit, malformed
-        syntax and a multi-range request all fall back to the full ``200``.
+        that no longer names this file, an unknown range unit and malformed
+        syntax fall back to the full ``200``. So do several ranges that
+        :meth:`_multipart` does not serve.
         """
         if not self._accept_ranges:
             return self
@@ -187,7 +240,7 @@ class FileResponse(Response):
             if not if_range_allows(condition, self._headers.get("etag"), modified):
                 return self
         ranges = parse_byte_ranges(raw, self._size)
-        if ranges is None or len(ranges) > 1:
+        if ranges is None:
             return self
         if not ranges:
             unsatisfiable = Response(
@@ -195,6 +248,8 @@ class FileResponse(Response):
             )
             vary = self._headers.get("vary")
             return unsatisfiable.with_header("vary", vary) if vary else unsatisfiable
+        if len(ranges) > 1:
+            return self._multipart(ranges)
         chosen = ranges[0]
         headers = MutableHeaders(self._headers.raw())
         headers.set("content-range", f"bytes {chosen.start}-{chosen.end}/{self._size}")
@@ -204,3 +259,29 @@ class FileResponse(Response):
             headers=headers,
             stream=_FileBody(self._path, chosen.start, chosen.length, self._chunk_size),
         )
+
+    def _multipart(self, ranges: Sequence[ByteRange]) -> Response:
+        """Several ranges as one ``206``, or this response when that is the better answer.
+
+        That is when the multipart body would not be smaller than the file, and
+        for a file with a ``Content-Encoding``: the header would describe the
+        multipart body too, and clients would try to decode it as a whole.
+        """
+        media_type = self._headers.get("content-type")
+        if self._headers.get("content-encoding") or (media_type and not media_type.isprintable()):
+            return self
+        boundary = secrets.token_hex(16)  # random, so that no file can contain it on purpose
+        body = _MultipartBody(
+            self._path,
+            ranges,
+            size=self._size,
+            media_type=media_type,
+            boundary=boundary,
+            chunk_size=self._chunk_size,
+        )
+        if body.length >= self._size:
+            return self
+        headers = MutableHeaders(self._headers.raw())
+        headers.set("content-type", f"multipart/byteranges; boundary={boundary}")
+        headers.set("content-length", str(body.length))
+        return self._clone(status=206, headers=headers, stream=body)

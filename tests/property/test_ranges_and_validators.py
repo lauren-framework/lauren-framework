@@ -27,6 +27,7 @@ from lauren._http._validators import (  # noqa: E402
     weak_match,
 )
 from lauren.types import Headers  # noqa: E402
+from tests.byteranges import parse_byteranges  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Strategies
@@ -76,10 +77,15 @@ def test_merged_ranges_never_overlap_and_stay_inside_the_file(
     ranges = parse_byte_ranges(f"bytes={spec}", size)
     assert ranges is not None
     previous_end = -2
-    for chosen in ranges:
+    for chosen in sorted(ranges):
         assert 0 <= chosen.start <= chosen.end < size
-        assert chosen.start > previous_end + 1  # sorted, and not even adjacent
+        assert chosen.start > previous_end + 1  # not even adjacent
         previous_end = chosen.end
+    wanted = {n for a, b in pairs for n in range(a, max(a, b) + 1) if n < size}
+    assert {n for chosen in ranges for n in range(chosen.start, chosen.end + 1)} == wanted
+    # Each stands where its first member did.
+    starts = [min(i for i, (a, _) in enumerate(pairs) if r.start <= a <= r.end) for r in ranges]
+    assert starts == sorted(starts)
 
 
 @settings(max_examples=30, deadline=None)
@@ -105,6 +111,57 @@ def test_the_206_response_body_and_headers_agree(case: tuple[bytes, int, int]) -
     assert body == content[start : last + 1]
     assert narrowed.headers.get("content-range") == f"bytes {start}-{last}/{len(content)}"
     assert narrowed.headers.get("content-length") == str(len(body))
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    st.binary(min_size=1, max_size=3000),
+    st.lists(st.tuples(st.integers(0, 3100), st.integers(0, 400)), min_size=1, max_size=8),
+    st.integers(1, 200),
+)
+def test_every_requested_byte_arrives_whatever_the_ranges(
+    content: bytes, wanted: list[tuple[int, int]], chunk_size: int
+) -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "blob.bin")
+        with open(path, "wb") as handle:
+            handle.write(content)
+        base = FileResponse.from_stat(path, os.stat(path), media_type="text/x-blob", chunk_size=chunk_size)
+        spec = ",".join(f"{start}-{start + extra}" for start, extra in wanted)
+        response = base.negotiate_range(Headers([("range", f"bytes={spec}")]))
+
+        async def read() -> bytes:
+            stream = response.stream_body
+            return b"" if stream is None else b"".join([chunk async for chunk in stream])
+
+        body = asyncio.run(read())
+    requested = {n for start, extra in wanted for n in range(start, start + extra + 1) if n < len(content)}
+    if response.status == 416:
+        assert not requested
+        return
+    assert response.headers.get("content-length") == str(len(body))
+    assert len(body) <= len(content)
+    if response.status == 200:
+        assert body == content
+        return
+    assert response.status == 206
+    received: dict[int, int] = {}
+    if "content-range" in response.headers:
+        received.update(enumerate(body, _start(response.headers["content-range"])))
+    else:
+        parts = parse_byteranges(response.headers["content-type"], body)
+        assert len(parts) > 1
+        for headers, data in parts:
+            assert headers["content-type"] == "text/x-blob"
+            start = _start(headers["content-range"])
+            assert headers["content-range"] == f"bytes {start}-{start + len(data) - 1}/{len(content)}"
+            assert received.keys().isdisjoint(range(start, start + len(data)))
+            received.update(enumerate(data, start))
+    assert received == {n: content[n] for n in requested}
+
+
+def _start(content_range: str) -> int:
+    return int(content_range.removeprefix("bytes ").partition("-")[0])
 
 
 # ---------------------------------------------------------------------------

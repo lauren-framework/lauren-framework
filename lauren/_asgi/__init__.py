@@ -203,6 +203,7 @@ from .._urls._module import (
 from .._urls._registry import UrlBuilder
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
 from ._lifetime import (
     AppLifetime,
@@ -1267,6 +1268,8 @@ class LaurenApp:
         # ``_running`` are derived from it.
         self._lifecycle_state = AppLifecycleState.CREATED
         self._in_flight: set[asyncio.Task[Any]] = set()
+        #: The open WebSocket connections and how they end at shutdown (``ws_shutdown=``).
+        self._ws_open = OpenConnections()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
@@ -1548,6 +1551,32 @@ class LaurenApp:
         )
         self._signals.emit_sync(self._set_lifecycle_state(AppLifecycleState.DRAINING, reason))
         return True
+
+    async def close_websockets(self, *, timeout: float | None = None) -> None:
+        """End every WebSocket connection as ``ws_shutdown=`` says and refuse new ones from now on.
+
+        Each connection gets its close frame, once the frame it is handling is
+        done, then ``@on_disconnect`` and teardown run; one that takes longer than
+        ``grace`` is cancelled. Returns when all are gone, after at most
+        ``spread + grace`` seconds and a moment for the cancelled ones; ``timeout``
+        shortens that. HTTP requests are still served; the app is ``DRAINING``.
+
+        :meth:`shutdown` does this itself. Call it earlier when the server cuts
+        WebSocket connections before it sends ``lifespan.shutdown``, as uvicorn
+        does. Lauren apps mounted in this one are included, each with its own settings.
+        """
+        self.begin_draining(reason="closing WebSocket connections")
+        await asyncio.gather(*(app._ws_open.close_all(timeout=timeout) for app in self._with_mounted()))
+
+    def _with_mounted(self) -> list[LaurenApp]:
+        """This app and the Lauren apps mounted in it, at any depth."""
+        found = [self]
+        for parent in found:  # grows while it is walked; an app may be mounted twice, or in itself
+            for _, mounted in parent._mounts:
+                app = getattr(mounted, "_compiled", mounted)  # a ``Lauren`` holds its ``LaurenApp`` there
+                if isinstance(app, LaurenApp) and app not in found:
+                    found.append(app)
+        return found
 
     def _set_lifecycle_state(self, state: AppLifecycleState, reason: str = "") -> LifecycleStateChanged:
         """Record a transition and return the event announcing it (the caller emits it).
@@ -1862,15 +1891,18 @@ class LaurenApp:
         1. Mark the app not-running — no new request scheduling — and move
            ``READY → DRAINING`` (a no-op after :meth:`begin_draining`); the
            scheduler stops firing (hosted services keep running).
-        2. Drain in-flight requests (up to ``drain_timeout`` seconds).
+        2. Close WebSocket connections as ``ws_shutdown=`` says (:meth:`close_websockets`)
+           and drain in-flight requests, together up to ``drain_timeout`` seconds.
         3. Await in-flight scheduled runs (``ScheduleModule`` ``job_drain_timeout``,
            default what is left of ``drain_timeout``), then cancel them.
         4. Stop hosted services in reverse start order.
         5. Await running ``@on_event`` handler tasks with what is left of the
            budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
            after jobs and services, so events they emit while stopping run.
-        6. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
-        7. Run ``@pre_destruct`` hooks in reverse topological order.
+        6. Await async signal listeners started without waiting (``emit_sync``)
+           with what is left of the budget, then cancel them.
+        7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
+        8. Run ``@pre_destruct`` hooks in reverse topological order.
 
         The app ends ``STOPPED`` (a ``FAILED`` app stays ``FAILED``).
         Idempotent: concurrent or repeated calls return as soon as the first
@@ -1897,8 +1929,13 @@ class LaurenApp:
         if self._channels is not None:
             self._channels._end_streams()  # endless SSE responses would use up the drain
         drain_t0 = time.perf_counter()
-        # 1. Drain in-flight requests.
-        if self._in_flight:
+        # 1. Drain in-flight requests; WebSocket connections are among them, and are told to end.
+        draining: list[asyncio.Future[Any]] = list(self._in_flight)
+        for app in self._with_mounted():
+            app._ws_open.closing = True
+        if any(len(app._ws_open) for app in self._with_mounted()):
+            draining.append(asyncio.ensure_future(self.close_websockets(timeout=drain_timeout)))
+        if draining:
             self._logger.log(
                 f"Draining {len(self._in_flight)} in-flight request(s)",
                 context="Shutdown",
@@ -1906,7 +1943,7 @@ class LaurenApp:
             )
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*self._in_flight, return_exceptions=True),
+                    asyncio.gather(*draining, return_exceptions=True),
                     timeout=drain_timeout,
                 )
                 self._logger.log("All in-flight requests drained", context="Shutdown")
@@ -1930,6 +1967,8 @@ class LaurenApp:
         # and ``@pre_destruct`` hooks (they started before the parent was ready).
         if self._mount_lifecycle.active:
             await self._mount_lifecycle.stop(drain_timeout=drain_timeout, logger=self._logger)
+        # Async listeners nobody awaited, while what they use is still alive.
+        await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         # 2. User callbacks (reverse registration order).
         if self._on_shutdown_callbacks:
             self._logger.log(
@@ -1958,8 +1997,12 @@ class LaurenApp:
             )
         if self._events is not None:
             await self._events._on_stopped()  # cancel stragglers; emit() raises from now on
+        # Those the steps above started (a cancelled handler's EventHandlerFailed).
+        await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
+        for app in self._with_mounted():
+            app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")
         self._shutdown_complete.set()
 
@@ -2611,8 +2654,10 @@ class LaurenApp:
         # Fire RequestReceived as the very first thing so listeners
         # see the request before any routing decisions have been made.
         # ``wants`` keeps the no-listener case from even building the event.
+        # The request events are built with positional arguments, in field order
+        # and timestamp first: that takes about half the time of keywords.
         if _sig.wants(RequestReceived):
-            await _sig.emit(RequestReceived(request=request, context=_ctx))
+            await _sig.emit(RequestReceived(time.monotonic(), request, _ctx))
         try:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
@@ -2719,10 +2764,7 @@ class LaurenApp:
                         if _sig.wants(RequestRouted):
                             await _sig.emit(
                                 RequestRouted(
-                                    context=_ctx,
-                                    route=_ctx.route,
-                                    handler=_ctx.handler,
-                                    controller=_ctx.controller,
+                                    time.monotonic(), _ctx, _ctx.route, _ctx.handler, _ctx.controller
                                 )
                             )
                     if compiled.form_plan is not None:
@@ -3166,14 +3208,15 @@ class LaurenApp:
                     if _sig.wants(RequestComplete):
                         await _sig.emit(
                             RequestComplete(
-                                request=request,
-                                response=final_response,
-                                status=final_response.status,
-                                duration_s=time.perf_counter() - t0,
-                                error=captured_error,
-                                client_disconnected=request._disconnected,
-                                context=_ctx,
-                                route=_ctx.route if _ctx is not None else None,
+                                time.monotonic(),
+                                request,
+                                final_response,
+                                final_response.status,
+                                time.perf_counter() - t0,
+                                captured_error,
+                                request._disconnected,
+                                _ctx,
+                                _ctx.route if _ctx is not None else None,
                             )
                         )
                 except Exception as _sig_exc:
@@ -3465,6 +3508,9 @@ class LaurenApp:
                 return
             await send({"type": "websocket.close", "code": 1008})
             return
+        if self._ws_open.closing:
+            await _refuse_upgrade(scope, receive, send)
+            return
         from .._ws_runtime import WsConnectionInfo, handle_websocket
 
         # Routing and URL accessors must use the same trusted public host.
@@ -3529,6 +3575,7 @@ class LaurenApp:
                 "Unhandled error in WebSocket handler (path=%s)", scope.get("path", "?")
             )
         finally:
+            self._ws_open.discard(task)
             _observe.close_context(_ws_ctx)
             _ACTIVE_FALLBACK.reset(_fallback_token)
             if task is not None:
@@ -3567,6 +3614,26 @@ class LaurenApp:
                     )
                     await send({"type": "lifespan.shutdown.failed", "message": str(e)})
                 return
+
+
+async def _refuse_upgrade(
+    scope: dict[str, Any],
+    receive: Callable[[], Awaitable[dict[str, Any]]],
+    send: Callable[[dict[str, Any]], Awaitable[None]],
+) -> None:
+    """Refuse a WebSocket upgrade while the app stops: 503 where the server supports it, else a close."""
+    if (await receive()).get("type") != "websocket.connect":
+        return
+    if "websocket.http.response" in (scope.get("extensions") or ()):
+        start = {
+            "type": "websocket.http.response.start",
+            "status": 503,
+            "headers": [(b"content-length", b"0")],
+        }
+        await send(start)
+        await send({"type": "websocket.http.response.body", "body": b""})
+    else:
+        await send({"type": "websocket.close", "code": 1001})
 
 
 def _forwarded_authority(forwarded: Forwarded, headers: Headers) -> str | None:
@@ -4161,6 +4228,7 @@ class LaurenFactory:
         default_cache_control: Mapping[str, Any] | str | None = None,
         auto_etag: bool = False,
         ws_limits: WsLimits | None = None,
+        ws_shutdown: WsShutdown | None = None,
         observability: ObservabilityConfig | None = None,
         global_prefix: str | None = None,
         global_prefix_exclude: Iterable[Any] | None = None,
@@ -4356,6 +4424,11 @@ class LaurenFactory:
         _log: Logger = logger or NullLogger()
         app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
         observability_config = check_observability_config(observability)
+        if ws_shutdown is not None and not isinstance(ws_shutdown, WsShutdown):
+            raise StartupError(
+                f"ws_shutdown= must be a WsShutdown, got {type(ws_shutdown).__name__}",
+                detail={"reason": "ws_shutdown", "got": type(ws_shutdown).__name__},
+            )
         if routing is not None and not isinstance(routing, RoutingConfig):
             raise StartupError(
                 f"routing must be a RoutingConfig, got {type(routing).__name__}",
@@ -5338,6 +5411,8 @@ class LaurenFactory:
         app._versions = api_versions
         app._version_routing = api_versions if api_versions.same_path else None
         app._proxy = url_setup.proxy
+        if ws_shutdown is not None:
+            app._ws_open.policy = ws_shutdown
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )

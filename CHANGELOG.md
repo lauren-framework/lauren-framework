@@ -38,9 +38,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   load before the response is ready, and `@early_hints(...)` declares fixed links on a route, controller or module. It
   needs a server with the ASGI extension `http.response.early_hint`, such as Hypercorn over HTTP/2; elsewhere nothing is sent.
   `TestResponse.early_hints` lists what a response got (`docs/guides/early-hints.md`).
+- `ws_shutdown=WsShutdown(code=1001, reason=..., grace=5.0, spread=0.0)` on `LaurenFactory.create` and `Lauren(...)`:
+  how WebSocket connections end when the app shuts down. `app.close_websockets()` and
+  `install_signal_handlers(app, hand_over=True)` do it before uvicorn cuts the connections
+  (`docs/guides/websockets.md`).
+- Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
+  instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
+  would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
 
 ### Changed
 
+- `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
+  used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
   (Python 3.13, stdlib JSON encoder, no server, `dev` and this change measured in alternating batches):
 
@@ -58,6 +67,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   encoders are built once instead of once per response, and stages a route does not use are skipped. Behaviour is
   unchanged.
 
+- Signal listeners cost less. The bus works out who listens to an event class once instead of on every event, and
+  request events are cheaper to build. A request with one listener each on `RequestReceived` and `RequestFinished`
+  runs 290 more bytecode instructions than one without listeners instead of 440 (four listeners each: 362 instead of
+  734), and 2.5 instead of 4.9 microseconds of CPU time (2.7 instead of 6.2). Without listeners nothing changes.
 - WebSocket messages cost less CPU. Measured in process, without a network (`benches/ws_throughput.py`, CPU time per
   message, median of 12 interleaved runs on a busy machine, Python 3.12):
 
@@ -105,8 +118,33 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
   now loads the form parser at startup instead of on its first request.
 
+- WebSocket connections with `WsLimits(idle_timeout=...)`, or whose protocol waits for heartbeat acknowledgements
+  (Socket.IO), cost less CPU per message: one timer and one future replace an `asyncio.wait` per frame. Median of 12
+  interleaved runs of `benches/ws_throughput.py` with an idle timeout, Python 3.13 (8 runs on 3.11):
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | the frame arrives while the server waits for it | 26.7 us | 17.4 us | -35% | 29.4 us | 18.7 us | -36% |
+  | the frame is already there | 23.0 us | 9.0 us | -61% | 24.7 us | 16.2 us | -34% |
+
 ### Fixed
 
+- Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
+  handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
+  keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then
+  cancels them.
+- A gateway with `WsConcurrency(ordering_key=...)` kept a lock for every key a client had used until the connection
+  closed, so a client sending ever new keys grew the server's memory. A lane now ends with its last frame.
+- With `WsConcurrency`, `$cancel` for a `ref` that the client had reused while its first frame was still running could
+  cancel the second frame too and leave the first one unanswered. It now cancels the older frame only.
+- `install_signal_handlers(app)` warns (`RuntimeWarning`) when it replaces a server's signal handlers, as under uvicorn:
+  the app stops on SIGTERM and the server keeps running. The warning names the fix, `hand_over=True`. With
+  `hand_over=True`, the Ctrl-C handler of `asyncio.run()` is no longer taken for a server's.
+- `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
+  the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
+  and when an interceptor failed after `@on_connect`.
+- A WebSocket frame that arrived at the very moment `idle_timeout` ran out was dropped and the connection closed. It
+  is now handled, and the connection stays open.
 - `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
   `asyncio.eager_task_factory`.
 - `WebSocketClosed` is emitted exactly once for every `WebSocketConnected`. It was lost when the connection's task was
