@@ -13,6 +13,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256
   characters.
+- Creating an instance of an injectable class no longer resolves its string annotations again. With
+  `from __future__ import annotations`, resolving a request-scoped class with one dependency takes about half the time.
+- `LaurenFactory.create` looks up string annotations by name instead of copying the variables of every calling
+  function. They resolve to the same types.
+- The signature of an injectable class is read once instead of for each instance. Building a request-scoped instance
+  takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
+  Changing `__signature__` or `__wrapped__` on the `__init__` function itself, or the code of a metaclass's `__call__`,
+  no longer does once the signature was read.
+- Building a request-scoped instance makes no `asyncio` future unless a second task asks for the same instance
+  meanwhile, which saves about another quarter of the time.
+- Middleware, guards and interceptors that are singletons, the default, cost less per request. With five global ones of
+  each kind a small request takes about a fifth less time. Order, short-circuits and error handling are unchanged.
 
 ### Security
 
