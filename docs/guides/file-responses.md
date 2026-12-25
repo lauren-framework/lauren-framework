@@ -56,7 +56,7 @@ await Response.file(
     media_type: str | None = None,  # auto-detected when None
     filename: str | None = None,    # defaults to the basename of path
     inline: bool = False,           # True → inline, False → attachment
-    chunk_size: int = 65536,        # read buffer in bytes (default 64 KB)
+    chunk_size: int = 262144,       # bytes read at a time (default 256 KB)
     headers=None,                   # extra response headers
     etag=True,                      # True | "weak" | False | callable(path, stat) -> str
     last_modified=True,             # send Last-Modified from the file's mtime
@@ -139,6 +139,22 @@ several parts when:
 When the ASGI server advertises the `http.response.pathsend` extension, a full
 `200` is handed to it by path instead of being streamed through Python (a
 middleware that replaces the body disables that for the response).
+
+### Files that change while they are served
+
+The headers are made when `Response.file` looks at the file, and the file is
+opened a moment later, when the response is sent. If it was replaced or written
+to in between, the current file is sent whole, with its own `Content-Length`,
+`ETag` and `Last-Modified`, also when the request asked for a range. An `ETag`
+of your own is left out, because it named the old content. If the file is gone,
+the client gets an empty `404`.
+
+A file that is written to while it is being read can still arrive as a mix of
+both versions. Replace files atomically (write a temporary file, then
+`os.replace`) to rule that out.
+
+Reading happens in worker threads, `chunk_size` bytes at a time. That is also
+what one response holds in memory, apart from the server's own buffers.
 
 ### Serving user-generated content safely
 

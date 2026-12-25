@@ -55,6 +55,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- Files take fewer trips to a worker thread: a file of up to 256 KiB is opened, read and closed in one, where it took
+  three. `Response.file` reads 256 KiB at a time instead of 64 KiB, which is also what one response holds in memory;
+  `chunk_size=` still sets it. Under Uvicorn, a 50 MB file costs about 70 % less CPU time and a 1 KB file about a third less.
 - `app.shutdown()` closes WebSocket connections right away (`1001`), with `@on_disconnect`, and refuses new upgrades. It
   used to wait for the clients to leave until `drain_timeout` passed and then cancel the connections.
 - The framework spends 28-36 % less CPU time per HTTP request. Median microseconds per in-process ASGI request
@@ -141,6 +144,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A file that changes between the `stat` behind its headers and the read is sent whole with its current length, `ETag`
+  and `Last-Modified`. The old `ETag` could go out with new content, and the old length could cut it off. A file that is
+  gone by then is a `404` instead of a broken response (`docs/guides/file-responses.md`).
 - A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
   `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
   the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client

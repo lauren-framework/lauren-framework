@@ -3363,7 +3363,7 @@ class LaurenApp:
             _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
             try:
                 _t_send = time.perf_counter() if _tm is not None else 0.0
-                await _send_response(
+                response = await _send_response(
                     response,
                     send,
                     head=head,
@@ -4086,7 +4086,7 @@ async def _send_response(
     head: bool = False,
     request: Request | None = None,
     pathsend: bool = False,
-) -> None:
+) -> Response:
     """Send ``response``; with ``head=True`` (a HEAD request) send its headers only.
 
     A buffered HEAD response keeps the ``content-length`` its body would have
@@ -4100,6 +4100,9 @@ async def _send_response(
     ``http.response.pathsend`` extension) an untouched full-file
     :class:`~lauren.http_caching.FileResponse` is handed to the server by path
     instead of being streamed through Python.
+
+    Returns the response that was sent: another one when a file changed or
+    disappeared after its headers were made (``FileResponse._open``).
     """
     raw_headers: list[tuple[bytes, bytes]] = [
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
@@ -4119,6 +4122,17 @@ async def _send_response(
         )
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
+        if (
+            isinstance(response, FileResponse)
+            and not head
+            and not (pathsend and response.pathsend_path() is not None)
+        ):
+            opened = await response._open()
+            try:
+                return await _send_response(opened, send, request=request)
+            finally:
+                if opened.stream_body is not None:
+                    await _close_unread_stream(opened.stream_body)
         await send(
             {
                 "type": "http.response.start",
@@ -4129,13 +4143,13 @@ async def _send_response(
         if head:
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
-            return
+            return response
         if pathsend and isinstance(response, FileResponse):
             file_path = response.pathsend_path()
             if file_path is not None:
                 await _close_unread_stream(stream)
                 await send({"type": "http.response.pathsend", "path": file_path})
-                return
+                return response
         # Once the response headers are sent we cannot send a fallback error
         # response if streaming fails.  The body loop therefore ends silently:
         # - asyncio.CancelledError  → re-raised (server shutdown)
@@ -4146,7 +4160,7 @@ async def _send_response(
         #   chunk, which is the correct signal for an interrupted stream.
         if request is not None:
             await _send_stream(request, stream, send)
-            return
+            return response
         try:
             async for chunk in stream:
                 if isinstance(chunk, str):
@@ -4157,6 +4171,7 @@ async def _send_response(
             raise
         except Exception:
             pass  # client disconnected mid-stream; connection will be closed
+    return response
 
 
 async def _close_unread_stream(stream: Any) -> None:
