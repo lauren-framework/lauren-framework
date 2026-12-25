@@ -156,7 +156,7 @@ on decorators.
 | `lauren/metrics.py`               | Public Prometheus surface (`MetricsModule`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`); loaded only when imported |
 | `lauren/_metrics/`                | Metric families, series limit and text exposition (`_registry`); `MetricsModule.for_root`, the lifecycle-event recorder and the scrape endpoint (`_module`) |
 | `lauren/_discriminated.py`        | `Discriminated[A\|B,"key"]` — detection, validation, OpenAPI schema |
-| `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`) |
+| `lauren/_encoders/`               | Optional encoder backends (e.g. `pydantic.py`); `_models.py` writes pydantic models straight to JSON when that yields the same bytes |
 | `lauren/_routing/__init__.py`     | Radix-tree router, typed converters, host routing, HEAD/OPTIONS and slash policies |
 | `lauren/_modules/__init__.py`     | Module graph, imports/exports validation, controller ownership (`controller_declared_twice`), `route_prefix` / `policies_for` lookups |
 | `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |

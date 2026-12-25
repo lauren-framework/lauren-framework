@@ -422,11 +422,15 @@ class ScalarPlan(ParamPlan):
 class JsonPlan(ParamPlan):
     """``Json[T]`` and implicit model bodies."""
 
-    __slots__ = ("inner", "single_decode", "typed_json", "decoding")
+    __slots__ = ("inner", "single_decode", "typed_json", "decoding", "_validator")
 
     def __init__(self, *args: Any, inner: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        from ..extractors import json_validator
+
         self.inner = inner
+        #: The pre-engine validator of ``inner``; ``None`` when it accepts any JSON.
+        self._validator = json_validator(inner)
         #: msgspec ``Struct`` bodies decode and validate in one ``msgspec.json.decode``.
         self.single_decode = isinstance(self.node, MsgspecStructNode) and self.strategy == NATIVE
         #: pydantic bodies may validate in one ``model_validate_json`` (fast JSON codecs only).
@@ -470,6 +474,9 @@ class JsonPlan(ParamPlan):
         else:
             err = ExtractorError(message, detail={"field": ext.name, "reason": "malformed_body"})
         return cast(HTTPError, attach_issues(err, [issue], include_input=False))
+
+    def _legacy(self, value: Any) -> Any:
+        return value if self._validator is None else self._validator(value, self.name)
 
     async def extract(self, request: Any, ext: Any) -> Any:
         body = await request.body()
@@ -522,12 +529,7 @@ class JsonPlan(ParamPlan):
         except (ValueError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
             raise self._malformed(ext, exc) from exc
 
-        def legacy(value: Any) -> Any:
-            from ..extractors import _validate_json
-
-            return _validate_json(value, self.inner, ext.name)
-
-        return self.run(data, legacy)
+        return self.run(data, self._legacy)
 
     def validate_codec_body(self, body: bytes, ext: Any, codec: Any, request: Any) -> Any:
         """Decode a non-JSON body (``consumes=``) with its codec, then validate it."""
@@ -547,12 +549,7 @@ class JsonPlan(ParamPlan):
         except ValueError as exc:  # codec syntax errors (msgspec.DecodeError is a ValueError)
             raise self._malformed(ext, exc, media_type) from exc
 
-        def legacy(value: Any) -> Any:
-            from ..extractors import _validate_json
-
-            return _validate_json(value, self.inner, ext.name)
-
-        return self.run(data, legacy)
+        return self.run(data, self._legacy)
 
 
 class ModelPlan(ParamPlan):
