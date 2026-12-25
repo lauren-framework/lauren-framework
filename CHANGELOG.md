@@ -7,6 +7,29 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.2] - 2026-12-25
+
+### Security
+
+- Pydantic models and `msgspec.Struct` types inside another type (`Json[list[Model]]`, `Json[Model | None]`,
+  `dict[str, Model]`, a union, a tuple, a field of a dataclass or `TypedDict`) were not validated under the default
+  `ValidationPolicy(stdlib_models="warn")`: an invalid value was logged and still reached the handler. It is now refused
+  with a `422`, like a body that is the model itself. The same goes for WebSocket payloads and `Stream[T]` items with a
+  `msgspec.Struct` inside another type. Valid values reach the handler as before, as plain dicts. Not affected were
+  `Json[Model]`, implicit model bodies and `stdlib_models="enforce"`. `stdlib_models="legacy"` still checks nothing
+  inside such types.
+- Without Pydantic installed, WebSocket payloads (`body: Json[T]`) and `Stream[T]` items of dataclasses, `TypedDict`,
+  `NamedTuple`, scalars, enums and containers were not validated under the default policy either: invalid values were
+  logged and reached the handler. They are now refused, as they are with Pydantic installed. Valid values reach the
+  handler as before, unconverted. The rules are those of `stdlib_models="enforce"`: a Unix timestamp is not a `date` or
+  `datetime`, `true` is not an `int`. The same goes for types that the installed Pydantic version cannot handle.
+  `stdlib_models="legacy"` keeps the old behaviour.
+
+### Fixed
+
+- Without Pydantic installed, a WebSocket payload or stream item declared as `T | None` with a dataclass or `TypedDict`
+  accepts `null`.
+
 ## [1.16.1] - 2026-12-25
 
 ### Changed
@@ -1928,7 +1951,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.2...HEAD
+[1.16.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
