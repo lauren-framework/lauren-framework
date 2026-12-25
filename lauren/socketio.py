@@ -1552,6 +1552,9 @@ class _SocketIODispatch:
         """The events with ``Json[...]`` parameters (``None``: there are none). Belongs to one app."""
         from ._socketio_args import EventArguments, compile_event_arguments  # noqa: PLC0415 - import cycle
 
+        # Not the policy's "warn" / "legacy": they keep what older apps accept, and depend on whether
+        # Pydantic is installed.
+        validation = validation.enforcing()
         found: dict[str, EventArguments] = {}
         for event, handler in self.events.items():
             arguments = compile_event_arguments(

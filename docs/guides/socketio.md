@@ -332,7 +332,8 @@ Mark a parameter with `Json[...]` to have it validated.
 
 ### Validated arguments
 
-`Json[...]` works as in a [plain gateway](websockets.md): the argument is validated and converted before the handler runs.
+`Json[...]` takes the same types as in a [plain gateway](websockets.md): the argument is validated and converted before the
+handler runs.
 
 <!-- docs-contract: run -->
 ```python
@@ -398,8 +399,9 @@ socket.emit("chat", { room: "lobby" }, (answer) => {
 
 Things to know:
 
-* `ValidationPolicy` applies as everywhere: by default, a dataclass or `TypedDict` value that only the stricter rules would
-  refuse is logged and accepted, and with `stdlib_models="enforce"` it is refused.
+* Marked arguments are always enforced, with or without Pydantic installed. `ValidationPolicy(stdlib_models=...)`, by
+  which a plain gateway may only log an invalid dataclass, `TypedDict` or scalar and accept it, has no effect here. Its
+  other options apply.
 * Strict Pydantic models take the JSON form of dates, UUIDs, ... An argument that contains binary data is not JSON, so there
   a strict model needs native types: send the binary data as an argument of its own, or give the other fields
   `Field(strict=False)`.

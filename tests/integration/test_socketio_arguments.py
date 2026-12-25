@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
-import logging
+import sys
 from typing import Annotated, Any, Literal, Optional, TypedDict, Union
 
 import pytest
@@ -104,6 +104,14 @@ def _issues(answer: Any) -> list[tuple[Any, ...]]:
 POLICIES = ["legacy", "warn", "enforce"]
 
 
+@pytest.fixture(params=["as installed", "without pydantic"])
+def library(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The outcome must not depend on Pydantic, which most test environments have."""
+    if request.param == "without pydantic":
+        monkeypatch.setitem(sys.modules, "pydantic", None)
+
+
+@pytest.mark.usefixtures("library")
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize(
     ("annotation", "sent", "received"),
@@ -122,6 +130,7 @@ async def test_a_marked_argument_is_validated(annotation: Any, sent: Any, receiv
     assert await _emit(gateway, sent, validation=ValidationPolicy(stdlib_models=policy)) == repr((received,))
 
 
+@pytest.mark.usefixtures("library")
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize(
     ("annotation", "sent"),
@@ -170,16 +179,26 @@ async def test_missing_and_surplus_arguments() -> None:
     assert await _emit(_gateway({"a": Json[Say]}), {"text": "a"}, "surplus") == repr((Say("a"),))
 
 
-async def test_warn_mode_logs_what_enforce_refuses(caplog: pytest.LogCaptureFixture) -> None:
-    gateway = _gateway({"a": Json[Say]})
-    with caplog.at_level(logging.WARNING):
-        answer = await _emit(gateway, {"text": "a", "times": True})
-    assert answer == repr((Say("a", 1),))
-    assert "WEBSOCKET /socket.io/ #e" in caplog.text
-    enforced = await _emit(
-        gateway, {"text": "a", "times": True}, validation=ValidationPolicy(stdlib_models="enforce")
-    )
-    assert [issue[:3] for issue in _issues(enforced)] == [("args", 0, "times")]
+@pytest.mark.usefixtures("library")
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize(
+    ("annotation", "sent", "where"),
+    [
+        (Json[Say], {"text": "a", "times": "x"}, ("times",)),
+        (Json[Say], {"text": "a", "times": True}, ("times",)),
+        (Json[list[Say]], [{"text": "a"}, {}], (1, "text")),
+        (Json[Where], {"room": []}, ("room",)),
+        (Json[int], "x", ()),
+        (Json[list[int]], ["x"], (0,)),
+    ],
+)
+async def test_no_policy_lets_an_invalid_value_through(
+    annotation: Any, sent: Any, where: tuple[Any, ...], policy: str
+) -> None:
+    gateway = _gateway({"a": annotation})
+    issues = _issues(await _emit(gateway, sent, validation=ValidationPolicy(stdlib_models=policy)))
+    assert [issue[:-1] for issue in issues] == [("args", 0, *where)]
+    assert gateway.calls == []
 
 
 async def test_without_an_acknowledgement_only_the_error_event_is_sent() -> None:

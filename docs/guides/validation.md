@@ -85,7 +85,8 @@ every stdlib model. In 1.x the default is `"warn"` (see
 markers or `@validation_config`, like `CreateUser` above, is enforced in every
 mode because it was written for the engine. Typed `Form[T]` bindings are also
 always enforced, regardless of `stdlib_models`; see
-[Forms and File Uploads](file-uploads.md).
+[Forms and File Uploads](file-uploads.md). So are `Json[...]` arguments of
+[Socket.IO events](socketio.md#validated-arguments).
 
 ## Supported types and coercion
 
