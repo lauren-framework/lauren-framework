@@ -32,8 +32,9 @@ class Socket:
         self.error: Exception | None = None
 
     async def send_frame(self, frame: Any) -> None:
-        if self.error is not None:
-            raise self.error
+        error = self.error
+        if error is not None:
+            raise error
         if self.stuck:
             await self.taken.wait()
             self.taken.clear()
