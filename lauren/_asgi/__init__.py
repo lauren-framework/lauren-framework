@@ -2176,7 +2176,7 @@ class LaurenApp:
             code=code,
             error_format=self._error_format,
             encoder=encoder or self._json_encoder,
-            instance=_instance_reference(request.path) if request is not None else None,
+            instance=self._problem_instance(request.path) if request is not None else None,
             problem_type_base=self._problem_type_base,
             debug=debug,
         )
@@ -2514,13 +2514,17 @@ class LaurenApp:
         logger.warning(message)
         self._logger.warn(message, context="ResponseContract", route=route, error=type(exc).__name__)
 
+    def _problem_instance(self, path: str) -> str | None:
+        """The ``instance`` member for ``path``; only RFC 9457 responses have one."""
+        return _instance_reference(path) if self._error_format == "rfc9457" else None
+
     def _render_middleware_error(self, err: LaurenError, path: str) -> Response:
         """Render an error a built-in middleware answers with (reached through the request context)."""
         return _error_response(
             err,
             error_format=self._error_format,
             encoder=self._json_encoder,
-            instance=_instance_reference(path),
+            instance=self._problem_instance(path),
             problem_type_base=self._problem_type_base,
         )
 
@@ -4298,24 +4302,22 @@ async def _send_response(
     instead of being streamed through Python. An event stream is entered in ``streams`` while
     it is sent, for the app to end it at shutdown.
     """
-    raw_headers: list[tuple[bytes, bytes]] = [
-        (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
-    ]
+    raw_headers: list[tuple[bytes, bytes]]
     stream = response.stream_body
     if stream is None:
+        raw_headers = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in response.headers.raw()
+            if k != "content-length"
+        ]
         body = response.body
-        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
-            raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
-        )
+        status = response.status
+        if status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+            raw_headers.append((b"content-length", b"%d" % len(body)))
+        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
+        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()]
         await send(
             {
                 "type": "http.response.start",

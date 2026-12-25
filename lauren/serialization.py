@@ -86,6 +86,7 @@ import dataclasses
 import functools
 import json as _stdlib_json
 import logging as _stdlib_logging
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any, Protocol, runtime_checkable
 
@@ -271,6 +272,29 @@ class JSONEncoder(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def _compact_dumps(encoder: _stdlib_json.JSONEncoder) -> Callable[[Any], str]:
+    """``encoder.encode`` without its two layers of Python, for a compact encoder like ours.
+
+    ``encode`` makes a new C encoder for each value (it keeps the containers it is in, to find
+    cycles). This makes the same one directly. ``encoder.encode`` itself is returned when that C
+    type is missing (PyPy) or takes other arguments than it did up to Python 3.14.
+    """
+    make = getattr(_stdlib_json.encoder, "c_make_encoder", None)
+    if make is None:
+        return encoder.encode
+    default, escape = encoder.default, _stdlib_json.encoder.encode_basestring  # type: ignore[attr-defined]
+
+    def dumps(value: Any) -> str:
+        return "".join(make({}, default, escape, None, ":", ",", False, False, True)(value, 0))
+
+    sample = {"a": [1, 1.5, None, "\u00e9"]}
+    try:
+        same = dumps(sample) == encoder.encode(sample)
+    except TypeError:
+        same = False
+    return dumps if same else encoder.encode
+
+
 class StdlibJSONEncoder:
     """The default :class:`JSONEncoder` built on :mod:`json`.
 
@@ -296,9 +320,9 @@ class StdlibJSONEncoder:
         # the behaviour of orjson / msgspec here means all three
         # encoders are byte-equivalent for typical payloads.
         self._dumps = _stdlib_json.JSONEncoder(default=self._default, ensure_ascii=False).encode
-        self._dumps_compact = _stdlib_json.JSONEncoder(
-            default=self._default, separators=(",", ":"), ensure_ascii=False
-        ).encode
+        self._dumps_compact = _compact_dumps(
+            _stdlib_json.JSONEncoder(default=self._default, separators=(",", ":"), ensure_ascii=False)
+        )
 
     def encode(self, value: Any) -> bytes:
         return self._dumps(value).encode("utf-8")
