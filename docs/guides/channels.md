@@ -188,6 +188,8 @@ by live events. If the missed part is no longer kept it gets one `channels.gap`
 event (`{"topic": ...}`) instead: reload the state. The default backend keeps
 history in process memory, so a restart is a gap too.
 
+[Socket.IO recovery after a deploy](socketio.md#recovery-after-a-deploy) reads the same history.
+
 ## Slow clients
 
 A broadcast never waits for a client. Each has a bounded buffer:

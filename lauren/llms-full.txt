@@ -6610,13 +6610,17 @@ in the `connect` handler, which runs either way, like the client's `socket.recov
 * Limits: `max_disconnection=120.0` seconds, `max_events=500` and `max_bytes=256_000` per
   client (kept for connected clients too), `max_sessions=10_000` absent clients.
 * A plain new connection follows a limit, `disconnect()` / `close()` by either side, other
-  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process. Always
+  credentials (`auth`, `Authorization`, `Cookie`), a restart or another process (but see below). Always
   handle `conn.recovered == False`.
 * `SocketIORecovery(shared=True, ask_timeout=1.0)`: a client may come back to another worker.
   Needs `ChannelsModule` with a `PubSub` that connects the workers and passes
-  `ORDER_CONTRACT_CHECKS` (one order over all topics). The old worker must still run: a deploy
-  or crash means a new connection. State must be plain JSON, and rooms of a plain
-  `BroadcastGroup` stay behind.
+  `ORDER_CONTRACT_CHECKS` (one order over all topics). The old worker must still run. State
+  must be plain JSON, and rooms of a plain `BroadcastGroup` stay behind.
+* `SocketIORecovery(shared=True, store="default", save_timeout=5.0)`: also after a deploy. At
+  shutdown a worker saves its clients in that store of `StoresModule`; the next worker restores
+  each once. Every topic of a client needs a `history=` that reaches back far enough, else it
+  connects as new. Drain time plus `save_timeout` must fit the process manager's kill time. A
+  crash means a new connection. Update all workers before turning it on.
 * Guards run again. Presence is not restored: track it in `connect`.
 * Events without an acknowledgement carry an offset as an extra last argument. `pid` and
   `offset` are reserved keys of the `auth` payload and not in `conn.auth`.

@@ -15,6 +15,7 @@ used, and the tests fail when something is missing: this is what CI does.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -31,6 +32,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from lauren import LaurenFactory, module
+from lauren.channels import Channels, ChannelsModule, HistoryConfig
+
+from .tcp_pubsub import TcpPubSub
 
 pytestmark = pytest.mark.slow
 
@@ -347,15 +353,16 @@ WORKER = textwrap.dedent(
     import uvicorn
 
     from lauren import LaurenFactory, module
-    from lauren.channels import Channels, ChannelsModule
+    from lauren.channels import Channels, ChannelsModule, HistoryConfig
+    from lauren.stores import MemoryStore, StoresModule
     from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
 
-    port, worker, broker, helpers = sys.argv[1:]
+    port, worker, broker, helpers, *store = sys.argv[1:]
     sys.path.append(helpers)
-    from tcp_pubsub import TcpPubSub
+    from tcp_pubsub import TcpPubSub, TcpStore
 
 
-    @socketio_controller("/socket.io/", recovery=SocketIORecovery(shared=True))
+    @socketio_controller("/socket.io/", recovery=SocketIORecovery(shared=True, store=store[0] if store else None))
     class Gateway:
         def __init__(self, channels: Channels) -> None:
             self.channels = channels
@@ -380,7 +387,12 @@ WORKER = textwrap.dedent(
 
     @module(
         controllers=[Gateway],
-        imports=[ChannelsModule.for_root(pubsub=lambda: TcpPubSub(int(broker)))],
+        imports=[
+            ChannelsModule.for_root(
+                pubsub=lambda: TcpPubSub(int(broker)), history={"*": HistoryConfig(size=50)} if store else None
+            ),
+            StoresModule.for_root(default=lambda: TcpStore(int(broker)) if store else MemoryStore(max_entries=1)),
+        ],
     )
     class AppModule: ...
 
@@ -415,6 +427,32 @@ WORKERS_CLIENT = textwrap.dedent(
         if (stay === 3) console.log("ready");
         else engine.close();
       }, 200);
+    });
+    """
+)
+
+#: Stays while its server is stopped, and finds the next one on another port.
+DEPLOY_CLIENT = textwrap.dedent(
+    """
+    const { io } = require("socket.io-client");
+    const urls = process.argv.slice(2).map((port) => `http://127.0.0.1:${port}`);
+    const socket = io(urls[0], {
+      transports: ["websocket"], reconnectionDelay: 50, reconnectionDelayMax: 100, auth: { name: "amy" },
+    });
+    let stay = 0;
+    let first;
+    socket.on("news", (text) => console.log("news", text));
+    socket.on("bytes", (body) => console.log("bytes", Buffer.from(body).toString("hex")));
+    socket.on("disconnect", (reason) => {
+      console.log("disconnect", reason);
+      socket.io.uri = urls[1];
+    });
+    socket.on("connect", async () => {
+      first = first || socket.id;
+      console.log("connect", ++stay, "recovered", !!socket.recovered, "same id", socket.id === first);
+      console.log("name", await socket.emitWithAck("name"));
+      if (stay === 1) console.log("ready");
+      else setTimeout(() => process.exit(0), 200);
     });
     """
 )
@@ -760,6 +798,70 @@ def test_the_official_client_recovers_on_another_worker(node_modules: Path, tmp_
     ]
     assert first_log.read_text(encoding="utf-8").splitlines() == ["connect a False", "connect a True"]
     assert second_log.read_text(encoding="utf-8").splitlines() == ["connect b True", "connect b False"]
+
+
+def test_the_official_client_recovers_after_a_deploy(node_modules: Path, tmp_path: Path) -> None:
+    """The server is stopped with SIGTERM; the next one starts when it has gone."""
+    helper, printed = Path(__file__).parent / "tcp_pubsub.py", tmp_path / "client.log"
+    broker, *ports = (_free_port() for _ in range(3))
+    for name in ("broker", "a", "b"):
+        (tmp_path / name).mkdir()
+
+    def lines() -> list[str]:
+        return printed.read_text(encoding="utf-8").splitlines()
+
+    def worker(name: str, port: int) -> Any:
+        return _server(tmp_path / name, WORKER, port, name, str(broker), str(helper.parent), "default")
+
+    async def broadcast() -> None:
+        channels = ChannelsModule.for_root(
+            pubsub=lambda: TcpPubSub(broker), history={"*": HistoryConfig(size=50)}
+        )
+
+        @module(imports=[channels])
+        class Publisher: ...
+
+        app = LaurenFactory.create(Publisher)
+        await app.startup()
+        hub: Channels = await app.container.resolve(Channels)
+        await hub.broadcast("news", "in between", event="news")
+        await app.shutdown()
+
+    with (
+        _script(node_modules, DEPLOY_CLIENT) as script,
+        _server(tmp_path / "broker", helper.read_text(encoding="utf-8"), broker),
+        printed.open("wb") as out,
+    ):
+        client = None
+        try:
+            with worker("a", ports[0]) as (first, first_log):
+                command = ["node", str(script), *map(str, ports)]
+                client = subprocess.Popen(command, cwd=node_modules, stdout=out, stderr=out)
+                _wait(lambda: "ready" in lines() or client.poll() is not None, "the connection", printed)
+                first.terminate()
+                first.wait(timeout=60)
+            asyncio.run(broadcast())
+            with worker("b", ports[1]) as (_, second_log):
+                assert client.wait(timeout=60) == 0
+        finally:
+            if client is not None and client.poll() is None:
+                client.kill()
+                client.wait()
+
+    printed_lines = lines()
+    away = printed_lines.index("disconnect transport close")
+    assert sorted(printed_lines[:away]) == [
+        "connect 1 recovered false same id true",
+        "name amy",
+        "news live on a",
+        "ready",
+    ]
+    assert printed_lines[away + 1] == "connect 2 recovered true same id true"
+    news = [line for line in printed_lines[away:] if line.startswith("news")]
+    assert news == ["news missed on a", "news in between", "news live on b"]
+    assert {"bytes 01ff", "name amy"} <= set(printed_lines[away:])
+    assert first_log.read_text(encoding="utf-8").splitlines() == ["connect a False"]
+    assert second_log.read_text(encoding="utf-8").splitlines() == ["connect b True"]
 
 
 @pytest.mark.parametrize("options", [[], ["channels"]], ids=["one-process", "channels"])

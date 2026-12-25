@@ -51,6 +51,7 @@ from ._types import (
     EVENT_LAGGED,
     EVENT_PRESENCE_DIFF,
     INTERNAL_PREFIX,
+    MARKER,
     USER_PREFIX,
     ChannelMessage,
     GlobTable,
@@ -546,9 +547,17 @@ class Channels:
                 self._spawn(self._release(topic))
 
     def _listen(self, topic: str, handover: Any) -> None:
-        """Before the start: pass what other nodes publish on ``topic`` to ``handover.offer``."""
+        """Pass what nodes publish on ``topic`` to ``handover.offer``, once the interest is in sync."""
         self._handover = handover
         self._topics.setdefault(topic, _Topic()).streams.add(handover)
+
+    def _unlisten(self, topic: str, handover: Any) -> None:
+        entry = self._topics.get(topic)
+        if entry is not None:
+            entry.streams.discard(handover)
+            self._drop_if_empty(topic, entry)
+            if not self._closed:
+                self._spawn(self._release(topic))
 
     async def _hold(self, ws: Any, topics: list[str], parked: list[Any]) -> _ParkedConnection:
         """Subscribe to the topics of a client that comes from another node, as if it were away here.
@@ -566,7 +575,8 @@ class Channels:
     def _forget_away(self, parked: _ParkedConnection) -> None:
         for topic in parked.topics:
             entry = self._topics.get(topic)
-            if entry is not None and entry.away.pop(parked.connection.id, None) is not None:
+            if entry is not None and entry.away.get(parked.connection.id) is parked.connection:
+                del entry.away[parked.connection.id]
                 self._drop_if_empty(topic, entry)
                 if topic not in self._topics and not self._closed:
                     self._spawn(self._release(topic))
@@ -723,6 +733,8 @@ class Channels:
 
     def _deliver(self, message: ChannelMessage) -> int:
         """Queue ``message`` for this node's subscribers; never waits for any of them."""
+        if message.headers and MARKER in message.headers:
+            return 0
         entry = self._topics.get(message.topic)
         if entry is None:
             return 0
@@ -854,7 +866,7 @@ class Channels:
                 found.append(topic)
             else:
                 positions[topic] = position
-                found.extend(message for message in replay.messages if _is_text(message))
+                found.extend(m for m in replay.messages if _is_text(m) and MARKER not in m.headers)
         return found
 
     def _event(self, message: ChannelMessage, positions: dict[str, str]) -> ServerSentEvent:

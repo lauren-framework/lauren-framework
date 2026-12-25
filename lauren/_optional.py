@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from ._config._module import PendingConfig
     from ._health._runtime import HealthRuntime
     from ._scheduling._module import CompiledScheduling, PreparedScheduling
+    from ._stores._module import StoreRegistry
 
 
 #: The built-in pagination defaults, as every reader of ``LaurenApp._pagination`` accepts them.
@@ -60,11 +61,11 @@ def page_type(annotation: Any) -> tuple[type, Any] | None:
     return found
 
 
-def install_stores(graph: Any, container: Any) -> None:
+def install_stores(graph: Any, container: Any) -> StoreRegistry | None:
     """``StoresModule.for_root`` (:func:`lauren._stores._module.install_stores`)."""
     stores = loaded("_stores._module")
-    if stores is not None:
-        stores.install_stores(graph, container)
+    registry: StoreRegistry | None = stores.install_stores(graph, container) if stores is not None else None
+    return registry
 
 
 def install_config(graph: Any, container: Any, *, logger: Any) -> PendingConfig | None:

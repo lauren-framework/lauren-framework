@@ -14,6 +14,8 @@ from ..exceptions import BadRequestError, StartupError
 MAX_TOPIC_LENGTH = 512
 #: Topics starting with this belong to the framework.
 INTERNAL_PREFIX = "$"
+#: The header of a message that only marks a place in a topic's history. No client sees it.
+MARKER = "lauren-marker"
 #: Topics of one user / one connection: clients only reach their own (or through a policy).
 USER_PREFIX = "user:"
 CONNECTION_PREFIX = "conn:"

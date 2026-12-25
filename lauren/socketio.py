@@ -1164,7 +1164,7 @@ class _NamespaceSession:
             self._timer.cancel()
         tasks = []
         for member in self.members.values():
-            if member.recovery is not None and member.recovery.away and not cancel:
+            if member.recovery is not None and member.recovery.away and not cancel and not member.parked:
                 member.park(member.recovery)
             member.leave(code)
             if cancel:
@@ -1223,7 +1223,10 @@ class _NamespaceSession:
             member.leave(1000)  # wakes a reader that waits for room in the queue
             member.finished.set()
             if member.recovery is not None and not member.parked:
-                member.recovery.end()
+                if member._stays(member.recovery):
+                    member.park(member.recovery)
+                else:
+                    member.recovery.end()
             del self.members[member.namespace]
             if not self._closed:
                 if member.rejoin is not None:
@@ -1356,6 +1359,12 @@ class _NamespaceMember:
             await restore_rooms(recovery, ws)
             await recovery.replay(self._claim[1])
 
+    def _stays(self, recovery: Recovery) -> bool:
+        """Whether the client may come back, here or, when the app shuts down, to another worker."""
+        if self.ending is not None and recovery._store.options.store is not None and not recovery.ended:
+            self.session.ws._lost = True
+        return recovery.away
+
     def park(self, recovery: Recovery) -> None:
         store = self.session._namespaces[self.namespace].store
         assert store is not None
@@ -1404,7 +1413,7 @@ class _NamespaceMember:
             if store is not None and self._claim is not None:
                 await self._recover(store, *self._claim)
                 if self.leaving:  # gone again, which takes nothing from a restored session
-                    if self.recovered and self.recovery is not None and self.recovery.away:
+                    if self.recovered and self.recovery is not None and self._stays(self.recovery):
                         self.park(self.recovery)
                     self.left = True
                     raise WebSocketDisconnect("the client left again", close_code=self._code)
@@ -1419,12 +1428,15 @@ class _NamespaceMember:
         """The gateway ends the connection: tell the client, on a transport that stays open."""
         if self.left:
             return
-        if self.recovery is not None and not self.recovery.away:
-            self.recovery.end()  # the server ends it
         client_left = self.leaving and self.ending is None
         # At shutdown the client is told by the transport's close: after a DISCONNECT packet
         # official clients do not reconnect.
         shutdown = self.ws is not None and self.ws._ending is not None
+        if self.recovery is not None and not self.recovery.away:
+            if shutdown and self.joined and self._stays(self.recovery):
+                self.park(self.recovery)
+            else:
+                self.recovery.end()  # the server ends it
         self.left = True
         self.leave(message["code"])
         self.finished.set()

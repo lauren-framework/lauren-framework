@@ -259,12 +259,12 @@ plain new connection (`conn.recovered` is `False`) when:
 | Too many clients are away | `max_sessions` (10 000) per namespace; the one that has been away longest goes first |
 | One side ended the connection | `socket.disconnect()`, `conn.disconnect()`, `conn.websocket.close()`, a limit or a slow consumer |
 | Its credentials changed | The `auth` payload or the `Authorization` or `Cookie` header differs from last time |
-| The server does not know it | The process was restarted, or another one answers (see [several workers](#recovery-with-several-workers)) |
+| The server does not know it | The process was restarted, or another one answers (see [several workers](#recovery-with-several-workers) and [deploys](#recovery-after-a-deploy)) |
 | The server has not noticed the loss yet | The old connection still counts as open, until the heartbeat times out |
 
 Things to know before you turn it on:
 
-* **In memory.** A shutdown forgets everybody. With several workers, a client is only recovered if the load balancer
+* **In memory.** A shutdown forgets everybody, unless you give it a [store](#recovery-after-a-deploy). With several workers, a client is only recovered if the load balancer
   leads it back to the same worker, unless you turn on [`shared=True`](#recovery-with-several-workers).
 * **Memory.** The latest events are kept for connected clients too, because the server cannot know what a lost connection
   still delivered. Plan with up to `max_bytes` for every client, connected or away.
@@ -300,7 +300,7 @@ startup fails. All workers must run with this setting. Nothing is stored in betw
 `conn.emit` costs nothing extra, and a client that returns to another worker costs a few messages.
 
 **A deploy or a crash still gives clients a new connection.** The state is in the memory of the old worker, so that worker
-must still be running. This also applies to the worker that first served a client: it knows where the client went.
+must still be running. For a deploy, see [below](#recovery-after-a-deploy).
 
 | Case | Result |
 |---|---|
@@ -330,6 +330,68 @@ from lauren.testing.channels_contract import ORDER_CONTRACT_CHECKS, run_pubsub_c
 async def test_my_backend_keeps_one_order() -> None:
     await run_pubsub_contract(make_nodes, checks=ORDER_CONTRACT_CHECKS)
 ```
+
+#### Recovery after a deploy
+
+With `store=`, a worker that shuts down puts its clients into a [store](stores.md), and whichever worker a client reaches
+next continues from there:
+
+<!-- docs-contract: fragment -->
+```python
+@socketio_controller(
+    "/socket.io/", recovery=SocketIORecovery(shared=True, store="default", save_timeout=5.0)
+)
+class NewsGateway: ...
+
+
+@module(
+    controllers=[NewsGateway],
+    imports=[
+        ChannelsModule.for_root(pubsub=lambda: MyPubSub(url), history={"*": HistoryConfig(size=200, ttl=300)}),
+        StoresModule.for_root(default=lambda: MyStore(url)),
+    ],
+)
+class AppModule: ...
+```
+
+`store` is the name of a store in `StoresModule`, which all workers must share. The guarantees are those of `shared=True`:
+every missed event once and in order, or a plain new connection.
+
+**Rooms need a history.** Between the shutdown and the client's return no worker listens for it. What is sent to its rooms
+in that time comes from the [history of the topics](channels.md#server-sent-events), which the `PubSub` backend must
+keep. If one of a client's topics has no history, the whole client connects as new, because there would be a gap nobody
+notices; the shutdown logs a warning with the name of the topic. It is the same when more was sent than the history
+keeps, so choose `size` and `ttl` for the longest time a deploy takes a client.
+
+**Saving takes time.** It begins after connections, jobs and `on_shutdown` callbacks have ended, and is given up after
+`save_timeout` seconds. `drain_timeout` (or the server's own time limit) plus `save_timeout` must fit into the time your
+process manager allows before it kills the process: `terminationGracePeriodSeconds` in Kubernetes (30 seconds by default),
+`TimeoutStopSec` in systemd. A worker needs one message for each topic that has a client, and one store call for each
+client, 200 at a time. 10,000 clients in 10,000 rooms took 2.6 to 4.7 seconds on a busy machine, one second of it CPU
+time, when the backend and the store needed 1 ms for each call. So 5,000 clients fit well into the default of 5 seconds,
+and 10,000 only just. Raise `save_timeout` for more clients, for a slower store, or when clients have much state or many
+kept events.
+
+| Case | Result |
+|---|---|
+| The store is slow or down at shutdown | Clients not saved in time connect as new. One warning says how many were saved |
+| The store is slow or down when clients return | New connection, after `ask_timeout`. One warning for each worker |
+| Two workers get the same client at once | One restores it, the other gives it a new connection. An entry is deleted by the worker that takes it |
+| Restoring fails after that | New connection; the entry does not come back |
+| The client returns before its worker has saved it | The worker hands it over, as [above](#recovery-with-several-workers) |
+| A worker crashes, or is killed before it has saved | New connection |
+
+Things to know:
+
+* **What is stored** can be read by whoever can read the store: `ws.state`, topics and the kept events of each client, up to
+  `max_bytes` twice. The private id and the credentials are only there as hashes. An entry expires when the client has
+  been away for `max_disconnection` seconds.
+* `presence.diff` events are never in a history. Call `presence.track` in the `"connect"` handler, recovered or not; the
+  client then gets the full list.
+* While a worker runs, nothing is stored and nothing else is sent.
+* At shutdown a worker publishes an empty message, a *marker*, to the history of the topics. Clients, streams and
+  `Last-Event-ID` never see it, but code that calls the `PubSub` backend directly does (header `lauren-marker`), and so do
+  workers with an older version of Lauren, which pass it on. Update all workers first, then turn on `store=`.
 
 ### Strict inheritance
 
@@ -673,7 +735,7 @@ fired — the Socket.IO adapter manages its own error lifecycle.
 | Feature | Status |
 |---|---|
 | HTTP long-polling transport | Not supported — use `transports: ["websocket"]` |
-| Recovery after a restart, a deploy or a crash | Not supported — [recovery](#connection-state-recovery) keeps its state in the memory of the worker |
+| Recovery after a crash | Not supported — [recovery](#connection-state-recovery) keeps its state in the memory of the worker, which saves it [when it shuts down](#recovery-after-a-deploy) |
 | Dynamic namespaces (regular expressions) | Not supported — declare one `@socketio_controller` per [namespace](#namespaces) |
 | Client-side `socket.rooms` membership | Not built-in — use `BroadcastGroup` or [Channels](channels.md) |
 
