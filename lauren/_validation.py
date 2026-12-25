@@ -10,16 +10,18 @@ that the configuration loader uses to build settings from already-coerced
 values. :func:`json_schema_for` is a compatibility wrapper around the same
 F02 emitter used by compiled types and the OpenAPI document registry.
 
-All third-party imports are deferred to function bodies so that neither
-pydantic nor msgspec is required at module import time.
+Nothing here imports pydantic or msgspec to recognise their types: a class of theirs
+can only exist once its library is loaded. The validators import them in their bodies.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import sys
 from typing import Any, Union, get_args, get_origin
 
 __all__ = [
+    "pydantic_installed",
     "is_pydantic_model",
     "is_msgspec_struct",
     "is_dataclass",
@@ -73,15 +75,25 @@ def _raise_extractor_error(field: str, errors: list[Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def is_pydantic_model(tp: Any) -> bool:
-    """Return True if *tp* is a Pydantic v2 BaseModel subclass (no import needed at call site)."""
-    tp = _peel_to_inner(tp)
-    try:
-        import pydantic
+def pydantic_installed() -> bool:
+    """Whether ``import pydantic`` can be expected to work, found out without importing it."""
+    if "pydantic" in sys.modules:
+        return sys.modules["pydantic"] is not None
+    # What ``importlib.util.find_spec`` does; that module is not worth loading for one question.
+    # Like the import system, pass over a finder without ``find_spec``.
+    finders = [find for finder in sys.meta_path if (find := getattr(finder, "find_spec", None)) is not None]
+    return any(find("pydantic", None) is not None for find in finders)
 
-        return isinstance(tp, type) and issubclass(tp, pydantic.BaseModel)
-    except ImportError:
+
+def is_pydantic_model(tp: Any) -> bool:
+    """Return True if *tp* is a Pydantic v2 BaseModel subclass. Never imports pydantic."""
+    # ``pydantic.main`` defines ``BaseModel``: until it is loaded there is no model. Reading
+    # ``pydantic.BaseModel`` instead would load it, for apps that merely have pydantic around.
+    if sys.modules.get("pydantic") is None:
         return False
+    base = getattr(sys.modules.get("pydantic.main"), "BaseModel", None)
+    tp = _peel_to_inner(tp)
+    return base is not None and isinstance(tp, type) and issubclass(tp, base)
 
 
 def is_msgspec_struct(tp: Any) -> bool:

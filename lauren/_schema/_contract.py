@@ -460,7 +460,7 @@ class _Builder:
         return project
 
     def _msgspec(self, node: Node) -> Projector:
-        from ._backends import translate_msgspec
+        from ._msgspec_errors import translate_msgspec
 
         msgspec = node._msgspec  # type: ignore[attr-defined]
         struct = node.struct  # type: ignore[attr-defined]
