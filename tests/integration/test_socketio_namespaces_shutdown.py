@@ -186,6 +186,8 @@ async def test_a_full_namespace_is_read_to_the_end() -> None:
     h = Harness()
     h.create(h.gateway("/"), h.gateway("/admin"))
     async with h.connected("40/admin,", *[f'42/admin,{n}["work",{n}]' for n in range(30)]) as connection:
+        for _ in range(10):  # Python 3.11 has no eager tasks: every frame takes a few turns to read
+            await settle()
         stopping = asyncio.create_task(h.app.shutdown())
         await settle()
         h.release.set()
