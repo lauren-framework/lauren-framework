@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-25
+
 ### Added
 
 - `ctx.stopping` and `await ctx.wait_stopping()` on `RequestContext`: a handler, stream producer, WebSocket handler,
@@ -1884,7 +1886,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lauren-framework/lauren-framework/compare/v1.14.1...v1.15.0

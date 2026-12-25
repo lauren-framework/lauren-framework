@@ -24,8 +24,9 @@ is installed, ``"stdlib"`` always uses :mod:`json`, ``"msgspec"`` /
 re-parsed with :mod:`json`, which has the final word — so the accepted
 documents (``NaN``, huge integers, UTF-16 bodies) and the error messages
 do not depend on what is installed. The one exception is opt-in:
-orjson decodes integers beyond 64 bits as floats. With a fast backend,
-pydantic bodies are also validated in one pass (``model_validate_json``).
+orjson decodes integers beyond 64 bits as floats. Pydantic bodies are
+validated in one pass (``model_validate_json``) with every backend,
+unless a subclass overrides ``decode``.
 
 ``encode`` uses ``encoder`` (a :class:`~lauren.serialization.JSONEncoder`)
 or the process-wide encoder. Inside an app, JSON responses are always
