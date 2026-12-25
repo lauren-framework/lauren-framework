@@ -35,6 +35,55 @@ The client address is ``request.client``. Behind a reverse proxy, configure
 shares the proxy's bucket. Forwarding headers are never read here, because a client can
 write anything into them.
 
+### `concurrency_limit`
+
+Concurrency-limit middleware: bounded queueing and load shedding.
+
+At most ``max_in_flight`` requests run at the same time. The next ``max_queue`` wait in
+line, first come first served, for up to ``queue_timeout`` seconds. Every other request is
+answered at once with ``503 Service Unavailable`` and ``Retry-After``, so an overloaded
+application keeps serving what it can instead of making everybody wait.
+
+* **A slot is held until the request is over**: the last byte of the response was sent,
+  also for a stream or server-sent events, or the client left. Background tasks run after
+  that and hold no slot.
+* **Per process.** Every worker process has its own slots and queue, so ``N`` workers run
+  up to ``N`` times ``max_in_flight`` requests.
+* **A client that leaves while it waits** gives up its place, once its request body has
+  arrived.
+
+### `compression`
+
+Response compression middleware with Zstandard, Brotli and gzip.
+
+The coding is negotiated from ``Accept-Encoding``: the highest weight wins, and your order
+of preference decides between equal ones. A response is compressed when its media type is
+compressible and it has at least ``minimum_size`` bytes.
+
+A stream is compressed chunk by chunk. Each chunk is flushed, so the client can decode it
+as soon as it is sent, and the body is never collected. The size of a stream is not known
+beforehand: ``minimum_size`` only counts when the stream declares a ``Content-Length``.
+
+These responses are left alone:
+
+* server-sent events, unless ``compressible_types`` names ``text/event-stream``. Such a
+  connection stays open for a long time, and each one would keep a compressor in memory
+  (about 75 KB for gzip, 500 KB for Brotli and 800 KB for Zstandard) to save a few bytes
+  per event;
+* files (``Response.file``, static files): they keep their byte ranges, strong ``ETag`` and
+  ``sendfile``. ``StaticFilesModule`` serves precompressed files;
+* responses that already have a ``Content-Encoding``;
+* partial content (``206``) and anything else without a full body. The answer to a ``HEAD``
+  has the headers of the compressed ``GET``, without a ``Content-Length``;
+* responses marked ``Cache-Control: no-transform`` or carrying a body digest.
+
+A compressed response is a different representation, so a strong ``ETag`` becomes a weak
+one and ``Accept-Ranges`` is removed. ``If-None-Match`` keeps working. ``If-Match`` needs
+a strong tag: send ``Cache-Control: no-transform`` on resources that rely on it.
+
+Compressing a secret together with attacker-chosen input in one response can leak the
+secret through its length (BREACH). Do not echo request data next to one.
+
 ### `gzip`
 
 GZip response compression middleware.
@@ -45,7 +94,7 @@ A buffered response is compressed when its media type is compressible, it has at
 These responses are never touched:
 
 * streams (``Response.stream``, SSE, ``Response.file``): compressing them here would
-  buffer the whole body. Let a proxy or CDN do it;
+  buffer the whole body. Use ``compression``, which can compress streams;
 * responses that already have a ``Content-Encoding``;
 * partial content (``206``) and anything else without a full body;
 * responses marked ``Cache-Control: no-transform`` or carrying a body digest.
@@ -56,6 +105,38 @@ a strong tag: send ``Cache-Control: no-transform`` on resources that rely on it.
 
 Compressing a secret together with attacker-chosen input in one response can leak the
 secret through its length (BREACH). Do not echo request data next to one.
+
+### `decompression`
+
+Request decompression middleware for gzip, Brotli and Zstandard.
+
+A request whose ``Content-Encoding`` names a supported coding is decoded while the
+application reads it: ``body()``, ``stream()``, ``ByteStream``, multipart uploads and typed
+streams all get the decoded bytes. Nothing is decoded when nothing is read. The application
+sees neither ``Content-Encoding`` nor the compressed ``Content-Length``. As the decoded
+length is not known, the request says ``Transfer-Encoding: chunked`` instead.
+
+**Decompression bombs.** The decoders hand out their output in pieces and stop at the
+limit, so a small body never expands to more than the limit plus one piece. Three more
+limits bound the work and memory of a hostile body:
+
+* the compressed body, and what is between two stacked codings, may have twice the limit
+  plus 64 KiB. Such a body can carry any amount of data that decodes to nothing;
+* a Zstandard window may have 8 MiB, the most RFC 9659 allows for this coding. Without
+  this, a few bytes could reserve 128 MiB. Brotli and gzip windows are at most 16 MiB and
+  32 KiB by design;
+* at most two codings may be stacked.
+
+There is no limit on the ratio: repetitive data reaches a high one honestly, and the
+absolute limit already bounds the damage.
+
+**Which limit counts what.** ``max_bytes`` and Lauren's ``max_body_size`` count
+*decompressed* bytes. ``body_size_limit`` counts what it sees: *compressed* bytes outside
+this middleware (earlier in the list), *decompressed* ones inside it.
+
+**Errors**, in the app's ``error_format``: ``415`` with ``Accept-Encoding`` for a coding that
+is not supported, ``400`` for corrupt or truncated data, ``413`` above a limit. A handler
+that streams may have received a part of the body before a ``400`` or ``413``.
 
 ### `security_headers`
 

@@ -7,7 +7,10 @@
 |---|---|
 | [`cors`](#cors) | Allows origins by name or pattern, with or without credentials |
 | [`rate_limit`](#rate-limiting) | Token bucket per client or your own key, in memory or shared in Redis |
-| [`gzip`](#gzip) | Compresses responses; leaves streams, ranges and encoded bodies alone |
+| [`concurrency_limit`](#concurrency-limit) | Bounds how many requests run at once; queues a few, refuses the rest with a `503` |
+| [`compression`](#compression) | Compresses responses and streams with Zstandard, Brotli or gzip |
+| [`gzip`](#gzip) | Compresses responses with gzip only; leaves streams alone |
+| [`decompression`](#decompression) | Accepts compressed request bodies, safe against decompression bombs |
 | [`security_headers`](#security-headers) | HSTS, `X-Frame-Options`, `Referrer-Policy` and more; your own CSP |
 | [`request_id`](#request-id) | Creates or passes on `X-Request-ID` |
 | [`trusted_hosts`](#trusted-hosts) | Rejects requests for hosts that are not yours |
@@ -16,7 +19,8 @@
 | [`body_size_limit`](#body-size-limit) | `413` for large bodies, also chunked ones |
 | [`timeout`](#timeout) | Cancels slow requests with a `504` |
 
-They come with `pip install lauren`; only the Redis store for rate limits needs an extra. An
+They come with `pip install lauren`; only the Redis store for
+rate limits, Brotli, and Zstandard before Python 3.14 need an extra. An
 application that does not import `lauren.middlewares` does not load it. Dangerous combinations of
 options are errors when you create the middleware, before the application starts.
 
@@ -84,6 +88,7 @@ last. This order works for most applications:
 ```python
 from lauren.middlewares import (
     body_size_limit,
+    concurrency_limit,
     gzip,
     https_redirect,
     request_log,
@@ -99,6 +104,7 @@ global_middlewares = [
     https_redirect(),
     cors(allow_origins=["https://app.example.com"]),  # outside rate_limit: browsers can read a 429
     rate_limit(per_minute=100),
+    concurrency_limit(max_in_flight=200, exempt_paths=["/health"]),  # after the cheap refusals
     body_size_limit(max_bytes=1_000_000),
     gzip(),
     timeout(seconds=30),
@@ -146,8 +152,9 @@ need both.
 
 A middleware that refuses a request answers in the application's `error_format`: the
 `{"error": {...}}` envelope, or `application/problem+json` with `error_format="rfc9457"`. The
-codes are `rate_limited` (429), `untrusted_host` (400), `request_body_too_large` (413) and
-`request_timeout` (504). Exception handlers do not see these responses.
+codes are `rate_limited` (429), `overloaded` (503), `untrusted_host` (400), `request_body_too_large` (413),
+`invalid_compressed_body` (400), `unsupported_content_encoding` (415) and `request_timeout` (504). Exception
+handlers do not see these responses.
 
 ## Limits of a middleware
 
@@ -265,10 +272,144 @@ more than 100,000. Both numbers are options of `InMemoryRateLimitStore`.
 
 All options: [`rate_limit`](../reference/middlewares.md#lauren.middlewares.rate_limit).
 
+## Concurrency limit
+
+Past its capacity, an application makes every request slower until none is answered in time.
+`concurrency_limit` runs a fixed number of requests at once, lets a few wait in line, and refuses
+the others immediately with a `503` and a `Retry-After` header.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import concurrency_limit
+
+concurrency_limit(
+    max_in_flight=100,
+    max_queue=50,  # waiting requests, first come first served
+    queue_timeout=0.5,  # seconds in line before the 503
+    exempt_paths=["/health"],  # a busy application is not a dead one
+)
+```
+
+A request holds its slot until its response is over: the last byte was sent, or the client left.
+Background tasks run after that and hold no slot.
+
+### Choose the numbers
+
+- `max_in_flight`: measure how many requests your application handles at once before latency
+  climbs. Handlers that wait for a database need no more slots than its pool has connections.
+- `max_queue` and `queue_timeout` absorb short bursts. A long queue only delays the refusal.
+  `max_queue` equals `max_in_flight` by default, and `queue_timeout` is one second.
+
+### Streams
+
+A stream or server-sent events response holds its slot for as long as it is open. Give such routes
+a limit of their own and exempt them from the general one:
+
+<!-- docs-contract: run -->
+```python
+general = concurrency_limit(max_in_flight=100, exempt_paths=["/health", "/events"])
+
+
+@use_middlewares(concurrency_limit(max_in_flight=1_000, max_queue=0))
+@controller("/events")
+class EventsController: ...
+```
+
+### Share it fairly
+
+With `key`, every key has slots and a queue of its own. Add a limit without `key` for the total:
+
+<!-- docs-contract: run -->
+```python
+global_middlewares = [
+    concurrency_limit(max_in_flight=20, key=lambda request: request.state.get("tenant")),
+    concurrency_limit(max_in_flight=100),
+]
+```
+
+**Good to know**
+
+- **The limit belongs to one process.** Four workers run up to four times `max_in_flight`. There
+  is no shared store: what a limit protects, such as the event loop, belongs to the process too.
+- One class is one limit in an application, wherever you use it. Call the factory again for a
+  separate limit. Do not put the same class twice around one route: each request would need two
+  slots.
+- A request whose client leaves while it waits gives up its place, once its body has arrived.
+- When the client leaves while the handler runs, the slot stays taken until the handler ends. Use
+  [`on_disconnect="cancel"`](request-deadlines.md) to end it sooner.
+- A `def` handler that passed its deadline still runs in its thread, but its slot is free as soon
+  as the `504` was sent.
+- Use [`rate_limit`](#rate-limiting) to limit one client over time; use both together if you need
+  both.
+
+All options: [`concurrency_limit`](../reference/middlewares.md#lauren.middlewares.concurrency_limit).
+
+## Compression
+
+Compresses text, JSON, JavaScript, XML and SVG responses of 500 bytes or more with Zstandard,
+Brotli or gzip. The client's `Accept-Encoding` decides which one.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import compression
+
+compression(minimum_size=1024)
+```
+
+gzip always works. The others need a library:
+
+| Algorithm | Install |
+|---|---|
+| `zstd` | nothing from Python 3.14 on; before that, `pip install "lauren[zstd]"` |
+| `br` | `pip install "lauren[brotli]"` |
+
+By default the middleware offers every algorithm whose library is installed, in the order `zstd`,
+`br`, `gzip`. When a client accepts several equally, as browsers do, the first one wins. Choose
+your own list and order with `algorithms`. If you name one whose library is missing, creating the
+middleware raises an error that says what to install:
+
+```python
+compression(algorithms=["br", "gzip"], br_level=4)
+```
+
+A 100 KB JSON list of records at the default levels, measured with Python 3.13 on a cloud VM
+(AMD EPYC):
+
+| Algorithm | Level | Size | Time |
+|---|---|---|---|
+| `zstd` | 3 | 25.2 KB | 0.17 ms |
+| `br` | 5 | 24.8 KB | 1.3 ms |
+| `gzip` | 6 | 25.2 KB | 2.0 ms |
+
+Your bodies will give other numbers, so measure with them before you change a level. Bodies of
+128 KB or more are compressed in a thread, so they do not block other requests. At the slowest
+levels (`br_level` from 9, `zstd_level` from 13) that starts at 4 KB.
+
+**Good to know**
+
+- **Streams are compressed chunk by chunk.** The client can read each chunk as soon as you send it.
+  Many tiny chunks compress badly, so join them if you can. `minimum_size` does not apply to a
+  stream, unless you set its `Content-Length`.
+- **Server-sent events are not compressed.** Every open connection would keep a compressor in
+  memory, between 75 KB (gzip) and 800 KB (Zstandard). To compress them anyway, add
+  `"text/event-stream"` to `compressible_types`.
+- **Files are not compressed**: `Response.file` and static files keep byte ranges. Use
+  [`precompressed=`](proxy-and-static-files.md) for static files.
+- **ETags become weak.** `If-None-Match` still works. `If-Match` needs a strong tag, so send
+  `Cache-Control: no-transform` on resources where clients use it. Such responses are not
+  compressed.
+- **Secrets.** When a response contains both a secret and text an attacker chose, its compressed
+  size can reveal the secret (the BREACH attack). Keep them apart, or send `no-transform`.
+- **Use it instead of `gzip`, not with it.** With both, the inner one compresses and the outer one
+  does nothing.
+
+All options: [`compression`](../reference/middlewares.md#lauren.middlewares.compression).
+
 ## GZip
 
 Compresses text, JSON, JavaScript, XML and SVG responses of 500 bytes or more, for clients that
-accept it.
+accept it. [`compression`](#compression) does the same with better algorithms, and also compresses
+streams.
 
 <!-- docs-contract: run -->
 ```python
@@ -279,8 +420,7 @@ gzip(minimum_size=1024, compresslevel=5)
 
 **Good to know**
 
-- **Streams are not compressed**: `Response.stream`, server-sent events and `Response.file`. Let
-  your proxy or CDN do that.
+- **Streams are not compressed**: `Response.stream`, server-sent events and `Response.file`.
 - **ETags become weak.** `If-None-Match` still works. `If-Match` needs a strong tag, so send
   `Cache-Control: no-transform` on resources where clients use it. Such responses are not
   compressed.
@@ -288,6 +428,61 @@ gzip(minimum_size=1024, compresslevel=5)
   size can reveal the secret (the BREACH attack). Keep them apart, or send `no-transform`.
 
 All options: [`gzip`](../reference/middlewares.md#lauren.middlewares.gzip).
+
+## Decompression
+
+Accepts request bodies that the client compressed, as telemetry exporters and bulk imports do.
+Without it, handlers get the compressed bytes.
+
+<!-- docs-contract: run -->
+```python
+from lauren.middlewares import decompression
+
+decompression()
+```
+
+It decodes `gzip` (also as `x-gzip`), `br` and `zstd`, and two of them on top of each other. The
+[same libraries](#compression) as for `compression` are needed, and `algorithms` narrows the list.
+The body is decoded while your handler reads it, so buffered bodies, streams and multipart uploads
+all work. Your handler sees the headers of a normal request, without `Content-Encoding` and
+`Content-Length`.
+
+### Which limit counts which bytes
+
+A few kilobytes can expand to gigabytes. Decoding therefore stops as soon as the output reaches the
+limit, and the client gets a `413`.
+
+| Limit | Counts |
+|---|---|
+| `max_body_size` of the application or route | Decompressed bytes |
+| `decompression(max_bytes=...)` | Decompressed bytes. Not set: `max_body_size` |
+| `body_size_limit`, before `decompression` in the list | Compressed bytes |
+| `body_size_limit`, after it | Decompressed bytes |
+
+The smallest one wins. To allow larger bodies, raise `max_body_size`; `max_bytes` cannot do that.
+The exception is a typed [`Stream`](typed-streaming.md) body, to which `max_body_size` does not
+apply. There, `max_bytes` alone decides.
+
+The compressed body may have twice the limit plus 64 KiB, as data that decodes to nothing costs
+time too.
+
+### Refused requests
+
+| Status | Code | When |
+|---|---|---|
+| `415` | `unsupported_content_encoding` | Another coding, or more than two. `Accept-Encoding` lists the supported ones |
+| `400` | `invalid_compressed_body` | Corrupt or truncated data, or a Zstandard window above 8 MiB |
+| `413` | `request_body_too_large` | A limit was exceeded |
+
+**Good to know**
+
+- **A handler that reads a stream has already seen the first bytes** when a `400` or `413` occurs.
+  Do not keep a partial result.
+- **Signatures of the raw body.** A middleware that checks one must come before `decompression` in
+  the list. Reading the body there applies `max_body_size` to the compressed bytes too.
+- Large bodies are decoded in a thread, so they do not block other requests.
+
+All options: [`decompression`](../reference/middlewares.md#lauren.middlewares.decompression).
 
 ## Security headers
 
