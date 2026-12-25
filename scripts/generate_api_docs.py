@@ -69,6 +69,13 @@ PAGES: dict[str, list[str | tuple[str, str]]] = {
         "lauren.UrlSigningConfig",
         "lauren.ValidSignature",
     ],
+    "webhooks.md": [
+        ("# Webhooks\n\nCheck the signature of incoming webhooks and sign outgoing ones.", ""),
+        "lauren.webhooks.webhook_guard",
+        "lauren.webhooks.WebhookGuard",
+        "lauren.webhooks.StandardWebhooks",
+        "lauren.webhooks.HmacScheme",
+    ],
     "codecs.md": [
         ("# Body Codecs\n\nRequest codecs, response negotiation and content policy.", ""),
         "lauren.Codec",

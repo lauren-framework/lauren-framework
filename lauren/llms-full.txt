@@ -3236,6 +3236,43 @@ sleeping.
 
 ---
 
+### Signed webhooks
+
+`lauren.webhooks` (not exported from `lauren`): `webhook_guard`, `WebhookGuard`, `StandardWebhooks`, `HmacScheme`.
+
+```python fragment
+from lauren.webhooks import HmacScheme, StandardWebhooks, webhook_guard
+
+@post("/billing")
+@use_guards(webhook_guard(secret=[NEW, OLD]))             # str / bytes / Secret, one or several; all verify
+@idempotent(header="webhook-id", scope=lambda ctx: "billing")   # optional: each message once (needs CacheModule)
+async def billing(self, event: Json[BillingEvent]) -> None: ...
+
+GITHUB = HmacScheme(header="X-Hub-Signature-256", prefix="sha256=")
+STRIPE = HmacScheme(header="Stripe-Signature", separator=",", prefix="v1=", timestamp_prefix="t=",
+                    signed="{timestamp}.{body}")
+webhook_guard(secret=GITHUB_SECRET, scheme=GITHUB)
+
+headers = StandardWebhooks().sign(body, secret=SECRET, id=message_id)   # outgoing webhooks and tests
+client.post("/hooks/billing", content=body, headers=headers)            # content=, not json=
+```
+
+- `HmacScheme(*, header, signed="{body}", prefix="", encoding="hex"|"base64", algorithm="sha256"|"sha512",
+  separator=None, timestamp_header=None, timestamp_prefix=None, id_header=None, tolerance=300, clock=time.time)`
+  holds no secret. `{timestamp}` / `{id}` in `signed` need their source, and a source needs its field;
+  `{id}` needs text between it and the body. Timestamps have ten digits.
+  `StandardWebhooks(*, tolerance=300, clock=time.time)`: text secrets are base64 (`whsec_` optional), `bytes`
+  are the key; `v1` only, other versions are skipped.
+- Every refusal is one `UnauthorizedError` 401, `code="invalid_webhook_signature"`; the reason is only in the DEBUG
+  log of `lauren.webhooks`. Bad secret or scheme: `GuardConfigError`, `detail["reason"] == "invalid_webhook_config"`.
+- Secret from DI: subclass `WebhookGuard`, set `scheme = ...` on the class, and call
+  `super().__init__(settings.secret)`; `deny_error` changes the answer.
+- The guard checks what `request.body()` returns: decompressed bytes with `decompression()`. `max_body_size` applies.
+  WebSocket connections are refused.
+- Store down with `@idempotent`: 500 and the handler does not run; if the store fails after the handler, a retry
+  runs it again.
+- OpenAPI: the route gets `security` and the scheme is added to `components.securitySchemes` by header name.
+
 ## Sync vs Async Handlers
 
 Handler methods may be `async def` **or** plain `def`:
