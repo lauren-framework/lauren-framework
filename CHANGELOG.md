@@ -71,8 +71,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   connection-scoped message guard is not looked up again for every frame, and the `send_timeout` of
   `lauren.channels` uses one timer per connection instead of one per frame. Behaviour is unchanged.
 
+- Concurrent WebSocket frames, message interceptors and channel fan-out cost less CPU. Median of 12 interleaved runs of
+  `benches/ws_throughput.py` (in process, no network, CPU time), on top of the change above:
+
+  | Message | Python 3.13 before | after | Change | Python 3.11 before | after | Change |
+  |---|---|---|---|---|---|---|
+  | `WsConcurrency(max_in_flight=8)`, one ordered lane | 15.7 us | 9.4 us | -40% | 16.5 us | 15.4 us | -7% |
+  | `WsConcurrency(max_in_flight=8)`, no lane | 14.9 us | 8.9 us | -41% | 15.4 us | 14.4 us | -7% |
+  | `Channels.broadcast` to 100 connections, per frame | 2.76 us | 2.06 us | -25% | 3.5 us | 3.5 us | none |
+  | one message interceptor | 10.6 us | 9.8 us | -8% | 12.1 us | 11.2 us | -7% |
+
+  On Python 3.12+ a concurrent frame's handler, and the task that writes a broadcast to a connection, run at once up to
+  their first wait instead of on the event loop's next turn. A handler that never waits has therefore answered before
+  the next frame is read, so a `$cancel` sent right behind such a frame finds nothing to cancel. Order, limits,
+  `send_timeout`, slow-consumer handling and shutdown are unchanged, and an idle connection still holds no writer task.
+
 ### Fixed
 
+- `lauren.channels` stopped delivering to a connection after its first message when the application's event loop used
+  `asyncio.eager_task_factory`.
 - Static files with `precompressed=`: a client that refuses an encoding and accepts any other, such as
   `Accept-Encoding: gzip;q=0, *`, no longer gets the refused one.
 - `@socketio_controller` attaches metadata only. It used to add `_sio_on_connect`, `_sio_on_message` and

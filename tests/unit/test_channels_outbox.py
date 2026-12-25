@@ -6,6 +6,8 @@ The loop's clock is moved by hand, so nothing here depends on how fast the machi
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import sys
 from typing import Any
 
 import pytest
@@ -167,3 +169,154 @@ async def test_a_send_that_fails_stops_delivery_without_closing_and_one_that_tim
         await settle()
         assert ws.aborted == aborted and outbox.put("two") is False
         assert outbox._watchdog is None
+
+
+# -- When the writer runs ----------------------------------------------------------------------------
+
+
+def _plain_factory(loop: Any, coro: Any, **options: Any) -> Any:
+    return asyncio.Task(coro, loop=loop, **options)
+
+
+@pytest.fixture(
+    params=[
+        "default",
+        "plain factory",
+        pytest.param(
+            "eager factory",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks need Python 3.12"),
+        ),
+    ]
+)
+async def task_factory(request: pytest.FixtureRequest) -> Any:
+    """Every way a task can start: at once where Python can, on the loop's next turn, and an app's own."""
+    loop = asyncio.get_running_loop()
+    before = loop.get_task_factory()
+    if request.param != "default":
+        plain = request.param == "plain factory"
+        loop.set_task_factory(_plain_factory if plain else asyncio.eager_task_factory)
+    yield request.param
+    loop.set_task_factory(before)
+
+
+async def test_every_burst_is_delivered_in_order_and_leaves_no_task(task_factory: str) -> None:
+    ws = Socket()
+    outbox = _outbox(ws)
+    for burst in range(3):
+        for n in range(4):
+            assert outbox.put(f"{burst}.{n}") is True
+        await settle()
+        assert outbox._task is None and len(outbox) == 0
+
+    assert ws.sent == [f"{burst}.{n}" for burst in range(3) for n in range(4)]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks need Python 3.12")
+async def test_a_frame_the_server_takes_at_once_is_sent_before_put_returns() -> None:
+    ws = Socket()
+    outbox = _outbox(ws)
+    tasks = asyncio.all_tasks()
+
+    outbox.put("one")
+
+    assert ws.sent == ["one"] and outbox._task is None and asyncio.all_tasks() == tasks
+
+
+async def test_a_frame_put_while_another_is_being_sent_waits_its_turn(task_factory: str) -> None:
+    class Echoing(Socket):
+        writing = 0
+
+        async def send_frame(self, frame: Any) -> None:
+            assert self.writing == 0, "two writers at once"
+            self.writing += 1
+            if frame in ("a", "b"):
+                outbox.put(frame * 2)
+            await super().send_frame(frame)
+            self.writing -= 1
+
+    ws = Echoing()
+    outbox = _outbox(ws)
+    outbox.put("a")
+    outbox.put("b")
+    await settle()
+
+    assert sorted(ws.sent) == ["a", "aa", "b", "bb"]
+    assert ws.sent.index("a") < ws.sent.index("b") and ws.sent.index("a") < ws.sent.index("aa")
+    assert outbox._task is None
+
+
+async def test_an_overflow_while_a_frame_is_being_sent_closes_the_connection(task_factory: str) -> None:
+    class Flooding(Socket):
+        async def send_frame(self, frame: Any) -> None:
+            assert [outbox.put(n) for n in range(3)] == [True, False, False]
+            await super().send_frame(frame)
+
+    ws = Flooding(stuck=True)
+    outbox = _outbox(ws, size=1, policy="close")
+    outbox.put("first")
+    await settle()
+
+    assert ws.aborted == [1013] and ws.sent == []
+
+
+async def test_a_frame_that_must_wait_holds_up_nobody_and_survives_its_publisher(task_factory: str) -> None:
+    slow, fast = Socket(stuck=True), Socket()
+    outboxes = [_outbox(slow), _outbox(fast)]
+
+    async def publish() -> None:
+        for outbox in outboxes:
+            outbox.put("news")
+        await asyncio.Event().wait()
+
+    publisher = asyncio.create_task(publish())
+    await settle()
+    assert fast.sent == ["news"] and slow.sent == []
+
+    publisher.cancel()
+    await settle()
+    slow.taken.set()
+    await settle()
+
+    assert publisher.cancelled() and slow.sent == ["news"] and slow.aborted == []
+
+
+async def test_a_socket_that_fails_at_once_takes_no_more_frames(task_factory: str) -> None:
+    ws = Socket()
+    ws.error = ConnectionError("gone")
+    outbox = _outbox(ws)
+
+    outbox.put("one")  # never raises into the publisher
+    await settle()
+
+    assert outbox.put("two") is False and outbox._task is None and ws.aborted == []
+
+
+async def test_a_writer_does_not_see_its_publishers_context(task_factory: str) -> None:
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("var", default="none")
+    seen: list[str] = []
+
+    class Looking(Socket):
+        async def send_frame(self, frame: Any) -> None:
+            seen.append(var.get())
+            var.set("writer")
+
+    var.set("publisher")
+    outbox = _outbox(Looking())
+    outbox.put("one")
+    await settle()
+
+    assert seen == ["none"] and var.get() == "publisher"
+
+
+async def test_frames_that_waited_for_the_handshake_follow_the_next_sends_of_the_caller() -> None:
+    ws = Socket()
+    ws.connected = False
+    outbox = _outbox(ws)
+    outbox.put("early")
+    ws.connected = True
+
+    outbox.kick()  # what ``accept()`` calls
+    await ws.send_frame("welcome")
+    await settle()
+
+    assert ws.sent == ["welcome", "early"]

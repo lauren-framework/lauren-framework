@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -470,6 +471,194 @@ async def test_a_handler_that_ignores_cancellation_is_abandoned_after_the_drain_
 
     assert log == ["ignored", "disconnect"]
     assert any("ignored cancellation" in record.getMessage() for record in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Frames that arrive together, and every way the connection can end around them
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["default", "scheduled"])
+async def task_start(request: pytest.FixtureRequest) -> Any:
+    """Tasks start at once where Python can (3.12+); ``scheduled`` is Python 3.11, or an app's own factory."""
+    loop = asyncio.get_running_loop()
+    before = loop.get_task_factory()
+    if request.param == "scheduled":
+        loop.set_task_factory(lambda loop, coro, **options: asyncio.Task(coro, loop=loop, **options))
+    yield request.param
+    loop.set_task_factory(before)
+
+
+class Peer:
+    """An ASGI peer whose frames are all there already: ``receive`` never waits until they are read."""
+
+    def __init__(self, frames: list[dict[str, Any]]) -> None:
+        self.incoming: list[dict[str, Any]] = [
+            {"type": "websocket.connect"},
+            *({"type": "websocket.receive", "text": json.dumps(frame)} for frame in frames),
+        ]
+        self.read = 0
+        self.leave = asyncio.Event()
+        self.sent: list[dict[str, Any]] = []
+        self.broken: Exception | None = None
+
+    async def receive(self) -> dict[str, Any]:
+        if self.read < len(self.incoming):
+            self.read += 1
+            return self.incoming[self.read - 1]
+        await self.leave.wait()
+        return {"type": "websocket.disconnect", "code": 1001}
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if self.broken is not None and message["type"] == "websocket.send":
+            raise self.broken
+        self.sent.append(message)
+
+    @property
+    def replies(self) -> list[dict[str, Any]]:
+        return [json.loads(m["text"]) for m in self.sent if m["type"] == "websocket.send"]
+
+    def connect(self, app: Any, path: str = "/c") -> asyncio.Task[None]:
+        scope = {
+            "type": "websocket",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [],
+            "subprotocols": [],
+        }
+        return asyncio.ensure_future(app(scope, self.receive, self.send))
+
+
+def _block(name: str) -> dict[str, Any]:
+    return {"event": "block", "ref": name, "data": {"name": name}}
+
+
+async def _end(peer: Peer, connection: asyncio.Task[None]) -> None:
+    peer.leave.set()
+    await asyncio.wait_for(connection, timeout=5)
+
+
+async def test_a_burst_of_quick_frames_is_answered_once_each_in_order(task_start: str) -> None:
+    probe = Probe()
+    peer = Peer([{"event": "quick", "ref": n} for n in range(200)])
+    connection = peer.connect(_app(_make(probe, WsConcurrency(max_in_flight=3, ordered=("quick",)))))
+    await _settle(2000)
+    await _end(peer, connection)
+
+    assert [reply["ref"] for reply in peer.replies] == list(range(200))
+
+
+async def test_quick_frames_behind_blocked_ones_keep_their_order(task_start: str) -> None:
+    probe = Probe()
+    quick = [{"event": "quick", "ref": n} for n in range(20)]
+    peer = Peer([_block("a"), _block("b"), *quick])
+    connection = peer.connect(_app(_make(probe, WsConcurrency(max_in_flight=2))))
+    await _settle()
+    # Two run, three wait, and the reader holds one more: it reads no further.
+    assert probe.log == ["start:a", "start:b"] and peer.read == 1 + 6
+
+    probe.gate("a").set()  # one slot is enough for all the others
+    await _settle(500)
+    assert [reply["ref"] for reply in peer.replies] == ["a", *range(20)] and probe.peak == 2
+    probe.gate("b").set()
+    await _settle()
+    await _end(peer, connection)
+
+    assert peer.replies[-1]["ref"] == "b" and peer.replies[-1]["ok"]
+
+
+async def test_a_cancel_right_behind_its_frame_gets_exactly_one_answer(task_start: str) -> None:
+    probe = Probe()
+    peer = Peer([_block("a"), {"event": "$cancel", "ref": "a"}, _block("b")])
+    connection = peer.connect(_app(_make(probe, WsConcurrency(max_in_flight=2))))
+    await _settle()
+    assert [(r["ref"], r["error"]["code"]) for r in peer.replies] == [("a", "cancelled")]
+    probe.gate("b").set()
+    await _settle()
+    await _end(peer, connection)
+
+    assert [r["ref"] for r in peer.replies] == ["a", "b"] and "end:a" not in probe.log
+
+
+async def test_a_ref_can_be_used_again_after_its_frame_was_cancelled(task_start: str) -> None:
+    probe = Probe()
+    async with WsTestClient(_app(_make(probe, WsConcurrency(max_in_flight=2)))).connect("/c") as ws:
+        for _ in range(2):
+            await ws.send_event("block", {"name": "a"}, ref="a")
+            await _settle()
+            await ws.cancel("a")
+            assert (await _frame(ws))["error"]["code"] == "cancelled"
+        probe.gate("a").set()
+        await ws.send_event("block", {"name": "a"}, ref="a")
+        assert (await _frame(ws))["ok"]
+
+
+@pytest.mark.parametrize("ending", ["peer leaves", "server task is cancelled", "socket breaks"])
+async def test_however_a_connection_ends_running_frames_are_cancelled_and_waiting_ones_dropped(
+    task_start: str, ending: str
+) -> None:
+    probe = Probe()
+    names = ["a", "b", "c", "d", "e", "f"]
+    peer = Peer([_block(name) for name in names])
+    others = asyncio.all_tasks()
+    connection = peer.connect(_app(_make(probe, WsConcurrency(max_in_flight=2))))
+    await _settle()
+    assert probe.log == ["start:a", "start:b"]
+
+    if ending == "socket breaks":
+        peer.broken = ConnectionError("gone")
+        for name in names:
+            probe.gate(name).set()
+        await _settle(100)
+        assert peer.replies == []
+        await _end(peer, connection)
+    else:
+        if ending == "server task is cancelled":
+            connection.cancel()
+        else:
+            peer.incoming = peer.incoming[: peer.read]
+            probe.gate("a").set()  # room for the reader, which then sees the disconnect
+            peer.leave.set()
+        await asyncio.wait({connection}, timeout=5)
+        assert connection.done()
+        started = [entry for entry in probe.log if entry.startswith("start:")]
+        ended = [entry for entry in probe.log if entry.startswith(("cancelled:", "end:"))]
+        assert len(started) == len(ended) <= 3
+
+    assert probe.log[-1] == "disconnect" and probe.log.count("disconnect") == 1 and probe.running == 0
+    await _settle()
+    assert asyncio.all_tasks() <= others | {connection}
+
+
+async def test_a_handler_that_closes_the_connection_ends_the_others(task_start: str) -> None:
+    log: list[str] = []
+
+    @ws_controller("/bye", concurrency=WsConcurrency(max_in_flight=2))
+    class Gateway:
+        @on_message("wait")
+        async def wait(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                log.append("cancelled")
+                raise
+
+        @on_message("bye")
+        async def bye(self, ws: WebSocket) -> None:
+            await ws.close(code=4000, reason="bye")
+
+        @on_disconnect
+        async def gone(self) -> None:
+            log.append("disconnect")
+
+    peer = Peer([{"event": "wait"}, {"event": "bye"}, {"event": "wait"}, {"event": "wait"}])
+    connection = peer.connect(_app(Gateway), "/bye")
+    await _settle()
+    await _end(peer, connection)
+
+    assert [m["code"] for m in peer.sent if m["type"] == "websocket.close"] == [4000]
+    assert log[-1] == "disconnect" and set(log[:-1]) == {"cancelled"}
 
 
 # ---------------------------------------------------------------------------
