@@ -40,6 +40,10 @@ _MAX_SLEEP = 60.0
 #: Real seconds a cancelled run (or the cancelled loop task) gets to unwind.
 _CANCEL_GRACE = 1.0
 _MAX_LOCK_TTL = 3600.0
+#: How long the claim on a fire lasts at least, and for a ``@run_once`` job, which has no next fire.
+_MIN_CLAIM, _ONCE_CLAIM = 3600.0, 7 * 86_400.0
+#: The clocks of two workers may differ by this much without a fire running twice.
+_CLOCK_SKEW = 300.0
 _EPSILON = 1e-9
 _CATCH_UP_LIMIT = 10_000
 _UTC = timezone.utc
@@ -106,7 +110,7 @@ class JobRun:
 
     ``status`` is ``"completed"``, ``"failed"`` (``error`` holds the
     exception; a timeout is a ``TimeoutError``) or ``"skipped"`` (``reason``
-    is ``"overlap"``, ``"locked"`` or ``"disabled"``, or ``"stopping"`` when
+    is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``, or ``"stopping"`` when
     shutdown began right after an ``exclusive`` run won its lock).
     """
 
@@ -214,6 +218,25 @@ class Job:
             return self.meta.timeout
         return min(self.period or _MAX_LOCK_TTL, _MAX_LOCK_TTL)
 
+    def latest_start(self, scheduled_at: datetime) -> float | None:
+        """Seconds after ``scheduled_at`` until which a worker may still run that fire.
+
+        Jitter, a late wake-up and a coalesced misfire end before the next fire; only a queued
+        run can take longer. The claim on the fire lasts as long, plus ``_CLOCK_SKEW``. ``None``
+        for intervals under two seconds: the claim's key has whole seconds, so their fires can
+        share one, and it lasts ``lock_ttl``.
+        """
+        if self.meta.kind == "once":
+            return _ONCE_CLAIM
+        if self.cron is not None:
+            # Timestamps: a difference within one time zone would ignore a DST change.
+            gap = self.cron.next_after(scheduled_at).timestamp() - scheduled_at.timestamp()
+        else:
+            gap = self.period or 0.0
+            if gap < 2.0:
+                return None
+        return max(_MIN_CLAIM, gap + self.meta.jitter + self.misfire_grace)
+
     def record(self, status: str, fired_at: datetime, duration: float, error: str | None) -> None:
         self.last_run_at = fired_at
         self.last_status = status
@@ -277,6 +300,8 @@ class Scheduler:
     ) -> None:
         self._clock = clock
         self._lock = lock
+        #: Optional part of a lock: keeps other workers from starting a job that still runs.
+        self._hold_running: Callable[..., Any] | None = getattr(lock, "hold_running", None)
         self._tz = timezone
         self._enabled = enabled
         self._logger = logger
@@ -620,7 +645,6 @@ class Scheduler:
             self._notify()
 
     async def _run(self, job: Job, scheduled_at: datetime) -> JobRun:
-        clock = self._clock
         fired_at = self._now().astimezone(job.tz)
         ctx = JobContext(
             name=job.name,
@@ -629,24 +653,75 @@ class Scheduler:
             log=bound_logger(self._logger, f"Job:{job.name}", job=job.name),
         )
         self._contexts[cast("asyncio.Task[Any]", asyncio.current_task())] = ctx
-        if job.meta.exclusive:
-            key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
-            try:
-                won = await self._lock.acquire(key, ttl=job.lock_ttl)
-            except Exception as exc:
-                self._logger.error(
-                    f"scheduler lock failed for job {job.name!r}: {exc}; skipping this fire",
+        if not job.meta.exclusive:
+            return await self._execute(job, ctx)
+        reason, running = await self._claim(job, scheduled_at, fired_at)
+        if reason is not None:
+            if reason != "stopping":
+                await self._skip(job, reason, scheduled_at)
+            return JobRun(job.name, "skipped", scheduled_at, reason=reason)
+        if running is None:
+            return await self._execute(job, ctx)
+        try:
+            return await self._execute(job, ctx)
+        finally:
+            await self._release(job, running.release)
+            if running.lost:
+                # The run is not cancelled: half a job is worse than two, and a store that is
+                # away for a moment would stop the jobs of every worker.
+                self._logger.warn(
+                    f"job {job.name!r} lost its lock while it was running; another worker may have started it",
                     context="Scheduler",
                     job=job.name,
-                    error=type(exc).__name__,
                 )
-                won = False
-            if not won:
-                await self._skip(job, "locked", scheduled_at)
-                return JobRun(job.name, "skipped", scheduled_at, reason="locked")
-            if self._stopping:  # claimed, but shutdown began: hand the fire back
-                await self._lock.release(key)
-                return JobRun(job.name, "skipped", scheduled_at, reason="stopping")
+
+    async def _claim(self, job: Job, scheduled_at: datetime, fired_at: datetime) -> tuple[str | None, Any]:
+        """Claim one fire of an exclusive job: ``(why not, None)`` or ``(None, what the run holds)``."""
+        key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
+        latest_start = job.latest_start(scheduled_at)
+        if latest_start is not None and fired_at.timestamp() - scheduled_at.timestamp() > latest_start:
+            return "misfire", None  # the claim of a worker that ran this fire may be gone by now
+        claim_ttl = job.lock_ttl if latest_start is None else latest_start + _CLOCK_SKEW
+        hold = self._hold_running if job.meta.max_instances == 1 else None
+        running: Any = None
+        asked = self._clock.monotonic()
+        try:
+            if not await self._lock.acquire(key, ttl=claim_ttl):
+                return "locked", None
+            if hold is not None:
+                running = await hold(f"lauren:job:{job.name}:running", ttl=job.lock_ttl)
+        except Exception as exc:
+            self._logger.error(
+                f"scheduler lock failed for job {job.name!r}: {exc}; skipping this fire",
+                context="Scheduler",
+                job=job.name,
+                error=type(exc).__name__,
+            )
+            return "locked", None
+        busy = hold is not None and running is None
+        if not self._stopping and not busy:
+            return None, running
+        # Shutdown began, or the job still runs on another worker, which has queued this fire
+        # and claims it when it gets there: hand it back, unless the claim has run out.
+        if (self._stopping or job.meta.overlap == "queue") and self._clock.monotonic() - asked < claim_ttl:
+            await self._release(job, functools.partial(self._lock.release, key))
+        if running is not None:
+            await self._release(job, running.release)
+        return ("stopping" if self._stopping else "overlap"), None
+
+    async def _release(self, job: Job, release: Callable[[], Any]) -> None:
+        try:
+            await release()
+        except Exception as exc:
+            self._logger.error(
+                f"could not release a lock of job {job.name!r}: {exc}; it expires by itself",
+                context="Scheduler",
+                job=job.name,
+                error=type(exc).__name__,
+            )
+
+    async def _execute(self, job: Job, ctx: JobContext) -> JobRun:
+        clock, scheduled_at, fired_at = self._clock, ctx.scheduled_at, ctx.fired_at
         started = clock.monotonic()
         await self._signals.emit(JobStarted(name=job.name, scheduled_at=scheduled_at))
         error: BaseException | None = None

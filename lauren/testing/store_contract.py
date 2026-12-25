@@ -42,7 +42,8 @@ import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
-from ..stores import Store
+from .._stores._protocol import expire_if_equal
+from ..stores import Lock, Store
 
 MakeStore = Callable[[], Store]
 Advance = Callable[[float], Any]
@@ -174,6 +175,49 @@ async def _delete_if_equal(make: MakeStore, advance: Advance | None, n: int) -> 
     )
 
 
+async def _expire_if_equal(make: MakeStore, advance: Advance | None, n: int) -> None:
+    # ``expire_if_equal`` is optional; without it this checks ``get`` then ``expire``.
+    for store in (make(), make().namespace("view")):
+        await store.set("lock", b"token-a", ttl=30)
+        _expect(
+            not await expire_if_equal(store, "lock", b"token-b", 90),
+            "expire_if_equal() refuses another value",
+        )
+        remaining = await store.ttl("lock")
+        _expect(
+            remaining is not None and remaining <= 30 + _CLOCK_EPSILON,
+            "a refused expire_if_equal() keeps the TTL",
+        )
+        _expect(await expire_if_equal(store, "lock", b"token-a", 90), "expire_if_equal() accepts the value")
+        remaining = await store.ttl("lock")
+        _expect(
+            remaining is not None and 30 < remaining <= 90 + _CLOCK_EPSILON, "expire_if_equal() sets the TTL"
+        )
+        _expect(await store.get("lock") == b"token-a", "expire_if_equal() keeps the value")
+        _expect(
+            not await expire_if_equal(store, "gone", b"token-a", 90),
+            "expire_if_equal() of an absent key is False",
+        )
+        _expect(await store.get("gone") is None, "expire_if_equal() does not create a key")
+
+
+async def _lock_renewal(make: MakeStore, advance: Advance | None, n: int) -> None:
+    if advance is None:
+        return
+    store = make()
+    holder, other = Lock(store, "job", ttl=2), Lock(store, "job", ttl=2)
+    _expect(await holder.acquire(), "a free Lock can be acquired")
+    await _advance(advance, 1)
+    await holder._renew_lease()
+    await _advance(advance, 1.5)
+    _expect(not await other.acquire(), "a renewed Lock outlives its first TTL")
+    await holder._stop_renewal()
+    await _advance(advance, 2.5)
+    _expect(await other.acquire(), "a Lock that is renewed no more is free after its TTL")
+    _expect(not await holder.release(), "release() of an expired Lock leaves the new holder's lock alone")
+    _expect(await other.release(), "release() frees the holder's own Lock")
+
+
 async def _namespaces(make: MakeStore, advance: Advance | None, n: int) -> None:
     store = make()
     users = store.namespace("users")
@@ -219,8 +263,10 @@ _CHECKS: dict[str, _Check] = {
     "incr_atomic": _incr_atomic,
     "set_if_absent": _set_if_absent,
     "delete_if_equal": _delete_if_equal,
+    "expire_if_equal": _expire_if_equal,
     "namespaces": _namespaces,
     "expiry": _expiry,
+    "lock_renewal": _lock_renewal,
 }
 
 #: Names of every contract check, for ``pytest.mark.parametrize``.

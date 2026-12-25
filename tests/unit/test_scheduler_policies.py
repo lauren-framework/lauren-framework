@@ -324,11 +324,11 @@ async def test_exclusive_job_losing_the_lock_is_skipped_as_locked() -> None:
     await h.start()
 
     assert [s.reason for s in h.of(JobSkipped)] == ["locked"]
-    assert lock.keys == [("lauren:job:ex:2000-01-01T00:00:00+00:00", 60.0)]
+    assert lock.keys == [("lauren:job:ex:2000-01-01T00:00:00+00:00", 3900.0)]
     assert not h.of(JobStarted)
 
 
-async def test_lock_ttl_prefers_the_timeout() -> None:
+async def test_the_claim_on_a_fire_does_not_depend_on_the_timeout() -> None:
     lock = DenyingLock()
     h = Harness(lock=lock)
     h.registry.add_interval("ex", lambda: None, seconds=7200, exclusive=True, timeout=30)
@@ -336,7 +336,7 @@ async def test_lock_ttl_prefers_the_timeout() -> None:
 
     await h.start()
 
-    assert [ttl for _, ttl in lock.keys] == [30.0, 3600.0]
+    assert [ttl for _, ttl in lock.keys] == [7560.0, 7560.0]
 
 
 async def test_a_shared_lock_lets_one_of_two_workers_run_each_fire() -> None:

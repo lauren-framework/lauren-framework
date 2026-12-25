@@ -7,6 +7,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+- `StoreSchedulerLock(store)` makes `exclusive=True` jobs run on one worker when all workers share a store. While a job
+  runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
+  (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
+  method to get the same.
+
 ### Changed
 
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
@@ -36,6 +48,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Schedulers that share one `InMemorySchedulerLock` in a process no longer run an exclusive job twice at the same time
+  when it takes longer than its interval.
+- During shutdown, a worker no longer deletes another worker's claim on an exclusive job when its own had run out.
 - `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
     - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
       Before, the handler ran again.
@@ -43,6 +58,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- One fire of an `exclusive=True` job could run on two workers, in every version since 1.11.0. The claim on a fire
+  lasted only for the job's `timeout`, else its period up to one hour. A worker that got to the fire later ran it again:
+  with a `jitter` longer than that, after a blocked event loop or a suspended machine, from a queue, or with a clock a
+  few seconds behind. The claim now lasts until after the next fire. What apps notice:
+    - `SchedulerLock.acquire` gets a longer `ttl`. Custom locks need no change.
+    - A queued fire that waited so long that its claim may have run out is skipped (`JobSkipped`, reason `"misfire"`).
+    - Until every worker has this version, a fire that an older worker claimed can still run twice.
+    - The scheduling guide lists what `exclusive` guarantees and what it does not.
 
 ## [1.16.0] - 2026-12-25
 

@@ -347,7 +347,7 @@ The outcome of :meth:`SchedulerRegistry.trigger`.
 
 ``status`` is ``"completed"``, ``"failed"`` (``error`` holds the
 exception; a timeout is a ``TimeoutError``) or ``"skipped"`` (``reason``
-is ``"overlap"``, ``"locked"`` or ``"disabled"``, or ``"stopping"`` when
+is ``"overlap"``, ``"locked"``, ``"misfire"`` or ``"disabled"``, or ``"stopping"`` when
 shutdown began right after an ``exclusive`` run won its lock).
 
 ## Cron expressions, locks and clocks
@@ -420,10 +420,20 @@ The scheduler calls ``acquire(f"lauren:job:{name}:{fire_time_iso}", ttl=...)``
 before an exclusive run and skips the run (``JobSkipped(reason="locked")``)
 when it returns ``False``. The key names one fire time, so the claim is
 held until ``ttl`` runs out rather than released after the run: a worker
-that wakes late must not run the same fire again. ``ttl`` is the job's
-``timeout``, else ``min(period, 3600)`` seconds, so a crashed holder blocks
-nothing for long. ``release`` is called only when a claimed run never
-started (the scheduler was stopping).
+that gets to a fire late must not run it again. ``ttl`` is therefore longer than
+the time to the next fire, and at least an hour (for intervals under two
+seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+when its holder crashed. ``release`` is called only when a claimed run never
+started (the scheduler was stopping, or see below), and only within ``ttl``.
+
+The claim on a fire does not keep the *next* fire from starting on another
+worker while a long run is still going. A lock prevents that when it also has
+``async hold_running(key, *, ttl)``. The scheduler calls it with
+``f"lauren:job:{name}:running"`` before a run of a job with
+``max_instances=1``. It returns ``None`` when somebody else holds the key,
+and otherwise an object with ``async release()`` and a ``lost`` attribute;
+the lock keeps ``key`` until ``release()`` and lets it expire ``ttl`` seconds
+after a crash. Locks without the method work as before.
 
 #### `SchedulerLock.acquire`
 
@@ -465,6 +475,14 @@ def acquire(self, key: str, ttl: float) -> bool
 ```python
 def release(self, key: str) -> None
 ```
+
+#### `InMemorySchedulerLock.hold_running`
+
+```python
+def hold_running(self, key: str, ttl: float) -> Any
+```
+
+Hold ``key`` until its ``release()``; ``None`` when a run holds it already.
 
 ### `ManualClock`
 

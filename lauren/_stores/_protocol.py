@@ -30,6 +30,10 @@ class Store(Protocol):
     A backend may also define ``async def startup(self)`` and
     ``async def aclose(self)``; :class:`~lauren.stores.StoresModule` and
     ``SessionConfig(store=...)`` run them with the app's lifecycle.
+
+    Optional as well: ``async def expire_if_equal(self, key, expected, ttl) -> bool``
+    sets a new TTL only when the key holds ``expected``, atomically. ``Lock(renew=True)``
+    and ``@idempotent`` renew with it, and with ``get`` then ``expire`` without it.
     """
 
     async def get(self, key: str) -> bytes | None:
@@ -86,6 +90,20 @@ def check_ttl(ttl: float | None, *, allow_none: bool = True) -> float | None:
     return float(ttl)
 
 
+async def expire_if_equal(store: Store, key: str, expected: bytes, ttl: float) -> bool:
+    """Set a new TTL when ``key`` holds ``expected``; ``False`` when it does not.
+
+    Atomic when the store has an ``expire_if_equal`` of its own. Otherwise the key can
+    change hands between the two calls; the new holder's TTL is then replaced once.
+    """
+    atomic = getattr(store, "expire_if_equal", None)
+    if atomic is not None:
+        return bool(await atomic(key, expected, ttl))
+    if await store.get(key) != expected:
+        return False
+    return await store.expire(key, ttl)
+
+
 def check_key(key: str) -> str:
     """Reject non-string keys early (a common source of silent cache misses)."""
     if not isinstance(key, str):
@@ -109,4 +127,4 @@ def check_prefix(prefix: str) -> str:
     return prefix
 
 
-__all__ = ["Store", "check_key", "check_prefix", "check_ttl", "check_value"]
+__all__ = ["Store", "check_key", "check_prefix", "check_ttl", "check_value", "expire_if_equal"]
