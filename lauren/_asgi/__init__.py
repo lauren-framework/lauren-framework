@@ -1319,10 +1319,7 @@ class LaurenApp:
             self._signals = SignalBus(logger=self._logger)
             # Copy listeners from the default bus so module-level
             # ``@on`` decorators take effect.
-            default = get_default_bus()
-            for evt_type, fns in default._listeners.items():  # noqa: SLF001
-                for fn in fns:
-                    self._signals.on(evt_type)(fn)
+            self._signals._copy_from(get_default_bus())
         # Error envelope format. ``"default"`` emits lauren's classic
         # ``{"error": {"code", "message", "detail"}}`` shape; ``"rfc9457"``
         # emits RFC 9457 Problem Details and ``"rfc7807"`` the legacy
@@ -1905,7 +1902,7 @@ class LaurenApp:
         5. Await running ``@on_event`` handler tasks with what is left of the
            budget (or ``EventsModule``'s ``drain_timeout``), then cancel them —
            after jobs and services, so events they emit while stopping run.
-        6. Await async signal listeners started without waiting (``emit_sync``)
+        6. Await signal listeners nobody waits for (``background=True``, ``emit_sync``)
            with what is left of the budget, then cancel them.
         7. Invoke user-registered ``on_shutdown`` callbacks in reverse order.
         8. Run ``@pre_destruct`` hooks in reverse topological order.
@@ -2007,6 +2004,8 @@ class LaurenApp:
         await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         if self._lifecycle_state is not AppLifecycleState.FAILED:
             await self._transition(AppLifecycleState.STOPPED)
+            # Background listeners of that last event.
+            await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         for app in self._with_mounted():
             app._ws_open.closing = False  # a stopped app answers whoever still calls it, as for HTTP
         self._logger.log("Shutdown complete. Goodbye.", context="Shutdown")

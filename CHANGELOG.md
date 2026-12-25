@@ -56,6 +56,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Files answer a request for several ranges (`Range: bytes=0-99,200-299`) with a `206` `multipart/byteranges` response
   instead of the whole file, from `Response.file` and `StaticFilesModule`. The whole file is still sent when the parts
   would be at least as large, for more than 50 ranges, and for precompressed files (`docs/guides/file-responses.md`).
+- Signal listeners that do not hold up the response: `signals.on(event, background=True)` runs each call in a task of
+  its own. `app.shutdown()` waits for running calls within its `drain_timeout`; beyond `max_running` unfinished calls
+  (default 1000) further events are dropped for that listener, with a warning. `timeout=` limits a listener, in the
+  background or not. Listeners without these options work and cost what they did.
 
 ### Changed
 
