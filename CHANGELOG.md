@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   handlers as `bytes`, and `bytes`, `bytearray` or `memoryview` values in `conn.emit`, `conn.send_ack` or a returned
   ack are sent as attachments. `max_attachments=` (default 10) and `max_payload_bytes=` bound the attachments of one
   inbound packet; a client that exceeds them or breaks the binary framing is disconnected.
+- `await conn.call(event, *args, timeout=10.0)` on `SocketIOConnection` (`docs/guides/socketio.md`) emits a Socket.IO
+  event and returns the client's acknowledgement, binary values included. It works inside a handler, whose
+  connection otherwise handles one event at a time. `SocketIOCallTimeout` (a `TimeoutError`) is raised after
+  `timeout`, and `SocketIOCallError` at once when the client leaves, the app shuts down or too much is pending.
 - Socket.IO namespaces (`docs/guides/socketio.md`): `@socketio_controller(path, namespace="/admin")`. Controllers with
   the same path serve their namespaces over one connection. Each namespace a client joins has its own `sid`, `auth`
   payload (`conn.auth`, or `SocketIOAuth` in a guard), guards, interceptors, DI scope and `connect` / `disconnect`

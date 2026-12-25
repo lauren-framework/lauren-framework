@@ -628,6 +628,8 @@ class WebSocket(UrlAccess):
         self._read_scope: Any = None
         #: ``(code, reason)`` once the app asked the frame loop to end (see :meth:`_end`).
         self._ending: tuple[int, str] | None = None
+        #: Called when the server starts to end the connection (:meth:`_end`, :meth:`close`).
+        self._on_ending: Callable[[], None] | None = None
         #: The connection's ``WsConnectionContext`` (set by the runtime before ``@on_connect``).
         self._context: Any = None
         # Close code + reason are filled in by :meth:`close` or by
@@ -940,6 +942,8 @@ class WebSocket(UrlAccess):
             return
         self.close_code = code
         self.close_reason = reason
+        if self._on_ending is not None:
+            self._on_ending()
         try:
             await self._send_message(
                 {
@@ -955,6 +959,8 @@ class WebSocket(UrlAccess):
         """Ask the frame loop to close the connection: now, or after the frame it is handling."""
         if self._ending is None:
             self._ending = (code, reason)
+        if self._on_ending is not None:
+            self._on_ending()
         if self._read_scope is not None and not self._busy:
             self._read_scope.cancel()
 
