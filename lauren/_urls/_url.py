@@ -93,6 +93,16 @@ def join_root(root_path: str, path: str) -> str:
     return quote(root, safe=PATH_SAFE) + path
 
 
+def same_site_location(path: str, query: bytes) -> str:
+    """``Location`` of a redirect to an encoded ``path`` that came from the request.
+
+    Browsers read ``//name`` and ``/\\name`` as another host, so such a path must not
+    reach them: leading slashes become one, and ``path`` has to have ``\\`` encoded.
+    """
+    location = "/" + path.lstrip("/")
+    return f"{location}?{query.decode('latin-1')}" if query else location
+
+
 def format_value(value: Any) -> str:
     """Render a path or query value as text (booleans lower-case, enums by value)."""
     if isinstance(value, enum.Enum):

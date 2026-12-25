@@ -26,6 +26,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       second time; a 1.16.1 worker still answers retries at any host.
     - `scope=` works as before: its result alone decides who shares a key. If ids are only unique per tenant, add
       `ctx.request.host` to it.
+- Two redirects could lead to another site. `StaticFilesModule` at the prefix `/` answered
+  `//evil.example/..%2fdocs` with `Location: //evil.example/../docs/` if `docs` was a directory with an index file
+  (1.14.0 to 1.16.1); a prefix such as `/static` is not affected. `RoutingConfig(trailing_slash="redirect",
+  match_raw_path=True)` answered `/\evil.example/` with `Location: /\evil.example` (1.12.0 to 1.16.1). Now `Location`
+  starts with a single `/`, and a backslash is encoded. Until you can upgrade, pass `index=None` or use a prefix for the
+  files, and leave out one of the two routing options.
 
 ## [1.16.1] - 2026-12-25
 
