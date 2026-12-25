@@ -155,7 +155,7 @@ async def test_a_handler_longer_than_the_lease_keeps_its_key() -> None:
 async def test_a_failed_renewal_is_logged_and_tried_again(caplog: pytest.LogCaptureFixture) -> None:
     store = FaultyStore()
     store.failing = {"expire"}
-    async with app_for(Counter(seconds=0.5), store, lock_ttl=0.6) as client:
+    async with app_for(Counter(seconds=2.5), store, lock_ttl=3) as client:
         assert (await client.post("/x/", headers=KEY)).status_code == 200
     assert store.renewals >= 2
     assert "could not renew" in caplog.text

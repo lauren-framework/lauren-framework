@@ -122,13 +122,13 @@ class IdempotencyInterceptor:
         if scope == "":
             scope = None  # ``headers.get("x-user", "")``: a missing id names nobody
         caller: Caller | None = None
-        shared_digest = _sha256(f"\0{raw_key}")
         if scope is not None:
             digest = _sha256(f"{scope}\0{raw_key}")
         else:
             caller = caller_of(request)
-            # A header value has no NUL, so this is never the digest of an anonymous caller's key.
-            digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}") if caller.identity else shared_digest
+            # A header value has no NUL, so this is never the digest lauren 1.16 makes of a key. A
+            # worker with that version would replay the record to anybody.
+            digest = _sha256(f"\0caller\0{caller.identity}\0{raw_key}")
             if caller == ("", "") and context.handler_func in self._guarded:
                 self._warn_unknown_caller(context)
         record_key = f"rec:{digest}"
@@ -139,8 +139,8 @@ class IdempotencyInterceptor:
         replay = await self._replay(record_key, fingerprint, policy, caller)
         if replay is not None:
             return replay
-        if caller is not None and caller.identity:
-            await self._refuse_unknown_owner(f"rec:{shared_digest}", fingerprint, policy)
+        if caller is not None:
+            await self._refuse_unknown_owner(raw_key, fingerprint, policy)
         lock = Lock(self._store, digest, ttl=policy.lock_ttl, renew=True)
         if not await lock.acquire():
             raise ConflictError(
@@ -212,19 +212,15 @@ class IdempotencyInterceptor:
             ", ".join(CREDENTIAL_HEADERS),
         )
 
-    async def _refuse_unknown_owner(
-        self, record_key: str, fingerprint: str, policy: IdempotencyPolicy
-    ) -> None:
-        """Refuse a retry whose response lauren 1.16 or older stored, without recording the caller.
+    async def _refuse_unknown_owner(self, raw_key: str, fingerprint: str, policy: IdempotencyPolicy) -> None:
+        """Refuse a retry whose response lauren 1.16 or older stored: under one key for all callers.
 
         It may be this caller's, so the handler must not run again, or another's, so it
-        must not be replayed.
+        must not be replayed. Not needed any more once those records have expired.
         """
-        raw = await self._store.get(record_key)
-        if raw is not None:
-            _, header = decode_response(raw)
-            if "c" not in header and header.get("f") == fingerprint:
-                raise _caller_mismatch(policy)
+        raw = await self._store.get("rec:" + _sha256(f"\0{raw_key}"))
+        if raw is not None and decode_response(raw)[1].get("f") == fingerprint:
+            raise _caller_mismatch(policy)
 
     async def _replay(
         self, record_key: str, fingerprint: str, policy: IdempotencyPolicy, caller: Caller | None
@@ -240,11 +236,8 @@ class IdempotencyInterceptor:
                 code="idempotency_key_mismatch",
                 detail={"header": policy.header},
             )
-        if caller is not None:
-            # ``None``: stored by lauren 1.16 or older, nobody knows for whom.
-            owner = header.get("c")
-            if owner is None or (owner and owner != caller.cookies):
-                raise _caller_mismatch(policy)
+        if caller is not None and header["c"] and header["c"] != caller.cookies:
+            raise _caller_mismatch(policy)
         if header.get("n"):
             raise ConflictError(
                 f"a request with this {policy.header} was already processed, and its response cannot be "
