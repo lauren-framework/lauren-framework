@@ -640,7 +640,9 @@ class _NamespaceProtocol(SocketIOProtocol):
         self.heartbeat_interval = self.heartbeat_timeout = None
 
     def bind(self, ws: WebSocket) -> None:
-        ws.state.set(SocketIOAuth.name, ws._scope[_MEMBER_KEY].auth)
+        member: _NamespaceMember = ws._scope[_MEMBER_KEY]
+        member.ws = ws
+        ws.state.set(SocketIOAuth.name, member.auth)
 
     async def on_open(self, ws: WebSocket) -> None:
         member: _NamespaceMember = ws._scope[_MEMBER_KEY]
@@ -761,6 +763,17 @@ class _NamespaceSession:
             member.leave(1000)
         # SIO_ACK: dropped, as on an endpoint with one namespace.
 
+    async def finish(self, code: int, reason: str) -> None:
+        self._closed = True
+        joined = [member for member in self.members.values() if member.joined]
+        for member in self.members.values():
+            member.ending = (code, reason)
+            member.leave(code)
+        # One that is not joined yet has nothing to finish: it is turned away in silence, and
+        # the client tries again after the transport closed.
+        for member in joined:
+            await member.finished.wait()
+
     async def close(self, code: int, *, cancel: bool) -> None:
         self._closed = True
         self._decoder.reset()
@@ -770,6 +783,8 @@ class _NamespaceSession:
         for member in self.members.values():
             member.leave(code)
             if cancel:
+                if member.ws is not None and member.ending is not None:
+                    member.ws._end(*member.ending)  # it reports the policy's code, not its own
                 member.task.cancel()
             tasks.append(member.task)
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -799,6 +814,7 @@ class _NamespaceSession:
             await member.send({"type": "websocket.close", "code": 1011})
         finally:
             member.leave(1000)  # wakes a reader that waits for room in the queue
+            member.finished.set()
             del self.members[member.namespace]
             if not self._closed:
                 if member.rejoin is not None:
@@ -822,6 +838,7 @@ class _NamespaceMember:
         "session",
         "namespace",
         "auth",
+        "ws",
         "sid",
         "task",
         "joined",
@@ -829,6 +846,8 @@ class _NamespaceMember:
         "left",
         "refused",
         "rejoin",
+        "ending",
+        "finished",
         "_code",
         "_queue",
         "_room",
@@ -840,6 +859,8 @@ class _NamespaceMember:
         self.session = session
         self.namespace = namespace
         self.auth = auth
+        #: The gateway's virtual WebSocket, once the runtime has made it.
+        self.ws: WebSocket | None = None
         self.sid = secrets.token_urlsafe(16)
         #: The gateway accepted the client.
         self.joined = False
@@ -851,6 +872,10 @@ class _NamespaceMember:
         self.refused = False
         #: The ``auth`` of a CONNECT that arrived while this connection was ending.
         self.rejoin: dict[str, Any] | None = None
+        #: Close code and reason when the app shuts down.
+        self.ending: tuple[int, str] | None = None
+        #: The gateway has handled everything it was given.
+        self.finished = asyncio.Event()
         self._code = 1000
         self._queue: asyncio.Queue[_proto.SocketIOPacket | None] = asyncio.Queue()
         self._room = asyncio.Semaphore(_MAX_QUEUED_EVENTS)
@@ -882,8 +907,15 @@ class _NamespaceMember:
 
     async def receive(self) -> dict[str, Any]:
         packet = await self._queue.get()
+        ws = self.ws
+        if packet is None and self.ending is not None and ws is not None and not (self.left or ws._busy):
+            # The runtime ends the gateway as it ends any connection at shutdown: frames that
+            # are still running finish, then it closes, with the policy's code and reason.
+            ws._end(*self.ending)
+            await asyncio.Event().wait()  # cancelled by ``_end``
         if packet is None or self.left:
             self.left = True
+            self.finished.set()
             return {"type": "websocket.disconnect", "code": self._code}
         self._room.release()
         return {"type": "websocket.receive", "text": packet}
@@ -896,6 +928,7 @@ class _NamespaceMember:
             raise WebSocketDisconnect("the client has left the namespace", close_code=self._code)
         if message["type"] == "websocket.accept":
             if self.leaving:
+                self.left = True
                 raise WebSocketDisconnect("the client left before it was accepted", close_code=self._code)
             self.joined = True
             self.session.joined()
@@ -908,10 +941,14 @@ class _NamespaceMember:
         """The gateway ends the connection: tell the client, on a transport that stays open."""
         if self.left:
             return
-        client_left = self.leaving
+        client_left = self.leaving and self.ending is None
+        # At shutdown the client is told by the transport's close: after a DISCONNECT packet
+        # official clients do not reconnect.
+        shutdown = self.ws is not None and self.ws._ending is not None
         self.left = True
         self.leave(message["code"])
-        if self.refused or client_left or not self.transport_open:
+        self.finished.set()
+        if self.refused or client_left or shutdown or not self.transport_open:
             return
         if self.joined:
             packet = _proto.SocketIOPacket(type=_proto.SIO_DISCONNECT, namespace=self.namespace)

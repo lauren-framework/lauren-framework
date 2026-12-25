@@ -513,7 +513,7 @@ async def test_a_cancelled_server_task_ends_every_namespace() -> None:
         await _join(ws)
         await _join(ws, "/admin")
         session._server_task.cancel()
-        assert await _closed(ws) == 1000
+        assert await _closed(ws) == 1001
         with pytest.raises(asyncio.CancelledError):
             await session._server_task
         session._server_task = None

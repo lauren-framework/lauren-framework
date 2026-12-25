@@ -1373,7 +1373,8 @@ async def handle_websocket(
         json_encoder=app._json_encoder,
         connection=connection,
     )
-    app._ws_open.add(ws)
+    if member is None:  # else the transport is the one connection to end at shutdown
+        app._ws_open.add(ws)
     if host_params:
         ws.host_params = dict(host_params)
     if gateway.version is not None:
@@ -1932,6 +1933,9 @@ async def _serve_shared(
     and hands every other frame to the protocol's session. The session starts a gateway
     when the client asks for it, and each one runs through :func:`handle_websocket` in a
     task of its own, with its own guards, DI scope, hooks and request context.
+
+    When the app shuts down (``ws._ending``) the loop stops reading. The gateways finish
+    what was read, then the transport closes with the policy's code, once for all of them.
     """
     gateway, params, host_params = member
     shared = gateway.shared
@@ -1939,6 +1943,8 @@ async def _serve_shared(
     context = _CURRENT.get()
     if context is not None:
         context.route = context._prefix + gateway.path_template
+
+    transport = asyncio.current_task()
 
     async def serve(
         key: str,
@@ -1948,23 +1954,26 @@ async def _serve_shared(
     ) -> None:
         own = context.child("websocket") if context is not None else None
         if own is not None:
-            _CURRENT.set(own)  # this task's own copy: nothing to reset
+            own._token = _CURRENT.set(own)
         try:
-            await handle_websocket(
-                app,
-                gateways,
-                ws_router,
-                member_scope,
-                member_receive,
-                member_send,
-                global_ws_guards=global_ws_guards,
-                global_ws_interceptors=global_ws_interceptors,
-                connection=connection,
-                member=(shared.gateways[key], params, host_params),
-            )
+            with app._ws_open.carried_by(transport):
+                await handle_websocket(
+                    app,
+                    gateways,
+                    ws_router,
+                    member_scope,
+                    member_receive,
+                    member_send,
+                    global_ws_guards=global_ws_guards,
+                    global_ws_interceptors=global_ws_interceptors,
+                    connection=connection,
+                    member=(shared.gateways[key], params, host_params),
+                )
         finally:
-            if own is not None:
+            if own is not None and own._token is not None:
                 own._lease = None
+                _CURRENT.reset(own._token)
+                own._token = None
 
     ws = WebSocket(
         scope=scope,
@@ -1976,6 +1985,7 @@ async def _serve_shared(
         json_encoder=app._json_encoder,
         connection=connection,
     )
+    app._ws_open.add(ws)
     stop = asyncio.Event()
     session = shared.endpoint.connect(ws, serve, stop)
     ws._protocol = session
@@ -1997,46 +2007,50 @@ async def _serve_shared(
             heartbeat_task = asyncio.create_task(
                 _heartbeat_loop(ws, session, interval, session.heartbeat_timeout, stop)
             )
-        while ws.connected:
-            msg = await reader.next()
-            if msg is None:
-                break
-            if msg is _IDLE:
-                await ws.close(code=1001, reason="idle_timeout")
-                break
-            if msg.get("type") != "websocket.receive":
-                continue
-            if limits is not None:
-                verdict = await _check_limits(ws, gateway, limits, limiter, msg)
-                if verdict == _FRAME_DROPPED:
+        with anyio.CancelScope() as ws._read_scope:  # ``ws._end`` ends a loop waiting for its peer
+            while ws.connected and ws._ending is None:
+                msg = await reader.next()
+                if msg is None:
+                    break
+                if msg is _IDLE:
+                    await ws.close(code=1001, reason="idle_timeout")
+                    break
+                if msg.get("type") != "websocket.receive":
                     continue
-                if verdict == _FRAME_CLOSED:
-                    break
-            ws._busy = True  # a full gateway holds up the reader, so a late ack is not the peer's fault
-            try:
-                data, text = msg.get("bytes"), msg.get("text")
-                if data is not None:
-                    await session.feed(data)
-                elif text is not None:
-                    frame = session.decode(text)
-                    if isinstance(frame, InboundFrame):
-                        await session.feed(frame.raw)
-                    elif frame is not None:
-                        await _handle_control(ws, frame)
-            except WebSocketDisconnect:
-                raise
-            except Exception as exc:
-                if not ws.connected:  # closing failed because the peer was already gone
-                    _stdlib_logging.getLogger("lauren").debug(
-                        "WebSocket transport already gone", exc_info=True
+                if limits is not None:
+                    verdict = await _check_limits(ws, gateway, limits, limiter, msg)
+                    if verdict == _FRAME_DROPPED:
+                        continue
+                    if verdict == _FRAME_CLOSED:
+                        break
+                ws._busy = True  # a full gateway holds up the reader, so a late ack is not the peer's fault
+                try:
+                    data, text = msg.get("bytes"), msg.get("text")
+                    if data is not None:
+                        await session.feed(data)
+                    elif text is not None:
+                        frame = session.decode(text)
+                        if isinstance(frame, InboundFrame):
+                            await session.feed(frame.raw)
+                        elif frame is not None:
+                            await _handle_control(ws, frame)
+                except WebSocketDisconnect:
+                    raise
+                except Exception as exc:
+                    if not ws.connected:  # closing failed because the peer was already gone
+                        _stdlib_logging.getLogger("lauren").debug(
+                            "WebSocket transport already gone", exc_info=True
+                        )
+                        break
+                    _stdlib_logging.getLogger("lauren").exception("Error in a shared WebSocket connection")
+                    await _emit_error_frame(
+                        ws, WebSocketError("internal error", detail={"type": type(exc).__name__})
                     )
-                    break
-                _stdlib_logging.getLogger("lauren").exception("Error in a shared WebSocket connection")
-                await _emit_error_frame(
-                    ws, WebSocketError("internal error", detail={"type": type(exc).__name__})
-                )
-            finally:
-                ws._busy = False
+                finally:
+                    ws._busy = False
+        if ws._ending is not None and ws.connected:  # the app is shutting down
+            ws._busy = True  # nobody reads the peer's heartbeat acks any more
+            await session.finish(*ws._ending)
     except WebSocketDisconnect:
         pass  # the peer left; ``ws.close_code`` has its code
     except asyncio.CancelledError:
@@ -2050,9 +2064,10 @@ async def _serve_shared(
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
             if ws.connected:
+                closing = ws._ending or ((_CANCELLED_CLOSE_CODE, "") if cancelled else session.closing)
                 try:
                     async with asyncio.timeout(1.0):  # ``stop`` may mean that the peer does not read
-                        await ws.close(*session.closing)
+                        await ws.close(*closing)
                 except Exception:
                     _stdlib_logging.getLogger("lauren").debug(
                         "WebSocket transport already gone", exc_info=True

@@ -6400,6 +6400,10 @@ app = LaurenFactory.create(AppModule)
   an empty `conn.auth` and its guards run in the handshake, where `SocketIOAuth` is not
   set. With any other namespace on the path the server waits for the client's `CONNECT`,
   for `/` too; a client in no namespace for 45 seconds is closed with 1008.
+* At shutdown (`ws_shutdown=`) the transport is one connection: events already read are
+  handled, then it closes once with the policy's code and no `DISCONNECT` packet, so
+  clients reconnect. `WebSocketConnected` / `WebSocketClosed` and the metrics gauge count
+  one per joined namespace.
 
 JS client::
 

@@ -1060,7 +1060,7 @@ app = LaurenFactory.create(
 * With `WsConcurrency`, the frames that were already read finish too.
 * New upgrades are refused with a `503`, or a rejected handshake (`403`) on servers without the ASGI extension `websocket.http.response`.
 * `app.begin_draining()` alone only fails readiness: connections stay open and upgrades are accepted.
-* Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
+* Socket.IO and channel connections are included. Socket.IO clients see the transport close, without a `disconnect` packet, and reconnect by themselves. A connection with several [namespaces](socketio.md#namespaces) is one connection here: it closes once, after the handlers of every namespace finished. Mounted Lauren apps are included, each with its own `ws_shutdown=`.
 
 ### Servers that close the connections first
 

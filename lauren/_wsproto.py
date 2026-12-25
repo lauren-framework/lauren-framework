@@ -193,6 +193,13 @@ class SharedSession(Protocol):
     async def feed(self, raw: Any) -> None:
         """Hand one decoded text frame, or the ``bytes`` of a binary one, to its gateway."""
 
+    async def finish(self, code: int, reason: str) -> None:
+        """The app shuts down: let the gateways handle what was read; start none any more.
+
+        Returns when they have; each one then ends with ``code`` and ``reason``. The
+        client learns it from the transport, which the runtime closes next.
+        """
+
     async def close(self, code: int, *, cancel: bool) -> None:
         """The transport is gone: end every gateway's connection and wait until all have ended."""
 

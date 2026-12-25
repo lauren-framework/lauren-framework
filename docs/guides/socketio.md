@@ -196,6 +196,13 @@ A few things to know:
 * A client that is in no namespace for 45 seconds is disconnected (`1008`).
 * Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
   from the client until it catches up.
+* When the app [shuts down](websockets.md#when-the-app-shuts-down), the connection is told to end once. Events that
+  were already read are handled, then the WebSocket closes with the code of `ws_shutdown=`, and every namespace's
+  `"disconnect"` handler runs. No `disconnect` packet is sent, so official clients reconnect to all their namespaces.
+  A client that a guard is still deciding on is not let in.
+* The `WebSocketConnected` and `WebSocketClosed` signals, and the connection counts of
+  [`lauren.metrics`](metrics.md), count every joined namespace: a client in two namespaces is two connections, and
+  one that has joined none is not counted.
 
 ### Strict inheritance
 
