@@ -18,6 +18,11 @@ an old entry again.
 factory call. ``lock=True`` extends that across processes with a store
 lease; ``stale_ttl`` serves the previous value while one caller refreshes
 it in the background.
+
+**Outages.** A failing store makes reads a miss, and ``get_or_set`` and
+``@cache_response`` go on without storing: see :class:`StoreAttempt`.
+Explicit writes (``set``, ``delete``, ``invalidate_tags``) raise, since the
+caller has to know that the old data is still there.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ import secrets
 import time
 from typing import Any, Awaitable, Callable, Iterable
 
+from .._failure_log import FailureLog
 from .._stores._protocol import Store, check_key, check_ttl
 from ._codec import CacheCodec, JsonCacheCodec, TypeMismatch, compile_decoder
 from ._entry import Entry, decode_entry, encode_entry
@@ -51,6 +57,29 @@ _MISS: Any = object()
 
 class _LeaderCancelled(Exception):
     """The caller computing a value was cancelled; waiters retry."""
+
+
+class StoreAttempt:
+    """``with attempt:`` around store calls: an error is logged, noted in ``failed`` and not raised.
+
+    Only store calls belong inside, never the application's code.
+    """
+
+    __slots__ = ("failed", "_failures")
+
+    def __init__(self, failures: FailureLog) -> None:
+        self.failed = False
+        self._failures = failures
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, kind: Any, exc: BaseException | None, traceback: Any) -> bool:
+        if not isinstance(exc, Exception):
+            return False
+        self.failed = True
+        self._failures.error("the cache store failed; continuing without the cache", exc)
+        return True
 
 
 def check_tags(tags: Iterable[str]) -> tuple[str, ...]:
@@ -115,6 +144,7 @@ class Cache:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._decoders: dict[Any, Callable[[Any], Any]] = {}
         self._closed = False
+        self._failures = FailureLog()
 
     # -- properties --------------------------------------------------------
 
@@ -144,9 +174,14 @@ class Cache:
         """Return the cached value, or ``None`` on a miss.
 
         With ``type=`` the data is validated into that type (a model comes
-        back as a model); data that no longer validates is a miss.
+        back as a model); data that no longer validates is a miss, and so is
+        a store that fails (which is logged).
         """
-        found = await self._lookup(check_key(key), self._decoder(type), allow_stale=False)
+        check_key(key)
+        decode = self._decoder(type)
+        found = _MISS
+        with self.attempt():
+            found = await self._lookup(key, decode, allow_stale=False)
         return None if found is _MISS else found[0]
 
     async def set(
@@ -190,6 +225,7 @@ class Cache:
         themselves). ``stale_ttl`` keeps an expired entry for that many extra
         seconds: readers get it immediately while one caller refreshes it in
         the background (errors are logged, never raised to readers).
+        When the store fails, the value is computed and not stored.
         """
         check_key(key)
         seconds = self._resolve_ttl(ttl)
@@ -199,7 +235,10 @@ class Cache:
         tag_names = check_tags(tags)
         decode = self._decoder(type)
 
-        found = await self._lookup(key, decode, allow_stale=True)
+        attempt = self.attempt()
+        found = _MISS
+        with attempt:
+            found = await self._lookup(key, decode, allow_stale=True)
         if found is not _MISS:
             value, is_stale = found
             if is_stale:
@@ -220,7 +259,7 @@ class Cache:
         future: asyncio.Future[Any] = loop.create_future()
         self._inflight[flight] = future
         try:
-            value = await self._compute(key, factory, seconds, stale, tag_names, lock, decode)
+            value = await self._compute(key, factory, seconds, stale, tag_names, lock, decode, attempt)
         except Exception as exc:
             future.set_exception(exc)
             future.exception()  # retrieved: waiters re-raise it, no "never retrieved" warning
@@ -259,6 +298,10 @@ class Cache:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     # -- internals shared with response caching ------------------------------
+
+    def attempt(self) -> StoreAttempt:
+        """Store calls whose failure must not fail the request."""
+        return StoreAttempt(self._failures)
 
     def _resolve_ttl(self, ttl: float | None | _Default) -> float | None:
         if isinstance(ttl, _Default):
@@ -322,13 +365,15 @@ class Cache:
         """Store ``payload`` at ``store_key`` and return the entry written."""
         now = self._clock()
         soft = None if stale_ttl is None or ttl is None else now + ttl
-        store_ttl = None if ttl is None else ttl + (stale_ttl or 0.0)
-        await self._store.set(
-            store_key,
-            encode_entry(payload, written_at=now, gens=gens, soft_expiry=soft),
-            ttl=store_ttl,
+        entry = Entry(payload=payload, written_at=now, gens=dict(gens), soft_expiry=soft)
+        await self.store_entry(store_key, entry, ttl=None if ttl is None else ttl + (stale_ttl or 0.0))
+        return entry
+
+    async def store_entry(self, store_key: str, entry: Entry, *, ttl: float | None) -> None:
+        raw = encode_entry(
+            entry.payload, written_at=entry.written_at, gens=entry.gens, soft_expiry=entry.soft_expiry
         )
-        return Entry(payload=payload, written_at=now, gens=dict(gens), soft_expiry=soft)
+        await self._store.set(store_key, raw, ttl=ttl)
 
     async def _write(
         self,
@@ -364,26 +409,40 @@ class Cache:
         tags: tuple[str, ...],
         lock: bool,
         decode: Callable[[Any], Any],
+        attempt: StoreAttempt,
     ) -> Any:
+        """Compute the value and store it. After one failure the store is left alone.
+
+        A store that hangs is then waited for once, not once per call.
+        """
         acquired = False
         token = secrets.token_hex(16).encode("ascii")
         lock_key = f"lock:{key}"
-        if lock:
-            acquired = await self._store.set_if_absent(lock_key, token, ttl=self._lock_ttl)
-            if not acquired:
-                value, acquired = await self._wait_for_holder(key, decode, lock_key, token)
-                if value is not _MISS:
-                    return value
+        if lock and not attempt.failed:
+            value = _MISS
+            with attempt:
+                acquired = await self._store.set_if_absent(lock_key, token, ttl=self._lock_ttl)
+                if not acquired:
+                    value, acquired = await self._wait_for_holder(key, decode, lock_key, token)
+            if value is not _MISS:
+                return value
         try:
             # Generations are read *before* computing: an invalidation that
             # lands while the factory runs leaves the new entry already stale.
-            gens = await self.snapshot_generations(tags)
+            gens: dict[str, int] = {}
+            if not attempt.failed:
+                with attempt:
+                    gens = await self.snapshot_generations(tags)
             value = await _call(factory)
-            await self._write(f"val:{key}", value, ttl, stale_ttl, gens)
+            payload = self._codec.encode(value)
+            if not attempt.failed:
+                with attempt:
+                    await self.write_entry(f"val:{key}", payload, ttl=ttl, gens=gens, stale_ttl=stale_ttl)
             return value
         finally:
             if acquired:
-                await self._store.delete_if_equal(lock_key, token)
+                with attempt:  # a lease that stays expires by itself
+                    await self._store.delete_if_equal(lock_key, token)
 
     async def _wait_for_holder(
         self, key: str, decode: Callable[[Any], Any], lock_key: str, token: bytes

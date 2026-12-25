@@ -20,7 +20,7 @@ from typing import Any, Callable
 from ..types import CallHandler, ExecutionContext, Headers, MutableHeaders, Response
 from ._entry import Entry
 from ._policy import CachePolicy
-from ._service import Cache, check_tags
+from ._service import Cache, StoreAttempt, check_tags
 
 #: RFC 9110 §7.6.1 hop-by-hop headers — never stored, never replayed.
 HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -190,8 +190,11 @@ class ResponseCacheInterceptor:
             media_type=getattr(request, "_negotiated_media_type", None),
             api_version=getattr(context, "api_version", None),
         )
+        attempt = self._cache.attempt()
         if not (policy.respect_client_no_cache and client_requests_no_cache(request.headers)):
-            entry = await self._cache.read_entry(key)
+            entry = None
+            with attempt:
+                entry = await self._cache.read_entry(key)
             if entry is not None:
                 return self._replay(entry, policy)
         if request.method == "HEAD":
@@ -209,14 +212,14 @@ class ResponseCacheInterceptor:
                 return self._replay(shared, policy)
             # The leader's response was not storable (or it failed): it may be
             # specific to that request, so run the handler for this one.
-            response, _ = await self._run(context, call_handler, policy, key)
+            response, _ = await self._run(context, call_handler, policy, key, attempt)
             return response
 
         future: asyncio.Future[Entry | None] = loop.create_future()
         self._inflight[flight] = future
         stored: Entry | None = None
         try:
-            response, stored = await self._run(context, call_handler, policy, key)
+            response, stored = await self._run(context, call_handler, policy, key, attempt)
             return response
         finally:
             if self._inflight.get(flight) is future:
@@ -225,15 +228,29 @@ class ResponseCacheInterceptor:
                 future.set_result(stored)
 
     async def _run(
-        self, context: ExecutionContext, call_handler: CallHandler, policy: CachePolicy, key: str
+        self,
+        context: ExecutionContext,
+        call_handler: CallHandler,
+        policy: CachePolicy,
+        key: str,
+        attempt: StoreAttempt,
     ) -> tuple[Response, Entry | None]:
         tags = check_tags(policy.tags(context) if callable(policy.tags) else policy.tags)
-        gens = await self._cache.snapshot_generations(tags)
+        gens: dict[str, int] = {}
+        if not attempt.failed:
+            with attempt:
+                gens = await self._cache.snapshot_generations(tags)
         response = await call_handler.handle()
         entry: Entry | None = None
         negotiated = getattr(context.request, "_negotiated_media_type", None) is not None
         if is_storable(response, policy, negotiated=negotiated):
-            entry = await self._cache.write_entry(key, encode_response(response), ttl=policy.ttl, gens=gens)
+            # Requests that waited for this run get the entry even when it cannot be stored.
+            entry = Entry(
+                encode_response(response), written_at=self._cache.now(), gens=gens, soft_expiry=None
+            )
+            if not attempt.failed:
+                with attempt:
+                    await self._cache.store_entry(key, entry, ttl=policy.ttl)
         if policy.debug_header:
             response = response.with_header("x-cache", "MISS")
         return response, entry
