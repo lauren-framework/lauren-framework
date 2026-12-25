@@ -1788,6 +1788,8 @@ async def handle_websocket(
     # from outside it (an idle timeout, a missed heartbeat ack); otherwise the
     # plain ``await ws.receive()`` fast path stays.
     managed = idle_timeout is not None or heartbeat_timeout is not None
+    if managed and ws._send_lock is None:
+        ws._send_lock = asyncio.Lock()  # tells whether a handler is stuck, see ``ws._stuck``
     stop: asyncio.Event | None = asyncio.Event() if managed else None
     reader = _Reader(ws, stop, idle_timeout) if stop is not None else None
     heartbeat_task: asyncio.Task[None] | None = None
@@ -1814,7 +1816,7 @@ async def handle_websocket(
                         if received is None:
                             break
                         if received is _IDLE:
-                            await ws.close(code=1001, reason="idle_timeout")
+                            await ws._hang_up(1001, "idle_timeout")
                             break
                         msg = received
                     else:
@@ -1856,7 +1858,7 @@ async def handle_websocket(
             if runner is not None:
                 await runner.finish()
             try:
-                await ws.close(*ws._ending)
+                await ws._hang_up(*ws._ending)
             except Exception:
                 pass  # the transport is gone; the connection counts as closed
     except asyncio.CancelledError:
@@ -1880,7 +1882,7 @@ async def handle_websocket(
                 # a close frame so the client doesn't hang.
                 if ws.connected:
                     try:
-                        await ws.close(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
+                        await ws._hang_up(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
                     except Exception:
                         pass
             finally:
@@ -2010,7 +2012,7 @@ async def _serve_shared(
                 if msg is None:
                     break
                 if msg is _IDLE:
-                    await ws.close(code=1001, reason="idle_timeout")
+                    await ws._hang_up(1001, "idle_timeout")
                     break
                 if msg.get("type") != "websocket.receive":
                     continue
@@ -2063,8 +2065,7 @@ async def _serve_shared(
             if ws.connected:
                 closing = ws._ending or ((_CANCELLED_CLOSE_CODE, "") if cancelled else session.closing)
                 try:
-                    async with asyncio.timeout(1.0):  # ``stop`` may mean that the peer does not read
-                        await ws.close(*closing)
+                    await ws._hang_up(*closing)  # ``stop`` may mean that the peer does not read
                 except Exception:
                     _stdlib_logging.getLogger("lauren").debug(
                         "WebSocket transport already gone", exc_info=True
@@ -2184,7 +2185,15 @@ async def _heartbeat_loop(
             if frame is None or not ws.connected:
                 return
             ack.clear()
-            await ws.send_frame(frame)
+            try:
+                async with asyncio.timeout(timeout):
+                    await ws.send_frame(frame)
+            except TimeoutError:  # it takes nothing, whatever a handler is doing
+                ws._lost = True
+                await ws._abort(1001, "heartbeat_timeout")
+                if stop is not None:
+                    stop.set()
+                return
             if timeout is None:
                 continue
             try:
@@ -2192,7 +2201,7 @@ async def _heartbeat_loop(
             except asyncio.TimeoutError:
                 if not ws._busy:
                     ws._lost = True
-                    await ws.close(code=1001, reason="heartbeat_timeout")
+                    await ws._hang_up(1001, "heartbeat_timeout")
                     if stop is not None:
                         stop.set()
                     return
@@ -2408,12 +2417,12 @@ async def _check_limits(
         else:
             size = 0
         if size > cap:
-            await ws.close(code=1009, reason="message_too_big")
+            await ws._hang_up(1009, "message_too_big")
             return _FRAME_CLOSED
     if limiter is not None:
         verdict = limiter.consume()
         if verdict == RateLimiter.ABUSE:
-            await ws.close(code=1008, reason="rate_limited")
+            await ws._hang_up(1008, "rate_limited")
             return _FRAME_CLOSED
         if verdict == RateLimiter.REJECT:
             error = _coded_error(
@@ -2514,7 +2523,7 @@ async def _handle_control(ws: WebSocket, frame: ControlFrame) -> None:
         if ws._heartbeat_ack is not None:
             ws._heartbeat_ack.set()
     elif kind == "close":
-        await ws.close(code=1000)
+        await ws._hang_up(1000)
     # ``cancel`` frames only matter to a gateway that processes frames concurrently.
 
 
@@ -2628,7 +2637,7 @@ async def _dispatch_frame_core(
             await _send_reply(ws, gateway.protocol, frame, result)
     except _Denied as denied:
         if gateway.on_message_denied == "close":
-            await ws.close(code=1008, reason=str(denied.error.code))
+            await ws._hang_up(1008, str(denied.error.code))
         elif ref is not None and (compiled is None or compiled.reply_mode != "never"):
             await _send_error_reply(ws, gateway.protocol, frame, denied.error)
         else:
