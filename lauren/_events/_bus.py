@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from .._di.custom import OptionalDep
+from .._optional import loaded
 from ..background import _BG_TASKS_ATTR, BackgroundTasks
 from ..decorators import module
 from ..exceptions import (
@@ -829,6 +830,11 @@ def _make_publisher(
     )
 
 
+def _make_http_publisher(bus: EventBus, request: Request | None, frame: _Frame | None) -> EventPublisher:
+    """:func:`_make_publisher` for an app without WebSocket gateways."""
+    return _make_publisher(bus, request, None, frame)
+
+
 # ---------------------------------------------------------------------------
 # EventsModule (optional tuning)
 # ---------------------------------------------------------------------------
@@ -893,19 +899,24 @@ def install_events(graph: Any, container: DIContainer) -> EventBus:
 
     A binding the application registered itself for either token wins.
     """
-    from ..websockets import WebSocket
-
     options = _events_options(graph)
     bus = EventBus(max_depth=options.max_depth, drain_timeout=options.drain_timeout)
     if not container.has_provider(EventBus):
         container.register_value(EventBus, bus)
     if not container.has_provider(EventPublisher):
-        container.register_factory(
-            EventPublisher,
-            _make_publisher,
-            inject=(EventBus, OptionalDep(Request), OptionalDep(WebSocket), OptionalDep(_Frame)),
-            scope=Scope.REQUEST,
-        )
+        websockets = loaded("websockets")
+        if websockets is None:  # no gateway can exist: do not import the WebSocket layer for its type
+            factory: Callable[..., EventPublisher] = _make_http_publisher
+            inject: tuple[Any, ...] = (EventBus, OptionalDep(Request), OptionalDep(_Frame))
+        else:
+            factory = _make_publisher
+            inject = (
+                EventBus,
+                OptionalDep(Request),
+                OptionalDep(websockets.WebSocket),
+                OptionalDep(_Frame),
+            )
+        container.register_factory(EventPublisher, factory, inject=inject, scope=Scope.REQUEST)
     return bus
 
 

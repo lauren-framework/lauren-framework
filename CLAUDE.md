@@ -110,6 +110,7 @@ lauren/                      — framework package
 ├── _http/                   — HTTP caching & file delivery: validators + RFC 9110 §13.2.2 preconditions (`_validators`), `Cache-Control` directives (`_cache_control`), byte ranges (`_ranges`), RFC 6266/8187 dispositions (`_disposition`), `FileResponse` (`_file`), `request.preconditions` + 304/412 (`_conditional`), per-route policy compile + dispatch step (`_policy`)
 ├── _health/                 — health probes: @health_check marker, HealthRuntime (timeouts, single-flight, cache), indicators, HealthModule
 ├── _lifecycle/              — post_construct / pre_destruct machinery
+├── _optional.py             — factory hooks of optional subsystems, skipped until the subsystem is imported (keeps `import lauren` cheap; see `_LAZY_MODULES` in `__init__.py`)
 ├── _modules/                — module graph & visibility; `_routing.py` = routing-tree placements + effective module policies (Phase 1)
 ├── _modules/                — module graph & visibility; `configurable.py` = `ConfigurableModule` (dynamic modules), configured-module identity and diagnostics
 ├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
@@ -377,7 +378,8 @@ See `docs/concepts/extractors-vs-dependencies-vs-guards-vs-middlewares.md` for d
 2. Implement the smallest version that makes the test pass.
 3. Ensure the change is observable via startup validation — add a
    dedicated exception subclass if a misuse is possible.
-4. Update `lauren/__init__.py::__all__` if there's a new public name.
+4. Update `lauren/__init__.py::__all__` if there's a new public name. A name of an optional
+   subsystem goes in the `TYPE_CHECKING` block and `_LAZY_MODULES`, not in the eager imports.
 5. Update `README.md`, `llms.txt`, and `llms-full.txt` with the new
    surface. The two `llms*` files are read by AI agents and matter.
    Mark the canonical example ```` ```python run ```` (MkDocs pages:

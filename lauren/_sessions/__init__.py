@@ -15,16 +15,17 @@ layer without a cycle.
 
 from __future__ import annotations
 
-from typing import Any
+import importlib
+from typing import TYPE_CHECKING, Any
 
-from .._stores._lifecycle import adopt_store_lifecycle
-from ._adapters import StoreRevocationStore, StoreSessionStore
-from ._config import ResolvedSessionConfig, SessionConfig, resolve_session_config
-from ._engine import _SessionEngine
-from ._revocation import InMemoryRevocationStore, RevocationStore
-from ._serializer import JSONSessionSerializer, SessionSerializer
 from ._session import Session
-from ._store import InMemorySessionStore, SessionStore, SignedCookieSessionStore
+
+if TYPE_CHECKING:
+    from ._adapters import StoreRevocationStore, StoreSessionStore
+    from ._config import ResolvedSessionConfig, SessionConfig, resolve_session_config
+    from ._revocation import InMemoryRevocationStore, RevocationStore
+    from ._serializer import JSONSessionSerializer, SessionSerializer
+    from ._store import InMemorySessionStore, SessionStore, SignedCookieSessionStore
 
 __all__ = [
     "Session",
@@ -65,6 +66,11 @@ def configure_sessions(config: SessionConfig, container: Any) -> type:
     the same backend also serves as a ``StoresModule`` store.
     """
     from .._di.custom import use_value
+    from .._stores._lifecycle import adopt_store_lifecycle
+    from ._config import resolve_session_config
+    from ._engine import _SessionEngine
+    from ._revocation import RevocationStore
+    from ._store import SessionStore
 
     resolved = resolve_session_config(config)
     engine = _SessionEngine(resolved)
@@ -81,3 +87,30 @@ def configure_sessions(config: SessionConfig, container: Any) -> type:
             container.register_instance(RevocationStore, resolved.revocation)
         adopt_store_lifecycle(container, resolved.revocation)
     return _SessionEngine
+
+
+#: Public name -> submodule that defines it. The ASGI layer needs :class:`Session` for every
+#: app; the engine, the stores and the signer are for apps that enable sessions.
+_LAZY: dict[str, str] = {
+    "InMemoryRevocationStore": "_revocation",
+    "InMemorySessionStore": "_store",
+    "JSONSessionSerializer": "_serializer",
+    "ResolvedSessionConfig": "_config",
+    "RevocationStore": "_revocation",
+    "SessionConfig": "_config",
+    "SessionSerializer": "_serializer",
+    "SessionStore": "_store",
+    "SignedCookieSessionStore": "_store",
+    "StoreRevocationStore": "_adapters",
+    "StoreSessionStore": "_adapters",
+    "resolve_session_config": "_config",
+}
+
+
+def __getattr__(name: str) -> Any:
+    submodule = _LAZY.get(name)
+    if submodule is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{submodule}"), name)
+    globals()[name] = value
+    return value

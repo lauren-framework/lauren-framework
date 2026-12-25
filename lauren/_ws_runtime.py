@@ -47,6 +47,7 @@ from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_level
 from ._routing import RouteEntry, Router, raw_routing_path
 from ._routing._compose import describe_conflict
 from ._routing._converters import is_builtin_converter
+from ._modules._routing import register_policy_providers
 from .decorators import (
     USE_ENCODER,
     USE_EXCEPTION_HANDLERS,
@@ -631,7 +632,7 @@ def compile_gateways(
         policy_classes = list(class_guards + class_interceptors + connect_guards + connect_interceptors)
         for compiled_message in messages.values():
             policy_classes.extend(compiled_message.guards + compiled_message.interceptors)
-        _register_policy_providers(container, policy_classes)
+        register_policy_providers(container, policy_classes)
 
         compiled = CompiledGateway(
             controller_cls=cls,
@@ -815,24 +816,6 @@ def _denial_reason(app: Any, guard_cls: type) -> str:
             "deny_error of WebSocket guard %s failed; closing without a reason", guard_cls.__name__
         )
         return ""
-
-
-def _register_policy_providers(container: DIContainer, classes: Iterable[type]) -> None:
-    """Register guard and interceptor classes with the container.
-
-    A class named in ``@use_guards`` / ``@use_interceptors`` is auto-marked
-    ``@injectable`` (singleton) and registered without an owning module —
-    exactly what the HTTP compiler does for route guards.
-    """
-    from ._asgi import _ensure_injectable as _ensure_policy_injectable  # noqa: PLC0415
-
-    registered = {p.cls for p in container.all_providers()}
-    for policy_cls in classes:
-        if policy_cls in registered:
-            continue
-        _ensure_policy_injectable(policy_cls)
-        container.register(policy_cls)
-        registered.add(policy_cls)
 
 
 def _iter_ws_controllers(module_graph: Any) -> Iterable[type]:

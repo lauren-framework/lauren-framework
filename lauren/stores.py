@@ -33,7 +33,11 @@ A store registered through :class:`StoresModule` or passed to
 from __future__ import annotations
 
 from ._sessions._adapters import StoreRevocationStore, StoreSessionStore
-from ._stores import Lock, MemoryStore, PrefixedStore, Store, StoreRegistry, StoresModule, StoreToken
+from ._stores._lock import Lock
+from ._stores._memory import MemoryStore
+from ._stores._module import StoreRegistry, StoresModule, StoreToken
+from ._stores._prefixed import PrefixedStore
+from ._stores._protocol import Store
 
 __all__ = [
     "Lock",

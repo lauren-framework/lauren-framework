@@ -30,8 +30,10 @@ from typing import (
 from urllib.parse import parse_qsl, quote
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
+from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
+from ._http._disposition import content_disposition
 from ._http._validators import (
     CONDITIONAL_HEADERS,
     evaluate_conditions,
@@ -1536,7 +1538,6 @@ class Response:
 
         import anyio
 
-        from ._http._disposition import content_disposition
         from ._http._file import FileResponse
 
         file_path = os.fspath(path)
@@ -1763,8 +1764,6 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     import decimal
     import pathlib
     import uuid
-
-    from ._config._secret import REDACTED, is_secret
 
     # Pydantic v2 models
     if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):

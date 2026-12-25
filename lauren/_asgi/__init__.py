@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 from urllib.parse import quote
 
 import anyio.to_thread
@@ -19,17 +19,13 @@ import anyio.to_thread
 from .._typing import resolve_type_hints
 
 from .._arena import RequestArena
-from .._config._module import install_config
 from .._di import INJECTABLE_META, DIContainer, InjectableMeta
 from .._di._scope import finalize_scope
 from .._di._overrides import active_override_plan
 from .._di.custom import CustomProvider
-from .._commands._compile import CommandRegistry, compile_commands
+from .._commands._registry import CommandRegistry
 from .._discovery import DiscoveryIndex, build_discovery_index, registered_markers
 from .._events import EventBus, compile_events, install_events
-from .._scheduling._module import SchedulingRuntime, compile_scheduling, prepare_scheduling
-from .._health._module import compile_health, install_health
-from .._cache import compile_cache_routes, install_cache
 from .._http._file import FileResponse
 from .._http._policy import (
     compile_http_policies,
@@ -37,8 +33,22 @@ from .._http._policy import (
     parse_default_cache_control,
     require_if_match as _require_if_match,
 )
-from .._channels import install_channels
-from .._stores import install_stores
+from .._optional import (
+    PAGINATION_DEFAULTS as _PAGINATION_DEFAULTS,
+    build_pagination_plan as _build_pagination_plan,
+    compile_cache_routes,
+    compile_commands,
+    compile_health,
+    compile_scheduling,
+    install_cache,
+    install_channels,
+    install_config,
+    install_health,
+    install_stores,
+    is_paging_annotation as _is_paging_annotation,
+    prepare_scheduling,
+    resolve_pagination as _resolve_pagination,
+)
 from ..serialization import (
     _ACTIVE_FALLBACK,
     JSON_FALLBACK_POLICIES,
@@ -151,7 +161,6 @@ from .._asyncapi._runtime import (
     resolve_asyncapi as _resolve_asyncapi,
 )
 from ..asyncapi import AsyncAPIConfig
-from .._wsproto import WsLimits
 from .._discriminated import is_native_discriminated_union as _is_native_discriminated_union
 from ..streaming import (
     FORMAT_TO_MEDIA_TYPE,
@@ -180,22 +189,9 @@ from ..types import (
     Response,
     ServerInfo,
 )
-from .._sessions import (
-    Session as _SessionType,
-    SessionConfig,
-    configure_sessions,
-)
-from .._pagination import (
-    PageResponse as _PageResponse,
-    PaginationConfig,
-    ResolvedPagination,
-    build_plan as _build_pagination_plan,
-    is_paging_annotation as _is_paging_annotation,
-    resolve_app as _resolve_pagination,
-)
-from .._pagination._config import BUILTIN_DEFAULTS as _PAGINATION_DEFAULTS
+from .._sessions import Session as _SessionType, configure_sessions
+from .._pagination._base import PageResponse as _PageResponse
 from .._versioning._runtime import VersionRuntime
-from .._versioning._strategies import Versioning
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
 from .._urls._module import (
     build_route_table as _build_route_table,
@@ -204,11 +200,9 @@ from .._urls._module import (
     prepare_urls as _prepare_urls,
 )
 from .._urls._registry import UrlBuilder
-from .._urls._signing import UrlSigningConfig
 from .._urls._url import URL, parse_authority as _parse_authority
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
 from ._mounts import MountLifecycle as _MountLifecycle
-from .._plugins import AppOptions, LaurenPlugin, PluginRun, fold_options, run_plugins
 from ._lifetime import (
     AppLifetime,
     abandon as _abandon,
@@ -233,6 +227,15 @@ from ._contracts import (
     describe_responses,
 )
 from ..responses import RESULT_TYPES as _RESULT_TYPES
+
+if TYPE_CHECKING:
+    from .._pagination import PaginationConfig, ResolvedPagination
+    from .._plugins import AppOptions, LaurenPlugin, PluginRun
+    from .._scheduling._module import SchedulingRuntime
+    from .._sessions import SessionConfig
+    from .._urls._signing import UrlSigningConfig
+    from .._versioning._strategies import Versioning
+    from .._wsproto import WsLimits
 
 logger = logging.getLogger("lauren")
 
@@ -4316,12 +4319,16 @@ class LaurenFactory:
         for _own in ("root_module", "options", "plugins"):
             del _flat[_own]
         if options is not None:
+            from .._plugins import fold_options
+
             # ``options=`` is the same options as flat keyword arguments: re-enter with them.
             return LaurenFactory.create(
                 root_module, **fold_options(options, _flat).as_kwargs(), plugins=plugins
             )
         plugin_run: PluginRun | None = None
         if plugins:
+            from .._plugins import AppOptions, run_plugins
+
             plugin_run = run_plugins(plugins, root_module, AppOptions(**_flat))
             root_module = plugin_run.root_module
             global_middlewares = plugin_run.middlewares(global_middlewares)
@@ -4590,7 +4597,7 @@ class LaurenFactory:
 
         # Module-level policies (``@module(guards=[...], ...)``): registered exactly like
         # controller-level ones, so a class used at several levels binds once.
-        from .._ws_runtime import _register_policy_providers
+        from .._modules._routing import register_policy_providers as _register_policy_providers
 
         _register_policy_providers(container, graph.policy_classes())
 
@@ -4672,7 +4679,7 @@ class LaurenFactory:
         compiled_handlers: dict[tuple[str, str], CompiledHandler] = {}
         # Routes whose ``response_model=`` only documents (contract off).
         documentation_only_models: list[str] = []
-        from ..websockets import WS_CONTROLLER_META
+        from ..decorators import WS_CONTROLLER_META
 
         for ctrl_cls in graph.iter_controllers():
             # Skip classes that are ONLY WebSocket gateways — they're
@@ -5083,7 +5090,7 @@ class LaurenFactory:
         # provider registrations from the gateway compiler (e.g. a
         # gateway class that wasn't already in ``container``) still
         # make it into the DI graph before it's re-compiled below.
-        from .._ws_runtime import compile_gateways
+        from .._optional import compile_gateways
 
         # The WebSocket router accepts only the ``WEBSOCKET`` pseudo-verb — an
         # instance property, so nothing process-wide changes.

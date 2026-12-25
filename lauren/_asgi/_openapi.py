@@ -7,14 +7,13 @@ import re
 from collections.abc import Mapping
 from typing import Any, ForwardRef, get_origin
 
-from .._cache._policy import CACHE_RESPONSE_META
 from .._openapi._schema import _SchemaRegistry
 from .._pagination._openapi import contribute_openapi as _contribute_pagination
 from .._routing import ANY_METHOD
 from .._routing._converters import is_builtin_converter
 from .._schema._compiler import TypeCompiler, split_annotated, type_name
 from .._schema._params import ModelPlan
-from ..decorators import OPENAPI_SECURITY_META
+from ..decorators import CACHE_RESPONSE_META, OPENAPI_SECURITY_META
 from ..exceptions import OpenAPISchemaError
 from ..openapi import OpenAPIConfig, OpenAPIContext, OpenAPIDocument, OpenAPIIssue, RouteInfo
 from ..sse import EventStream
