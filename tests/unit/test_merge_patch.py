@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, NamedTuple, NewType, NotRequired, Ty
 
 import pydantic
 import pytest
+import typing_extensions
 
 from lauren import Discriminated, ExtractorError, MergePatch
 from lauren._schema._compiler import CompileError, TypeCompiler
@@ -547,7 +548,7 @@ class PlainSpot:
     zip_code: Annotated[str, pydantic.Field(alias="zip")] = "0"
 
 
-class PlainPrefs(TypedDict):
+class PlainPrefs(typing_extensions.TypedDict):  # what pydantic takes before Python 3.12
     theme: str
     font_size: NotRequired[Annotated[int, pydantic.Field(alias="fontSize")]]
 
