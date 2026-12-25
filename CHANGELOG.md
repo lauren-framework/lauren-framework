@@ -21,6 +21,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
+- `@interval` jobs with `exclusive=True` ran once per worker, because each worker counted from its own start. With a lock
+  that workers share, they now fire at the multiples of the interval since 1970-01-01 UTC, so each fire runs once
+  (`docs/guides/scheduling.md`). Jobs on the default in-memory lock, jobs without `exclusive` and `mode="fixed_delay"`
+  still count from the start. What apps with a shared lock notice, also with a single worker:
+    - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
+    - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
+      at 00:00 UTC.
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
   `produces=` route takes about half the CPU time for a browser's `Accept`, and the `compression` middleware itself about
   a sixth less. At most 256 results are kept for each, none for a header that comes only once or is longer than 256

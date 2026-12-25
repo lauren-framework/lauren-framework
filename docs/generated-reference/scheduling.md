@@ -121,6 +121,10 @@ Run the decorated singleton method every ``seconds``.
 ``mode="fixed_rate"`` fires on a grid anchored at startup (``READY``) plus
 ``initial_delay``, so the first run is ``initial_delay`` seconds after
 startup; ``"fixed_delay"`` waits ``seconds`` after each run completes.
+With ``exclusive=True`` and a lock that workers share, a ``"fixed_rate"``
+job fires at the multiples of ``seconds`` since 1970-01-01 UTC instead (a
+minute: at second 0), the first time ``initial_delay`` or more after
+startup, so that all workers have the same fires.
 ``seconds`` / ``initial_delay`` / ``timeout`` / ``jitter`` /
 ``misfire_grace`` take seconds or a :class:`~datetime.timedelta`. See
 :func:`cron` for the common options. Requires ``ScheduleModule.for_root()``.
@@ -421,8 +425,8 @@ before an exclusive run and skips the run (``JobSkipped(reason="locked")``)
 when it returns ``False``. The key names one fire time, so the claim is
 held until ``ttl`` runs out rather than released after the run: a worker
 that gets to a fire late must not run it again. ``ttl`` is therefore longer than
-the time to the next fire, and at least an hour (for intervals under two
-seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+the time to the next fire, and at least an hour (less for intervals under two
+seconds). A claim blocks no other fire, also
 when its holder crashed. ``release`` is called only when a claimed run never
 started (the scheduler was stopping, or see below), and only within ``ttl``.
 

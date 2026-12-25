@@ -213,7 +213,7 @@ Decorators:
 
 | Decorator | Semantics |
 |---|---|
-| `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)` | `"fixed_rate"` fires on a grid anchored at startup (`READY`) plus `initial_delay` — the first run is `initial_delay` seconds after startup; `"fixed_delay"` waits `seconds` after each run completes |
+| `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)` | `"fixed_rate"` fires on a grid anchored at startup (`READY`) plus `initial_delay` — the first run is `initial_delay` seconds after startup; `"fixed_delay"` waits `seconds` after each run completes. Exclusive jobs on a shared lock [fire at fixed times](#exclusive-intervals) |
 | `@cron(expression, *, tz=None, ...)` | Next fire computed in `tz` (default: the `ScheduleModule` time zone) |
 | `@run_once(delay=0, ...)` | Fires once, `delay` seconds after `READY` |
 
@@ -401,8 +401,7 @@ readiness signal for a service whose restarts are exhausted.
   hour, so a worker that gets to a fire late does not run it again. It blocks
   no other fire ([what is guaranteed](#what-exclusive-guarantees)). The default
   `InMemorySchedulerLock` is per process — the app logs one INFO line at
-  startup saying so. Cron jobs suit this best; interval grids differ per
-  worker.
+  startup saying so.
 * **A dedicated process**: serve HTTP with `ScheduleModule.for_root(enabled=False)`
   (or `LaurenFactory.create(..., scheduler=False, hosted_services=False)`) and
   run one scheduler process.
@@ -411,20 +410,36 @@ readiness signal for a service whose restarts are exhausted.
 
 ### What `exclusive` guarantees
 
-While all workers reach the same lock, a `@cron` fire runs at most once. That holds with any `jitter` and `timeout`, for
-a worker whose event loop was blocked or whose machine was suspended, after a restart, and for clocks up to five minutes
-apart. It does not hold in these cases:
+While all workers reach the same lock, one fire of a `@cron` or `@interval` job runs at most once. That holds with any
+`jitter` and `timeout`, for a worker whose event loop was blocked or whose machine was suspended, after a restart, and
+for clocks up to five minutes apart. It does not hold in these cases:
 
 * The shared store loses the claim, for example because it was restarted without its data or evicted the key.
 * The clocks of two workers differ by more than five minutes.
-* `@interval` and `@run_once` jobs count from the start of each worker, so every worker has its own fires. Only fires
-  that fall in the same second share a claim. For intervals under two seconds that claim lasts only for the `timeout`,
-  else the period.
+* `@run_once` jobs and intervals with `mode="fixed_delay"` count from the start or the last run of each worker, so every
+  worker has its own fires.
 
 At most once also means that a fire is lost when its worker crashes after claiming it; the next fire runs as usual. A
 fire that waited so long that its claim may have run out is skipped with `JobSkipped(reason="misfire")`. This happens
-with `overlap="queue"`, when the run before takes more than an hour and longer than the time to the next fire, to a
-`@run_once` job that is a week late, and once after a machine slept through more than 10,000 fires.
+with `overlap="queue"`, when the run before takes more than an hour (for intervals under two seconds: 1,000 fires) and
+longer than the time to the next fire, to a `@run_once` job that is a week late, and once after a machine slept through
+more than 10,000 fires.
+
+### Exclusive intervals
+
+An ordinary `@interval` job counts from the start of its worker. With `exclusive=True` and a shared lock, that would give
+every worker its own fires. Such a job therefore fires at fixed times: the multiples of its interval since 1970-01-01
+UTC. `seconds=60` fires at second 0 of every minute, `seconds=86400` at 00:00 UTC.
+
+* It does not run when a worker starts, but at the next of these times, at least `initial_delay` seconds later. A deploy
+  therefore causes no extra run. For work at the start of each worker, use a `@run_once` job.
+* An interval that does not divide a day, such as seven hours, keeps its length across midnight, so its times of day
+  shift. Use `@cron` for fixed times of day.
+* All exclusive jobs with the same interval fire together. Spread them with `jitter`.
+* When a deploy changes the interval, old workers keep the old times until they stop, and times that both have run once.
+  The first new fire can come sooner after the last old one than either interval.
+* With the default `InMemorySchedulerLock` there is no other worker to agree with, so the job counts from the start as
+  usual. The first run can thus come at another time in development than in production.
 
 ### A lock over a `Store`
 

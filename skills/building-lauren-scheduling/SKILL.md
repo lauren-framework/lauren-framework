@@ -128,6 +128,7 @@ StoresModule.for_root(default=shared)                # starts and closes the sto
 ScheduleModule.for_root(lock=StoreSchedulerLock(shared))
 ```
 
+Exclusive `@interval` jobs on a shared lock fire at the multiples of their interval since 1970 (UTC), not at startup.
 While a run is going (`max_instances=1`), no other worker starts the job's next fire; the lock is renewed until the run
 ends, so give jobs a `timeout`. A custom lock with only `acquire` / `release` claims single fires.
 

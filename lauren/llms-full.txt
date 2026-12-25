@@ -3465,7 +3465,10 @@ dependencies: `async with ctx.scope() as scope: db = await scope.resolve(DbSessi
 ### `@interval(seconds, *, initial_delay=0, mode="fixed_rate", ...)`, `@cron(expression, *, tz=None, ...)`, `@run_once(delay=0, ...)`
 
 - `@interval`: `"fixed_rate"` fires on a grid anchored at `READY + initial_delay`
-  (the first run is `initial_delay` seconds after startup); `"fixed_delay"`
+  (the first run is `initial_delay` seconds after startup), but with
+  `exclusive=True` on a shared lock (any but `InMemorySchedulerLock`) at the
+  multiples of `seconds` since 1970-01-01 UTC, the first one `initial_delay` or
+  more after startup, so workers share every fire and starts cause no run; `"fixed_delay"`
   waits `seconds` after each run completes. `@cron`: next fire computed in `tz`
   (default: the `ScheduleModule` timezone). `@run_once`: once, `delay` seconds
   after `READY`.
@@ -3561,7 +3564,8 @@ assert [d.day for d in islice(nightly.iter_from(friday_noon), 3)] == [26, 27, 28
 an `exclusive=True` job the scheduler acquires
 `"lauren:job:{name}:{fire_time_iso}"` with a `ttl` that ends after the
 next fire (at least an hour, plus 5 minutes for clocks that differ; `@run_once`:
-a week; intervals under 2 s: `timeout`, else the period); a lost race emits `JobSkipped(reason="locked")`. The claim
+a week; intervals under 2 s: 1000 fires, on the in-memory lock `timeout`, else
+the period); a lost race emits `JobSkipped(reason="locked")`. The claim
 is held until the TTL expires (not released after the run), so a late worker
 cannot re-run the fire. The in-memory default is per process (one INFO log at
 startup says so); share a `StoreSchedulerLock(store)` over a common `Store`

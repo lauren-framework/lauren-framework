@@ -26,8 +26,8 @@ class SchedulerLock(Protocol):
     when it returns ``False``. The key names one fire time, so the claim is
     held until ``ttl`` runs out rather than released after the run: a worker
     that gets to a fire late must not run it again. ``ttl`` is therefore longer than
-    the time to the next fire, and at least an hour (for intervals under two
-    seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+    the time to the next fire, and at least an hour (less for intervals under two
+    seconds). A claim blocks no other fire, also
     when its holder crashed. ``release`` is called only when a claimed run never
     started (the scheduler was stopping, or see below), and only within ``ttl``.
 

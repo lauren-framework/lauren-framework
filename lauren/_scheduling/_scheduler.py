@@ -27,7 +27,7 @@ from ._clock import Clock, wait_event_or_sleep
 from ._context import JobContext, bound_logger
 from ._cron import CronExpression, resolve_timezone
 from ._decorators import ScheduleMeta, _choice, _common, _number
-from ._lock import SchedulerLock
+from ._lock import InMemorySchedulerLock, SchedulerLock
 from ._threads import run_sync_abandonable
 
 if TYPE_CHECKING:
@@ -137,6 +137,30 @@ class _Queued:
                 waiter.set_exception(error)
 
 
+class EpochGrid:
+    """The multiples of a period since 1970-01-01 UTC: the same fire times on every worker.
+
+    Whole microseconds, so that workers agree on them exactly.
+    """
+
+    __slots__ = ("_step",)
+
+    _ZERO = datetime(1970, 1, 1, tzinfo=_UTC)
+
+    def __init__(self, period: float) -> None:
+        self._step = max(timedelta(microseconds=1), timedelta(seconds=period))
+
+    def at_or_before(self, moment: datetime) -> datetime:
+        return self._ZERO + (moment - self._ZERO) // self._step * self._step
+
+    def at_or_after(self, moment: datetime) -> datetime:
+        fire = self.at_or_before(moment)
+        return fire if fire == moment else fire + self._step
+
+    def next_after(self, moment: datetime) -> datetime:
+        return self.at_or_before(moment) + self._step
+
+
 class Job:
     """One schedule: static options, the call target and its running state."""
 
@@ -155,6 +179,7 @@ class Job:
         "period",
         "misfire_grace",
         "nominal",
+        "grid",
         "grid_anchor",
         "jitter_offset",
         "running",
@@ -198,6 +223,8 @@ class Job:
             meta.misfire_grace if meta.misfire_grace is not None else min(60.0, self.period or 60.0)
         )
         self.nominal: float | datetime | None = None
+        #: Set for an exclusive interval on a lock that workers share; else ``grid_anchor`` counts.
+        self.grid: EpochGrid | None = None
         self.grid_anchor = 0.0
         self.jitter_offset = 0.0
         self.running: set[asyncio.Task[JobRun]] = set()
@@ -223,8 +250,8 @@ class Job:
 
         Jitter, a late wake-up and a coalesced misfire end before the next fire; only a queued
         run can take longer. The claim on the fire lasts as long, plus ``_CLOCK_SKEW``. ``None``
-        for intervals under two seconds: the claim's key has whole seconds, so their fires can
-        share one, and it lasts ``lock_ttl``.
+        for intervals under two seconds that count from the start of the worker: the claim's key
+        has whole seconds, so their fires can share one, and it lasts ``lock_ttl``.
         """
         if self.meta.kind == "once":
             return _ONCE_CLAIM
@@ -234,8 +261,16 @@ class Job:
         else:
             gap = self.period or 0.0
             if gap < 2.0:
-                return None
+                if self.grid is None:
+                    return None
+                # Fewer claims to keep: a thousand fires instead of an hour.
+                return max(1000 * gap, gap + self.meta.jitter + self.misfire_grace)
         return max(_MIN_CLAIM, gap + self.meta.jitter + self.misfire_grace)
+
+    def fire_key(self, scheduled_at: datetime) -> str:
+        """The lock's key for one fire; whole seconds unless two fires can share one."""
+        precise = self.grid is not None and (self.period or 0.0) < 1.0
+        return f"lauren:job:{self.name}:{scheduled_at.isoformat(timespec='microseconds' if precise else 'seconds')}"
 
     def record(self, status: str, fired_at: datetime, duration: float, error: str | None) -> None:
         self.last_run_at = fired_at
@@ -352,6 +387,15 @@ class Scheduler:
                 },
             )
         self._jobs[job.name] = job
+        meta = job.meta
+        # The in-memory lock knows no other worker, so there is nobody to share a grid with.
+        if (
+            meta.exclusive
+            and meta.kind == "interval"
+            and meta.mode == "fixed_rate"
+            and not isinstance(self._lock, InMemorySchedulerLock)
+        ):
+            job.grid = EpochGrid(meta.seconds or 0.0)
         if self._firing:
             self._schedule_first(job, self._clock.monotonic(), self._now(), anchor=self._clock.monotonic())
             self._notify()
@@ -502,7 +546,9 @@ class Scheduler:
 
     def _schedule_first(self, job: Job, now_mono: float, now_wall: datetime, *, anchor: float) -> None:
         kind = job.meta.kind
-        if kind == "interval":
+        if job.grid is not None:
+            job.nominal = job.grid.at_or_after(now_wall + timedelta(seconds=job.meta.initial_delay))
+        elif kind == "interval":
             job.grid_anchor = anchor + job.meta.initial_delay
             job.nominal = job.grid_anchor
         elif kind == "once":
@@ -520,7 +566,10 @@ class Scheduler:
     def _advance(self, job: Job) -> None:
         """Move to the fire after the current nominal one."""
         kind = job.meta.kind
-        if kind == "interval":
+        if job.grid is not None:
+            assert isinstance(job.nominal, datetime)
+            job.nominal = job.grid.next_after(job.nominal)
+        elif kind == "interval":
             if job.meta.mode == "fixed_rate":
                 assert isinstance(job.nominal, float) and job.period is not None
                 job.nominal = job.nominal + job.period
@@ -537,7 +586,9 @@ class Scheduler:
     def _advance_past(self, job: Job, now_mono: float, now_wall: datetime) -> None:
         """Move to the first fire strictly after now (after a misfire)."""
         kind = job.meta.kind
-        if kind == "interval":
+        if job.grid is not None:
+            job.nominal = job.grid.next_after(now_wall)
+        elif kind == "interval":
             assert job.period is not None
             if job.meta.mode == "fixed_rate":
                 steps = math.floor((now_mono - job.grid_anchor) / job.period) + 1
@@ -556,6 +607,8 @@ class Scheduler:
         """The most recent nominal fire time at or before now (what a coalesced run stands for)."""
         nominal = job.nominal
         assert nominal is not None
+        if job.grid is not None:
+            return job.grid.at_or_before(now_wall).astimezone(job.tz)
         if job.meta.kind == "interval" and job.meta.mode == "fixed_rate":
             assert job.period is not None
             steps = max(math.floor((now_mono - job.grid_anchor) / job.period), 0)
@@ -677,7 +730,7 @@ class Scheduler:
 
     async def _claim(self, job: Job, scheduled_at: datetime, fired_at: datetime) -> tuple[str | None, Any]:
         """Claim one fire of an exclusive job: ``(why not, None)`` or ``(None, what the run holds)``."""
-        key = f"lauren:job:{job.name}:{scheduled_at.isoformat(timespec='seconds')}"
+        key = job.fire_key(scheduled_at)
         latest_start = job.latest_start(scheduled_at)
         if latest_start is not None and fired_at.timestamp() - scheduled_at.timestamp() > latest_start:
             return "misfire", None  # the claim of a worker that ran this fire may be gone by now
