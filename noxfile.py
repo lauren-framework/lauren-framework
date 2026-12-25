@@ -458,6 +458,17 @@ def docs_install(session: nox.Session) -> None:
 
 
 @nox.session(python=PRIMARY_PYTHON, reuse_venv=True)
+def reference(session: nox.Session) -> None:
+    """Regenerate docs/generated-reference/ from the docstrings.
+
+    ``nox -s reference -- --check`` only compares, as CI does.
+    """
+    lines = DOCS_REQUIREMENTS.read_text(encoding="utf-8").splitlines()
+    session.install(*(line for line in lines if line.startswith("griffe==")))
+    session.run("python", "scripts/generate_api_docs.py", *session.posargs)
+
+
+@nox.session(python=PRIMARY_PYTHON, reuse_venv=True)
 def docs(session: nox.Session) -> None:
     """Build the documentation site into ./site (strict mode).
 
@@ -470,9 +481,6 @@ def docs(session: nox.Session) -> None:
     unresolved snippet) as an error, matching CI.
     """
     session.install("-r", str(DOCS_REQUIREMENTS))
-    # griffe is already pulled in by mkdocstrings[python] in docs-requirements;
-    # this explicit install makes the requirement visible in the session log.
-    session.install("griffe")
     session.run("python", "scripts/generate_api_docs.py")
     session.run("python", "scripts/sync_doc_facts.py")
     args = session.posargs or ["--strict"]
@@ -486,7 +494,6 @@ def docs_serve(session: nox.Session) -> None:
     Also regenerates docs/generated-reference/ before starting the server.
     """
     session.install("-r", str(DOCS_REQUIREMENTS))
-    session.install("griffe")
     session.run("python", "scripts/generate_api_docs.py")
     session.run("mkdocs", "serve", *session.posargs)
 

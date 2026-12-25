@@ -92,6 +92,11 @@ matching its `##` headings, a single `_End of reference._` at the end, working
 `#anchor` links) and the generated fact regions — regenerate those with
 `python scripts/sync_doc_facts.py` instead of editing them by hand.
 
+`docs/generated-reference/` is written from the docstrings. After changing a
+docstring or signature that is listed there, run `nox -s reference` and commit
+the result; the `generated-reference` CI job fails otherwise. On a pull request
+it looks only at pages the pull request changes.
+
 ## 6. Code Style
 
 - Black-compatible formatting. No separate formatter required; the
