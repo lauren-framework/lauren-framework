@@ -14,12 +14,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ..decorators import CACHE_RESPONSE_META, _reject_bare_usage
+from ..decorators import CACHE_RESPONSE_META, IDEMPOTENT_META, _reject_bare_usage
 from ..exceptions import DecoratorUsageError
 from ..types import ExecutionContext
-
-#: Attribute holding an :class:`IdempotencyPolicy` on a handler function.
-IDEMPOTENT_META = "__lauren_idempotent__"
 
 #: Statuses ``@cache_response`` stores by default (RFC 9111 "heuristically
 #: cacheable" codes the handler returned, not raised).
@@ -244,17 +241,20 @@ def idempotent(
     """Make retries of an unsafe request with the same ``Idempotency-Key`` run the handler once.
 
     The first request with a key runs the handler and stores its response
-    (status < 500, not streamed) for ``ttl`` seconds; a retry with the same
-    key and the same payload replays it with ``Idempotent-Replayed: true``.
+    (status < 500) for ``ttl`` seconds; a retry with the same key and the
+    same payload replays it with ``Idempotent-Replayed: true``. A streamed
+    response is not stored: its retry answers ``409``
+    (``code="idempotency_response_not_stored"``) and does not run the handler.
     The same key while the first request still runs answers ``409``
     (``ConflictError``, ``Retry-After: 1``); with a different payload,
     ``422`` (``code="idempotency_key_mismatch"``). A missing header answers
     ``400`` when ``required``. A handler that raises stores nothing, so the
     retry runs again. ``scope(ctx)`` partitions keys (per user / tenant).
-    Without it, or when it returns ``None``, the ``Authorization`` header, an
-    API-key header and the session tell callers apart; a retry whose cookies
+    Without it, or when it returns ``None`` or ``""``, the ``Authorization``
+    header, an API-key header and the session tell callers apart; a retry whose cookies
     changed is refused with ``422`` (``code="idempotency_caller_mismatch"``).
-    ``lock_ttl`` bounds how long an in-flight request holds its key. Needs
+    The key stays held while the handler runs; after a crash it is free again
+    within ``lock_ttl`` seconds. Needs
     ``CacheModule`` (or a ``Cache`` provider) — checked at startup.
     """
     name = "idempotent"

@@ -7099,7 +7099,7 @@ with the same reason), `duplicate_store_name` (two `default=`, a name
 registered twice, or a `Store` provider already registered).
 `StoreRegistry.get(name="default")` raises `LookupError` for unknown names.
 
-### `Lock(store, name, *, ttl, wait=None, poll_interval=0.05)`
+### `Lock(store, name, *, ttl, wait=None, poll_interval=0.05, renew=False)`
 
 Async context manager over the key `"lock:<name>"`: acquired with
 `set_if_absent(token, ttl=ttl)` (random token), released with
@@ -7107,8 +7107,16 @@ Async context manager over the key `"lock:<name>"`: acquired with
 holder's lock. `await lock.acquire(wait=...)` returns a bool (`wait=None` / `0`
 tries once, otherwise retries with capped backoff); `async with` raises
 `TimeoutError` when it cannot acquire; `locked`, `key`, `release()`. The TTL
-is the lease — choose one longer than the critical section (no automatic
-extension).
+is the lease: without `renew` choose one longer than the critical section.
+`renew=True` extends it every `ttl / 3` until `release()` / the end of the
+block (no extra store call for shorter blocks), so a hung holder keeps the
+lock: limit its work with `asyncio.timeout()`. `lock.lost` (no store call)
+turns `True` when the lease ended early (store unreachable or event loop
+blocked for `ttl`, key dropped); the holder is not stopped, a warning is
+logged. Check it before a step that must not run twice. After the block it
+tells whether the lock was held to the end. A store may define the optional
+`async def expire_if_equal(key, expected, ttl) -> bool` (atomic; `MemoryStore`
+does) to renew in one step; other stores are renewed with `get` then `expire`.
 
 A distributed lock for another feature (for example a scheduler's
 single-runner lock with `acquire(key, *, ttl) -> bool` / `release(key)`) is
@@ -7250,22 +7258,28 @@ Retries of an unsafe request with the same key run the handler once
 |---|---|
 | No header, `required=True` | `400` `BadRequestError` (`code="idempotency_key_missing"`); a key over 255 characters → `code="idempotency_key_invalid"` |
 | No header, `required=False` | handler runs normally |
-| First request with key `K` | handler runs; its response (status < 500, not streamed, `Set-Cookie` dropped) is stored for `ttl` |
+| First request with key `K` | handler runs; its response (status < 500, `Set-Cookie` dropped) is stored for `ttl` |
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
 | Same `K`, same payload, not clearly the same caller | `422` (`code="idempotency_caller_mismatch"`) |
-| Handler raised | nothing stored — the retry runs again |
+| Same `K`, completed, but the response was streamed or the store rejected it | `409` (`code="idempotency_response_not_stored"`), the handler does not run |
+| Handler raised, answered 5xx or timed out | nothing stored — the retry runs again |
 
 The payload fingerprint is SHA-256 over method, route template, path, query
 and body. `scope(ctx)` partitions keys per user / tenant. Without it (or when
-it returns `None`) each value of `Authorization` / `X-API-Key` / `API-Key` /
+it returns `None` or `""`) each value of `Authorization` / `X-API-Key` / `API-Key` /
 `X-Auth-Token` / `X-Access-Token` and each server-side session has its own
 keys; with neither a session nor a bearer token a retry must also carry the
 same `Cookie` header. Requests that show no credentials count as one caller,
 so pass `scope` for client certificates, custom headers or query tokens, and
-when tokens are renewed between retries. `lock_ttl` bounds
-how long an in-flight request holds its key. Needs a `Cache` (same startup
+when tokens are renewed between retries. The key is claimed for `lock_ttl`
+(60 s) and the claim is renewed while the handler runs, so a crashed process
+frees it within `lock_ttl` and a retry then runs the handler again. A store
+error before the handler fails the request; after it, the response is still
+sent, the error is logged and, if nothing could be stored, retries get `409`
+until the claim expires. Several workers need a shared store. OpenAPI lists
+the header and the `400` / `409` / `422` answers. Needs a `Cache` (same startup
 check as `@cache_response`).
 
 ### Testing stores
@@ -7273,7 +7287,8 @@ check as `@cache_response`).
 `lauren.testing.store_contract.run_store_contract(make_store, *, advance=None,
 checks=None, concurrency=1000)` runs the normative contract (round-trip, TTL
 semantics and validation, `incr` atomicity under concurrency, `set_if_absent`
-exclusivity, `delete_if_equal`, namespaces, expiry) against fresh stores and
+exclusivity, `delete_if_equal`, `expire_if_equal`, namespaces, expiry, lock
+renewal) against fresh stores and
 raises `AssertionError` on the first violation. `advance(seconds)` moves the
 store's clock (sync or async; a networked backend may pass `asyncio.sleep`
 with short TTLs); without it the expiry check is skipped.

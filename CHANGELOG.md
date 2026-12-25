@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+
 ### Changed
 
 - `Accept` (on routes with `produces=`) and `Accept-Encoding` headers that repeat are parsed once. A small
@@ -25,7 +33,24 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - Without a session or bearer token, a retry with other cookies gets a `422` (`idempotency_caller_mismatch`).
     - Responses stored before the upgrade do not say whose they are. A retry of such a request gets the same `422` until
       the stored response expires (`ttl`, one day by default); the handler does not run a second time.
-    - `scope=` functions that return `None` are treated the same way. Before, all their callers shared one set of keys.
+    - `scope=` functions that return `None` or an empty string are treated the same way. Before, all their callers shared
+      one set of keys.
+    - While workers with 1.16.0 and this version share a store, routes without `scope=` behave like this. A 1.16.0
+      worker never sees what the new version stored: a retry that reaches it runs the handler again, and nobody gets
+      another caller's response from there. The same goes for a rollback. A new worker answers a retry of a request that a
+      1.16.0 worker finished with the `422` above. If the first request is still running on a worker with the other
+      version, the retry runs the handler at the same time. 1.16.0 workers still mix up callers among themselves, until
+      the last one is gone. Routes whose `scope=` returns an id work across both versions.
+
+### Fixed
+
+- `@idempotent`: a retry could run the handler again although the first request had finished or was still running. Now:
+    - A retry of a streamed response, or of one the store rejected, gets a `409` (`idempotency_response_not_stored`).
+      Before, the handler ran again.
+    - A handler that runs longer than `lock_ttl` keeps its key.
+    - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
+    - A time budget that runs out while the response is being stored no longer loses it.
+- OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
 
 ## [1.16.0] - 2026-12-25
 
