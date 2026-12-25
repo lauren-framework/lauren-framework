@@ -484,13 +484,15 @@ def _build_adapter(target: Any) -> "_ValidationAdapter | None":
             # ``target`` is only known at runtime, so the adapter's type argument has to
             # be spelled out -- inference from a dynamic value fails on pydantic >= 2.14.
             ta: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(target)
-            validate = ta.validate_python
+            validate: Any = ta.validate_python
             if has_strict_part(ta.core_schema):
 
-                def validate(data: Any) -> Any:
+                def by_origin(data: Any) -> Any:
                     if from_json.get():
                         return validate_decoded(data, ta.validate_python, ta.validate_json)
                     return ta.validate_python(data)
+
+                validate = by_origin
 
             adapter = _ValidationAdapter(
                 validate_fn=validate,
