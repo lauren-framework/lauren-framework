@@ -1983,6 +1983,7 @@ class LaurenApp:
         apps = self._with_mounted()
         for app in apps:
             app._ws_open.closing = app._streams_open.closing = True
+            app._ws_open.forget_clients()
         if draining or any(app._in_flight for app in apps):
             draining.append(asyncio.ensure_future(self.close_connections(timeout=drain_timeout)))
         elif self._channels is not None:
@@ -2056,6 +2057,7 @@ class LaurenApp:
             # Background listeners of that last event.
             await self._signals._drain(max(0.0, drain_timeout - (time.perf_counter() - shutdown_t0)))
         for app in self._with_mounted():
+            app._ws_open.forget_clients()  # those that left while the app was stopping
             app._ws_open.closing = app._streams_open.closing = (
                 False  # a stopped app answers whoever still calls it, as for HTTP
             )

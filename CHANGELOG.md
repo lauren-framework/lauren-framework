@@ -39,6 +39,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   startup.
   At shutdown the shared connection closes once, with the code of `ws_shutdown=`, and clients reconnect to all
   their namespaces.
+- Socket.IO connection state recovery (`docs/guides/socketio.md`), off by default:
+  `@socketio_controller(path, recovery=SocketIORecovery())`. A client that lost its connection for up to
+  `max_disconnection` seconds gets back its `sid`, state, rooms and the events it missed, and `conn.recovered` is
+  `True`. What is kept is limited by `max_events`, `max_bytes` and `max_sessions`, in one process. Guards run again, and
+  a client with other credentials, or one that would miss something, gets a plain new connection.
 - `concurrency_limit` in `lauren.middlewares` (`docs/guides/middlewares.md`): runs at most `max_in_flight` requests at
   once in a process, lets `max_queue` more wait in line for up to `queue_timeout` seconds, and answers the others with a
   `503` (`overloaded`) and `Retry-After`. A slot is held until the response is over, streams included. `key=` gives every
