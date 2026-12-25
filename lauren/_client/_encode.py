@@ -20,7 +20,7 @@ from types import UnionType
 from typing import Any, Union, get_args, get_origin
 from urllib.parse import urlencode
 
-from ..reflect._plan import ParamPlan, RoutePlan
+from ..reflect import ParamPlan, RoutePlan
 from ._wire import RawRequest
 
 #: ``{name}`` / ``{name:conv}`` / ``{*name}`` placeholders of a host or path template.

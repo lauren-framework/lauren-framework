@@ -59,6 +59,7 @@ from typing import (
     TypeVar,
 )
 
+from .decorators import WS_CONTROLLER_META
 from .exceptions import (
     DecoratorUsageError,
     LaurenError,
@@ -102,7 +103,6 @@ _NO_DATA: Any = object()
 # ---------------------------------------------------------------------------
 
 
-WS_CONTROLLER_META = "__lauren_ws_controller__"
 WS_ROUTE_META = "__lauren_ws_route__"
 WS_ON_CONNECT = "__lauren_ws_on_connect__"
 WS_ON_DISCONNECT = "__lauren_ws_on_disconnect__"
@@ -1027,10 +1027,12 @@ def _encode_json(data: Any, encoder: Any = None) -> str:
 
     Falls back to the process-wide active encoder when *encoder* is ``None``.
     """
-    from .serialization import get_active_encoder  # noqa: PLC0415
+    if encoder is None:
+        from .serialization import get_active_encoder  # noqa: PLC0415
 
-    _enc = encoder or get_active_encoder()
-    return _enc.encode_compact(data).decode("utf-8")
+        encoder = get_active_encoder()
+    text: str = encoder.encode_compact(data).decode("utf-8")
+    return text
 
 
 # ---------------------------------------------------------------------------

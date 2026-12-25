@@ -17,14 +17,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..reflect._plan import (
-    BodyPlan,
-    ParamPlan,
-    ResultPlan,
-    RoutePlan,
-    WireField,
-    plan_from_handler,
-)
+# The package before its submodule: one import-lock order for every thread.
+from ..reflect import BodyPlan, ParamPlan, ResultPlan, RoutePlan, WireField
+from ..reflect._plan import plan_from_handler
 from ..responses import Accepted, Created, NoContent, Ok
 
 CONTRACT_VERSION = 1

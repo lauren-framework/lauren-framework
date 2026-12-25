@@ -36,17 +36,19 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Mapping, Sequence
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from . import context as _context
 from .decorators import ROUTE_META, controller, module
 from .exceptions import LifecycleViolationError, OpenAPISchemaError
 from ._openapi._runtime import UNSET as _OPENAPI_UNSET
-from ._plugins import AppOptions, LaurenPlugin, fold_options
 from .openapi import OpenAPIConfig
 from .signals import AppLifecycleState
 from ._urls._module import APP_ROUTES_FLAG
 from .types import AppState
+
+if TYPE_CHECKING:
+    from ._plugins import AppOptions, LaurenPlugin
 
 
 class Lauren:
@@ -92,6 +94,8 @@ class Lauren:
         (``/openapi.json``, ``/docs``, ``/redoc``, as in FastAPI); pass ``None``
         for any of ``openapi_url`` / ``docs_url`` / ``redoc_url`` to disable it.
         """
+        from ._plugins import fold_options
+
         opts = fold_options(options, option_kwargs)
         legacy = {
             "title": title,

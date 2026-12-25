@@ -18,7 +18,7 @@ Merge rules (one per concern; the full table is in ``docs/guides/module-routing.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +30,24 @@ from ..exceptions import StartupError
 
 #: A metadata level for :func:`lauren._metadata.merge_metadata_levels`: ``(label, values, keys)``.
 MetadataLevel = tuple[str, Mapping[str, Any], Mapping[str, Any]]
+
+
+def register_policy_providers(container: Any, classes: Iterable[type]) -> None:
+    """Register guard and interceptor classes with the container.
+
+    A class named in ``@use_guards`` / ``@use_interceptors`` is auto-marked
+    ``@injectable`` (singleton) and registered without an owning module —
+    exactly what the HTTP compiler does for route guards.
+    """
+    from .._asgi import _ensure_injectable  # ``_asgi`` imports this module
+
+    registered = {p.cls for p in container.all_providers()}
+    for policy_cls in classes:
+        if policy_cls in registered:
+            continue
+        _ensure_injectable(policy_cls)
+        container.register(policy_cls)
+        registered.add(policy_cls)
 
 
 def join_prefix(*parts: str) -> str:

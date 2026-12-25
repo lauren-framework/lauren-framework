@@ -114,6 +114,7 @@ Without a declaration, a route accepts what its body parameters understand:
 | Body parameter | Accepted | Checked |
 |---|---|---|
 | `Json[T]`, an implicit model, `Discriminated[...]` | `application/json`, `application/*+json` | under `strict_content_type` |
+| [`MergePatch[T]`](merge-patch.md) | `application/merge-patch+json`, `application/json` | always |
 | `Form[T]` without file fields (scalar/list/optional/model) | `application/x-www-form-urlencoded`, `multipart/form-data` | always |
 | `Form[Model]` with any file field; `UploadFile` / `list[UploadFile]` (also optional) | `multipart/form-data` | always, even for defaulted files |
 | `Form[FormData]` without another file binding | `application/x-www-form-urlencoded` (text), `multipart/form-data` (text/files) | always |
@@ -129,7 +130,8 @@ a route's own `consumes=` wins. A 415 lists what is supported in
 A `Json[T]` parameter decodes the body with the codec of its `Content-Type`, so
 `consumes=["application/merge-patch+json"]` just works (every `+json` type uses
 the JSON codec) and `consumes=["application/msgpack"]` needs the MessagePack
-codec. A media type no codec serves fails at startup
+codec. To *apply* a merge patch to an existing object, use
+[`MergePatch[T]`](merge-patch.md) instead of `Json[T]`. A media type no codec serves fails at startup
 (`StartupError`, `reason="codec_not_registered"`) — raw `Bytes` routes can
 name any type.
 

@@ -87,13 +87,14 @@ For a complete reference intended for LLM ingestion, see the top-level
 
 from __future__ import annotations
 
-from . import docs, logging, serialization, signals
+from typing import TYPE_CHECKING, Any
+
+from . import logging, serialization, signals
 from .background import BackgroundTasks, TaskHandle
 from ._app import Lauren
 from ._deadline import Deadline
 from ._arena import RequestAllocation, RequestArena
 from ._asgi import LaurenApp, LaurenFactory
-from .commands import CommandContext, CommandResult, Opt, command
 from .context import ApplicationContext, OperationScope
 from .observability import ObservabilityConfig, RequestContext, TraceContext, current_context, require_context
 from .events import EmitResult, EventBus, EventContext, EventPublisher, on_event
@@ -112,7 +113,6 @@ from ._routing import Router, RouteEntry
 from .codecs import Codec, JsonCodec, MsgpackCodec
 
 from .routing import PathConverter, Route, RouterModule, RoutingConfig
-from .asyncapi import AsyncAPIConfig
 from .openapi import OpenAPIConfig
 from .serialization import (
     JSONEncoder,
@@ -223,6 +223,7 @@ from .extractors import (
     Header,
     HeaderField,
     Json,
+    MergePatch,
     Path,
     HostParam,
     PathField,
@@ -275,127 +276,8 @@ from .streaming import (
     StreamReader,
     StreamingResponse,
 )
-from .socketio import (
-    SocketIOConnection,
-    SocketIOProtocol,
-    on_socketio_event,
-    socketio_controller,
-)
-from .websockets import (
-    BroadcastGroup,
-    InboundFrame,
-    JsonEnvelopeProtocol,
-    RawTextProtocol,
-    WebSocket,
-    WebSocketDisconnect,
-    WebSocketError,
-    WebSocketRouteNotFoundError,
-    WebSocketValidationError,
-    WsConcurrency,
-    WsLimits,
-    WsProtocol,
-    WsReply,
-    emits,
-    on_connect,
-    on_disconnect,
-    on_error,
-    on_message,
-    ws_controller,
-)
-from . import reflect  # noqa: F401
-from .reflect import (
-    # context types
-    WsConnectionContext,
-    WsMessageContext,
-    WsUpgradeRequest,
-    # cross-cutting readers
-    reflect_guards,
-    reflect_interceptors,
-    reflect_middlewares,
-    reflect_all,
-    ReflectedMeta,
-    # static class readers
-    reflect_controller,
-    reflect_module,
-    reflect_injectable,
-    reflect_ws_controller,
-    reflect_routes,
-    reflect_ws_messages,
-    reflect_exception_handlers,
-    get_controller_metadata,
-    get_module_metadata,
-    # user metadata + encoder
-    reflect_user_metadata,
-    reflect_encoder,
-    # app-level readers
-    AppManifest,
-    describe_app,
-    get_all_routes,
-    get_all_ws_gateways,
-    get_route_metadata,
-    # result types
-    ReflectedResponse,
-    ReflectedRoute,
-    ReflectedWsMessage,
-    ReflectedController,
-    ReflectedModule,
-    ReflectedWsGateway,
-    ReflectedError,
-    # error catalog
-    error_catalog,
-)
-from ._staticfiles import StaticFilesModule
-from .plugins import AppBuilder, AppOptions, ConfigurableModule, LaurenPlugin, ModuleParts
 from ._http._early_hints import Link, early_hints
-from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
-from .health import HealthModule
 from .responses import Accepted, Created, NoContent, Ok, Status
-from .pagination import (
-    CursorPage,
-    CursorPagination,
-    OffsetPagination,
-    Page,
-    PageNumberPagination,
-    PaginationConfig,
-    paginate_sequence,
-)
-from .config import ConfigModule, Secret
-from .urls import URL, ProxyConfig, UrlBuilder, UrlSigningConfig, ValidSignature
-from .scheduling import (
-    CronExpression,
-    JobContext,
-    ScheduleModule,
-    SchedulerLock,
-    SchedulerRegistry,
-    ServiceContext,
-    cron,
-    hosted_service,
-    interval,
-    run_once,
-)
-from .cache import Cache, CacheModule, cache_response, idempotent
-from .channels import (
-    ChannelMessage,
-    Channels,
-    ChannelsModule,
-    HistoryConfig,
-    InMemoryPubSub,
-    Presence,
-    PresenceConfig,
-    PubSub,
-    TopicPolicy,
-)
-from .stores import Lock, MemoryStore, Store, StoreRegistry, StoresModule
-from .sessions import (
-    InMemoryRevocationStore,
-    InMemorySessionStore,
-    RevocationStore,
-    Session,
-    SessionConfig,
-    SessionSerializer,
-    SessionStore,
-    SignedCookieSessionStore,
-)
 from .types import (
     AppState,
     CallHandler,
@@ -419,14 +301,133 @@ from .types import (
     State,
 )
 from .validation import ValidationIssue, ValidationPolicy, validation_config
-from .versioning import VERSION_NEUTRAL, ApiVersion, Deprecation, Versioning, deprecated, version
 
-try:
-    from importlib.metadata import PackageNotFoundError, version as _pkg_version
+if TYPE_CHECKING:
+    # Loaded on first use (see ``_LAZY`` below); spelled out here for type checkers and IDEs.
+    from . import docs, reflect  # noqa: F401
 
-    __version__: str = _pkg_version("lauren")
-except PackageNotFoundError:  # editable install without a tag
-    __version__ = "0.0.0+unknown"
+    __version__: str
+    from .commands import CommandContext, CommandResult, Opt, command
+    from .asyncapi import AsyncAPIConfig
+    from .socketio import (
+        SocketIOConnection,
+        SocketIOProtocol,
+        on_socketio_event,
+        socketio_controller,
+    )
+    from .websockets import (
+        BroadcastGroup,
+        InboundFrame,
+        JsonEnvelopeProtocol,
+        RawTextProtocol,
+        WebSocket,
+        WebSocketDisconnect,
+        WebSocketError,
+        WebSocketRouteNotFoundError,
+        WebSocketValidationError,
+        WsConcurrency,
+        WsLimits,
+        WsProtocol,
+        WsReply,
+        emits,
+        on_connect,
+        on_disconnect,
+        on_error,
+        on_message,
+        ws_controller,
+    )
+    from .reflect import (
+        # context types
+        WsConnectionContext,
+        WsMessageContext,
+        WsUpgradeRequest,
+        # cross-cutting readers
+        reflect_guards,
+        reflect_interceptors,
+        reflect_middlewares,
+        reflect_all,
+        ReflectedMeta,
+        # static class readers
+        reflect_controller,
+        reflect_module,
+        reflect_injectable,
+        reflect_ws_controller,
+        reflect_routes,
+        reflect_ws_messages,
+        reflect_exception_handlers,
+        get_controller_metadata,
+        get_module_metadata,
+        # user metadata + encoder
+        reflect_user_metadata,
+        reflect_encoder,
+        # app-level readers
+        AppManifest,
+        describe_app,
+        get_all_routes,
+        get_all_ws_gateways,
+        get_route_metadata,
+        # result types
+        ReflectedResponse,
+        ReflectedRoute,
+        ReflectedWsMessage,
+        ReflectedController,
+        ReflectedModule,
+        ReflectedWsGateway,
+        ReflectedError,
+        # error catalog
+        error_catalog,
+    )
+    from ._staticfiles import StaticFilesModule
+    from .plugins import AppBuilder, AppOptions, ConfigurableModule, LaurenPlugin, ModuleParts
+    from .http_caching import FileResponse, IfMatch, cache_control, etag, require_if_match
+    from .health import HealthModule
+    from .pagination import (
+        CursorPage,
+        CursorPagination,
+        OffsetPagination,
+        Page,
+        PageNumberPagination,
+        PaginationConfig,
+        paginate_sequence,
+    )
+    from .config import ConfigModule, Secret
+    from .scheduling import (
+        CronExpression,
+        JobContext,
+        ScheduleModule,
+        SchedulerLock,
+        SchedulerRegistry,
+        ServiceContext,
+        cron,
+        hosted_service,
+        interval,
+        run_once,
+    )
+    from .cache import Cache, CacheModule, cache_response, idempotent
+    from .channels import (
+        ChannelMessage,
+        Channels,
+        ChannelsModule,
+        HistoryConfig,
+        InMemoryPubSub,
+        Presence,
+        PresenceConfig,
+        PubSub,
+        TopicPolicy,
+    )
+    from .stores import Lock, MemoryStore, Store, StoreRegistry, StoresModule
+    from .sessions import (
+        InMemoryRevocationStore,
+        InMemorySessionStore,
+        RevocationStore,
+        Session,
+        SessionConfig,
+        SessionSerializer,
+        SessionStore,
+        SignedCookieSessionStore,
+    )
+    from .urls import URL, ProxyConfig, UrlBuilder, UrlSigningConfig, ValidSignature
+    from .versioning import VERSION_NEUTRAL, ApiVersion, Deprecation, Versioning, deprecated, version
 
 __all__ = [
     # background tasks
@@ -656,6 +657,7 @@ __all__ = [
     "Header",
     "Cookie",
     "Json",
+    "MergePatch",
     "Form",
     "FormField",
     "UploadField",
@@ -819,3 +821,92 @@ __all__ = [
     "DestructTimeoutError",
     "DrainTimeoutError",
 ]
+
+#: Subsystem module -> the public names it provides. ``import lauren`` leaves these modules
+#: alone; the first access to one of the names (or a direct import) loads the module.
+_LAZY_MODULES: dict[str, str] = {
+    "_staticfiles": "StaticFilesModule",
+    "asyncapi": "AsyncAPIConfig",
+    "cache": "Cache CacheModule cache_response idempotent",
+    "channels": (
+        "ChannelMessage Channels ChannelsModule HistoryConfig InMemoryPubSub Presence "
+        "PresenceConfig PubSub TopicPolicy"
+    ),
+    "commands": "CommandContext CommandResult Opt command",
+    "config": "ConfigModule Secret",
+    "health": "HealthModule",
+    "http_caching": "FileResponse IfMatch cache_control etag require_if_match",
+    "pagination": (
+        "CursorPage CursorPagination OffsetPagination Page PageNumberPagination PaginationConfig "
+        "paginate_sequence"
+    ),
+    "plugins": "AppBuilder AppOptions ConfigurableModule LaurenPlugin ModuleParts",
+    "reflect": (
+        "AppManifest ReflectedController ReflectedError ReflectedMeta ReflectedModule "
+        "ReflectedResponse ReflectedRoute ReflectedWsGateway ReflectedWsMessage WsConnectionContext "
+        "WsMessageContext WsUpgradeRequest describe_app error_catalog get_all_routes "
+        "get_all_ws_gateways get_controller_metadata get_module_metadata get_route_metadata "
+        "reflect_all reflect_controller reflect_encoder reflect_exception_handlers reflect_guards "
+        "reflect_injectable reflect_interceptors reflect_middlewares reflect_module reflect_routes "
+        "reflect_user_metadata reflect_ws_controller reflect_ws_messages"
+    ),
+    "scheduling": (
+        "CronExpression JobContext ScheduleModule SchedulerLock SchedulerRegistry ServiceContext "
+        "cron hosted_service interval run_once"
+    ),
+    "sessions": (
+        "InMemoryRevocationStore InMemorySessionStore RevocationStore Session SessionConfig "
+        "SessionSerializer SessionStore SignedCookieSessionStore"
+    ),
+    "socketio": "SocketIOConnection SocketIOProtocol on_socketio_event socketio_controller",
+    "stores": "Lock MemoryStore Store StoreRegistry StoresModule",
+    "urls": "ProxyConfig URL UrlBuilder UrlSigningConfig ValidSignature",
+    "versioning": "ApiVersion Deprecation VERSION_NEUTRAL Versioning deprecated version",
+    "websockets": (
+        "BroadcastGroup InboundFrame JsonEnvelopeProtocol RawTextProtocol WebSocket "
+        "WebSocketDisconnect WebSocketError WebSocketRouteNotFoundError WebSocketValidationError "
+        "WsConcurrency WsLimits WsProtocol WsReply emits on_connect on_disconnect on_error "
+        "on_message ws_controller"
+    ),
+}
+_LAZY: dict[str, str] = {name: module for module, names in _LAZY_MODULES.items() for name in names.split()}
+
+#: Submodules that are attributes of the package without having been imported by the user.
+_SUBMODULES = frozenset(
+    (
+        "_cache _channels _health _plugins _scheduling _signing _socketio _staticfiles _stores "
+        "_ws_runtime _wsproto cache channels commands config docs health http_caching pagination "
+        "plugins reflect scheduling sessions socketio stores urls versioning websockets"
+    ).split()
+)
+
+
+def _package_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("lauren")
+    except PackageNotFoundError:  # editable install without a tag
+        return "0.0.0+unknown"
+
+
+def __getattr__(name: str) -> Any:
+    """Load an optional subsystem on first use (PEP 562)."""
+    from importlib import import_module
+
+    value: Any
+    if name in _LAZY:
+        value = getattr(import_module(f"{__name__}.{_LAZY[name]}"), name)
+    elif name in _SUBMODULES:
+        return import_module(f"{__name__}.{name}")  # the import system binds the attribute
+    elif name == "__version__":
+        value = _package_version()
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    # Threads racing here store the same object: the import system runs a module body once.
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY, *_SUBMODULES, "__version__"})

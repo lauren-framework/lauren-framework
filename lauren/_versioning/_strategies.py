@@ -11,7 +11,7 @@ import inspect
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, NamedTuple
 
 from .._codecs._accept import _QVALUE, _split_quoted, _valid_range
@@ -22,7 +22,7 @@ from ..exceptions import (
     RouteNotFoundError,
     StartupError,
 )
-from ._model import Deprecation, is_version
+from ._model import Deprecation, _utcnow, is_version
 
 #: The error class of each status ``on_unsupported=`` accepts.
 UNSUPPORTED_ERRORS: dict[int, type[HTTPError]] = {
@@ -207,10 +207,6 @@ def _check_token(name: Any, option: str) -> str:
     if not isinstance(name, str) or not _TOKEN.fullmatch(name):
         raise invalid_versioning(f"{option} must be an HTTP token such as 'X-API-Version', got {name!r}")
     return name
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True, slots=True)

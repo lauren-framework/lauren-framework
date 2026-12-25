@@ -47,6 +47,7 @@ from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_level
 from ._routing import RouteEntry, Router, raw_routing_path
 from ._routing._compose import describe_conflict
 from ._routing._converters import is_builtin_converter
+from ._modules._routing import register_policy_providers
 from .decorators import (
     USE_ENCODER,
     USE_EXCEPTION_HANDLERS,
@@ -631,7 +632,7 @@ def compile_gateways(
         policy_classes = list(class_guards + class_interceptors + connect_guards + connect_interceptors)
         for compiled_message in messages.values():
             policy_classes.extend(compiled_message.guards + compiled_message.interceptors)
-        _register_policy_providers(container, policy_classes)
+        register_policy_providers(container, policy_classes)
 
         compiled = CompiledGateway(
             controller_cls=cls,
@@ -817,24 +818,6 @@ def _denial_reason(app: Any, guard_cls: type) -> str:
         return ""
 
 
-def _register_policy_providers(container: DIContainer, classes: Iterable[type]) -> None:
-    """Register guard and interceptor classes with the container.
-
-    A class named in ``@use_guards`` / ``@use_interceptors`` is auto-marked
-    ``@injectable`` (singleton) and registered without an owning module —
-    exactly what the HTTP compiler does for route guards.
-    """
-    from ._asgi import _ensure_injectable as _ensure_policy_injectable  # noqa: PLC0415
-
-    registered = {p.cls for p in container.all_providers()}
-    for policy_cls in classes:
-        if policy_cls in registered:
-            continue
-        _ensure_policy_injectable(policy_cls)
-        container.register(policy_cls)
-        registered.add(policy_cls)
-
-
 def _iter_ws_controllers(module_graph: Any) -> Iterable[type]:
     """Yield every class listed in a module's ``controllers`` that has
     its OWN :attr:`WS_CONTROLLER_META`.
@@ -951,7 +934,7 @@ def _compile_ws_signature(
     :func:`extract_parameter` handles actual value production; we just
     tag WebSocket-only sources (``"websocket"``) that ``_extract_raw``
     doesn't know about and resolve them ourselves in
-    :func:`_bind_ws_kwargs`.
+    :func:`_bind_local_kwargs`.
     """
     from ._asgi import _safe_type_hints  # noqa: PLC0415
 
@@ -1099,6 +1082,12 @@ def _compile_ws_signature(
             continue
 
         # Rule 4: declared extractor marker — trust the parser.
+        if source == "merge_patch":
+            raise UnresolvableParameterError(
+                f"parameter {name!r} of {controller_cls.__name__}.{fn.__name__}: MergePatch reads an HTTP "
+                "request body; a WebSocket handler takes Json[...]",
+                detail={"class": controller_cls.__name__, "handler": fn.__name__, "param": name},
+            )
         if source is not None:
             marker_ext = Extraction(
                 name=name,
@@ -1328,14 +1317,40 @@ async def handle_websocket(
 
     logger = app._logger
 
-    async def _run_hook(
-        fn: Callable[..., Any] | None,
+    # Guards the container keeps for at least this connection (see ``_resolve_guard``).
+    held_guards: dict[type, Any] = {}
+
+    async def _resolve_guard(guard_cls: type) -> Any:
+        """The guard instance ``container.resolve`` answers, without asking it on every frame.
+
+        Only an instance the container itself keeps under the guard's class (a
+        singleton, or one scoped to this connection) is remembered, and only for as
+        long as the container still keeps that one; a transient guard is built per frame.
+        """
+        held = held_guards.get(guard_cls)
+        if held is not None and container.holds(guard_cls, held, request_cache):
+            return held
+        guard = await container.resolve(
+            guard_cls,
+            request_cache=request_cache,
+            framework_values=_fv,
+            owning_module=owning_module,
+        )
+        if container.holds(guard_cls, guard, request_cache):
+            held_guards[guard_cls] = guard
+        return guard
+
+    def _run_hook(
+        fn: Callable[..., Any],
         extractions: tuple[Extraction, ...],
         *,
         extra_values: dict[str, Any] | None = None,
         message: tuple[CompiledMessage, str, Any] | None = None,
-    ) -> Any:
+    ) -> Awaitable[Any]:
         """Bind extractor plan → kwargs and invoke one hook.
+
+        A plain function returning the awaitable of the work, so a frame costs
+        no extra coroutine layer.
 
         ``extra_values`` lets the message dispatcher forward a pre-
         validated payload under the handler's body parameter, bypassing
@@ -1347,41 +1362,29 @@ async def handle_websocket(
         interceptors run around it; handlers without any skip straight to
         the call.
         """
-        if fn is None:
-            return None
         if message is not None and (message[0].guards or message[0].interceptors):
-            return await _run_message_chain(*message, extra_values or {})
+            return _run_message_chain(*message, extra_values or {})
         if message is None and fn in gateway.guarded_handlers:
             raise RuntimeError(
                 f"{getattr(fn, '__qualname__', fn)} has message-level guards or interceptors but was "
                 "invoked without its frame context; refusing to run it unguarded"
             )
-        return await _call_hook(fn, extractions, extra_values or {})
+        return _call_hook(fn, extractions, extra_values or {})
 
     async def _call_hook(
         fn: Callable[..., Any],
         extractions: tuple[Extraction, ...],
         extra_values: dict[str, Any],
     ) -> Any:
-        kwargs = await _bind_ws_kwargs(
-            ws,
-            extractions,
-            container,
-            request_cache,
-            owning_module,
-            extra_values,
-        )
+        kwargs, remaining = _bind_local_kwargs(ws, extractions, extra_values)
+        if remaining:
+            await _extract_ws_kwargs(ws, remaining, container, request_cache, owning_module, kwargs)
         # Use the descriptor protocol: ``__get__(instance, cls)`` produces
         # the correctly bound callable for every binding style without an
         # explicit branch — staticmethod, classmethod, plain function, and
         # custom descriptors all behave correctly.
-        _descriptor = gateway.raw_descriptors.get(fn)
-        _bound = (
-            _descriptor.__get__(controller, gateway.controller_cls)
-            if _descriptor is not None
-            else fn.__get__(controller, gateway.controller_cls)
-        )
-        result = _bound(**kwargs)
+        _descriptor = gateway.raw_descriptors.get(fn, fn)
+        result = _descriptor.__get__(controller, gateway.controller_cls)(**kwargs)
         if _inspect.isawaitable(result):
             result = await result
         return result
@@ -1414,12 +1417,7 @@ async def handle_websocket(
             request_context=_CURRENT.get(),
         )
         for guard_cls in compiled.guards:
-            guard = await container.resolve(
-                guard_cls,
-                request_cache=request_cache,
-                framework_values=_fv,
-                owning_module=owning_module,
-            )
+            guard = await _resolve_guard(guard_cls)
             try:
                 allowed = await guard.can_activate(msg_ctx)
             except HTTPError as denial:
@@ -1543,7 +1541,8 @@ async def handle_websocket(
         # --- @on_connect (optionally wrapped by interceptors) ---
         async def _run_connect() -> Any:
             """Run @on_connect + auto-accept; innermost of the interceptor chain."""
-            await _run_hook(gateway.on_connect, gateway.on_connect_extractions)
+            if gateway.on_connect is not None:
+                await _run_hook(gateway.on_connect, gateway.on_connect_extractions)
             if ws.connection_state == ws.STATE_CONNECTING:
                 await ws.accept()
 
@@ -1753,10 +1752,8 @@ async def handle_websocket(
                 await runner.close()
             # ---- @on_disconnect + scope cleanup ----
             try:
-                await _run_hook(
-                    gateway.on_disconnect,
-                    gateway.on_disconnect_extractions,
-                )
+                if gateway.on_disconnect is not None:
+                    await _run_hook(gateway.on_disconnect, gateway.on_disconnect_extractions)
             except Exception:
                 import logging as _logging
 
@@ -2161,22 +2158,17 @@ async def _dispatch_frame(
     A frame that the connection loop would cancel (a ``$cancel`` frame, the
     connection closing) reports nothing.
     """
-    connection = _CURRENT.get()
-    if connection is None:
-        await _dispatch_frame_core(gateway, run_hook, frame, ws)
-        return
     event = frame.event
     compiled = gateway.messages.get(event) or gateway.messages.get(WILDCARD_EVENT)
-    context = connection.child(
-        "websocket",
-        handler=_message_label(gateway, compiled) if compiled is not None else None,
-        baggage={"event": event},
-    )
-    context._lease = connection._lease
+    connection = _CURRENT.get()
+    if connection is None:
+        await _dispatch_frame_core(gateway, compiled, run_hook, frame, ws)
+        return
+    context = connection._message(event, _message_label(gateway, compiled) if compiled is not None else None)
     token = _CURRENT.set(context)
-    started = _time.perf_counter()
+    started = context.started_at
     try:
-        await _dispatch_frame_core(gateway, run_hook, frame, ws)
+        await _dispatch_frame_core(gateway, compiled, run_hook, frame, ws)
     except asyncio.CancelledError:
         _CURRENT.reset(token)
         raise
@@ -2220,6 +2212,7 @@ async def _report_message(
 
 async def _dispatch_frame_core(
     gateway: CompiledGateway,
+    compiled: CompiledMessage | None,
     run_hook: Callable[..., Awaitable[Any]],
     frame: InboundFrame,
     ws: WebSocket,
@@ -2232,7 +2225,6 @@ async def _dispatch_frame_core(
     reported as an uncorrelated error frame, exactly as for a frame without ``ref``.
     """
     event = frame.event
-    compiled = gateway.messages.get(event) or gateway.messages.get(WILDCARD_EVENT)
     ref = frame.ref
     try:
         if compiled is None:
@@ -2282,11 +2274,13 @@ def _validate_payload(compiled: CompiledMessage, frame: InboundFrame) -> Any:
     event = frame.event
     validator = compiled.payload_adapter
     if validator is not None and hasattr(validator, "strategy"):
-        from ._schema._params import ItemFailure  # noqa: PLC0415
-
         try:
             return validator.validate(payload)
-        except ItemFailure as failure:
+        except Exception as failure:
+            from ._schema._params import ItemFailure  # noqa: PLC0415 - only a failed frame needs it
+
+            if not isinstance(failure, ItemFailure):
+                raise
             root: tuple[str, ...] = ("frame", "data") if frame.has_data else ("frame",)
             raise WebSocketValidationError.from_issues(
                 [issue.prefixed(*root) for issue in failure.issues],
@@ -2380,33 +2374,23 @@ async def _finalize_scope(
     await finalize_scope(container, request_cache, origin="websocket")
 
 
-async def _bind_ws_kwargs(
-    ws: WebSocket,
-    extractions: tuple[Extraction, ...],
-    container: DIContainer,
-    request_cache: dict[type, Any],
-    owning_module: type | None,
-    extra: dict[str, Any],
-) -> dict[str, Any]:
-    """Produce ``**kwargs`` for a WebSocket hook from its extractor plan.
+def _bind_local_kwargs(
+    ws: WebSocket, extractions: tuple[Extraction, ...], extra: dict[str, Any]
+) -> tuple[dict[str, Any], list[Extraction] | None]:
+    """The hook arguments that need no extractor, and the extractions that still do.
 
-    Inlines a handful of WS-specific sources (``websocket``, the pre-
-    dispatched payload in ``extra``) and delegates everything else to
-    :func:`extract_parameter`, which already knows how to handle path /
-    query / header / cookie / Depends on a :class:`Request`-like
-    object. To reuse that path we build a small adapter that exposes
-    the WebSocket's path_params / headers / query_string / state in the
-    shape the extractor expects.
+    Covers the WS-specific sources (``websocket``, the frame, the raised error)
+    and the pre-dispatched payload in ``extra`` — for most message handlers,
+    every argument.
     """
     kwargs: dict[str, Any] = {}
-    request_like = _WsRequestAdapter(ws)
-    ws_error = extra.get("__ws_error__")
+    remaining: list[Extraction] | None = None
     for ext in extractions:
         if ext.source == "websocket":
             kwargs[ext.name] = ws
             continue
         if ext.source == "ws_error":
-            kwargs[ext.name] = ws_error
+            kwargs[ext.name] = extra.get("__ws_error__")
             continue
         if ext.source == "request_context":
             kwargs[ext.name] = _CURRENT.get() or RequestContext("websocket", None, ws.path)
@@ -2424,6 +2408,29 @@ async def _bind_ws_kwargs(
         if ext.name in extra:
             kwargs[ext.name] = extra[ext.name]
             continue
+        if remaining is None:
+            remaining = []
+        remaining.append(ext)
+    return kwargs, remaining
+
+
+async def _extract_ws_kwargs(
+    ws: WebSocket,
+    extractions: list[Extraction],
+    container: DIContainer,
+    request_cache: dict[type, Any],
+    owning_module: type | None,
+    kwargs: dict[str, Any],
+) -> None:
+    """Add the arguments :func:`_bind_local_kwargs` left over to ``kwargs``.
+
+    :func:`extract_parameter` already knows how to handle path / query /
+    header / cookie / Depends on a :class:`Request`-like object. To reuse that
+    path we build a small adapter that exposes the WebSocket's path_params /
+    headers / query_string / state in the shape the extractor expects.
+    """
+    request_like = _WsRequestAdapter(ws)
+    for ext in extractions:
         # ``json`` extractions are satisfied from ``extra`` above when
         # they carry the payload parameter name; if a user declared a
         # Json[...] parameter but we didn't find a payload for it
@@ -2441,7 +2448,6 @@ async def _bind_ws_kwargs(
             if ext.source == "api_version"
             else None,
         )
-    return kwargs
 
 
 class _WsRequestAdapter:
