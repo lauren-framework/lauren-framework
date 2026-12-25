@@ -22,7 +22,7 @@ uses:
 
 * register an externally-constructed object as a DI citizen::
 
-      use_value(provide="REDIS", value=redis.from_url(...))
+      use_value(provide="REDIS", value=redis_client)
 
 * expose a literal config dict to handlers::
 

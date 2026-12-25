@@ -236,8 +236,14 @@ ChannelsModule.for_root(
 Core ships no networked backend: use an extension package or your own
 implementation of the protocol. A backend implements `PubSub` (`node_id`,
 `start`, `close`, `publish`, `subscribe`), plus `HistoryPubSub` for `history=`, and
-sends `message.to_wire()` / `ChannelMessage.from_wire(raw)`. Prove it with the suite
-that core's own backends pass:
+sends `message.to_wire()` / `ChannelMessage.from_wire(raw)`.
+
+On Redis, a subscription holds one connection for as long as it is open. The app opens one per
+worker, but every further `subscribe()` takes another out of the pool. Once subscriptions hold all
+`max_connections` of a `BlockingConnectionPool`, a `publish` waits for the pool's `timeout` and fails.
+Give subscriptions a client of their own, or add their number to `max_connections`.
+
+Prove a backend with the suite that core's own backends pass:
 
 <!-- docs-contract: fragment -->
 ```python

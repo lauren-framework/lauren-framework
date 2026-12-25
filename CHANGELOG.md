@@ -43,6 +43,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A store that fails after the handler no longer turns its response into a `500`; the error is logged.
     - A time budget that runs out while the response is being stored no longer loses it.
 - OpenAPI lists the key header of `@idempotent` routes and their `400`, `409` and `422` answers.
+- `RedisRateLimitStore.from_url` with redis-py 8: from the 101st request at the same time, the store raised
+  `MaxConnectionsError` and the request failed with a `500` (or passed without a limit with `fail_open=True`). Requests
+  now wait for a free connection.
+- The Redis session store and the Redis scheduler lock in the guides and skills had the same problem. If you copied
+  one, replace `redis.from_url(url)` with `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
 
 ## [1.16.0] - 2026-12-25
 

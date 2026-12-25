@@ -83,24 +83,55 @@ A Redis store implements the Protocol and uses lifecycle hooks for the pool:
 
 ```python
 from typing import Any, ClassVar
-from lauren import Scope, injectable, post_construct, pre_destruct
+import json
+import secrets
 
-@injectable(scope=Scope.SINGLETON)
+import redis.asyncio as redis
+
+from lauren import post_construct, pre_destruct
+
+
 class RedisSessionStore:
     requires_secret: ClassVar[bool] = True
     client_side: ClassVar[bool] = False
-    @post_construct
-    async def connect(self) -> None: self._r = make_redis()
-    @pre_destruct
-    async def close(self) -> None: await self._r.aclose()
-    def new_id(self) -> str:
-        import secrets; return secrets.token_urlsafe(32)
-    async def load(self, sid): ...
-    async def save(self, sid, data, *, max_age): ...
-    async def delete(self, sid): ...
 
-app = LaurenFactory.create(AppModule, sessions=SessionConfig(secret="…", store=RedisSessionStore()))
+    def __init__(self, url: str = "redis://localhost:6379/0", max_connections: int = 50) -> None:
+        self._url = url
+        self._max_connections = max_connections
+        self._r: redis.Redis | None = None
+
+    @post_construct
+    async def connect(self) -> None:          # runs at app.startup()
+        # Under load, commands wait for a free connection. The default pool raises instead.
+        pool = redis.BlockingConnectionPool.from_url(self._url, max_connections=self._max_connections)
+        self._r = redis.Redis.from_pool(pool)
+        await self._r.ping()
+
+    @pre_destruct
+    async def close(self) -> None:            # runs at app.shutdown()
+        if self._r is not None:
+            await self._r.aclose()
+
+    def new_id(self) -> str:
+        return secrets.token_urlsafe(32)
+
+    async def load(self, session_id: str) -> dict[str, Any] | None:
+        raw = await self._r.get(f"sess:{session_id}")
+        return json.loads(raw) if raw else None
+
+    async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
+        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)
+
+    async def delete(self, session_id: str) -> None:
+        await self._r.delete(f"sess:{session_id}")
+
+
+app = LaurenFactory.create(AppModule, sessions=SessionConfig(secret=SECRET, store=RedisSessionStore()))
 ```
+
+Keep the `BlockingConnectionPool`: since redis-py 8, the pool of `redis.from_url` raises an
+error when 100 commands already run. A `Store` over Redis (see the `redis-caching` skill)
+also works as `store=` and can serve the cache as well.
 
 The store is registered as a global provider, so a service can inject
 `store: SessionStore` directly (e.g. to revoke a session).
