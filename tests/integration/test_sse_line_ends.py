@@ -91,12 +91,14 @@ WRITERS: dict[str, Callable[[str], Response]] = {
 
 @pytest.mark.parametrize("write", WRITERS.values(), ids=WRITERS)
 async def test_text_stays_in_its_event(write: Callable[[str], Response], text: str) -> None:
-    assert read(await collect(write(text))) == [("message", normal(text), ""), ("message", "next", "")]
+    body = await collect(write(text))
+    assert read(body) == [("message", normal(text), ""), ("message", "next", "")]
 
 
 async def test_a_line_end_split_between_two_events() -> None:
     for write in (EventStream, Response.sse):
-        assert read(await collect(write(items("a\r", "\nb")))) == [
+        body = await collect(write(items("a\r", "\nb")))
+        assert read(body) == [
             ("message", "a\n", ""),
             ("message", "\nb", ""),
         ]

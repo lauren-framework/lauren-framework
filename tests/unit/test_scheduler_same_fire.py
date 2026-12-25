@@ -168,11 +168,15 @@ async def test_the_length_of_a_claim(add: Any, ttl: float) -> None:
     assert c.lock.ttls == [ttl]
 
 
-async def test_a_claim_lasts_an_hour_longer_when_the_clocks_go_back() -> None:
+def _zone(name: str) -> ZoneInfo:
     try:
-        paris = ZoneInfo("Europe/Paris")
+        return ZoneInfo(name)
     except ZoneInfoNotFoundError:  # pragma: no cover - Windows without tzdata
-        pytest.skip("time-zone data for Europe/Paris is not installed")
+        pytest.skip(f"time-zone data for {name} is not installed")
+
+
+async def test_a_claim_lasts_an_hour_longer_when_the_clocks_go_back() -> None:
+    paris = _zone("Europe/Paris")
     clock = ManualClock(start=datetime(2025, 10, 25, 12, tzinfo=timezone.utc))
     lock = StoreLock(MemoryStore(max_entries=100, clock=clock.monotonic))
     h = Harness(lock=lock, clock=clock)

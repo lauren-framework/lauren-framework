@@ -194,7 +194,7 @@ def test_startup_warns_about_options_that_cannot_be_safe_or_do_nothing(
     _app(proxy=ProxyConfig(trusted=["10.0.0.0/8"], **options))
     logged = {r.getMessage() for r in caplog.records if "ProxyConfig" in r.getMessage()}
     assert len(logged) == (0 if warns is None else 1)
-    assert warns is None or warns in logged.pop()
+    assert all(warns is not None and warns in message for message in logged)
 
 
 def test_rfc7239_forwarded_header() -> None:
