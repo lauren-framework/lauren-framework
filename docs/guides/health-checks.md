@@ -167,7 +167,7 @@ All are off by default. Their names (`lifecycle`, `event_loop`, `memory`, `disk:
 Uvicorn stops listening and waits for open connections **before** it delivers `lifespan.shutdown`. By the time `shutdown()` flips readiness, nobody can observe it. Readiness has to fail *earlier* — while the server still accepts connections:
 
 1. **Kubernetes (recommended): a `preStop` sleep.** Kubernetes removes a terminating pod from its endpoints by itself; a short `preStop` sleep covers the propagation delay. Readiness flipping is a bonus here.
-2. **Lauren's signal handlers.** `install_signal_handlers(app, shutdown_delay=10)` calls `app.begin_draining()` on SIGTERM / SIGINT, keeps serving for `shutdown_delay` seconds — load balancers polling `/health/ready` (ALB, Nomad, Consul) see `DRAINING` — and then runs `app.shutdown()`. Under uvicorn add `hand_over=True`, so that uvicorn's own handler runs next and stops the server; otherwise the server keeps running.
+2. **Lauren's signal handlers.** `install_signal_handlers(app, shutdown_delay=10)` calls `app.begin_draining()` on SIGTERM / SIGINT, keeps serving for `shutdown_delay` seconds — load balancers polling `/health/ready` (ALB, Nomad, Consul) see `DRAINING` — and then runs `app.shutdown()`. Under uvicorn add `hand_over=True`, so that uvicorn's own handler runs next and stops the server; otherwise the server keeps running, and a `RuntimeWarning` says so.
 3. **Your own runner.** A process that owns the server (for example a custom uvicorn `Server` loop) calls `app.begin_draining()` when it receives SIGTERM, waits, then triggers the server's graceful shutdown.
 
 Servers also cut WebSocket connections before `lifespan.shutdown`: see [When the app shuts down](websockets.md#when-the-app-shuts-down).

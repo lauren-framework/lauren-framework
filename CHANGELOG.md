@@ -94,6 +94,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- `install_signal_handlers(app)` warns (`RuntimeWarning`) when it replaces a server's signal handlers, as under uvicorn:
+  the app stops on SIGTERM and the server keeps running. The warning names the fix, `hand_over=True`. With
+  `hand_over=True`, the Ctrl-C handler of `asyncio.run()` is no longer taken for a server's.
 - `@on_disconnect` runs exactly once for every WebSocket connection whose `@on_connect` completed. It was skipped when
   the connection's task was cancelled while a `WebSocketConnected` listener ran or while the upgrade was being accepted,
   and when an interceptor failed after `@on_connect`.

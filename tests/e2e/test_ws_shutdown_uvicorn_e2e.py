@@ -15,6 +15,8 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -68,8 +70,8 @@ APP_SOURCE = textwrap.dedent(
 
     @app.signals.on(StartupComplete)
     async def handle_signals(event):
-        if os.environ["HAND_OVER"] == "1":
-            install_signal_handlers(app, hand_over=True)
+        if os.environ["HANDLERS"] != "none":
+            install_signal_handlers(app, hand_over=os.environ["HANDLERS"] == "hand_over")
     """
 )
 
@@ -112,30 +114,37 @@ async def stop_with_clients(process: subprocess.Popen[bytes], port: int) -> list
     return await asyncio.wait_for(asyncio.gather(*map(watch, clients)), timeout=30)
 
 
-@pytest.mark.parametrize("hand_over", [True, False])
-def test_what_clients_see_when_uvicorn_stops(tmp_path: Path, hand_over: bool) -> None:
+@contextmanager
+def uvicorn_running(tmp_path: Path, handlers: str) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    """uvicorn on a free port; it writes to ``output`` and the app to ``log`` in ``tmp_path``."""
     (tmp_path / "ws_shutdown_app.py").write_text(APP_SOURCE, encoding="utf-8")
-    log, output, port = tmp_path / "log", tmp_path / "output", free_port()
+    output, port = tmp_path / "output", free_port()
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join([str(tmp_path), str(REPO_ROOT)]),
-        "WS_LOG": str(log),
-        "HAND_OVER": "1" if hand_over else "0",
+        "WS_LOG": str(tmp_path / "log"),
+        "HANDLERS": handlers,
     }
     command = [sys.executable, "-m", "uvicorn", "ws_shutdown_app:app", "--port", str(port)]
     with output.open("wb") as out:
         process = subprocess.Popen(command, cwd=tmp_path, env=env, stdout=out, stderr=out)
         try:
             wait_until_listening(process, port, output)
-            seen = asyncio.run(stop_with_clients(process, port))
-            process.wait(timeout=30)
+            yield process, port
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
 
-    lines = log.read_text().splitlines()
-    assert lines[-1] == "lifespan.shutdown", output.read_text()
+
+@pytest.mark.parametrize("hand_over", [True, False])
+def test_what_clients_see_when_uvicorn_stops(tmp_path: Path, hand_over: bool) -> None:
+    with uvicorn_running(tmp_path, "hand_over" if hand_over else "none") as (process, port):
+        seen = asyncio.run(stop_with_clients(process, port))
+        process.wait(timeout=30)
+
+    lines = (tmp_path / "log").read_text().splitlines()
+    assert lines[-1] == "lifespan.shutdown", (tmp_path / "output").read_text()
     if hand_over:
         assert [(code, reason) for code, reason, _ in seen] == [(1001, "deploy")] * 3
         assert seen[0][2] == ["done"]  # the running handler could still answer
@@ -143,3 +152,17 @@ def test_what_clients_see_when_uvicorn_stops(tmp_path: Path, hand_over: bool) ->
     else:
         assert [code for code, _, _ in seen] == [1012] * 3  # uvicorn's own close
         assert seen[0][2] == []
+
+
+def test_replacing_uvicorns_handlers_warns_because_it_keeps_running(tmp_path: Path) -> None:
+    """Without ``hand_over=True`` the app stops on SIGTERM and uvicorn does not notice."""
+    with uvicorn_running(tmp_path, "replace") as (process, port):
+        warned = (tmp_path / "output").read_text()
+        seen = asyncio.run(stop_with_clients(process, port))
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()  # still listening
+        assert process.poll() is None
+
+    assert [code for code, _, _ in seen] == [1001] * 3
+    assert "RuntimeWarning" in warned
+    assert "uvicorn" in warned
+    assert "hand_over=True" in warned

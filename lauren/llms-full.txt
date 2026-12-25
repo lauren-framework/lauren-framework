@@ -4907,8 +4907,10 @@ ignored; a negative or non-numeric `shutdown_delay` raises `ValueError`.
 Under uvicorn pass `hand_over=True` and call it from a `StartupComplete`
 listener: after `shutdown_delay` it awaits `app.close_websockets()` instead of
 `app.shutdown()`, then calls uvicorn's own signal handler, which stops the
-server. Without it the server keeps running. A handler set with
-`loop.add_signal_handler` (hypercorn) is left alone, with a warning.
+server. Without it the server keeps running, and a `RuntimeWarning` says so. A
+handler set with `loop.add_signal_handler` (hypercorn) is left alone, with a
+`RuntimeWarning`: await `app.close_websockets()` in hypercorn's `shutdown_trigger`.
+On Python 3.12.1+ hypercorn 0.18 otherwise never stops while a client stays connected.
 
 When running under a well-behaved ASGI server (uvicorn, hypercorn), the
 server already delivers SIGTERM to the lifespan protocol, so you typically

@@ -583,6 +583,10 @@ received. `wait_for_shutdown` is a thin wrapper for `await event.wait()`.
 WebSocket connections are closed first, then uvicorn's own handler stops the
 server (see [Servers that close the connections first](websockets.md#servers-that-close-the-connections-first)).
 
+Without it, uvicorn's handlers are replaced: the app stops and the server keeps
+running. A `RuntimeWarning` tells you when that happens. The Ctrl-C handler of
+`asyncio.run()` does not count as a server's.
+
 The handlers are idempotent — multiple signals don't trigger multiple shutdowns.
 During `shutdown_delay` the app is `DRAINING`: readiness probes answer 503 while
 requests are still served, so load balancers stop routing to it before the

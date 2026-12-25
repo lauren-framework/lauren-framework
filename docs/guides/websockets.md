@@ -1075,7 +1075,7 @@ async def handle_signals(event: StartupComplete) -> None:
     install_signal_handlers(app, hand_over=True, shutdown_delay=5)
 ```
 
-Install it while the app starts, as here: uvicorn's handlers are in place then. During `shutdown_delay` readiness fails and everything is still served. A second signal goes straight to uvicorn. Without `hand_over=True`, the handlers replace uvicorn's, and the server keeps running after the app has stopped.
+Install it while the app starts, as here: uvicorn's handlers are in place then. During `shutdown_delay` readiness fails and everything is still served. A second signal goes straight to uvicorn. Without `hand_over=True`, the handlers replace uvicorn's, and the server keeps running after the app has stopped; a `RuntimeWarning` says so.
 
 **Your own runner, or hypercorn:** await `app.close_websockets()` before the server stops:
 
@@ -1089,6 +1089,8 @@ async def stop_requested() -> None:
 
 await serve(app, config, shutdown_trigger=stop_requested)
 ```
+
+This matters most on hypercorn with Python 3.12.1 or newer. There hypercorn (0.18) waits for every open connection *before* its `graceful_timeout` starts, whatever the app. One client that stays connected keeps the server running, and `lifespan.shutdown` never arrives. The `hypercorn` command has no `shutdown_trigger`, so start the server from Python as above. `install_signal_handlers` cannot call hypercorn's own handler, which belongs to the event loop, and warns if you try.
 
 `close_websockets()` puts the app in `DRAINING`, refuses new upgrades and returns when the connections are gone, after `spread + grace` seconds at most (plus a second for handlers that ignore their cancellation). HTTP requests are still served meanwhile. Allow for this time in `terminationGracePeriodSeconds` or the equivalent of your platform.
 
