@@ -42,6 +42,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   the first to touch a lazy name (`import lauren`, then `lauren.describe_app(...)` in its body) pays for that import
   once, and `typing.get_type_hints` on `LaurenFactory.create`, `Lauren.__init__` and `Lauren.add_plugin` now needs
   the option types passed as `localns`.
+- `import lauren` no longer loads an installed pydantic. It loads when the app first needs it (its own models, a
+  streamed response or `PydanticEncoder()`), and by the end of startup. With pydantic installed, `import lauren` goes
+  from 362 to 311 loaded modules, from 157 to 132 dataclasses built and from 96,400 to 66,900 Python function calls;
+  without pydantic the modules stay at 308 and the calls go from 72,700 to 69,300 (Python 3.13). A route with a form
+  now loads the form parser at startup instead of on its first request.
 
 ### Fixed
 

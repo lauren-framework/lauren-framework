@@ -170,7 +170,7 @@ on decorators.
 | `lauren/_typing/`                 | ForwardRef / PEP 563 resolver                |
 | `lauren/_validation.py`           | Provider-agnostic type detection + the 1.x shallow `validate_as` (legacy/warn modes, config loader) |
 | `lauren/validation.py`            | Public validation surface: constraint markers, `ValidationPolicy`, `ValidationIssue`, `validation_config`, `TypeCompiler`, `validate` |
-| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + error translation), `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
+| `lauren/_schema/`                 | Native validation engine: `_compiler` (`TypeCompiler`/`CompiledType`), `_nodes` (validate/project/schema), `_issues`, `_markers`, `_backends` (pydantic/msgspec + pydantic error translation), `_msgspec_errors`, `_jsonschema`, `_params` (extraction/WS/stream plans, strategies, 422 aggregation), `_merge_patch` (`MergePatch[...]`: RFC 7396 merge, model views, patch schema), `_scalars` (shared with `_config/_coerce`) |
 | `lauren/_ws_runtime.py`           | WebSocket dispatch loop + `WsConnectionContext` / `WsUpgradeRequest` |
 | `lauren/_context.py`              | Request context (`RequestContext`, the task-local slot, `current_context`, `ObservabilityConfig`, `ContextScope`); never imports the HTTP layer |
 | `lauren/_trace.py`                | W3C Trace Context parsing / propagation (`TraceContext`) |
@@ -260,7 +260,9 @@ The same goes for the optional subsystems. A public name of one (`Channels`, `cr
 listed twice in `lauren/__init__.py`, in the `TYPE_CHECKING` block and in `_LAZY_MODULES`, and loads on first
 use. Core modules never import such a subsystem at module level: a factory hook goes through
 `lauren/_optional.py`, which skips it when nothing imported the subsystem. Whatever an app uses must be loaded
-before its first request (`tests/unit/test_lazy_imports.py`).
+before its first request (`tests/unit/test_lazy_imports.py`). pydantic and msgspec
+follow the same rule: recognise their types with `lauren/_validation.py`, which never imports them, and import
+them only to build something for a type of theirs.
 
 Other cross-cutting concerns (authentication, CSRF tokens, telemetry exporters,
 networked stores and brokers) belong in separate packages: before adding one
