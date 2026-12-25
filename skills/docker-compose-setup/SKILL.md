@@ -50,10 +50,12 @@ from lauren import LaurenFactory, ProxyConfig
 from app.module import AppModule
 
 # Only the network between Compose's reverse proxy and the app may supply
-# forwarding headers; replace the CIDR with your actual proxy subnet.
+# forwarding headers; replace the CIDR with your actual proxy subnet. Add
+# trust_host=True / trust_prefix=True only if the proxy always overwrites
+# X-Forwarded-Host / X-Forwarded-Prefix: otherwise clients can write them.
 app = LaurenFactory.create(
     AppModule,
-    proxy=ProxyConfig(trusted=["172.16.0.0/12"], trust_prefix=True),
+    proxy=ProxyConfig(trusted=["172.16.0.0/12"]),
     public_base_url="https://api.example.com",
 )
 ```
@@ -165,8 +167,8 @@ api:
 
 Do **not** enable `uvicorn --proxy-headers` together with Lauren's default
 `ProxyConfig` client/scheme rewriting. When uvicorn has already applied proxy
-headers, use `server_applied=True` (host/prefix only) or configure one layer
-only; see [URLs, Proxies & Signed Links](../../docs/guides/urls-and-proxies.md).
+headers, leave `ProxyConfig` out (or see `server_applied=True`) and configure one
+layer only; see [URLs, Proxies & Signed Links](../../docs/guides/urls-and-proxies.md).
 Forwarding headers from direct peers outside `trusted` are ignored. Ensure the
 app port is not exposed to untrusted clients when a proxy is intended, and
 set `public_base_url` to the externally accessible URL for emails/webhooks.

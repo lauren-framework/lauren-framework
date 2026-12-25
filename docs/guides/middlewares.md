@@ -587,8 +587,8 @@ trusted_hosts(allowed_hosts=["example.com", "*.example.com"])
 - `"*.example.com"` matches every subdomain, but not `example.com` itself.
 - Write hosts without a port. Any port is accepted.
 - `www_redirect=True` redirects `www.example.com` to `example.com`.
-- With [`ProxyConfig`](#behind-a-reverse-proxy), the host your proxy
-  forwards is checked.
+- With [`ProxyConfig(trust_host=True)`](urls-and-proxies.md#trusted-reverse-proxies), the host your
+  proxy forwards is checked instead of `Host`.
 - Health checks often use an IP address as host. Add it to the list if they get a `400`.
 - WebSocket connections are not checked.
 

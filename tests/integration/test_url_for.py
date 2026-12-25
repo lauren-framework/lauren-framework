@@ -206,7 +206,7 @@ def test_websocket_urls_from_a_connection() -> None:
 
 
 def test_websocket_urls_behind_a_trusted_tls_proxy() -> None:
-    app = LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["10.0.0.0/8"]))
+    app = LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True))
     headers = {
         "x-forwarded-for": "203.0.113.9",
         "x-forwarded-proto": "https",
@@ -270,7 +270,7 @@ def test_mounted_child_strips_its_own_root_path_and_preserves_mount() -> None:
 
 
 def test_mounted_child_inherits_proxy_prefix_without_double_application() -> None:
-    trust = ProxyConfig(trusted=["10.0.0.0/8"], trust_prefix=True)
+    trust = ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True, trust_prefix=True)
     child = LaurenFactory.create(AppModule, proxy=trust)
 
     @module()

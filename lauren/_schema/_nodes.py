@@ -501,7 +501,7 @@ class TimedeltaNode(Node):
         if isinstance(value, (int, float)) and not isinstance(value, bool) and not self.strict:
             try:
                 return datetime.timedelta(seconds=value)
-            except OverflowError:
+            except (ValueError, OverflowError):  # ``ValueError``: NaN
                 raise invalid("time_delta_parsing", value) from None
         raise invalid("time_delta_type", value)
 

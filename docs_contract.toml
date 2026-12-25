@@ -275,7 +275,7 @@
 "lauren.UrlBuilder" = [
     "path_for", "url_for", "ws_url_for", "signed_url_for", "signed_ws_url_for", "public_base_url", "root_path",
 ]
-"lauren.ProxyConfig" = ["trusted", "headers", "max_hops", "trust_prefix", "server_applied"]
+"lauren.ProxyConfig" = ["trusted", "headers", "max_hops", "trust_prefix", "server_applied", "trust_host", "trust_port"]
 "lauren.UrlSigningConfig" = [
     "secret", "default_ttl", "bind_method", "bind_host", "expires_param", "signature_param", "clock",
 ]

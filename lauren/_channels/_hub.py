@@ -479,20 +479,39 @@ class Channels:
                 await self._release(topic)
 
     async def _disconnected(self, connection: Connection) -> None:
-        """Close hook of a WebSocket: runs after ``@on_disconnect``, however the connection ended."""
+        """Close hook of a WebSocket: runs after ``@on_disconnect``, however the connection ended.
+
+        Each branch runs in one task: a caller that is cancelled must not leave the user in presence.
+        """
         recovery = connection.ws._recovery
         if recovery is not None and recovery.away and not self._closed:
-            await self._settle(self._park(connection, recovery))
-            if connection.closed:
-                return
+            await self._settle(self._park_or_close(connection, recovery))
+            return
+        self._detach(connection)
+        await self._settle(self._close(connection))
+
+    def _detach(self, connection: Connection) -> None:
+        """Stop deliveries, before anything is awaited."""
         connection.closed = True
         self._connections.pop(connection.id, None)
-        for topic in connection.topics:  # stop deliveries before anything is awaited
+        for topic in connection.topics:
             entry = self._topics.get(topic)
             if entry is not None:
                 entry.members.pop(connection.id, None)
-        await self._settle(connection.outbox.aclose())
-        await self._settle(self._leave(connection, None))
+
+    async def _close(self, connection: Connection) -> None:
+        try:
+            await connection.outbox.aclose()
+        finally:
+            await self._leave(connection, None)
+
+    async def _park_or_close(self, connection: Connection, recovery: Any) -> None:
+        try:
+            await self._park(connection, recovery)
+        finally:
+            if not connection.closed:
+                self._detach(connection)
+                await self._close(connection)
 
     async def _park(self, connection: Connection, recovery: Any) -> None:
         """Keep the topics of a client that may come back; what is published there is kept for it."""

@@ -121,7 +121,7 @@ Per the SSE spec, only `data` is meaningful to clients on its own; the other fie
 
 | Field | Purpose |
 |---|---|
-| `data` | The payload. Multiline strings are split into multiple `data:` lines per spec; non-string values are JSON-encoded. |
+| `data` | The payload. Multiline strings are split into multiple `data:` lines per spec, and the client gets `\n` for every `\n`, `\r\n` or `\r`; non-string values are JSON-encoded. |
 | `event` | Becomes `event.type` on the browser side. Lets `EventSource.addEventListener("foo", …)` route the message. |
 | `id` | Sent back as the `Last-Event-ID` header on automatic reconnect — the canonical hook for resumable streams. |
 | `retry` | Advises the client's reconnect backoff (milliseconds). Sets the browser's internal retry timer. |
