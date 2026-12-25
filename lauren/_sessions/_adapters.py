@@ -13,9 +13,11 @@ import secrets
 import time
 from typing import Any, ClassVar
 
+from .._stores._lock import Lock
 from .._stores._protocol import Store
 from ._revocation import user_key
 from ._serializer import JSONSessionSerializer, SessionSerializer
+from ._store import ENDED_TTL
 
 
 def _namespaced(store: Store, namespace: str | None) -> Store:
@@ -34,6 +36,14 @@ def _entry_ttl(ttl: int | float | None) -> tuple[bool, float | None]:
     if ttl < 0:
         return False, None
     return True, float(ttl)
+
+
+async def _end_once(store: Store, key: str, successor: str, ttl: float | None) -> str | None:
+    """Write ``1<successor>`` unless there is something; ``None``, or the successor written before."""
+    if await store.set_if_absent(key, b"1" + successor.encode("utf-8"), ttl=ttl):
+        return None
+    raw = await store.get(key)
+    return "" if raw is None else raw[1:].decode("utf-8")
 
 
 class StoreSessionStore:
@@ -82,6 +92,13 @@ class StoreSessionStore:
     async def delete(self, session_id: str) -> None:
         await self._store.delete(session_id)
 
+    async def _end(self, session_id: str, successor: str) -> str | None:
+        """See ``InMemorySessionStore._end``."""
+        return await _end_once(self._store, f"ended:{session_id}", successor, ENDED_TTL)
+
+    async def _has_ended(self, session_id: str) -> bool:
+        return await self._store.exists(f"ended:{session_id}")
+
     def __repr__(self) -> str:
         return f"StoreSessionStore({self._store!r})"
 
@@ -115,14 +132,36 @@ class StoreRevocationStore:
         if write:
             await self._store.set(f"token:{token_id}", b"1", ttl=seconds)
 
+    async def _end_token(self, token_id: str, successor: str, *, ttl: int | None) -> str | None:
+        """Like ``revoke_token``; the result is that of ``InMemorySessionStore._end``."""
+        write, seconds = _entry_ttl(ttl)
+        return await _end_once(self._store, f"token:{token_id}", successor, seconds) if write else None
+
     async def is_token_revoked(self, token_id: str) -> bool:
         return await self._store.exists(f"token:{token_id}")
 
     async def revoke_user(self, user_id: str, *, cutoff: float | None = None, ttl: int | None = None) -> None:
-        at = cutoff if cutoff is not None else time.time()
         write, seconds = _entry_ttl(ttl)
-        if write:
-            await self._store.set(f"user:{user_key(user_id)}", repr(float(at)).encode("ascii"), ttl=seconds)
+        if not write:
+            return
+        key = f"user:{user_key(user_id)}"
+        # A delayed write of an older cutoff must not replace a newer one: a session that began in
+        # between would live on. The lock lasts far longer than the steps below. If it cannot be had,
+        # the user is logged out without it.
+        lock = Lock(self._store, key, ttl=30.0, wait=5.0)
+        await lock.acquire()
+        try:
+            at = float(cutoff if cutoff is not None else time.time())
+            before = await self._store.get(key)
+            if before is not None:  # a cutoff never gets lower, nor does it end sooner
+                at = max(at, float(before))
+                if seconds is not None:
+                    left = await self._store.ttl(key)
+                    seconds = None if left is None else max(seconds, left)
+            await self._store.set(key, repr(at).encode("ascii"), ttl=seconds)
+        finally:
+            if lock.locked:
+                await lock.release()
 
     async def user_cutoff(self, user_id: str) -> float | None:
         raw = await self._store.get(f"user:{user_key(user_id)}")
