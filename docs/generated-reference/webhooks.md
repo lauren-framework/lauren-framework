@@ -71,13 +71,14 @@ How a sender signs its requests with an HMAC. It holds no secret.
 
 * ``header``: the header with the signature.
 * ``signed``: what is signed, a template of ``{body}`` and, if the sender signs them,
-  ``{timestamp}`` and ``{id}``, such as ``"v0:{timestamp}:{body}"``.
+  ``{timestamp}`` and ``{id}``, such as ``"v0:{timestamp}:{body}"``. An ``{id}`` needs text
+  between it and the body, and an id that contains this text is refused.
 * ``prefix``: text before the signature, such as ``"sha256="``.
 * ``encoding``: ``"hex"`` or ``"base64"``. ``algorithm``: ``"sha256"`` or ``"sha512"``.
 * ``separator``: splits a header that holds several signatures; one valid one is enough.
   Parts without ``prefix`` are skipped.
 * ``timestamp_header`` / ``id_header``: where ``{timestamp}`` (unix seconds) and ``{id}``
-  come from. ``timestamp_prefix`` instead takes the timestamp from a part of ``header``,
+  come from; the timestamp has ten digits. ``timestamp_prefix`` instead takes the timestamp from a part of ``header``,
   such as ``"t="`` in ``t=1700000000,v1=...``.
 * ``tolerance``: how many seconds a signed timestamp may be in the past or the future.
 * ``clock``: returns the current unix time (tests pass a fake one).

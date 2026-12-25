@@ -120,6 +120,10 @@ STRIPE = HmacScheme(
 GitHubWebhook = webhook_guard(secret="your GitHub secret", scheme=GITHUB)
 ```
 
+A sender's `{id}` needs text between it and the body, as in `"{id}.{timestamp}.{body}"`. Without it,
+someone could move bytes from the body into the id and keep a valid signature, so `HmacScheme`
+raises `GuardConfigError`. Timestamps are unix seconds with ten digits.
+
 GitHub and Shopify sign neither a time nor an id. Someone who gets hold of one request can send
 it again at any time, so make sure that handling it twice does no harm.
 

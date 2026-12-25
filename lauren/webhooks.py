@@ -39,7 +39,8 @@ from .types import ExecutionContext, Headers
 
 _log = logging.getLogger("lauren.webhooks")
 
-_TIMESTAMP = re.compile(r"[0-9]{1,12}", re.ASCII)
+#: Ten digits: the years 2001 to 2286. The fixed length leaves one way to split ``{timestamp}{body}``.
+_TIMESTAMP = re.compile(r"[1-9][0-9]{9}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STANDARD_SECRET_PREFIX = "whsec_"
 
@@ -66,13 +67,14 @@ class HmacScheme:
 
     * ``header``: the header with the signature.
     * ``signed``: what is signed, a template of ``{body}`` and, if the sender signs them,
-      ``{timestamp}`` and ``{id}``, such as ``"v0:{timestamp}:{body}"``.
+      ``{timestamp}`` and ``{id}``, such as ``"v0:{timestamp}:{body}"``. An ``{id}`` needs text
+      between it and the body, and an id that contains this text is refused.
     * ``prefix``: text before the signature, such as ``"sha256="``.
     * ``encoding``: ``"hex"`` or ``"base64"``. ``algorithm``: ``"sha256"`` or ``"sha512"``.
     * ``separator``: splits a header that holds several signatures; one valid one is enough.
       Parts without ``prefix`` are skipped.
     * ``timestamp_header`` / ``id_header``: where ``{timestamp}`` (unix seconds) and ``{id}``
-      come from. ``timestamp_prefix`` instead takes the timestamp from a part of ``header``,
+      come from; the timestamp has ten digits. ``timestamp_prefix`` instead takes the timestamp from a part of ``header``,
       such as ``"t="`` in ``t=1700000000,v1=...``.
     * ``tolerance``: how many seconds a signed timestamp may be in the past or the future.
     * ``clock``: returns the current unix time (tests pass a fake one).
@@ -93,6 +95,8 @@ class HmacScheme:
     clock: Callable[[], float] = field(default=time.time, repr=False, compare=False)
     #: ``signed`` as (text before the field, field name) pairs and the text after the last one.
     _parts: tuple[tuple[str, str | None], ...] = field(init=False, repr=False, compare=False)
+    #: The text next to ``{id}`` on the side of the body, and whether the id comes first.
+    _id_border: tuple[bytes, bool] | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for name in ("header", "timestamp_header", "id_header"):
@@ -147,7 +151,19 @@ class HmacScheme:
             )
         if self.timestamp_prefix is not None and not (self.timestamp_prefix and self.separator):
             raise _invalid("timestamp_prefix must not be empty and needs a separator", "timestamp_prefix")
+        border = None
+        if "id" in names:
+            at = names.index("id")
+            first = at < names.index("body")
+            border = (parsed[at + first][0].encode("utf-8"), first)
+            if not border[0]:
+                raise _invalid(
+                    "signed needs text between {id} and what is next to it on the side of {body}, such as "
+                    "'{id}.{body}': without it, one signature is valid for several ids and bodies",
+                    "signed",
+                )
         object.__setattr__(self, "_parts", parsed)
+        object.__setattr__(self, "_id_border", border)
 
     # -- both directions ----------------------------------------------------
 
@@ -183,10 +199,16 @@ class HmacScheme:
         return digest.hex() if self.encoding == "hex" else base64.b64encode(digest).decode("ascii")
 
     def _check_id(self, message_id: str) -> None:
-        """Refuse an id that holds the text after it: the same bytes could be split differently."""
-        for index, (_, name) in enumerate(self._parts[:-1]):
-            if name == "id" and self._parts[index + 1][0] and self._parts[index + 1][0] in message_id:
-                raise _Rejected("the message id contains the text that separates it in the signed content")
+        """Refuse an id that holds the text between it and the body, or could be mistaken for a part of it.
+
+        Everything else in the message has a fixed length, so this leaves one way to split it.
+        """
+        if self._id_border is None:
+            return
+        text, first = self._id_border
+        value = message_id.encode("latin-1")
+        if (value + text).find(text) != len(value) if first else (text + value).rfind(text) != 0:
+            raise _Rejected("the message id contains the text that separates it in the signed content")
 
     # -- signing --------------------------------------------------------------
 
@@ -204,16 +226,17 @@ class HmacScheme:
         ``timestamp`` (default: now) is the time of this attempt. With several secrets, the
         header has a signature of each if the scheme has a ``separator``, else of the first.
         """
-        names = {name for _, name in self._parts}
         message_id = f"msg_{_random.token_hex(16)}" if id is None else id
-        if "id" in names:
+        if self.id_header is not None:
+            if not message_id or not message_id.isascii() or not message_id.isprintable():
+                raise ValueError("a message id must be printable ASCII text")
             try:
                 self._check_id(message_id)
             except _Rejected as exc:
                 raise ValueError(str(exc)) from None
-            if not message_id or not message_id.isascii() or not message_id.isprintable():
-                raise ValueError("a message id must be printable ASCII text")
         sent_at = str(int(self.clock() if timestamp is None else timestamp))
+        if any(name == "timestamp" for _, name in self._parts) and not _TIMESTAMP.fullmatch(sent_at):
+            raise ValueError(f"the timestamp must be in unix seconds, with ten digits; got {sent_at}")
         content = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         message = self._message(content, sent_at, message_id)
         keys = self._keys(secret)
@@ -246,7 +269,7 @@ class HmacScheme:
             timestamp = found[0]
         if self.timestamp_header is not None or self.timestamp_prefix is not None:
             if not _TIMESTAMP.fullmatch(timestamp):
-                raise _Rejected("the timestamp is not in unix seconds")
+                raise _Rejected("the timestamp is not in unix seconds with ten digits")
             if abs(self.clock() - int(timestamp)) > self.tolerance:
                 raise _Rejected("the timestamp is outside the tolerance")
         if self.id_header is not None:

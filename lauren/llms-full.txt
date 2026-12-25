@@ -3259,7 +3259,8 @@ client.post("/hooks/billing", content=body, headers=headers)            # conten
 
 - `HmacScheme(*, header, signed="{body}", prefix="", encoding="hex"|"base64", algorithm="sha256"|"sha512",
   separator=None, timestamp_header=None, timestamp_prefix=None, id_header=None, tolerance=300, clock=time.time)`
-  holds no secret. `{timestamp}` / `{id}` in `signed` need their source, and a source needs its field.
+  holds no secret. `{timestamp}` / `{id}` in `signed` need their source, and a source needs its field;
+  `{id}` needs text between it and the body. Timestamps have ten digits.
   `StandardWebhooks(*, tolerance=300, clock=time.time)`: text secrets are base64 (`whsec_` optional), `bytes`
   are the key; `v1` only, other versions are skipped.
 - Every refusal is one `UnauthorizedError` 401, `code="invalid_webhook_signature"`; the reason is only in the DEBUG

@@ -11,6 +11,7 @@ import logging
 import subprocess
 import sys
 import time
+from itertools import permutations, product
 from typing import Any
 
 import pytest
@@ -34,7 +35,8 @@ from lauren.exceptions import GuardConfigError
 from lauren.middlewares import body_size_limit, decompression
 from lauren.stores import MemoryStore
 from lauren.testing import TestClient
-from lauren.webhooks import HmacScheme, StandardWebhooks, WebhookGuard, webhook_guard
+from lauren.types import Headers
+from lauren.webhooks import _Rejected, HmacScheme, StandardWebhooks, WebhookGuard, webhook_guard
 
 # The example of the Standard Webhooks reference tests, computed here without lauren's code.
 SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
@@ -99,7 +101,9 @@ def test_a_signed_request_reaches_the_handler_with_its_raw_body() -> None:
     response = send(client, reference_headers())
     assert response.status_code == 200, response.text
     assert calls == [BODY]
-    assert STANDARD.sign(BODY, secret=SECRET, id="a", timestamp=5) == reference_headers(at=5, id="a")
+    assert STANDARD.sign(BODY, secret=SECRET, id="a", timestamp=1700000005) == reference_headers(
+        at=1700000005, id="a"
+    )
 
 
 def _without(name: str) -> dict[str, str]:
@@ -124,6 +128,7 @@ BAD: dict[str, Any] = {
     "too old": reference_headers(at=int(time.time()) - 400),
     "too new": reference_headers(at=int(time.time()) + 4000),
     "timestamp is text": _with(webhook_timestamp="yesterday"),
+    "timestamp is in milliseconds": _with(webhook_timestamp=str(int(time.time() * 1000))),
     "timestamp is huge": _with(webhook_timestamp="9" * 400),
     "timestamp is nan": _with(webhook_timestamp="nan"),
     "two ids": [*reference_headers().items(), ("webhook-id", "msg_other")],
@@ -151,14 +156,95 @@ def test_a_changed_or_malformed_body_is_refused_before_it_is_parsed() -> None:
 
 
 def test_id_and_body_cannot_be_split_differently() -> None:
-    """``a.5.6.x`` is id ``a``, time 5, body ``6.x``, but also id ``a.5``, time 6, body ``x``."""
-    guard = webhook_guard(secret=SECRET, scheme=StandardWebhooks(clock=lambda: 5))
+    """``a.T.U.x`` is id ``a``, time T, body ``U.x``, but also id ``a.T``, time U, body ``x``."""
+    guard = webhook_guard(secret=SECRET, scheme=StandardWebhooks(clock=lambda: 1700000005))
     client, _ = client_for(guard)
-    genuine = reference_headers(b"6.{}", at=5, id="a")
-    shifted = genuine | {"webhook-id": "a.5", "webhook-timestamp": "6"}
+    genuine = reference_headers(b"1700000006.{}", at=1700000005, id="a")
+    shifted = genuine | {"webhook-id": "a.1700000005", "webhook-timestamp": "1700000006"}
     assert send(client, shifted, b"{}").status_code == 401
     with pytest.raises(ValueError, match="message id"):
         STANDARD.sign(b"", secret=SECRET, id="a.b")
+    with pytest.raises(ValueError, match="ten digits"):
+        STANDARD.sign(b"", secret=SECRET, timestamp=5)
+
+
+def build(signed: str) -> HmacScheme:
+    return HmacScheme(
+        header="x-signature",
+        signed=signed,
+        id_header="x-id" if "{id}" in signed else None,
+        timestamp_header="x-time" if "{timestamp}" in signed else None,
+        tolerance=1e12,  # the split must hold without its help
+    )
+
+
+def templates() -> list[str]:
+    """Every order of the fields, with every combination of these texts between them."""
+    fields = ("{id}", "{timestamp}", "{body}")
+    orders = [order for size in (1, 2, 3) for order in permutations(fields, size) if "{body}" in order]
+    texts = ("", ".", "--", "1", "v0:")
+    found = []
+    for order in orders:
+        for between in product(texts, repeat=len(order) - 1):
+            found.append(order[0] + "".join(t + f for t, f in zip(between, order[1:])))
+    return found
+
+
+def test_a_signature_is_valid_for_one_id_time_and_body_only() -> None:
+    """Whatever is captured, moving bytes from one field to the next must not stay valid."""
+    tokens = ("-", ".", "0", "1", "1700000000", "v0:")
+    values = ["".join(pair) for pair in product(("", *tokens), tokens)]
+    times = ("1700000000", "01700000000", "11700000000", "700000000", "1700000001")
+    accepted = 0
+    for template in templates():
+        try:
+            scheme = build(template)
+        except GuardConfigError:
+            continue
+        accepted += 1
+        seen: dict[bytes, tuple[str, str, bytes]] = {}
+        for message_id in values if "{id}" in template else [""]:
+            for sent_at in times if "{timestamp}" in template else [""]:
+                headers = Headers([("x-signature", "00"), ("x-id", message_id), ("x-time", sent_at)])
+                try:
+                    scheme._read(headers)
+                except _Rejected:
+                    continue
+                for text in ["", *values]:
+                    fields = (message_id, sent_at, text.encode())
+                    message = scheme._message(fields[2], sent_at, message_id)
+                    assert seen.setdefault(message, fields) == fields, template
+    assert accepted > 50
+
+
+@pytest.mark.parametrize(
+    "signed",
+    ["{id}{body}", "{body}{id}", "{id}{timestamp}{body}", "{body}.{timestamp}{id}", "{id}{timestamp}.{body}"],
+)
+def test_an_id_needs_text_between_it_and_the_body(signed: str) -> None:
+    with pytest.raises(GuardConfigError) as failure:
+        build(signed)
+    assert failure.value.detail == {"reason": "invalid_webhook_config", "field": "signed"}
+
+
+@pytest.mark.parametrize(
+    "signed", ["{timestamp}{body}", "{body}{timestamp}", "{body}.{id}", "{timestamp}{id}.{body}"]
+)
+def test_a_request_with_shifted_bytes_is_refused(signed: str) -> None:
+    scheme = build(signed)
+    body = b'0{"a":1}.0'
+    client, _ = client_for(webhook_guard(secret="key", scheme=scheme))
+    genuine = scheme.sign(body, secret="key", id="m1", timestamp=1700000000)
+    message = scheme._message(body, "1700000000", "m1")
+    shifted = {
+        "{timestamp}{body}": ("17000000000", "", body[1:]),
+        "{body}{timestamp}": ("01700000000", "", body[:-1]),
+        "{body}.{id}": ("", "0.m1", b'0{"a":1}'),
+        "{timestamp}{id}.{body}": ("170000000", "0m1", body),
+    }[signed]
+    assert scheme._message(shifted[2], shifted[0], shifted[1]) == message
+    headers = genuine | {"x-time": shifted[0], "x-id": shifted[1]}
+    assert send(client, headers, shifted[2]).status_code == 401
 
 
 def test_several_signatures_and_several_secrets() -> None:
@@ -193,7 +279,7 @@ STRIPE = HmacScheme(
 
 
 def test_headers_of_other_senders() -> None:
-    # The example of GitHub's documentation.
+    # The example of docs.github.com/webhooks/using-webhooks/validating-webhook-deliveries.
     assert GITHUB.sign("Hello, World!", secret="It's a Secret to Everybody") == {
         "X-Hub-Signature-256": "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
     }
@@ -204,12 +290,12 @@ def test_headers_of_other_senders() -> None:
     assert SHOPIFY.sign(BODY, secret="key") == {
         "X-Shopify-Hmac-Sha256": base64.b64encode(mac(BODY).digest()).decode()
     }
-    assert SLACK.sign(BODY, secret="key", timestamp=7) == {
-        "X-Slack-Signature": "v0=" + mac(b"v0:7:" + BODY).hexdigest(),
-        "X-Slack-Request-Timestamp": "7",
+    assert SLACK.sign(BODY, secret="key", timestamp=1700000007) == {
+        "X-Slack-Signature": "v0=" + mac(b"v0:1700000007:" + BODY).hexdigest(),
+        "X-Slack-Request-Timestamp": "1700000007",
     }
-    assert STRIPE.sign(BODY, secret="key", timestamp=7) == {
-        "Stripe-Signature": "t=7,v1=" + mac(b"7." + BODY).hexdigest()
+    assert STRIPE.sign(BODY, secret="key", timestamp=1700000007) == {
+        "Stripe-Signature": "t=1700000007,v1=" + mac(b"1700000007." + BODY).hexdigest()
     }
 
 
@@ -221,7 +307,7 @@ def test_other_senders_are_verified(scheme: HmacScheme) -> None:
     assert send(client, scheme.sign(BODY + b" ", secret="key")).status_code == 401
     assert send(client, {}).status_code == 401
     if scheme in (SLACK, STRIPE):
-        assert send(client, scheme.sign(BODY, secret="key", timestamp=1)).status_code == 401
+        assert send(client, scheme.sign(BODY, secret="key", timestamp=1000000000)).status_code == 401
 
 
 def test_details_of_signature_headers() -> None:
