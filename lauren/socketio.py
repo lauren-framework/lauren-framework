@@ -108,6 +108,7 @@ from typing import Any, Callable, ClassVar, TypeVar
 
 from . import _socketio as _proto
 from ._metadata import StateKey
+from ._socketio_handover import SharedRecoveryStore
 from ._socketio_recovery import (
     Recovery,
     RecoveryStore,
@@ -974,6 +975,11 @@ _MEMBER_KEY = "lauren.socketio.member"
 _CONNECT_TIMEOUT = 45.0
 
 
+def _is_internal_state(key: str) -> bool:
+    """Whether a name in ``ws.state`` belongs to one connection and is not restored."""
+    return key == SocketIOAuth.name or key.startswith("__sio_")
+
+
 class _NamespaceProtocol(SocketIOProtocol):
     """What one namespace's gateway speaks on its virtual connection.
 
@@ -990,7 +996,11 @@ class _NamespaceProtocol(SocketIOProtocol):
             namespace=protocol.namespace,
             recovery=protocol.recovery,
         )
-        self.store = RecoveryStore(self.recovery, self._prefix) if self.recovery is not None else None
+        self.store: RecoveryStore | None = None
+        if self.recovery is not None and self.recovery.shared:
+            self.store = SharedRecoveryStore(self.recovery, self._prefix, _is_internal_state)
+        elif self.recovery is not None:
+            self.store = RecoveryStore(self.recovery, self._prefix)
         self.heartbeat_interval = self.heartbeat_timeout = None
 
     def bind(self, ws: WebSocket) -> None:
@@ -1324,9 +1334,11 @@ class _NamespaceMember:
         """Take up the client's previous session, or start one that can be recovered."""
         transport = self.session.ws
         identity = fingerprint(self.auth, transport.headers)
-        claimed = await store.claim(pid, offset, identity)
+        claimed = await store.claim(pid, offset, identity, self.ws)
         if claimed is None:
             self.recovery = Recovery(store, self.sid, identity, transport)
+            if isinstance(store, SharedRecoveryStore):
+                store.add(self.recovery)
             self.recovery.attach(transport, self)
             self._claim = None
             return
@@ -1339,7 +1351,7 @@ class _NamespaceMember:
     async def restore(self, recovery: Recovery, ws: WebSocket) -> None:
         """After the CONNECT answer and before the ``connect`` handler."""
         ws._recovery = recovery
-        restore_state(recovery, ws, lambda key: key == SocketIOAuth.name or key.startswith("__sio_"))
+        restore_state(recovery, ws, _is_internal_state)
         if self._claim is not None:
             await restore_rooms(recovery, ws)
             await recovery.replay(self._claim[1])
@@ -1726,7 +1738,8 @@ def socketio_controller(
 
     ``recovery=SocketIORecovery()`` restores a client that lost its connection for a short
     time: its ``sid``, ``ws.state``, rooms, and the events it missed (Socket.IO's connection
-    state recovery). ``conn.recovered`` tells the ``"connect"`` handler.
+    state recovery). ``conn.recovered`` tells the ``"connect"`` handler. With ``shared=True``
+    it may come back to another worker.
 
     The class gains metadata only, no methods. At startup the framework reads the
     event table and supplies the ``@on_connect`` / ``@on_message("*")`` /

@@ -25,6 +25,7 @@ from typing import Any, Protocol
 from ._eager import start_task
 from ._wsproto import BinaryPacket
 from .exceptions import DecoratorUsageError
+from .websockets import WebSocketDisconnect
 
 #: Seconds a returning client waits for its old connection's ``disconnect`` handler and teardown.
 _OLD_CONNECTION_WAIT = 5.0
@@ -42,19 +43,26 @@ class SocketIORecovery:
     what is kept for each client, ``max_sessions`` how many disconnected clients of the
     namespace are remembered. Beyond a limit the oldest goes first, and a client that would
     miss something gets a plain new connection.
+
+    ``shared=True`` also restores a client that comes back to another worker. It needs
+    ``ChannelsModule`` with a ``PubSub`` backend that connects the workers. The worker the
+    client was connected to must still run; the new one waits ``ask_timeout`` seconds for it.
     """
 
     max_disconnection: float = 120.0
     max_events: int = 500
     max_bytes: int = 256_000
     max_sessions: int = 10_000
+    shared: bool = False
+    ask_timeout: float = 1.0
 
     def __post_init__(self) -> None:
-        for field in ("max_disconnection", "max_events", "max_bytes", "max_sessions"):
+        for field in ("max_disconnection", "max_events", "max_bytes", "max_sessions", "ask_timeout"):
             value = getattr(self, field)
-            number = (int, float) if field == "max_disconnection" else int
+            seconds = field in ("max_disconnection", "ask_timeout")
+            number = (int, float) if seconds else int
             if isinstance(value, bool) or not isinstance(value, number) or not 0 < value < math.inf:
-                kind = "number" if field == "max_disconnection" else "integer"
+                kind = "number" if seconds else "integer"
                 raise DecoratorUsageError(
                     f"SocketIORecovery({field}=...) must be a positive {kind}, got {value!r}",
                     detail={"decorator": "SocketIORecovery", "field": field},
@@ -113,6 +121,8 @@ class Recovery:
         "parked",
         "ended",
         "replaying",
+        "claimed",
+        "moved",
         "timer",
         "_store",
         "_head",
@@ -139,6 +149,10 @@ class Recovery:
         self.ended = False
         #: The client is back and still receives what it missed; new events queue behind that.
         self.replaying = False
+        #: Somebody has begun to take over the client's session, so nobody else can.
+        self.claimed = False
+        #: The session is on another worker now.
+        self.moved = False
         self.timer: asyncio.TimerHandle | None = None
         self._store = store
         self._head = _EVENT + store.prefix + "["
@@ -204,6 +218,8 @@ class Recovery:
         while not (self.replaying or self.away):
             transport = self.transport
             async with transport._send_lock:
+                if self.moved:
+                    raise WebSocketDisconnect("the client is connected to another worker")
                 if transport is self.transport and not self.replaying:  # not back on another one by now
                     # Numbered under the lock: the client reports the last event it *received*.
                     await self._write(transport, self.record(text, attachments), attachments)
@@ -264,6 +280,7 @@ class Recovery:
             self.member.recovery = None  # who still holds the old connection cannot use it any more
         self.transport = transport
         self.member = member
+        self.claimed = False
         self._lost_at = None
 
     def end(self) -> None:
@@ -289,6 +306,9 @@ class Recovery:
 class RecoveryStore:
     """The clients of one namespace that are away, oldest first."""
 
+    #: Reaches other workers (``lauren._socketio_handover``); ``None`` when everything stays here.
+    handover: Any = None
+
     def __init__(self, options: SocketIORecovery, prefix: str) -> None:
         self.options = options
         self.prefix = prefix
@@ -308,7 +328,9 @@ class RecoveryStore:
             self.options.max_disconnection, self.end, recovery
         )
 
-    async def claim(self, pid: Any, offset: Any, identity: bytes) -> tuple[Recovery, int] | None:
+    async def claim(
+        self, pid: Any, offset: Any, identity: bytes, ws: Any = None
+    ) -> tuple[Recovery, int] | None:
         """Take the state of a client that is back, and the number of the last event it got.
 
         Each stay away can be claimed once; ``None`` means a plain new connection.

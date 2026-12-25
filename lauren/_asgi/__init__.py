@@ -5437,6 +5437,15 @@ class LaurenFactory:
         if channels is not None:
             channels._bind(container=container, encoder=app._json_encoder)
             app._channels = channels
+        shared_stores = {
+            key: gw.protocol.store
+            for key, gw in ws_gateways.items()
+            if gw.shared is not None and getattr(getattr(gw.protocol, "recovery", None), "shared", False)
+        }
+        if shared_stores:
+            from .._socketio_handover import connect_workers
+
+            connect_workers(channels, shared_stores)
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]
