@@ -2731,7 +2731,8 @@ class LaurenApp:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
             # resolution of global middleware instances.
-            async with self._arena.lease() as alloc:
+            alloc = self._arena._acquire()  # ``lease()`` without its context manager
+            try:
                 # ``request_cache`` holds request-scoped DI instances; the
                 # extractor/guard/controller paths all receive the same
                 # pooled dict so a single cache entry is visible to every
@@ -2919,8 +2920,20 @@ class LaurenApp:
                             if _negotiation.vary:
                                 req2._negotiated_media_type = _negotiated or _negotiation.offers[0]  # type: ignore[attr-defined]
 
+                        # Response contract (declared status, typed results,
+                        # filter/strict projection) — ``None`` keeps the plain path.
+                        _plan = compiled.response_plan
+
                         # ------------ inner invocation (wrapped by interceptors) ---
-                        async def _invoke_handler() -> Any:
+                        #
+                        # The result is coerced here, so that every layer of the
+                        # chain — including the outermost interceptor — receives a
+                        # fully coerced ``Response`` from ``call_handler.handle()``.
+                        # This removes the burden of understanding the full coercion
+                        # table from interceptor authors: they always see a stable
+                        # ``Response`` object with ``.status_code``, ``.headers``,
+                        # ``.body``, etc.
+                        async def _coerced_invoke() -> Response:
                             _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
@@ -3019,42 +3032,23 @@ class LaurenApp:
                                 if _descriptor is not None
                                 else compiled.handler_fn.__get__(controller, compiled.controller_cls)
                             )
+                            raw: Any
                             if _tm is not None:
-                                return await _observe.timed_call(
+                                raw = await _observe.timed_call(
                                     compiled, _bound, kwargs, req2, _tm, _t_extract
                                 )
-                            if compiled.is_coroutine:
-                                return await _bound(**kwargs)
-                            _bnd, _kw = _bound, kwargs
-                            if compiled.lifetime is not None:
-                                return await compiled.lifetime.run_sync(req2, _bnd, _kw)
-                            return await anyio.to_thread.run_sync(lambda: _bnd(**_kw))
-
-                        # Build interceptor chain (innermost first, then wrap
-                        # outward so the first declared interceptor is outermost).
-                        #
-                        # The innermost CallHandler wraps a coercing shim so that
-                        # every layer of the chain — including the outermost
-                        # interceptor — receives a fully coerced ``Response`` from
-                        # ``call_handler.handle()``.  This removes the burden of
-                        # understanding the full coercion table from interceptor
-                        # authors: they always see a stable ``Response`` object
-                        # with ``.status_code``, ``.headers``, ``.body``, etc.
-                        _captured_streaming_item_type = compiled.streaming_item_type
-                        _captured_req2 = req2
-                        _captured_effective_encoder = effective_encoder
-                        # Response contract (declared status, typed results,
-                        # filter/strict projection) — ``None`` keeps the plain path.
-                        _plan = compiled.response_plan
-
-                        async def _coerced_invoke() -> Response:
-                            raw = await _invoke_handler()
-                            if _captured_streaming_item_type is not None and not isinstance(raw, Response):
+                            elif compiled.is_coroutine:
+                                raw = await _bound(**kwargs)
+                            elif compiled.lifetime is not None:
+                                raw = await compiled.lifetime.run_sync(req2, _bound, kwargs)
+                            else:
+                                raw = await anyio.to_thread.run_sync(functools.partial(_bound, **kwargs))
+                            if compiled.streaming_item_type is not None and not isinstance(raw, Response):
                                 return await _coerce_streaming_response(
                                     raw,
-                                    item_type=_captured_streaming_item_type,
-                                    request=_captured_req2,
-                                    encoder=_captured_effective_encoder,
+                                    item_type=compiled.streaming_item_type,
+                                    request=req2,
+                                    encoder=effective_encoder,
                                     adapter=compiled.streaming_adapter,
                                     plan=_plan,
                                     on_violation=self._log_contract_violation,
@@ -3066,16 +3060,18 @@ class LaurenApp:
                                     raw,
                                     _negotiation,
                                     _negotiated,
-                                    _captured_effective_encoder,
+                                    effective_encoder,
                                     _plan,
-                                    _captured_req2,
+                                    req2,
                                 )
                             if _plan is not None:
-                                return _plan.coerce(raw, _captured_effective_encoder)
+                                return _plan.coerce(raw, effective_encoder)
                             return _coerce_to_response(
-                                raw, encoder=_captured_effective_encoder, pagination=self._pagination
+                                raw, encoder=effective_encoder, pagination=self._pagination
                             )
 
+                        # Build interceptor chain (innermost first, then wrap
+                        # outward so the first declared interceptor is outermost).
                         invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
@@ -3279,6 +3275,8 @@ class LaurenApp:
                 self._log_request(request, response, t0, handler=handler_qualname)
                 final_response = response
                 return response
+            finally:
+                self._arena._release(alloc)
         finally:
             # Fire RequestComplete on every exit path (success, handled
             # HTTPError, internal error, routing miss). Skipped only
@@ -3554,7 +3552,11 @@ class LaurenApp:
                 self._in_flight.discard(task)
             # Whatever ended the request (abandoned, send failed, cancelled, an error): it
             # finishes exactly once, then the context slot is reset.
-            await _observe.end_http(_ctx, request, response, _cancelled)
+            try:
+                if not _ctx._finished:
+                    await _observe.finish_http(_ctx, request, response, cancelled=_cancelled)
+            finally:
+                _observe.close_context(_ctx)
             # Return the Request instance to the pool for reuse. Done
             # *after* ``_send_response`` (and background tasks) so any
             # awaitable body finishes first — if the body is a streaming
