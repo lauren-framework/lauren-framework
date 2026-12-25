@@ -355,6 +355,11 @@ the `RevocationStore` Protocol and [test it](#testing-a-store-of-your-own). Revo
 `idle_timeout`) so entries can self-prune — `SessionConfigError` at startup
 otherwise.
 
+**Several workers need synchronised clocks** (NTP or chrony, which most servers run already). The cutoff is
+the time of the worker that calls `revoke_user()`, and a session carries the time of the worker that started
+it. If that worker's clock was 5 seconds ahead, a session it started less than 5 seconds before the call counts
+as newer and stays valid. The end of a cookie's lifetime is compared in the same way.
+
 !!! note "Cost"
     Revocation trades a little of the cookie store's statelessness for true
     logout: each authenticated request does one small deny-list / cutoff lookup.

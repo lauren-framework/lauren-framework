@@ -475,7 +475,11 @@ class StoreBackedLock:
 shared backend: implement `Store` over Redis (or use an extension package that
 does) and pass it to `StoresModule.for_root(default=...)`. Implement
 `namespace()` by returning `PrefixedStore(self, prefix)` and prove the backend
-with the [contract suite](#testing):
+with the [contract suite](#testing).
+
+Keep the clocks of the workers synchronised, for example with NTP. A `ttl` runs on the backend's clock, but
+`stale_ttl` and the `Age` header compare the times of different workers: one whose clock is ahead refreshes
+entries too early.
 
 <!-- docs-contract: fragment -->
 ```python
