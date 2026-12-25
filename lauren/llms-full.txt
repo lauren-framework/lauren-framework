@@ -5042,6 +5042,59 @@ off. One with `on_shutdown="end"` ends between two events instead: the producer 
   its `timeout_graceful_shutdown`, `serve_hypercorn` until `config.graceful_timeout`.
 * With `debug=` the log names each route whose event stream was cut off without a setting.
 
+### Work that ends itself: `ctx.stopping`
+
+`RequestContext.stopping` is `True` once the app is about to stop, and
+`await ctx.wait_stopping()` waits for it. Use it in handlers, stream producers,
+WebSocket handlers, background tasks and jobs (`ctx: RequestContext` or
+`current_context()`); sync handlers read the flag. It costs nothing when unused.
+
+* Turns `True` with `app.begin_draining()` (so at the start of `shutdown_delay`), at
+  the latest when `app.shutdown()` begins; never turns back. A mounted Lauren app
+  follows its parent.
+* Time left from `app.shutdown()` on: `drain_timeout`; for a WebSocket frame's
+  handler the `grace` of `WsShutdown`.
+* Do not combine it with `on_shutdown="end"`, which cancels the producer.
+* Under uvicorn it needs `install_signal_handlers(app, hand_over=True)`, under hypercorn
+  `serve_hypercorn`: on their own they tell the app only after open responses ended.
+
+```python run
+import asyncio
+
+from lauren import EventStream, LaurenFactory, RequestContext, ServerSentEvent, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/answers")
+class AnswerController:
+    @get("/")
+    async def answer(self, ctx: RequestContext) -> EventStream:
+        async def tokens():
+            for number in range(1_000_000):
+                if ctx.stopping:
+                    yield ServerSentEvent(event="interrupted", data={"resume_at": number})
+                    return
+                yield f"token {number}"
+                await asyncio.sleep(0.01)
+            yield ServerSentEvent(event="done", data={})
+
+        return EventStream(tokens())
+
+
+@module(controllers=[AnswerController])
+class AnswerModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AnswerModule)) as client:
+    with client.stream("GET", "/answers") as response:
+        events = response.iter_sse()
+        assert next(events).data == "token 0"
+        client.shutdown(drain_timeout=5)
+        assert list(events)[-1].event == "interrupted"
+        assert response.aborted is False
+```
+
 ```python run
 import asyncio
 
@@ -6257,7 +6310,7 @@ bodies and background tasks see it. It never holds the pooled `Request`.
 `RequestContext` fields: `kind` (`"http"`, `"websocket"`, `"background"`, `"job"`, `"command"`), `method`, `path`
 (raw, high cardinality), `route`, `handler`, `controller`, `module`, `started_at` (`perf_counter`), `parent`, `baggage`,
 `timings` (phase -> seconds or `None`), `deadline` (the route's `Deadline`, `None` without `timeout=`),
-`client_disconnected`, and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
+`client_disconnected`, `stopping` (the app is about to stop; `await ctx.wait_stopping()`), and the lazily resolved `request_id` and `trace`. `ctx.child(kind, **overrides)` derives a context:
 same request id, a continued trace with a new span id, a copy of the baggage.
 
 ```python run

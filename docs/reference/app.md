@@ -124,7 +124,7 @@ app.include_module(UserModule)
 | `shutdown(drain_timeout)` | Gracefully stop: drain requests, run `@pre_destruct` |
 | `close_connections(timeout=None)` | End WebSocket connections and the event streams that are to end (`on_shutdown="end"`, channels), for a server that waits for them before `lifespan.shutdown`; `shutdown()` does it itself |
 | `close_websockets(timeout=None)` | End every WebSocket connection as `ws_shutdown=` says and refuse new ones; `shutdown()` does it itself |
-| `begin_draining(reason="")` | `READY → DRAINING`: readiness fails while requests are still served (idempotent) |
+| `begin_draining(reason="")` | `READY → DRAINING`: readiness fails while requests are still served, and `RequestContext.stopping` turns `True` (idempotent) |
 | `handle(request)` | Dispatch a `Request` through middleware, guards, and handler |
 | `routes()` | Return compiled route list |
 | `openapi()` | Return OpenAPI 3.1 document |
