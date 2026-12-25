@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Signed webhooks (`lauren.webhooks`): `@use_guards(webhook_guard(secret=...))` checks the signature of a request
+  before its body is parsed and before the handler runs. It supports the Standard Webhooks format (`v1`) and, with
+  `HmacScheme`, the HMAC headers of GitHub, Shopify, Slack, Stripe and others. Several secrets can be valid at once,
+  signed timestamps have a tolerance, and every refusal is the same `401`. `scheme.sign(...)` signs outgoing webhooks
+  and test requests. See the
+  [Signed Webhooks guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/signed-webhooks.md).
+
 ## [1.16.0] - 2026-12-25
 
 ### Added
