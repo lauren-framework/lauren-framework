@@ -37,11 +37,11 @@ from ._service import Cache
 #: Longest accepted key (the IETF draft and Stripe use 255 characters).
 MAX_KEY_LENGTH = 255
 #: Header added to a replayed response.
-_log = logging.getLogger(__name__)
-
 REPLAYED_HEADER = "idempotent-replayed"
 #: Request headers whose value tells callers apart.
 CREDENTIAL_HEADERS = ("authorization", "x-api-key", "api-key", "x-auth-token", "x-access-token")
+
+_log = logging.getLogger(__name__)
 
 
 def request_fingerprint(request: Request, route_template: str, body: bytes) -> str:
