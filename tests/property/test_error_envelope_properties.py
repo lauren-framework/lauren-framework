@@ -38,7 +38,9 @@ _codes = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=24
 _header_names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz-", min_size=1, max_size=16).filter(
     lambda n: n not in ("content-type", "content-length")
 )
-_header_values = st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint=0xFF), max_size=40)
+_header_values = st.text(
+    alphabet=st.characters(min_codepoint=0x20, max_codepoint=0xFF, blacklist_characters="\x7f"), max_size=40
+)
 
 
 @_TOLERANT

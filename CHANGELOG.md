@@ -129,6 +129,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- A response header with an invalid name, a control character such as CR, LF or NUL, or a character outside latin-1 raises
+  `ValueError` where it is set, and so do the headers and subprotocol of `WebSocket.accept`. Lauren used to pass them to
+  the server. Uvicorn and Hypercorn refuse line breaks themselves, so no header could be injected there, but the client
+  got a dropped connection or a bare `500`; other servers may be less strict. Errors raised with such headers follow the
+  same rules. `Headers`, as used for requests, accepts what it did before.
 - Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
   handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
   keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then
