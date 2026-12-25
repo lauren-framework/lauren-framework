@@ -310,6 +310,8 @@ A change is ready for merge when:
 
 - [ ] The tests covering the change pass locally, and the full suite is green in
       GitHub Actions on `dev` (never run it locally; see Test Policy).
+- [ ] After changing public docstrings or signatures: `nox -s reference`, and
+      commit `docs/generated-reference/`.
 - [ ] `nox -s docs_contract` passes: every doc code block compiles, the
       `run` examples execute, documented attributes exist (new ones are
       added to `docs_contract.toml`), and generated fact regions are
