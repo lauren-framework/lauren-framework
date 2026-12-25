@@ -203,13 +203,16 @@ class RedisSessionStore:
     requires_secret: ClassVar[bool] = True
     client_side: ClassVar[bool] = False
 
-    def __init__(self, url: str = "redis://localhost:6379") -> None:
+    def __init__(self, url: str = "redis://localhost:6379/0", max_connections: int = 50) -> None:
         self._url = url
+        self._max_connections = max_connections
         self._r: redis.Redis | None = None
 
     @post_construct
     async def connect(self) -> None:          # runs at app.startup()
-        self._r = redis.from_url(self._url)
+        # Under load, commands wait for a free connection. The default pool raises instead.
+        pool = redis.BlockingConnectionPool.from_url(self._url, max_connections=self._max_connections)
+        self._r = redis.Redis.from_pool(pool)
         await self._r.ping()
 
     @pre_destruct
@@ -225,7 +228,7 @@ class RedisSessionStore:
         return json.loads(raw) if raw else None
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
-        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age)
+        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)
 
     async def delete(self, session_id: str) -> None:
         await self._r.delete(f"sess:{session_id}")
@@ -233,6 +236,10 @@ class RedisSessionStore:
 
 app = LaurenFactory.create(AppModule, sessions=SessionConfig(secret=SECRET, store=RedisSessionStore()))
 ```
+
+The pool matters: since redis-py 8, the one `redis.from_url` creates raises
+`MaxConnectionsError` when 100 commands already run, and those requests get a `500`.
+`BlockingConnectionPool` waits up to 20 seconds for a free connection (`timeout=`).
 
 The same rule applies to `revocation_store=`. Each object's hooks run once, even
 if you also register it elsewhere. (A plain `use_value(provide=..., value=...)`

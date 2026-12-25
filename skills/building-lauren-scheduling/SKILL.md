@@ -122,15 +122,28 @@ restricted → either matches. Preview with
 default `InMemorySchedulerLock` is per process — pass a shared one:
 
 ```python fragment
+import redis.asyncio as redis
+
+
 class RedisSchedulerLock:
+    def __init__(self, client: redis.Redis) -> None:
+        self._redis = client
+
     async def acquire(self, key: str, *, ttl: float) -> bool:
-        return bool(await redis.set(key, "1", nx=True, px=int(ttl * 1000)))
+        return bool(await self._redis.set(key, "1", nx=True, px=int(ttl * 1000)))
 
     async def release(self, key: str) -> None:
-        await redis.delete(key)
+        await self._redis.delete(key)
 
-ScheduleModule.for_root(lock=RedisSchedulerLock())
+
+# Waits for a free connection when many jobs start at once; the default pool raises an error.
+client = redis.Redis.from_pool(redis.BlockingConnectionPool.from_url("redis://localhost:6379/0"))
+lock = RedisSchedulerLock(client)
+ScheduleModule.for_root(lock=lock)
 ```
+
+A job whose `acquire` raises is skipped on that worker, and the error is logged. The client is
+yours: close it when the application stops.
 
 Or run jobs in one process: `ScheduleModule.for_root(enabled=False)` /
 `LaurenFactory.create(..., scheduler=False, hosted_services=False)` in the web
