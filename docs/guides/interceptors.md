@@ -226,6 +226,47 @@ class RequestScopedInterceptor:
 class AppModule: ...
 ```
 
+### Prefer singletons for what runs on every request
+
+A request-scoped interceptor, guard or middleware is built for each request, and that costs several times
+as much as calling a singleton. With five trivial global layers of one kind on a small JSON route (Python
+3.12, one shared Linux machine; yours will differ), each layer added:
+
+| Layer | Singleton | Request-scoped |
+|---|---|---|
+| Middleware | 0.7 µs | 2.5 µs |
+| Guard | 0.4 µs | 3.4 µs |
+| Interceptor | 0.8 µs | 3.8 µs |
+
+One such layer hardly matters next to a database query; several global ones on a busy app do. A singleton
+does not need the request in its constructor. It gets the request with every call, through
+`ctx.request` or a middleware's `request` argument, and keeps values for later stages in `request.state`:
+
+<!-- docs-contract: run -->
+```python
+from lauren import CallHandler, ExecutionContext, StateKey, interceptor, middleware
+from lauren.types import Request, Response
+
+Tenant = StateKey[str]("app.tenant")
+
+
+@middleware()
+class TenantMiddleware:
+    async def dispatch(self, request: Request, call_next) -> Response:
+        request.state[Tenant] = request.headers.get("x-tenant", "public")
+        return await call_next(request)
+
+
+@interceptor()
+class TenantInterceptor:
+    async def intercept(self, ctx: ExecutionContext, ch: CallHandler) -> Response:
+        response = await ch.handle()
+        return response.with_header("x-served-for", ctx.request.state[Tenant])
+```
+
+Do not keep such a value on `self`: a singleton serves many requests at the same time. Use
+`Scope.REQUEST` when the class needs a request-scoped dependency, such as a database session.
+
 ## `@interceptor()` — what it does
 
 `@interceptor()` is a lightweight marker decorator. It:

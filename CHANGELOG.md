@@ -25,6 +25,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   meanwhile, which saves about another quarter of the time.
 - Middleware, guards and interceptors that are singletons, the default, cost less per request. With five global ones of
   each kind a small request takes about a fifth less time. Order, short-circuits and error handling are unchanged.
+- Every request takes about 1.7 to 3.4 µs less: about a fifth for a small JSON route, a 404 or a small JSON body. The
+  request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
+  makes fewer Python calls. Messages, logs, signals and the bytes of a response are unchanged. The app no longer calls
+  `lease()` and `acquire_request()` of its `RequestArena`, so a subclass that overrides them has no effect.
 
 ## [1.16.0] - 2026-12-25
 
