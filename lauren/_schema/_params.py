@@ -331,6 +331,17 @@ class ParamPlan:
             return attach_issues(legacy, issues, include_input=include)
         return self.error_cls.from_issues(issues, field=self.field, include_input=include)
 
+    def _refused(self, invalid: _Invalid, raw: Any, legacy: Callable[[Any], Any]) -> ExtractorError:
+        """The error for a value the native validator refused (``native`` and ``enforce``)."""
+        issues = self._absolute(invalid.issues)
+        legacy_err: ExtractorError | None = None
+        if self.strategy == NATIVE:
+            try:
+                _legacy_call(lambda: legacy(raw), self.name, self.source)
+            except ExtractorError as err:
+                legacy_err = err
+        return self._error(legacy_err, issues)
+
     def run(self, raw: Any, legacy: Callable[[Any], Any], native_raw: Any = _SAME) -> Any:
         """Validate ``raw`` with the plan's strategy.
 
@@ -344,14 +355,8 @@ class ParamPlan:
             try:
                 return self.native(nraw)
             except _Invalid as exc:
-                issues = self._absolute(exc.issues)
-            legacy_err: ExtractorError | None = None
-            if strategy == NATIVE:
-                try:
-                    _legacy_call(lambda: legacy(raw), self.name, self.source)
-                except ExtractorError as err:
-                    legacy_err = err
-            raise self._error(legacy_err, issues)
+                invalid = exc
+            raise self._refused(invalid, raw, legacy)
         try:
             value = _legacy_call(lambda: legacy(raw), self.name, self.source)
         except ExtractorError as err:
@@ -412,6 +417,10 @@ class ScalarPlan(ParamPlan):
         return fd.validate(ext.name, value) if fd else value
 
     async def extract(self, request: Any, ext: Any) -> Any:
+        return self.read(request, ext)
+
+    def read(self, request: Any, ext: Any) -> Any:
+        """:meth:`extract` without a coroutine: the dispatcher calls it for every such parameter."""
         source = self.source
         if source == "query":
             raw_list = request.query_params.get(self.key, [])
@@ -440,6 +449,14 @@ class ScalarPlan(ParamPlan):
             raw = request.cookies.get(self.key)
             if raw is None:
                 return self._missing(ext, f"missing cookie {self.key!r}", self.key)
+        strategy = self.strategy
+        if strategy == NATIVE or strategy == ENFORCE:
+            # ``run`` without its calls for a value that is valid.
+            try:
+                return self.native(raw) if self.split else self.node.validate(raw)  # type: ignore[union-attr]
+            except _Invalid as exc:
+                invalid = exc
+            raise self._refused(invalid, raw, lambda value: self._legacy(value, ext))
         return self.run(raw, lambda value: self._legacy(value, ext))
 
 

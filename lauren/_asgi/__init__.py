@@ -2963,11 +2963,12 @@ class LaurenApp:
                             failures: list[tuple[Extraction, ExtractorError]] | None = None
                             reported = 0
                             for ext in compiled.extractions:
-                                if ext.source == "request":
+                                source = ext.source
+                                if source == "request":
                                     kwargs_dict[ext.name] = req2
-                                elif ext.source == "execution_context":
+                                elif source == "execution_context":
                                     kwargs_dict[ext.name] = ctx
-                                elif ext.source == "background_tasks":
+                                elif source == "background_tasks":
                                     # Lazy-create once per request; same instance
                                     # for all bg params in the same handler.
                                     _bg: _BackgroundTasks | None = req2.state.get(_BG_TASKS_ATTR)
@@ -2975,32 +2976,38 @@ class LaurenApp:
                                         _bg = _BackgroundTasks()
                                         req2.state._lauren_bg_tasks = _bg
                                     kwargs_dict[ext.name] = _bg
-                                elif ext.source == "deadline":
+                                elif source == "deadline":
                                     kwargs_dict[ext.name] = _deadline_of(req2)
-                                elif ext.source == "request_context":
+                                elif source == "request_context":
                                     kwargs_dict[ext.name] = (
                                         _ctx if _ctx is not None else _observe.detached_context(req2)
                                     )
-                                elif ext.source == "session":
+                                elif source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
                                     # routing; startup validation guarantees it is
                                     # present whenever a handler injects Session.
                                     kwargs_dict[ext.name] = req2.state.session
-                                elif ext.source == "state_key" and not ext.pipes:
+                                elif source == "state_key" and not ext.pipes:
                                     # ``Annotated[T, Key]``: a dict read; a missing
                                     # value raises the key's error (500 by default).
                                     kwargs_dict[ext.name] = read_state_key(req2, ext)
                                 else:
+                                    # The plans of path / query / header / cookie
+                                    # parameters have nothing to await.
+                                    read = getattr(ext.compiled, "read", None)
                                     try:
-                                        kwargs_dict[ext.name] = await extract_parameter(
-                                            req2,
-                                            ext,
-                                            container=self._container,
-                                            request_cache=request_cache,
-                                            owning_module=owning_module,
-                                            execution_context=ctx,
-                                        )
+                                        if read is not None and not ext.pipes:
+                                            kwargs_dict[ext.name] = read(req2, ext)
+                                        else:
+                                            kwargs_dict[ext.name] = await extract_parameter(
+                                                req2,
+                                                ext,
+                                                container=self._container,
+                                                request_cache=request_cache,
+                                                owning_module=owning_module,
+                                                execution_context=ctx,
+                                            )
                                     except ExtractorError as extraction_error:
                                         if failures is None:
                                             failures = []
