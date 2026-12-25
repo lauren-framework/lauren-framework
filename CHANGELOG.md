@@ -143,6 +143,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The official Socket.IO JavaScript client fired `connect` twice per connection on an endpoint that serves only `/`,
+  because the server answered its `CONNECT` packet a second time.
 - Async signal listeners started by `SignalBus.emit_sync` (a cancelled request, `begin_draining()`, a failed event
   handler) could be garbage collected before they finished, and their errors were not logged by the bus. The bus now
   keeps them and logs their failures, and `app.shutdown()` waits for them with what is left of `drain_timeout`, then
