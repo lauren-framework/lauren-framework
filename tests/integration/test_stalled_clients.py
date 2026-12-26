@@ -28,6 +28,7 @@ from lauren import (
     ws_controller,
 )
 from lauren.channels import Channels, ChannelsModule
+from lauren.exceptions import StartupError
 from lauren.websockets import JsonEnvelopeProtocol
 
 from .test_socketio_recovery import Peer as SocketIOPeer
@@ -404,3 +405,133 @@ async def test_a_response_that_is_slow_but_read_goes_on_after_its_topic_stream_e
         feed.allowed.release()
         await asyncio.sleep(0.12)  # the client needs far longer than the limit for all of it
     assert feed.taken >= 5
+
+
+# ---------------------------------------------------------------------------------------
+# ``send_timeout=`` of the app
+# ---------------------------------------------------------------------------------------
+
+
+def limited(seconds: float | None) -> tuple[Any, list[str]]:
+    ended: list[str] = []
+
+    async def chunks() -> Any:
+        try:
+            for _ in range(100):
+                yield "x"
+        finally:
+            ended.append("producer")
+
+    @controller("/")
+    class Pages:
+        @get("/events")
+        async def events(self) -> EventStream:
+            return EventStream(chunks())
+
+        @get("/endable", on_shutdown="end")
+        async def endable(self) -> EventStream:
+            return EventStream(chunks())
+
+        @get("/download")
+        async def download(self) -> Response:
+            return Response.stream(chunks())
+
+        @get("/page")
+        async def page(self) -> Response:
+            return Response.text("x" * 1000)
+
+    @ws_controller("/connect")
+    class Connect:
+        @on_connect
+        async def talk(self, ws: WebSocket) -> None:
+            await ws.accept()
+            try:
+                while True:
+                    await ws.send_text("x")
+            finally:
+                ended.append("on_connect")
+
+    @ws_controller("/message")
+    class Message:
+        @on_message("flood")
+        async def talk(self, ws: WebSocket) -> None:
+            try:
+                while True:
+                    await ws.send_text("x")
+            finally:
+                ended.append("on_message")
+
+        @on_disconnect
+        async def left(self, ws: WebSocket) -> None:
+            ended.append(f"left {ws.close_code}")
+
+    @module(controllers=[Pages, Connect, Message])
+    class AppModule: ...
+
+    return LaurenFactory.create(AppModule, send_timeout=seconds), ended
+
+
+@pytest.mark.parametrize("path", ["/events", "/endable", "/download", "/page"])
+async def test_a_response_ends_when_its_client_takes_nothing(path: str) -> None:
+    app, ended = limited(0.2)
+    sent = 0
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal sent
+        if message["type"] == "http.response.body":
+            await asyncio.Event().wait()
+        sent += 1
+
+    serving = asyncio.create_task(request(app, path, send, asyncio.Event()))
+    await asyncio.wait({serving}, timeout=5)
+    assert serving.done()
+    assert sent == 1
+    assert ended == ([] if path == "/page" else ["producer"])
+
+
+@pytest.mark.parametrize("path", ["/connect", "/message"])
+async def test_a_websocket_handler_ends_when_its_client_takes_nothing(path: str) -> None:
+    app, ended = limited(0.2)
+    client = Client(app, path)
+    await client.accepted.wait()
+    client.say("flood")
+    await asyncio.sleep(0.02)
+    client.reading.clear()
+    await asyncio.wait({client.task}, timeout=5)
+    assert client.task.done()
+    assert ended == (["on_connect"] if path == "/connect" else ["on_message", "left 1013"])
+
+
+async def test_a_slow_client_and_one_without_a_limit_are_left_alone() -> None:
+    for seconds, pause in ((0.2, 0.1), (None, 0.3)):
+        app, ended = limited(seconds)
+        sent: list[Any] = []
+
+        async def send(message: dict[str, Any]) -> None:
+            if len(sent) < 6:
+                await asyncio.sleep(pause)
+            sent.append(message)
+
+        await asyncio.wait_for(request(app, "/download", send, asyncio.Event()), 10)
+        assert sent[-1]["more_body"] is False and len(sent) == 102
+
+
+async def test_a_cancellation_from_outside_is_not_mistaken_for_the_limit() -> None:
+    app, ended = limited(5.0)
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    serving = asyncio.create_task(request(app, "/download", send, asyncio.Event()))
+    await asyncio.sleep(0.05)
+    serving.cancel()
+    await asyncio.wait({serving}, timeout=5)
+    assert serving.cancelled()
+    assert ended == ["producer"]
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), "5"])
+def test_an_invalid_limit_is_refused_at_startup(seconds: Any) -> None:
+    with pytest.raises(StartupError, match="send_timeout"):
+        limited(seconds)

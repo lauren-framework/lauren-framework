@@ -1114,6 +1114,17 @@ class WebSocket(UrlAccess):
             return
         drop_connection(self._send)
 
+    def _stalled(self) -> None:
+        """The client took nothing for the app's ``send_timeout``; its connection was dropped."""
+        self._lost = True
+        if self._state_code != self.STATE_CLOSED:
+            self._state_code = self.STATE_CLOSED
+            self.close_code, self.close_reason = 1013, "send_timeout"
+            if self._on_ending is not None:
+                self._on_ending()
+        if self._read_scope is not None and not self._busy:
+            self._read_scope.cancel()
+
     @property
     def _stuck(self) -> bool:
         """The connection was dropped, and a send still waits for it."""

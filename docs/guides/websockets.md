@@ -337,7 +337,8 @@ message. A client can keep its connection open without reading; when its buffers
 After `send_timeout` seconds (20 by default) such a client is disconnected with code `1013`, and the call returns.
 A Socket.IO client with [recovery](socketio.md) can come back and gets what it missed. The limit applies to one
 message, with those that wait in front of it: raise it if your clients need longer, for large messages or on slow
-networks. `None` waits without a limit, and then one client can hold up everybody who writes to the room.
+networks. With `None` one client can hold up everybody who writes to the room, until the app's
+[`send_timeout`](#clients-that-take-nothing) ends it.
 
 ```python
 from lauren import BroadcastGroup, injectable
@@ -1018,19 +1019,25 @@ A client that takes nothing is disconnected as well: the close frame gets one se
 acknowledgement has to be taken within its timeout. With uvicorn the TCP connection ends at once. Other servers keep the
 socket until the client reads or leaves, but the handler, the groups and the request-scoped providers are released.
 
-!!! warning "Your own sends have no limit"
-    `await ws.send_json(...)` in a handler waits as long as the client does not read. Without a group, a heartbeat that is
-    acknowledged or a limit of your own (`asyncio.timeout`), such a connection stays open. The same goes for event
-    streams and downloads. On Linux you can let the kernel end them all. 30 seconds or more leave room for slow clients:
+### Clients that take nothing
 
-    <!-- docs-contract: fragment -->
-    ```python
-    sock = socket.create_server(("0.0.0.0", 8000))
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 30_000)  # milliseconds
-    uvicorn.Server(uvicorn.Config(app)).run(sockets=[sock])
-    ```
+A client can keep its connection open without reading. Once the buffers are full, whatever is sent to it waits. After
+`send_timeout` seconds (60 by default) lauren gives such a client up, on WebSockets as well as for event streams,
+downloads and all other responses:
 
-    Behind a reverse proxy, use the proxy's timeout for sending to clients (nginx: `send_timeout`).
+<!-- docs-contract: fragment -->
+```python
+app = LaurenFactory.create(AppModule, send_timeout=120.0)  # None: no limit
+```
+
+- A `send` that waits in a WebSocket handler raises `ConnectionAbortedError`, `@on_disconnect` runs with code `1013`, and
+  the producer of a stream is closed as it is when a client leaves.
+- A client that reads slowly is left alone. On uvicorn without TLS, any progress counts. Elsewhere lauren cannot see it,
+  so a message gets one more second for every 8 KB.
+- A client that takes a little every minute keeps its connection. Limit the number of connections per client in your
+  proxy if that matters to you.
+- A phone that sleeps for longer than that with a full buffer has to reconnect. For event streams, support
+  `Last-Event-ID`.
 
 These are *application* limits. Transport-level pings stay the ASGI server's
 job: `uvicorn --ws-ping-interval --ws-ping-timeout`, hypercorn's
