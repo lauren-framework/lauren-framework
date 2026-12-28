@@ -211,11 +211,14 @@ buffer go by unread is disconnected and can resume: it gets what is already on i
   them later, except through SSE history. Keep what must not be lost in your
   database, and use channels to say that it changed.
 - **Order.** Messages one task broadcasts to a topic one after the other arrive in
-  that order. Nothing is promised between publishers, or between a broadcast and
-  a frame sent directly with `ws.send_json`.
+  that order. On a topic with `history=`, all subscribers on all workers get all
+  messages in one order, that of the history. Nothing is promised between publishers
+  on other topics, or between a broadcast and a frame sent directly with `ws.send_json`.
 - **Failures.** While the backend is unreachable, `broadcast` raises after
   delivering locally (on a topic with history: before). Subscriptions are
-  restored with backoff; messages of other nodes in between are lost.
+  restored with backoff; messages of other nodes in between are lost. SSE streams on
+  topics with history then get a `channels.gap`. A client that reconnects while the
+  subscription is down may get messages twice, but misses none that are still kept.
 - **Shutdown.** Open streams end, at the pace `stream_shutdown=` sets, so they do not
   use up the drain time. `on_shutdown="finish"` on the route or `EventStream` keeps one open
   (see [Server-Sent Events](server-sent-events.md#when-the-app-shuts-down)).
@@ -250,7 +253,11 @@ async def test_my_backend(check: str) -> None:
     await run_pubsub_contract(make_nodes, checks=[check])   # make_nodes(n) -> n linked backends
 ```
 
-`HISTORY_CONTRACT_CHECKS` covers history, `run_presence_store_contract` a presence
+A backend with history must append and publish in one atomic step (one Lua script on
+Redis). In two steps, messages of two workers can swap in between, and a client that
+resumes after the second never gets the first.
+
+`HISTORY_CONTRACT_CHECKS` covers history and this order, `run_presence_store_contract` a presence
 store. Anyone who can publish to the backend can address every client, so protect
 it like your database.
 

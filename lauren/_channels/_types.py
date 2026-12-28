@@ -38,7 +38,7 @@ class ChannelMessage:
     an event's arguments, whose binary values are the ``attachments``). ``event`` is the name
     clients receive; ``None`` marks a raw frame sent without an envelope (what
     ``BroadcastGroup.broadcast`` publishes). ``origin_node`` is the publishing
-    node, which already delivered the message to its own members; ``exclude``
+    node, which delivers the message to its own members itself; ``exclude``
     lists the connection ids every node skips. ``id`` is assigned by the backend.
     """
 

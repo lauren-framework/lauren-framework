@@ -347,12 +347,32 @@ async def _history_unretained(make: MakeNodes, settle: float) -> None:
         _expect(not replay.gap and not replay.messages, "publish() leaves the history alone")
 
 
+async def _history_order(make: MakeNodes, settle: float) -> None:
+    keep = HistoryConfig(size=1000, ttl=60.0)
+    async with _nodes(make, 2) as (a, b), a.subscribe("t") as first, b.subscribe("t") as second:
+        start = await a.publish_retained(_message("t", b"start"), keep)
+
+        async def talk(node: Any, name: str) -> None:
+            for index in range(25):
+                await node.publish_retained(_message("t", f"{name}.{index}".encode()), keep)
+
+        await asyncio.gather(*(talk(node, f"{n}{i}") for n, node in (("a", a), ("b", b)) for i in range(4)))
+        kept = [message.id for message in (await a.replay("t", start)).messages]
+        orders = [[m.id for m in await _take(each, 201, settle)] for each in (first, second)]
+    _expect(len(kept) == 200, "replay() returns every retained message")
+    _expect(
+        all(order == [start, *kept] for order in orders),
+        "every subscription receives the messages of all nodes in the order of the history",
+    )
+
+
 _HISTORY_CHECKS: dict[str, Callable[[MakeNodes, float], Awaitable[None]]] = {
     "history_shape": _history_shape,
     "history_live": _history_live,
     "history_replay": _history_replay,
     "history_gap": _history_gap,
     "history_unretained": _history_unretained,
+    "history_order": _history_order,
 }
 
 

@@ -1,0 +1,280 @@
+"""Topics with history: every subscriber gets the messages in the order of the history, or is told of a gap."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import pytest
+
+from lauren import LaurenFactory, module
+from lauren._channels import _hub
+from lauren.channels import Channels, ChannelsModule, HistoryConfig, HistoryPubSub, InMemoryPubSub
+
+TOPIC = "room:1"
+
+
+class Gate:
+    """Open until a test closes it."""
+
+    def __init__(self) -> None:
+        self.open = asyncio.Event()
+        self.open.set()
+        self.waiting = asyncio.Event()
+
+    async def passed(self) -> None:
+        if not self.open.is_set():
+            self.waiting.set()
+            await self.open.wait()
+
+
+class Link:
+    """A backend whose answers and whose subscription can be held up, as a network does."""
+
+    distributed = True
+
+    def __init__(self, inner: InMemoryPubSub) -> None:
+        self.inner = inner
+        self.node_id = inner.node_id
+        self.answers, self.incoming, self.connecting = Gate(), Gate(), Gate()
+        self.loses_own = False
+        for name in ("start", "close", "publish", "replay"):
+            setattr(self, name, getattr(inner, name))
+
+    async def publish_retained(self, message: Any, history: HistoryConfig) -> str:
+        message_id = await self.inner.publish_retained(message, history)
+        await self.answers.passed()
+        return message_id
+
+    def subscribe(self, *topics: str, patterns: Any = ()) -> Any:
+        return LinkSubscription(self, self.inner.subscribe(*topics, patterns=patterns))
+
+
+class LinkSubscription:
+    def __init__(self, link: Link, inner: Any) -> None:
+        self.link, self.inner = link, inner
+        for name in ("add", "remove", "aclose"):
+            setattr(self, name, getattr(inner, name))
+
+    async def __aenter__(self) -> Any:
+        await self.link.connecting.passed()
+        await self.inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.inner.aclose()
+
+    def __aiter__(self) -> Any:
+        return self
+
+    async def __anext__(self) -> Any:
+        while True:
+            message = await self.inner.__anext__()
+            await self.link.incoming.passed()
+            if not (self.link.loses_own and message.origin_node == self.link.node_id):
+                return message
+
+
+@asynccontextmanager
+async def two_workers() -> AsyncIterator[tuple[Link, Channels, Channels]]:
+    """The link of the first worker, and the hubs of both."""
+    links = [Link(node) for node in InMemoryPubSub.cluster(2)]
+    assert isinstance(links[0], HistoryPubSub)
+    apps = []
+    for link in links:
+
+        @module(imports=[ChannelsModule.for_root(pubsub=link, history={"room:*": HistoryConfig()})])
+        class AppModule: ...
+
+        apps.append(LaurenFactory.create(AppModule))
+    for app in apps:
+        await app.startup()
+    try:
+        yield links[0], apps[0]._channels, apps[1]._channels
+    finally:
+        for link in links:
+            for gate in (link.answers, link.incoming, link.connecting):
+                gate.open.set()
+        for app in apps:
+            await app.shutdown()
+
+
+class Client:
+    """An SSE client that remembers its last event id, as a browser does."""
+
+    def __init__(self, hub: Channels, last_id: str | None = None) -> None:
+        self.last_id = last_id
+        self.events = hub.stream(TOPIC, last_event_id=last_id)
+        self.first = asyncio.ensure_future(anext(self.events))
+
+    async def next(self) -> Any:
+        async with asyncio.timeout(5):
+            item = await (self.first if self.first is not None else anext(self.events))
+        self.first = None  # type: ignore[assignment]
+        self.last_id = item.id or self.last_id
+        return item.event if item.event else json.loads(item.data)
+
+    async def leave(self) -> None:
+        if self.first is not None:
+            self.first.cancel()
+            await asyncio.wait({self.first})
+        await self.events.aclose()  # type: ignore[attr-defined]
+
+
+async def listening(hub: Channels) -> Client:
+    client = Client(hub)
+    async with asyncio.timeout(5):
+        while TOPIC not in hub._interest:
+            await asyncio.sleep(0)
+    return client
+
+
+async def soon(event: asyncio.Event) -> None:
+    async with asyncio.timeout(5):
+        await event.wait()
+
+
+async def test_a_message_of_another_worker_does_not_overtake_an_own_one() -> None:
+    """The answer to the own publish is on its way while the next message arrives."""
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        link.answers.open.clear()
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        await soon(link.answers.waiting)
+        await there.broadcast(TOPIC, "other")
+        seen = [await client.next()]
+        await client.leave()  # after one message, before the answer
+        link.answers.open.set()
+        await own
+
+        again = Client(there, client.last_id)
+        seen.append(await again.next())
+        await again.leave()
+
+    assert seen == ["own", "other"]
+
+
+async def test_an_own_message_does_not_overtake_one_of_another_worker() -> None:
+    """The other message is in the history already, but still on its way to this worker."""
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        link.incoming.open.clear()
+        await there.broadcast(TOPIC, "other")
+        await soon(link.incoming.waiting)
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        link.incoming.open.set()
+        seen = [await client.next()]
+        await client.leave()
+        await own
+
+        again = Client(there, client.last_id)
+        seen.append(await again.next())
+        await again.leave()
+
+    assert seen == ["other", "own"]
+
+
+async def test_broadcast_returns_when_the_message_is_queued_here() -> None:
+    async with two_workers() as (_, here, there):
+        client, elsewhere = await listening(here), await listening(there)
+
+        assert await here.broadcast(TOPIC, 1) == 1
+        assert [await client.next(), await elsewhere.next()] == [1, 1]
+        await here.broadcast(TOPIC, 2)
+        assert [await client.next(), await elsewhere.next()] == [2, 2]  # each once
+        await client.leave()
+        await elsewhere.leave()
+        assert await here.broadcast(TOPIC, 3) == 0
+        assert not here._echoes
+
+
+async def test_a_cancelled_broadcast_reaches_the_clients_here_too() -> None:
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.answers.open.clear()
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        await soon(link.answers.waiting)
+        own.cancel()
+        await asyncio.wait({own})
+
+        assert await client.next() == "own"
+        await client.leave()
+
+
+async def test_what_a_lost_subscription_missed_is_reported_and_can_be_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_BACKOFF_FIRST", 0.001)
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        await there.broadcast(TOPIC, 1)
+        assert await client.next() == 1
+        link.connecting.open.clear()
+        await here._subscription.aclose()  # type: ignore[union-attr]
+        await soon(link.connecting.waiting)
+        await there.broadcast(TOPIC, "missed")
+        assert await here.broadcast(TOPIC, "own") == 1  # clients here need not wait for the backend
+
+        assert await client.next() == "own"
+        left_now = Client(there, client.last_id)
+        assert [await left_now.next(), await left_now.next()] == ["missed", "own"]
+        await left_now.leave()
+
+        link.connecting.open.set()
+        assert await client.next() == "channels.gap"
+        await there.broadcast(TOPIC, 2)
+        assert await client.next() == 2
+        await client.leave()
+
+
+async def test_a_broadcast_does_not_wait_for_a_subscription_that_was_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_BACKOFF_FIRST", 0.001)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.loses_own = True
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        async with asyncio.timeout(5):
+            while not here._echoes:
+                await asyncio.sleep(0)
+        await here._subscription.aclose()  # type: ignore[union-attr]
+
+        assert await asyncio.wait_for(own, 2) == 1
+        assert await client.next() == "own"
+        assert client.last_id is None  # its place among the others is not known
+        await client.leave()
+
+
+async def test_a_broadcast_does_not_wait_for_a_topic_that_everybody_left() -> None:
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.loses_own = True
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        async with asyncio.timeout(5):
+            while not here._echoes:
+                await asyncio.sleep(0)
+        await client.leave()
+
+        assert await asyncio.wait_for(own, 2) == 0
+
+
+async def test_a_message_the_subscription_dropped_is_delivered_all_the_same(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.01)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.loses_own = True
+
+        assert await here.broadcast(TOPIC, "own") == 1
+        assert await client.next() == "own"
+        assert client.last_id is None
+        await client.leave()
+
+    assert "did not come back" in caplog.text

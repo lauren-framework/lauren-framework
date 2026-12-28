@@ -7,6 +7,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
+  subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
+  that appends and publishes.
+
+### Fixed
+
+- **An event stream could lose a message without a `channels.gap`.** You are affected if you use `history=` with several
+  workers. When two workers published on a topic at the same moment, a client could get the second message first. If it
+  lost its connection right then, it resumed after the second one and never got the first. Clients of all workers now get
+  the messages of such a topic in the order of the history. What apps notice:
+    - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
+      when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
+      in the history.
+    - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
+      may be missing. A client that reconnects before that gets everything since the last message whose place was known,
+      so some messages may arrive twice.
+
 ## [1.16.4] - 2026-12-28
 
 **What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.

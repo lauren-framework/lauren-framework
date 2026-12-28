@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -64,8 +65,23 @@ class _Swallowing(InMemoryPubSub):
         return "1"
 
 
+class _TwoSteps(InMemoryPubSub):
+    """Appends to the history first and publishes afterwards."""
+
+    async def publish_retained(self, message: ChannelMessage, history: HistoryConfig) -> str:
+        subscriptions, self._bus.subscriptions = self._bus.subscriptions, []
+        message_id = await super().publish_retained(message, history)
+        self._bus.subscriptions = subscriptions
+        if message.data.startswith(b"a"):  # the way to the broker is longer from here
+            await asyncio.sleep(0)
+        for subscription in subscriptions:
+            subscription._offer(replace(message, id=message_id))
+        return message_id
+
+
 @pytest.mark.parametrize(
-    ("backend", "check"), [(_Duplicating, "publisher_order"), (_Swallowing, "round_trip")]
+    ("backend", "check"),
+    [(_Duplicating, "publisher_order"), (_Swallowing, "round_trip"), (_TwoSteps, "history_order")],
 )
 async def test_contract_suite_catches_a_broken_backend(backend: type[InMemoryPubSub], check: str) -> None:
     with pytest.raises(AssertionError, match="contract violated"):

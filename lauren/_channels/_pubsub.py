@@ -40,9 +40,9 @@ class PubSub(Protocol):
     """A message backplane shared by every node (worker process) of an application.
 
     Delivery is at most once. Messages one publisher awaits one after another
-    on one topic arrive in that order; nothing is promised across publishers.
-    A node also receives its own messages back (the hub ignores them by
-    ``origin_node``). ``publish`` never waits for subscribers and raises when
+    on one topic arrive in that order; nothing is promised across publishers
+    (see :class:`HistoryPubSub` for retained messages).
+    A node also receives its own messages back, with their ``headers``. ``publish`` never waits for subscribers and raises when
     the backend is unreachable. A backend that is not shared between processes
     sets ``distributed = False``.
     """
@@ -69,6 +69,11 @@ class HistoryPubSub(PubSub, Protocol):
 
     Ids are opaque printable ASCII without spaces, commas or newlines, and
     increase along the topic's stream.
+
+    Every subscription receives the retained messages of a topic in the order of its
+    history, whichever node published them, its own included. Append and publish in one
+    atomic step (one Lua script on Redis): in two steps, messages of two nodes can swap
+    in between, and a client that resumes after the second never gets the first.
     """
 
     async def publish_retained(self, message: ChannelMessage, history: HistoryConfig) -> str:
