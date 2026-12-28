@@ -347,10 +347,11 @@ def test_only_parameters_that_can_have_a_tuple_are_watched(tp: Any, expected: An
 
 def test_a_stream_without_end_does_not_fill_the_memory() -> None:
     received, kept = Received([]), []
-    node = Types().node(Model)
+    types = Types()
+    node = types.node(Model)
     for number in range(20_000):
         item = Model(pair=("a", number))
-        received.note(node, item, 10)
+        received.note(node, types.ways(node), item, 10)
         if number % 100 == 0:
             kept.append(item)
         del item

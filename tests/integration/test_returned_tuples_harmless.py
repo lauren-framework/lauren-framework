@@ -108,7 +108,9 @@ def test_a_graph_of_the_app_is_looked_at_once() -> None:
 
 def test_a_big_table_of_the_declared_type_is_not_read() -> None:
     walk = _Walk(_LIMIT)
-    walk.run(Types().node(list[Node]), [Node() for _ in range(3 * _LIMIT)])
+    types = Types()
+    node = types.node(list[Node])
+    walk.run(node, [Node() for _ in range(3 * _LIMIT)], types.ways(node))
     assert max(map(len, walk.seen.values())) <= _LIMIT
 
 
