@@ -4282,6 +4282,8 @@ async def _send_response(
     head = head or no_content
     if stream is None or no_content:
         raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
+    if no_content:  # some servers end a chunked body even if there is none
+        raw_headers = [(k, v) for k, v in raw_headers if k.lower() != b"transfer-encoding"]
     if stream is None:
         body = b"" if no_content else response.body
         if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0

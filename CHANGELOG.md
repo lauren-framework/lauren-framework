@@ -38,7 +38,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   or proxy that keeps the connection could read it as the answer to its next request. Routes declared with
   `status_code=204` and a return type were already refused at startup. Affected: all versions up to 1.16.4. Until you
   can upgrade, return 204 without a body, or run uvicorn with `--http h11`. What apps notice:
-    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read.
+    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read. A
+      `transfer-encoding` header that a handler set on such a response is dropped.
     - With `h11`, and for a 304 with `httptools`, such a response ended the connection with an error in the log. It is
       now a normal response.
 
