@@ -135,6 +135,10 @@ chunk is framed according to the request's `Content-Type`:
 | `application/x-ndjson` | NDJSON (newline-delimited) |
 | `application/json+stream` or absent | JSON Lines (default) |
 
+One record may be as large as the `max_body_size` of the route or app (1 MB by default);
+a larger one raises `RequestBodyTooLarge` (413). An SSE event counts with all of its
+lines. The stream as a whole has no limit.
+
 Each line (or SSE block) is JSON-decoded and Pydantic-validated against `T`. Validation
 errors surface as `ExtractorError` (422):
 

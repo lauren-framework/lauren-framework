@@ -6211,7 +6211,8 @@ Negotiation rules:
 The `Stream` extractor and `StreamReader[T]` consumer give the same
 typed-iteration story for *receiving* a stream from the client. Each inbound
 item is validated by the app's compiled validator for `T`; a bad item raises
-`ExtractorError` whose issues are rooted at `["item", <index>]`.
+`ExtractorError` whose issues are rooted at `["item", <index>]`. One record may be as
+large as `max_body_size` (413 above it); the stream as a whole has no limit.
 
 ---
 
