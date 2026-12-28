@@ -7,7 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-**What to do when you upgrade.** Most apps need only the first two points.
+**What to do when you upgrade.** Most apps need only the first two points. Everything that 1.17 no longer accepts
+is listed here or under Changed and Fixed.
 
 1. **Changes inside a session value are no longer saved by the in-memory store**, as with every other store. After
    `session["cart"].append(x)`, call `session.mark_modified()`. A warning in the log names the keys.
@@ -21,7 +22,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
    `MultipartConfig.max_fields`.
 5. **`@interval` jobs with `exclusive=True` and a shared lock** no longer run when a worker starts, but at fixed times.
    Add a `@run_once` job if you need the run at the start.
-6. **Socket.IO handlers that already mark arguments with `Json[...]`** start to validate them.
+6. **Socket.IO handlers that already mark arguments with `Json[...]`** start to validate them. A marker that cannot work,
+   such as one on the `connect` handler or with a pipe, stops the app at startup.
 7. **A `TypedDict` that inherits from another** may now require keys it did not, or the reverse. So may one with
    `Required` or `NotRequired` in a module with `from __future__ import annotations`.
 8. **Your own `Store` or `HistoryPubSub`:** run the contract suites again; they have new checks.
@@ -29,6 +31,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 **During the deploy**, workers with 1.16 and 1.17 can share a store. Two things hold only once all workers are updated: a
 retried `@idempotent` logout always deletes the cookie, and a session whose logout met a failing store is refused
 everywhere. Turn on `SocketIORecovery(store=...)` only after that.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ### Added
 
@@ -86,14 +94,6 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   that appends and publishes. `history_live` now also checks that a node gets its own retained messages back, with their
   `headers`. `broadcast()` waits for them, because they tell it the place of the message among the others. Without them
   the first broadcast on a topic with history takes 5 seconds, and clients that reconnect may get messages twice.
-- `LaurenFactory.create(..., response_tuples="data")` turns off the short form `return body, status` for this app;
-  mounted apps have their own setting. Every returned tuple is then a JSON array, so a database row such as
-  `("ann", 404)` can no longer set the status or headers of a response. Only a `Response`, a typed result such as
-  `Created(...)` and `status_code=` do. This also holds for exception handlers and interceptors. The default,
-  `"status"`, stays. Replace your `return body, status` before you switch: an annotation such as `-> tuple[User, int]`
-  stops the app at startup, but without one `return {"error": "gone"}, 404` becomes a 200. A warning in the log, once
-  for each route, names those that still return such a tuple. The
-  [guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/response-contracts.md) shows how.
 
 ### Changed
 
@@ -122,7 +122,6 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
     - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
     - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
       at 00:00 UTC.
-- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 - Every request takes about 1.7 to 3.4 µs less: about a fifth for a small JSON route, a 404 or a small JSON body. The
   request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
   makes fewer Python calls. Messages, logs, signals and the bytes of a response are unchanged. The app no longer calls
@@ -134,6 +133,7 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   `session["cart"].append(x)`. Call the new `session.mark_modified()` afterwards to save it. Other stores
   never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
   even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 - A `filename*` in an upload must be in UTF-8 or ISO-8859-1, the charsets of RFC 5987; browsers send UTF-8. Any other is
   answered like other malformed forms. Until now the client could name any codec of Python, and some, such as
   `punycode`, take many times the CPU time.
@@ -259,33 +259,13 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
 - **A client that reads slowly could lose its connection.** `send_timeout` (1.16.4) is for clients that take nothing, but
   lauren saw progress only when the system took more data from the server, and with large buffers that is once per
   megabyte or more. A client on a very slow connection, or any slow client if you set a short `send_timeout`, was then
-  cut off while it was reading. With uvicorn on Linux every byte that arrives counts now.
+  cut off while it was reading. With uvicorn on Linux, without TLS, every byte that arrives counts now.
 - A `Discriminated` union whose classes refer to the union itself, such as a tree with `child: Tree | None` and
   `Tree = Discriminated[Leaf | Branch, "kind"]`, refused every valid value with a 422: "Expected one of:
   ["ForwardRef('leaf')", ...]". You are affected if the tag is declared as `kind: Literal["leaf"]` and the reference is a
   string, as with `from __future__ import annotations`. Bodies, streams, WebSocket messages and checked responses
   failed, and the OpenAPI document showed the wrong tags. If the classes spelled the union out instead of using a name
   for it, the import of the module never ended. Both now work.
-
-### Security
-
-- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
-  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
-  `dotfiles="allow"`. You are affected only if your directory contains such a link.
-- **Clients could choose the status and headers of a response.** You are affected if a handler returns a tuple that came
-  with the request, such as `return body.pair` with `pair: tuple[str, int]`. lauren read it as `(body, status)` or
-  `(body, status, headers)`. With `tuple[str, int, dict[str, str]]` the client set any header, `Content-Type` and
-  `Set-Cookie` included, so another website could make a visitor's browser run its script on your origin. Affected: all
-  versions up to 1.16.5. Until you can upgrade, return a list: `return list(body.pair)`.
-    - **The complete fix is `response_tuples="data"`** (see Added): no returned tuple sets a status any more. It is off
-      by default, because it changes what `return body, 404` means.
-    - Without it, tuples in parameters and fields that are declared as tuples are sent as data. So are they as the body
-      of another answer, as in `return body.pair, 201`, and when an exception handler or interceptor returns them.
-    - **Other tuples with values of the client can still set the status.** Return a list for data. This concerns a tuple
-      that a pipe makes or picks from the body, one that a validator makes for a field that is not declared as a tuple,
-      and one that a codec such as MessagePack makes in a `dict` or `Any`. It also concerns tuples that your handler or
-      a library makes, such as `tuple(body.items)`, `body.model_dump()["pair"]`, `d.popitem()` and `cursor.fetchone()`.
-      "Tuples from the request" in `docs/guides/response-contracts.md` has the whole list.
 
 ## [1.16.5] - 2026-12-28
 
