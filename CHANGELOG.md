@@ -230,6 +230,10 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   reported as an internal `TypeError`. It is now a `response_validation_error` with the place in the log, like for other
   models. In a union, a member that takes the value is used, such as the list in `A | B | list[int]`. Responses with
   `Discriminated` unions of `TypedDict`s always failed with a 500; they now work.
+- **A client that reads slowly could lose its connection.** `send_timeout` (1.16.4) is for clients that take nothing, but
+  lauren saw progress only when the system took more data from the server, and with large buffers that is once per
+  megabyte or more. A client on a very slow connection, or any slow client if you set a short `send_timeout`, was then
+  cut off while it was reading. With uvicorn on Linux every byte that arrives counts now.
 
 ### Security
 
