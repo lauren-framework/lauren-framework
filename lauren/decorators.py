@@ -663,6 +663,8 @@ class RouteMeta:
 
 #: The response-contract modes, in increasing strictness.
 RESPONSE_VALIDATION_MODES: tuple[str, ...] = ("off", "filter", "strict")
+#: ``response_tuples=``: whether a returned ``(body, status)`` tuple sets the status or is data.
+RESPONSE_TUPLE_MODES: tuple[str, ...] = ("status", "data")
 
 
 class _RouteOptionError(Exception):

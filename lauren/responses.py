@@ -41,7 +41,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar
 
 T = TypeVar("T")
 
@@ -104,3 +104,31 @@ class Status:
 
 #: Every typed-result class; the dispatcher unwraps instances of these.
 RESULT_TYPES: tuple[type, ...] = (Ok, Created, Accepted, NoContent)
+
+
+# A returned plain tuple
+
+
+def _sets_status(value: Any) -> bool:
+    """Whether a returned ``value`` is read as ``(body, status)`` or ``(body, status, headers)``.
+
+    Not ``isinstance``, which asks a lazy proxy for its class.
+    """
+    return type(value) is tuple and len(value) in (2, 3) and issubclass(type(value[1]), int)
+
+
+def _looks_like_status(value: Any) -> bool:
+    """Whether the app seems to mean a status: ``(name, 7)`` is data."""
+    if not _sets_status(value) or type(value[1]) is bool or not 100 <= value[1] <= 599:
+        return False
+    return len(value) == 2 or type(value[2]) is dict or value[2] is None
+
+
+def _checked_status(status: int) -> int:
+    """``status`` of a returned tuple, unless no server can send it."""
+    if not 100 <= status <= 999:
+        raise ValueError(
+            f"a handler returned a tuple with the status {int(status)}, which is not between 100 and 999; "
+            "return a list to send a tuple as data"
+        )
+    return status

@@ -309,7 +309,7 @@ class MergePatch(ExtractionMarker, Generic[T]):
     source = "merge_patch"
     reads_body = True
 
-    __slots__ = ("_document", "_target", "_field", "fields_set", "fields_removed")
+    __slots__ = ("_document", "_target", "_field", "fields_set", "fields_removed", "_received")
 
     #: Python names of the top-level fields the patch mentions, ``null`` ones included.
     fields_set: frozenset[str]
@@ -321,6 +321,8 @@ class MergePatch(ExtractionMarker, Generic[T]):
         self._document = document
         self._target = target
         self._field = field
+        #: Told what ``apply`` returns; set by the dispatcher when the model can have a tuple in it.
+        self._received: Any = None
         self.fields_set = target.names(iter(document))
         self.fields_removed = target.names(key for key, value in document.items() if value is None)
 
@@ -331,7 +333,10 @@ class MergePatch(ExtractionMarker, Generic[T]):
         :class:`~lauren.exceptions.ExtractorError`, the 422 an invalid
         ``Json[...]`` body gets, with locations such as ``["body", "email"]``.
         """
-        return cast(T, self._target.apply(current, self._document, field=self._field))
+        result = cast(T, self._target.apply(current, self._document, field=self._field))
+        if self._received is not None:
+            self._received(result)
+        return result
 
     def __repr__(self) -> str:
         return f"MergePatch[{self._target.cls.__name__}](fields_set={sorted(self.fields_set)})"

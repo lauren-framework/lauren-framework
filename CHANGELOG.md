@@ -86,6 +86,14 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   that appends and publishes. `history_live` now also checks that a node gets its own retained messages back, with their
   `headers`. `broadcast()` waits for them, because they tell it the place of the message among the others. Without them
   the first broadcast on a topic with history takes 5 seconds, and clients that reconnect may get messages twice.
+- `LaurenFactory.create(..., response_tuples="data")` turns off the short form `return body, status` for this app;
+  mounted apps have their own setting. Every returned tuple is then a JSON array, so a database row such as
+  `("ann", 404)` can no longer set the status or headers of a response. Only a `Response`, a typed result such as
+  `Created(...)` and `status_code=` do. This also holds for exception handlers and interceptors. The default,
+  `"status"`, stays. Replace your `return body, status` before you switch: an annotation such as `-> tuple[User, int]`
+  stops the app at startup, but without one `return {"error": "gone"}, 404` becomes a 200. A warning in the log, once
+  for each route, names those that still return such a tuple. The
+  [guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/response-contracts.md) shows how.
 
 ### Changed
 
@@ -264,6 +272,20 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
 - **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
   served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
   `dotfiles="allow"`. You are affected only if your directory contains such a link.
+- **Clients could choose the status and headers of a response.** You are affected if a handler returns a tuple that came
+  with the request, such as `return body.pair` with `pair: tuple[str, int]`. lauren read it as `(body, status)` or
+  `(body, status, headers)`. With `tuple[str, int, dict[str, str]]` the client set any header, `Content-Type` and
+  `Set-Cookie` included, so another website could make a visitor's browser run its script on your origin. Affected: all
+  versions up to 1.16.5. Until you can upgrade, return a list: `return list(body.pair)`.
+    - **The complete fix is `response_tuples="data"`** (see Added): no returned tuple sets a status any more. It is off
+      by default, because it changes what `return body, 404` means.
+    - Without it, tuples in parameters and fields that are declared as tuples are sent as data. So are they as the body
+      of another answer, as in `return body.pair, 201`, and when an exception handler or interceptor returns them.
+    - **Other tuples with values of the client can still set the status.** Return a list for data. This concerns a tuple
+      that a pipe makes or picks from the body, one that a validator makes for a field that is not declared as a tuple,
+      and one that a codec such as MessagePack makes in a `dict` or `Any`. It also concerns tuples that your handler or
+      a library makes, such as `tuple(body.items)`, `body.model_dump()["pair"]`, `d.popitem()` and `cursor.fetchone()`.
+      "Tuples from the request" in `docs/guides/response-contracts.md` has the whole list.
 
 ## [1.16.5] - 2026-12-28
 

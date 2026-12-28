@@ -137,7 +137,7 @@ assert client.post("/users/", json={"name": "Ada", "age": 36}).status_code == 20
 
 ## Application Factory & Lifecycle
 
-### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, send_timeout=60.0, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, ws_shutdown=None, stream_shutdown=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
+### `LaurenFactory.create(root_module, *, strict_lifecycle=True, global_middlewares=None, global_guards=None, global_interceptors=None, global_ws_guards=None, global_ws_interceptors=None, global_exception_handlers=None, global_providers=None, max_body_size=1048576, app_state=None, logger=None, openapi_info=None, openapi_servers=None, openapi_security_schemes=None, openapi_url=None, docs_url=None, redoc_url=None, arena=None, arena_capacity=None, json_encoder=None, signals=None, error_format="default", root_path="", mounts=None, sessions=None, content=None, problem_type_base=None, debug=False, lazy_startup=True, hosted_services=True, scheduler=True, validation=None, strict_request_scope=False, response_validation="off", json_fallback="warn", response_tuples="status", pagination=None, routing=None, proxy=None, public_base_url=None, url_signing=None, openapi=None, on_disconnect="continue", default_timeout=None, send_timeout=60.0, trust_deadline_header=False, default_cache_control=None, auto_etag=False, asyncapi=None, asyncapi_url=None, asyncapi_docs_url=None, ws_limits=None, ws_shutdown=None, stream_shutdown=None, observability=None, global_prefix=None, global_prefix_exclude=None, versioning=None, options=None, plugins=())`
 
 Synchronous factory. Returns a `LaurenApp` ready to be served. Executes seven phases:
 
@@ -198,6 +198,7 @@ Failures in phases 1–6 raise a `StartupError` subclass immediately — the app
 | `strict_request_scope` | `bool` | `False` | `True` makes resolving a `Scope.REQUEST` provider outside any request, WebSocket connection or `app.scope()` raise `DIScopeViolationError` (`reason="no_active_scope"`); the default falls back to an untracked transient and logs a warning once per provider (see [Operation scopes](#operation-scopes-appscope)) |
 | `response_validation` | `str` | `"off"` | Default response contract of every route: `"off"`, `"filter"` (undeclared fields never leave) or `"strict"` (also validates) — see [Response Contracts](#response-contracts); `StartupError` with `reason="invalid_response_validation"` for anything else |
 | `json_fallback` | `str` | `"warn"` | What encoders do with an object no rule covers: `"dict"` (public attributes), `"warn"` (same, logged once per type) or `"error"` (500) — see [Response Contracts](#response-contracts); `StartupError` with `reason="invalid_json_fallback"` |
+| `response_tuples` | `str` | `"status"` | What a returned `(body, status)` / `(body, status, headers)` tuple means: `"status"` or `"data"` (always a JSON array; only a `Response`, typed results and `status_code=` set a status) — see [Response Contracts](#response-contracts); `StartupError` with `reason="invalid_response_tuples"` |
 | `pagination` | `PaginationConfig` | `None` | App-wide paging defaults, maxima, parameter names, page envelope and cursor secret (see [Pagination](#pagination); `StartupError` with `reason="invalid_pagination_config"` / `"pagination_secret_missing"`) |
 | `routing` | `RoutingConfig` | `None` | HTTP router policies (defaults: auto HEAD on, auto OPTIONS off, trailing slash ignored, raw path off). See [HTTP Routing](#http-routing); invalid config raises `StartupError` (`reason="invalid_routing_config"`). |
 | `proxy` | `ProxyConfig` | `None` | Trusted reverse proxies: their `Forwarded` / `X-Forwarded-*` headers set `request.client` / `scheme` / `host` / `root_path`; ignored from any other peer (see [URLs, Proxies & Signed Links](#urls-proxies--signed-links); `StartupError` with `reason="invalid_proxy_config"`) |
@@ -295,6 +296,7 @@ Attributes & methods:
 - `app.context(*, hosted_services=False, scheduler=False, drain_timeout=10.0)` — wrap the built, not yet started app in an `ApplicationContext` (see [Standalone Context & Commands](#standalone-context--commands)).
 - `app.response_validation: str` — the default response contract (`"off"` / `"filter"` / `"strict"`).
 - `app.json_fallback: str` — the `json_fallback` policy (`"dict"` / `"warn"` / `"error"`).
+- `app.response_tuples: str` — what a returned `(body, status)` tuple means (`"status"` / `"data"`).
 - `app.url_path_for(target, /, *, route=None, **params) -> URL` — the app-relative path of a named route or handler reference (`app.url_path_for("users.show", id=7)` → `/users/7`); see [URLs, Proxies & Signed Links](#urls-proxies--signed-links).
 - `app.urls: UrlBuilder` — the app's URL builder (the instance `UrlBuilder` injects).
 - `app.routes()` returns `RouteEntry` values with a `.name` (`str | None`) assigned at startup (`None` for internal or ambiguous routes).
@@ -2863,6 +2865,19 @@ argument must be an `HTTPError` subclass with an integer `status_code`; bare
 `@raises` / `@raises()` are rejected (`DecoratorUsageError`). With `debug=` on, a
 route that declares `@raises` logs one warning per undeclared `HTTPError` class
 its handler raises.
+
+### `response_tuples="status" | "data"`
+
+App-wide (`LaurenFactory.create(response_tuples="data")`, `Lauren(...)`, `AppOptions`). `"status"` (default): a
+returned `(body, status)` or `(body, status, headers)` sets the status and headers. `"data"`: a returned tuple is
+always a JSON array, also from exception handlers and interceptors. Set a status with `Ok` / `Created` / `Accepted` /
+`NoContent`, `Response.json(body, status=404)`, `status_code=` or by raising an `HTTPError`.
+
+With `"data"`, an annotation that says status (`-> tuple[User, int]`, `-> tuple[User, int, dict[str, str]]`, also in a
+union, on routes, exception handlers and interceptors) raises `DecoratorUsageError` (`reason="status_tuple"`) at
+startup. For data of that shape use `-> Ok[tuple[str, int]]` and `return Ok(value)`. A `return x, 404` without such an
+annotation becomes a 200 with an array, and the log gets one warning for that route. The setting is for this app;
+mounted apps have their own.
 
 ### `json_fallback="dict" | "warn" | "error"`
 

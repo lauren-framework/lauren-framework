@@ -132,7 +132,8 @@ return {"ok": True}             # → JSON 200
 return "plain text"             # → text/plain 200
 return None                     # → 204 No Content
 return Created(user, location=request.url_path_for(UserController.show, id=user.id))   # → JSON 201 + Location
-return body, 201                # → JSON 201 (tuple shorthand — not documented in OpenAPI)
+return body, 201                # → JSON 201 (tuple shorthand — not documented in OpenAPI;
+                                #   plain data in an app with response_tuples="data": use Created(body))
 return Response.json(data, status=202)          # explicit Response
 return Response.redirect("/new-url", status=301)
 ```

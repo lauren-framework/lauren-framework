@@ -38,7 +38,7 @@ from .._schema._contract import Projector, build_projector
 from .._schema._issues import ValidationIssue, _Invalid, make_issue
 from ..decorators import RouteMeta
 from ..exceptions import DecoratorUsageError, UnresolvableParameterError
-from ..responses import RESULT_TYPES, Accepted, Created, NoContent, Status
+from ..responses import RESULT_TYPES, Accepted, Created, NoContent, Status, _checked_status
 from ..serialization import JSONEncoder, writes_plain_json
 from ..types import Response
 
@@ -100,6 +100,8 @@ class ResponseTable:
     status_declared: bool
     #: Item type of a ``StreamingResponse[T]`` route.
     stream_item: Any = None
+    #: The return annotation has the form ``tuple[T, int]``.
+    status_tuple: bool = False
 
     @property
     def typed(self) -> bool:
@@ -152,6 +154,45 @@ def _status_tuple_body(tp: Any) -> Any:
     return None
 
 
+def _shows_status_tuple(tp: Any) -> bool:
+    """Whether a value of the annotation ``tp`` can be a ``(body, status)`` or ``(body, status, headers)`` tuple."""
+    base, _ = split_annotated(tp)
+    origin, args = get_origin(base), get_args(base)
+    alias = getattr(origin or base, "__value__", None)  # ``type Answer = ...``, ``Answer[User]``
+    if alias is not None and not isinstance(origin or base, type):
+        return _shows_status_tuple(alias[args] if args else alias)
+    if origin in _UNION_ORIGINS:
+        return any(map(_shows_status_tuple, args))
+    return (
+        origin is tuple
+        and len(args) in (2, 3)
+        and _can_be_status(args[1])
+        and args[-1] not in (str, bytes, float, bool)  # as the third of three no headers, but data
+    )
+
+
+def _can_be_status(tp: Any) -> bool:
+    base, _ = split_annotated(tp)
+    origin, args = get_origin(base), get_args(base)
+    if origin in _UNION_ORIGINS:
+        return any(map(_can_be_status, args))
+    if origin is typing.Literal:
+        return any(isinstance(value, int) and 200 <= value <= 599 for value in args)
+    return isinstance(base, type) and issubclass(base, int) and base is not bool
+
+
+def refuse_status_tuples(fn: Any, return_hint: Any) -> None:
+    """``response_tuples="data"``: fail at startup where the annotation says that a tuple sets the status."""
+    if return_hint is not inspect.Parameter.empty and _shows_status_tuple(return_hint):
+        raise _usage(
+            fn,
+            "status_tuple",
+            f"'-> {type_name(return_hint)}' reads as (body, status), but with response_tuples='data' a returned "
+            "tuple is data and sets no status; return a typed result (Ok / Created / Accepted / NoContent) or a "
+            "Response, declare status_code=, or annotate -> Ok[tuple[...]] and return Ok(value) if it is data",
+        )
+
+
 def _phrase(status: int) -> str:
     try:
         return HTTPStatus(status).phrase
@@ -165,8 +206,14 @@ def describe_responses(
     *,
     fn: Any = None,
     streaming_item: Any = None,
+    tuple_status: bool = True,
 ) -> ResponseTable:
-    """Read the success responses a route declares (raises ``DecoratorUsageError`` on contradictions)."""
+    """Read the success responses a route declares (raises ``DecoratorUsageError`` on contradictions).
+
+    Without ``tuple_status`` (``response_tuples="data"``) a tuple type is the type of the body.
+    """
+    if not tuple_status:
+        refuse_status_tuples(fn, return_hint)
     declared_status = rmeta.status_code
     if streaming_item is not None:
         status = declared_status or 200
@@ -181,6 +228,7 @@ def describe_responses(
     bare_markers: list[Status | None] = []
     has_none = False
     opaque = False
+    status_tuple = False
     if not untyped:
         for arg in _flatten_union(return_hint):
             base, metadata = split_annotated(arg)
@@ -214,9 +262,10 @@ def describe_responses(
                 bare_types.append(UNTYPED)
                 bare_markers.append(marker)
                 continue
-            inner = _status_tuple_body(base)
+            inner = _status_tuple_body(base) if tuple_status else None
             if inner is not None:
                 base = inner
+                status_tuple = True
             bare_types.append(typing.Annotated[(base, *other)] if other else base)  # type: ignore[valid-type]
             bare_markers.append(marker)
 
@@ -311,6 +360,7 @@ def describe_responses(
         members=tuple(members),
         bare=bare,
         status_declared=status_declared,
+        status_tuple=status_tuple,
     )
 
 
@@ -350,6 +400,7 @@ class ResponsePlan:
         "_wrappers",
         "_limit",
         "_coerce",
+        "_tuple_status",
         "stream_projector",
     )
 
@@ -364,6 +415,7 @@ class ResponsePlan:
         wrappers: dict[type, tuple[int, Projector | None]],
         limit: int,
         coerce: Coerce,
+        tuple_status: bool = True,
         stream_projector: Projector | None = None,
     ) -> None:
         self.table = table
@@ -379,6 +431,7 @@ class ResponsePlan:
         self._wrappers = wrappers
         self._limit = limit
         self._coerce = coerce
+        self._tuple_status = tuple_status
         #: Projector applied to each item of a ``StreamingResponse[T]`` (``None``: off).
         self.stream_projector = stream_projector
 
@@ -399,16 +452,20 @@ class ResponsePlan:
         except _Invalid as exc:
             raise self._violation(exc.issues, "item", index) from None
 
-    def coerce(self, raw: Any, encoder: JSONEncoder) -> Response:
-        """Turn the handler's return value into the route's response."""
+    def coerce(self, raw: Any, encoder: JSONEncoder, *, as_data: bool = False) -> Response:
+        """Turn the handler's return value into the route's response.
+
+        ``as_data``: ``raw`` is a tuple from the request, as a list. ``-> tuple[T, int]`` declares a body and its
+        status, so there is no type to hold it against.
+        """
         if isinstance(raw, Response):
             return self._coerce(raw, encoder=encoder)
         headers: Any = None
         location: str | None = None
         projector: Projector | None
         written: bytes | None = None
-        if type(raw) is tuple and len(raw) in (2, 3) and isinstance(raw[1], int):
-            body, status = raw[0], raw[1]
+        if type(raw) is tuple and self._tuple_status and len(raw) in (2, 3) and isinstance(raw[1], int):
+            body, status = raw[0], _checked_status(raw[1])
             headers = raw[2] if len(raw) == 3 else None
             projector = self._bare
         elif isinstance(raw, RESULT_TYPES):
@@ -428,7 +485,8 @@ class ResponsePlan:
         elif raw is None:
             return Response(b"", status=self.none_status)
         else:
-            body, status, projector = raw, self.default_status, self._bare
+            body, status = raw, self.default_status
+            projector = None if as_data and self.table.status_tuple else self._bare
         if body is None:
             response = Response(b"", status=status)
         else:
@@ -542,6 +600,7 @@ def compile_response_plan(
     controller_cls: type,
     fn: Any,
     route: str,
+    tuple_status: bool = True,
 ) -> ResponsePlan | None:
     """The runtime plan for ``table`` under ``mode`` (``None`` when the plain path is equivalent)."""
     if not table.typed:
@@ -604,6 +663,7 @@ def compile_response_plan(
         wrappers=wrappers,
         limit=compiler.max_issues,
         coerce=coerce,
+        tuple_status=tuple_status,
     )
 
 
@@ -623,4 +683,5 @@ __all__ = [
     "compile_response_plan",
     "describe_responses",
     "describe_status",
+    "refuse_status_tuples",
 ]
