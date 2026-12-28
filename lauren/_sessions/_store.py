@@ -52,8 +52,8 @@ class SessionStore(Protocol):
     def new_id(self) -> str: ...
 
 
-#: How long a store remembers that a session has ended. A request that loaded the session before
-#: and saves it later than this could bring it back.
+#: How long a request may run after it loaded a session and still save it. A store remembers that a
+#: session has ended for this long plus the lifetime of what such a request saves.
 ENDED_TTL = 86_400
 
 
@@ -100,8 +100,8 @@ class InMemorySessionStore:
     def new_id(self) -> str:
         return _new_id()
 
-    async def _end(self, session_id: str, successor: str) -> str | None:
-        """Note that the session has ended; see ``_SessionEngine``.
+    async def _end(self, session_id: str, successor: str, ttl: float | None) -> str | None:
+        """Note for ``ttl`` seconds that the session has ended; see ``_SessionEngine``.
 
         ``None``: noted now. Otherwise somebody else was first, and this is the successor they noted.
         """
@@ -111,7 +111,7 @@ class InMemorySessionStore:
             entry = self._ended.get(session_id, now)
             if entry is not None:
                 return entry[0]
-            self._ended.put(session_id, successor, now + ENDED_TTL, now)
+            self._ended.put(session_id, successor, None if ttl is None else now + ttl, now)
             return None
 
     async def _has_ended(self, session_id: str) -> bool:

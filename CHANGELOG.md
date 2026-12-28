@@ -93,6 +93,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+- When the session or revocation store fails, routes that do not use the session answer as usual instead of with a `500`.
+  Every use of the session gives a `503` with the new `SessionUnavailableError` (`session_unavailable`), and so does a
+  change that cannot be saved. The cause is logged, at most once a minute. See "When a store fails" in
+  `docs/guides/sessions.md`.
+- A logout that ran while the store failed could be undone: another request of the same session wrote it back, and then
+  could not check whether it had ended. lauren now also looks for the note about an ended session when it loads one.
+  What apps notice, with a `Store` such as Redis:
+    - Each request with a valid session makes one more request to the store.
+    - The note (`ended:<id>`) is kept for a day longer than a session lasts, 15 days by default, instead of for one day.
+      Without `max_age` and `idle_timeout` it never expires, as the sessions themselves.
+    - While workers with an older version share the store, those do not look for the note.
+- With the cookie store and a revocation store, `regenerate_id()` no longer revokes the old cookie when the new one would
+  be too large to send.
+- A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
+  `500` until the stored session expired.
 
 ## [1.16.4] - 2026-12-28
 

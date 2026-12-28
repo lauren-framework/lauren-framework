@@ -82,7 +82,8 @@ class Session(MutableMapping[str, Any]):
         #: Set by ``regenerate_id()`` so the engine can revoke the prior
         #: cookie token (deny-list) when revocation is enabled.
         self._regenerated = False
-        #: Set by ``clear()``: it can be a logout, so a copy of the cookie is revoked.
+        #: Set by ``clear()``, also of an empty session: it can be a logout, so a copy of the cookie
+        #: is revoked, or the logout of a request before that failed half-way is finished.
         self._cleared = False
         #: When ``regenerate_id()`` was called: a user cutoff before it does not count.
         self._started_at = 0.0
@@ -196,9 +197,9 @@ class Session(MutableMapping[str, Any]):
             self._modified = True
 
     def clear(self) -> None:
+        self._cleared = True
         if self._data:
             self._modified = True
-            self._cleared = True
         self._data.clear()
 
     # -- lifecycle -----------------------------------------------------

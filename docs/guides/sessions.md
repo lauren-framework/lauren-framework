@@ -270,6 +270,36 @@ Because the store is registered as a global provider, any service can inject
 `store: SessionStore` directly — for example an admin endpoint that revokes a
 user's session.
 
+### When a store fails
+
+While the session store or the revocation store cannot be reached, nobody knows whether a cookie is still
+valid. lauren then logs nobody in and nobody out:
+
+| Situation | The client gets |
+|---|---|
+| The route does not use the session | The normal response; the cookie stays |
+| A handler declares `session: Session`, or a guard or middleware reads `request.state.session` | `503` (`session_unavailable`); a handler that declares it does not run |
+| A changed session cannot be saved | `503`, although the handler has run |
+| `rolling=True` cannot renew the lifetime of an unchanged session | The normal response, without a new cookie |
+| A logout (`invalidate()`, `clear()`) cannot end the session | `503`; the cookie stays, so the client can try again |
+| `session.regenerate_id()` cannot save the new session or end the old one | `503`; the cookie stays |
+
+Every use of such a session raises `SessionUnavailableError`, also `bool(session)`, `"key" in session` and
+`session.is_new`. Only `repr(session)` works. The cause is in the log, at most once a minute for each kind of failure,
+and never in the response. The session is loaded for every request that has a cookie, so a store that hangs
+delays all of these until its client gives up: set a short timeout there.
+
+A `503` does not say whether the store carried out the last step: a connection can break after it. So data may have been
+saved, and after a failed logout or `regenerate_id()` the old session may have ended. The visitor then has to log in
+again. The reverse does not happen: a logout that was answered normally is done, and no later request brings the
+session back. With a store of your own, this has the limits described
+[below](#a-logout-while-other-requests-are-running).
+
+A stored session that the serializer cannot decode counts as an invalid cookie: the visitor gets a new session
+and has to log in again. If your serializer needs a service, for example for a key, let its connection
+and timeout errors through, or raise your own error `from` them. They then give a `503`. In a session store of your own,
+return `None` from `load` for data you cannot decode: any error it raises is a `503`.
+
 ---
 
 ## Login, logout, and session fixation
@@ -313,7 +343,8 @@ session, such as a flash message, moves to a new id. A login is never dropped: i
 meanwhile, it gets one of its own.
 
 This holds for `InMemorySessionStore`, for every [`Store`](#any-store), and for the cookie store with a
-[`revocation_store`](#revocation). They remember for a day that a session has ended. With a `SessionStore` you wrote
+[`revocation_store`](#revocation). They keep a small note that a session has ended, for a day longer than a session
+lasts, and lauren looks for it when it loads a session and after it saved one. With a `SessionStore` you wrote
 yourself, lauren can only call `load()` once more before it saves. That covers a logout that is over by then, not one
 that happens between the two calls. Put a `Store` behind `StoreSessionStore` if you need the guarantee.
 
