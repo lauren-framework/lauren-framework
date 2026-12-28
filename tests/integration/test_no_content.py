@@ -31,6 +31,11 @@ class _Root:
         response = Response(b"", status=status, stream=_chunks())
         return response.with_header("content-length", str(len(FORGED)))
 
+    @get("/chunked/{status}")
+    async def chunked(self, status: Path[int]) -> Response:
+        response = Response(b"", status=status, stream=_chunks())
+        return response.with_header("Transfer-Encoding", "chunked")
+
     @get("/next")
     async def next(self) -> Response:
         return Response(b"next")
@@ -53,7 +58,14 @@ def test_the_next_response_is_the_next_one(http: str) -> None:
             assert time.monotonic() < deadline
             time.sleep(0.01)
         with socket.create_connection(listener.getsockname(), timeout=10) as client:
-            for path in ("/body/204", "/stream/204", "/body/304", "/stream/304"):
+            for path in (
+                "/body/204",
+                "/stream/204",
+                "/chunked/204",
+                "/body/304",
+                "/stream/304",
+                "/chunked/304",
+            ):
                 for target in (path, "/next"):
                     client.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
                     received = b""
@@ -62,6 +74,11 @@ def test_the_next_response_is_the_next_one(http: str) -> None:
                         assert chunk, (target, received)
                         received += chunk
                         assert b"forged" not in received, target
+                    head, _, rest = received.partition(b"\r\n\r\n")
+                    assert head.startswith(b"HTTP/1.1 ") and rest == (b"" if target == path else b"next"), (
+                        target
+                    )
+                    assert target != path or b"transfer-encoding" not in head.lower()
     finally:
         server.should_exit = True
         thread.join(10)

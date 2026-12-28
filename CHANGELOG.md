@@ -10,8 +10,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ## [1.16.5] - 2026-12-28
 
 **What to do when you upgrade.** Look at this if a route takes `Stream[T]`: one record larger than `max_body_size`, 1 MB
-by default, is now answered with 413. If your clients send larger ones, raise it with `@post(..., max_body_size=)` or
-`LaurenFactory.create(..., max_body_size=)`.
+by default, is now answered with 413, or with an error record if the response has started. If your clients send larger
+ones, raise it with `@post(..., max_body_size=)` or `LaurenFactory.create(..., max_body_size=)`.
 
 ### Security
 
@@ -26,32 +26,60 @@ by default, is now answered with 413. If your clients send larger ones, raise it
   Each member of a union now judges the same part of a value once. What apps notice:
     - `lauren.validation.validate()` and request errors are the same as before. Only the checks of `app.reflect`
       can list fewer issues for a union: at most `max_issues`.
-    - Unions take somewhat more time: 0.17 instead of 0.12 seconds for 100,000 small models in one body.
-    - If the same Python object stands in several places of a value you pass to `validate()`, the result can also share
-      one model. Decoded JSON has no such objects.
-    - What Pydantic validates itself is not covered, because its own validator works in the same way: Pydantic models
-      with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
-      items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in
-      Pydantic models.
+    - Unions take somewhat more time, up to about 40 % more; twice as long if their models have a `__post_init__`.
+    - `__post_init__` runs less often: no longer again for every member that reads the same part. Code that counts its
+      calls sees fewer of them. What it changes in a model that is then refused still never shows in the result.
+    - A body is refused with 422 and "the value is nested too deeply" if several models of a union accept the same large
+      part, their own `__post_init__` refuses it, and this repeats over about five levels or more. For such a body
+      1.16.4 read that part hundreds of times. Small bodies are only refused when they are nested far deeper.
+    - WebSocket messages and stream items of such types get the same value from Pydantic as before, also with the
+      default `ValidationPolicy`. Only for a value that would need far more work than its size does lauren now ask
+      Pydantic part by part. `detail.errors` of a refused one then lists what lauren found, at most `max_issues`
+      entries. Beyond about 20 levels a very large one is refused with "the value is nested too deeply".
+    - This release covers dataclasses, `TypedDict`s and `NamedTuple`s. For recursive unions that contain a Pydantic
+      model or are part of one, put a discriminator on each of them (`Field(discriminator="kind")`) and limit how
+      deeply a body may be nested.
 - **One record of a `Stream[T]` body could fill the memory.** You are affected if a route takes `Stream[T]` and clients
   reach your app without a proxy that limits the size of a request body. `max_body_size` did not count for such routes: a
   client that never ended its record made the worker keep everything it sent. The work grew with the square of the size
   as well, because every chunk copied what was there already. Affected: all versions up to 1.16.4. Until you can
-  upgrade, limit the size of request bodies in the proxy, or use the `body_size_limit` middleware (since 1.15.0); both
+  upgrade, limit the size of request bodies in the proxy, or use the `body_size_limit` middleware (since 1.15.0). It
+  limits POST, PUT and PATCH; if a route with `Stream[T]` has another method, name it in `methods_with_body=`. Both
   limit the stream as a whole.
-    - One record may now be as large as `max_body_size` of the route or of `LaurenFactory.create`. A larger one raises
-      `RequestBodyTooLarge` (413). The stream as a whole still has no limit, because a feed may have no end.
+    - One record may now be as large as `max_body_size` of the route or app. A larger one raises `RequestBodyTooLarge`:
+      the client gets a 413, or an error record if the response has started. The stream as a whole still has no limit,
+      because a feed may have no end.
     - A server-sent event counts as it was sent, up to the blank line: all of its lines, with field names, comments and
       the line breaks between them.
+    - Server-sent events with `\r\n` line ends were never told apart, and the handler got none of them. Such a body now
+      gets a 413 once it is larger than the limit; raising the limit does not help, sending `\n` does.
+- **A cookie that was logged out was valid again just before it expired.** You are affected if you use the cookie store
+  with a `revocation_store`. The entry that a cookie is revoked was removed up to a second before the cookie expired. In
+  that time somebody with a copy of the cookie was logged in with it. The same holds for the old cookie after
+  `session.regenerate_id()`.
+    - Up to 1.16.2, with `rolling=True` or `idle_timeout`, they could have the cookie renewed in that second, and then
+      stayed logged in.
+    - In 1.16.3 and 1.16.4 only configurations without both are affected, and the cookie cannot be renewed beyond its
+      expiry.
+    - Affected: 1.8.1 to 1.16.4. Until you can upgrade, call `revoke_user()` at logout, which logs the user out
+      everywhere. The entry now stays until the cookie has expired.
 - **The body of a 204 could pass for the next response.** You are affected if a handler or middleware gives a response
   with status 204 a body that contains what a client sent, such as `Response(text, status=204)`, and the app runs on
   uvicorn with `httptools`, its default when that is installed. The body was sent although a 204 has none, and a client
   or proxy that keeps the connection could read it as the answer to its next request. Routes declared with
   `status_code=204` and a return type were already refused at startup. Affected: all versions up to 1.16.4. Until you
   can upgrade, return 204 without a body, or run uvicorn with `--http h11`. What apps notice:
-    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read.
+    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read. A
+      `transfer-encoding` header that a handler set on such a response is dropped.
     - With `h11`, and for a 304 with `httptools`, such a response ended the connection with an error in the log. It is
       now a normal response.
+
+### Fixed
+
+- **A blank line or an SSE comment between the records of a `Stream[T]` body broke the stream.** You are affected if
+  clients send such lines, for example `: ping` to keep the connection open. The request failed with a `RuntimeError` or
+  `RecursionError`, or the handler got an `asyncio.Future` as an item, which was not checked against `T`. Blank lines and
+  comments are now skipped.
 
 ## [1.16.4] - 2026-12-28
 

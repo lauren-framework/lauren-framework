@@ -44,39 +44,144 @@ from ._scalars import format_iso_duration, parse_bool_token, parse_iso_duration
 
 _NoneType = type(None)
 
-#: What a node made of a value: the value (kept, so that its ``id`` stays taken), the result, or the issues.
-Verdict = tuple[Any, Any, "list[ValidationIssue] | None"]
+#: The owner of a result that is part of a value somebody holds, or that code of the app has seen.
+_TAKEN: Any = object()
 
-#: The verdicts of the validation that is running, by node and ``id`` of the value. The outermost union opens it.
-#: The members of a union read the same parts of a value: without this, the work for a recursive type such as
-#: ``A.child: A | B`` would double with every level of nesting, and a few hundred bytes could stop a worker.
-VERDICTS: ContextVar[dict[Any, dict[int, Verdict]] | None] = ContextVar("lauren_verdicts", default=None)
+#: How many times the size of a value may be read to build results anew, for each member of the largest union, and what
+#: is always allowed. Without a memory, a value above this would be read hundreds of times: about ``members ** depth``.
+REBUILDS = 5
+REBUILDS_FREE = 5_000
 
 _ATOMS = frozenset({str, int, float, bool, bytes, _NoneType})
 
 
-def verdicts_of(node: Any, value: Any) -> dict[int, Verdict] | None:
-    """Where ``node`` keeps its verdict on ``value``; ``None`` outside unions.
+class TooMuchWork(Exception):
+    """Even bounded work is too much for this value."""
 
-    Also ``None`` for scalars and for objects and arrays of scalars: judging these again costs less than a memory.
+
+class Verdict:
+    """What a node made of a value: the result and the member it comes from, or the issues.
+
+    A result is part of one other result at most, its ``owner``: a member that is refused later may have changed it in
+    its ``__post_init__``. Whoever asks next gets a result built anew, unless the owner was given up unseen.
     """
+
+    __slots__ = ("value", "result", "issues", "member", "owner", "spoiled")
+
+    def __init__(self, value: Any, result: Any, issues: list[ValidationIssue] | None, member: Any = None):
+        self.value = value  # kept, so that its ``id`` stays taken
+        self.result = result
+        self.issues = issues
+        self.member = member
+        self.owner: Any = None
+        #: A part of the result was given to somebody else.
+        self.spoiled = False
+
+
+class Verdicts:
+    """The verdicts of the validation that is running, by node and ``id`` of the value.
+
+    The members of a union read the same parts of a value: without this, the work for a recursive type such as
+    ``A.child: A | B`` would double with every level of nesting, and a few hundred bytes could stop a worker.
+    """
+
+    __slots__ = ("root", "nodes", "used", "width", "rebuilding", "rebuilt", "allowed")
+
+    def __init__(self, root: Any) -> None:
+        self.root = root
+        self.nodes: dict[Any, dict[int, Verdict]] = {}
+        #: Results given to the models that are being built, for the case that these are refused.
+        self.used: list[Verdict] = []
+        self.width = 1
+        self.rebuilding = False
+        self.rebuilt = 0
+        self.allowed: int | None = None
+
+    def take(self, verdict: Verdict) -> bool:
+        """Claim the result of ``verdict``. ``False``: it has to be built anew."""
+        if verdict.spoiled:
+            return False
+        owner = verdict.owner
+        while owner is not None and owner is not _TAKEN and not owner.spoiled:
+            owner = owner.owner
+        if owner is _TAKEN:
+            return False
+        owner = verdict.owner
+        while owner is not None and not owner.spoiled:
+            owner.spoiled = True
+            owner = owner.owner
+        verdict.owner = _TAKEN
+        self.used.append(verdict)
+        return True
+
+    def keep(self, known: dict[int, Verdict], value: Any, result: Any, member: Any, start: int) -> Any:
+        """Remember a result made of the ones used since ``start``, and claim it."""
+        verdict = known[id(value)] = Verdict(value, result, None, member)
+        used = self.used
+        for part in used[start:]:
+            part.owner = verdict
+        del used[start:]
+        verdict.owner = _TAKEN
+        used.append(verdict)
+        return result
+
+    def give_up(self, start: int) -> None:
+        """What used the results since ``start`` is refused, and no code of the app has seen them."""
+        used = self.used
+        for part in used[start:]:
+            part.owner = None
+        del used[start:]
+
+    def rebuild(self, value: Any) -> None:
+        """Count the work to build the result for ``value`` anew. Its parts are included."""
+        self.rebuilding = True
+        if self.allowed is None:
+            self.allowed = _size(self.root, None) * REBUILDS
+        most = max(self.allowed * self.width, REBUILDS_FREE)
+        self.rebuilt += _size(value, most - self.rebuilt)
+        if self.rebuilt > most:
+            raise TooMuchWork
+
+
+#: Opened by the outermost union.
+VERDICTS: ContextVar[Verdicts | None] = ContextVar("lauren_verdicts", default=None)
+
+
+def _size(value: Any, most: int | None) -> int:
+    """The number of values in ``value``; stops above ``most``. Objects that occur twice count once without it."""
+    size, todo = 0, [value]
+    seen: set[int] = set()
+    while todo and (most is None or size <= most):
+        item = todo.pop()
+        if isinstance(item, (Mapping, list, tuple)):
+            if most is None:
+                if id(item) in seen:
+                    continue
+                seen.add(id(item))
+            size += 1 + len(item)
+            todo.extend(item.values() if isinstance(item, Mapping) else item)
+        elif type(item) is str:
+            size += len(item) >> 6
+    return size
+
+
+def too_deep() -> _Invalid:
+    return invalid("value_error", MISSING, {"error": "the value is nested too deeply"})
+
+
+def _is_flat(value: Any) -> bool:
+    """Scalars, and objects and arrays of scalars: judging these again costs less than a memory."""
     kind = type(value)
     if kind in _ATOMS:
-        return None
-    if kind is dict or kind is list:
-        parts = value.values() if kind is dict else value
-        if _ATOMS.issuperset(map(type, parts)):
-            return None
-    memo = VERDICTS.get()
-    return None if memo is None else memo.setdefault(node, {})
+        return True
+    if kind is dict:
+        return _ATOMS.issuperset(map(type, value.values()))
+    return kind is list and _ATOMS.issuperset(map(type, value))
 
 
-def replay(verdict: Verdict) -> Any:
-    """Return or raise what the node returned or raised before."""
-    _, result, issues = verdict
-    if issues is not None:
-        raise _Invalid(issues)
-    return result
+def verdicts_of(value: Any) -> Verdicts | None:
+    """The running validation's verdicts; ``None`` outside unions and for flat values."""
+    return None if _is_flat(value) else VERDICTS.get()
 
 
 class Node:
@@ -194,19 +299,31 @@ class RefNode(Node):
         return self.target
 
     def validate(self, value: Any) -> Any:
-        verdicts = verdicts_of(self, value)
+        verdicts = verdicts_of(value)
         if verdicts is None:
             return self._node().validate(value)
-        verdict = verdicts.get(id(value))
+        known = verdicts.nodes.setdefault(self, {})
+        verdict = known.get(id(value))
+        outermost = False
         if verdict is not None:
-            return replay(verdict)
+            if verdict.issues is not None:
+                raise _Invalid(verdict.issues)
+            if verdicts.take(verdict):
+                return verdict.result
+            outermost = not verdicts.rebuilding
+            if outermost:
+                verdicts.rebuild(value)
+        start = len(verdicts.used)
         try:
             result = self._node().validate(value)
         except _Invalid as exc:
-            verdicts[id(value)] = (value, None, exc.issues)
+            verdicts.give_up(start)
+            known[id(value)] = Verdict(value, None, exc.issues)
             raise
-        verdicts[id(value)] = (value, result, None)
-        return result
+        finally:
+            if outermost:
+                verdicts.rebuilding = False
+        return verdicts.keep(known, value, result, None, start)
 
     def project(self, value: Any) -> Any:
         return self._node().project(value)
@@ -1131,7 +1248,7 @@ class UnionNode(Node):
     String sources (path, query, header, cookie, form) try the members laxly
     left to right, so ``int | str`` reads ``"5"`` as ``5``.
 
-    Each union and each recursive reference judges a value once per validation (:data:`VERDICTS`), and a union
+    Each union and each recursive reference judges a value once per validation (:class:`Verdicts`), and a union
     passes on at most ``limit`` issues: nobody reports more, and their number would double with every level.
     """
 
@@ -1161,32 +1278,56 @@ class UnionNode(Node):
 
     def validate(self, value: Any) -> Any:
         # All in one function: recursive types need Python's stack.
-        scalar = type(value) in _ATOMS
-        token = None if scalar or VERDICTS.get() is not None else VERDICTS.set({})
+        verdicts = token = known = None
+        outermost = False
+        start = 0
+        if not _is_flat(value):
+            verdicts = VERDICTS.get()
+            if verdicts is None:
+                verdicts = Verdicts(value)
+                token = VERDICTS.set(verdicts)
         try:
-            verdicts = None if scalar else verdicts_of(self, value)
+            rounds = self._rounds(type(value))
             if verdicts is not None:
-                verdict = verdicts.get(id(value))
+                verdicts.width = max(verdicts.width, len(self.members))
+                known = verdicts.nodes.setdefault(self, {})
+                verdict = known.get(id(value))
                 if verdict is not None:
-                    return replay(verdict)
+                    if verdict.issues is not None:
+                        raise _Invalid(verdict.issues)
+                    if verdicts.take(verdict):
+                        return verdict.result
+                    rounds = (((verdict.member,), False), *rounds)
+                    outermost = not verdicts.rebuilding
+                    if outermost:
+                        verdicts.rebuild(value)
+                start = len(verdicts.used)
             issues: list[ValidationIssue] = []
-            for members, report in self._rounds(type(value)):
+            for members, report in rounds:
                 for member in members:
                     try:
                         result = member.validate(value)
                     except _Invalid as exc:
+                        if verdicts is not None:
+                            verdicts.give_up(start)
                         if report:
                             label, room = member.label, self.limit - len(issues)
                             issues.extend(issue.prefixed(label) for issue in exc.issues[:room])
                     else:
-                        if verdicts is not None:
-                            verdicts[id(value)] = (value, result, None)
-                        return result
+                        if verdicts is None or known is None:
+                            return result
+                        return verdicts.keep(known, value, result, member, start)
             issues = issues or [make_issue("union_no_match", value)]
-            if verdicts is not None:
-                verdicts[id(value)] = (value, None, issues)
+            if known is not None:
+                known[id(value)] = Verdict(value, None, issues)
             raise _Invalid(issues)
+        except TooMuchWork:
+            if token is None:
+                raise
+            raise too_deep() from None
         finally:
+            if outermost and verdicts is not None:
+                verdicts.rebuilding = False
             if token is not None:
                 VERDICTS.reset(token)
 
@@ -1255,21 +1396,34 @@ class DiscriminatedNode(Node):
                 value,
                 {"discriminator": repr(key), "tag": tag, "expected_tags": self._expected},
             )
-        verdicts = verdicts_of(self, value)
-        verdict = None if verdicts is None else verdicts.get(id(value))
-        if verdict is not None:
-            return replay(verdict)
         payload = {k: v for k, v in value.items() if k != key} if tag in self.strip_key else value
+        verdicts = verdicts_of(value)
+        known = None if verdicts is None else verdicts.nodes.setdefault(self, {})
+        verdict = None if known is None else known.get(id(value))
+        outermost = False
+        if verdict is not None and verdicts is not None:
+            if verdict.issues is not None:
+                raise _Invalid(verdict.issues)
+            if verdicts.take(verdict):
+                return verdict.result
+            outermost = not verdicts.rebuilding
+            if outermost:
+                verdicts.rebuild(value)
+        start = 0 if verdicts is None else len(verdicts.used)
         try:
             result = node.validate(payload)
         except _Invalid as exc:
             issues = [issue.prefixed(tag) for issue in exc.issues]
-            if verdicts is not None:
-                verdicts[id(value)] = (value, None, issues)
+            if verdicts is not None and known is not None:
+                verdicts.give_up(start)
+                known[id(value)] = Verdict(value, None, issues)
             raise _Invalid(issues) from None
-        if verdicts is not None:
-            verdicts[id(value)] = (value, result, None)
-        return result
+        finally:
+            if outermost and verdicts is not None:
+                verdicts.rebuilding = False
+        if verdicts is None or known is None:
+            return result
+        return verdicts.keep(known, value, result, None, start)
 
     def project(self, value: Any) -> Any:
         for tag, cls in self.classes.items():
@@ -1321,7 +1475,7 @@ class Field:
 class ModelNode(Node):
     """Shared logic for dataclass / TypedDict / NamedTuple validators."""
 
-    __slots__ = ("cls", "fields", "forbid", "limit", "_wires", "_known", "_output", "_plan")
+    __slots__ = ("cls", "fields", "forbid", "limit", "runs_code", "_wires", "_known", "_output", "_plan")
     KIND = "model"
 
     def __init__(
@@ -1332,6 +1486,8 @@ class ModelNode(Node):
         self.fields = tuple(f for f in fields if f.init)
         self.forbid = forbid
         self.limit = limit
+        #: Building the model runs code of the app, such as ``__post_init__``.
+        self.runs_code = False
         self._wires = frozenset(f.wire for f in self.fields)
         #: Keys tolerated under ``extra="forbid"``: every declared wire name
         #: (output-only fields included) — they are not "extra".
@@ -1370,13 +1526,24 @@ class ModelNode(Node):
             raise _Invalid(issues)
         return kwargs
 
-    def _construct(self, kwargs: dict[str, Any]) -> Any:
+    def _construct(self, value: Any) -> Any:
+        """Build the model from ``value``. The app's code may change what it is given: nobody else gets that."""
+        verdicts = VERDICTS.get() if self.runs_code else None
+        start = 0 if verdicts is None else len(verdicts.used)
+        kwargs = self._collect(value)
+        token = None
+        if verdicts is not None:
+            del verdicts.used[start:]
+            token = VERDICTS.set(None)
         try:
             return self.cls(**kwargs)
         except ValidationFailed as exc:
             raise _Invalid(list(exc.issues)) from None
         except (ValueError, TypeError, AssertionError) as exc:
             raise _constructor_error(exc) from None
+        finally:
+            if token is not None:
+                VERDICTS.reset(token)
 
     def project(self, value: Any) -> Any:
         out: dict[str, Any] = {}
@@ -1436,11 +1603,16 @@ class DataclassNode(ModelNode):
     def __init__(self, cls: type, fields: list[Field], *, forbid: bool, limit: int, output: list[Field]):
         super().__init__(cls, fields, forbid=forbid, limit=limit, output=output)
         self.exact_types = (cls,)
+        from ._fits import _constructor_cannot_fail
+
+        self.runs_code = not _constructor_cannot_fail(cls)
 
     def validate(self, value: Any) -> Any:
         cls = self.cls
         if isinstance(value, cls):
             return value
+        if self.runs_code:
+            return self._construct(value)
         kwargs = self._collect(value)
         try:
             return cls(**kwargs)
@@ -1466,6 +1638,9 @@ class NamedTupleNode(ModelNode):
     def __init__(self, cls: type, fields: list[Field], *, forbid: bool, limit: int):
         super().__init__(cls, fields, forbid=forbid, limit=limit)
         self.exact_types = (cls,)
+        new = getattr(cls.__new__, "__code__", None)
+        generated = new is not None and new.co_filename.startswith("<string>")
+        self.runs_code = not generated or getattr(cls, "__init__") is not object.__init__
 
     def validate(self, value: Any) -> Any:
         if isinstance(value, self.cls):
@@ -1475,7 +1650,7 @@ class NamedTupleNode(ModelNode):
                 ctx = {"field_type": "Tuple", "max_length": len(self.fields), "actual_length": len(value)}
                 raise invalid("too_long", value, ctx)
             value = {f.wire: item for f, item in zip(self.fields, value)}
-        return self._construct(self._collect(value))
+        return self._construct(value)
 
 
 __all__ = [
