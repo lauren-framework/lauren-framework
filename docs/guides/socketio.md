@@ -379,7 +379,8 @@ within 7 seconds. `WsShutdown(spread=...)` tells the clients one after the other
 | Case | Result |
 |---|---|
 | The store is slow or down at shutdown | Clients not saved in time connect as new. One warning says how many were saved |
-| The store is slow or down when clients return | New connection, after `ask_timeout`. One warning for each worker |
+| One call to the store fails or takes longer than `ask_timeout` when clients return (twice that for the call that takes the client out) | It is tried once more. If the store answered nobody in that time, all clients wait for a second first |
+| The store stays slow or down | New connection, usually after two times `ask_timeout` and that second. One warning for each worker |
 | Two workers get the same client at once | One restores it, the other gives it a new connection. An entry is deleted by the worker that takes it |
 | Restoring fails after that | New connection; the entry does not come back |
 | The client returns before its worker has saved it | The worker hands it over, as [above](#recovery-with-several-workers) |

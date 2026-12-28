@@ -36,6 +36,8 @@ pytest.importorskip("wsproto")
 from wsproto import ConnectionType, WSConnection  # noqa: E402
 from wsproto.events import AcceptConnection, CloseConnection, Ping, Request, TextMessage  # noqa: E402
 
+from lauren import LaurenFactory, module  # noqa: E402
+from lauren.channels import Channels, ChannelsModule, HistoryConfig  # noqa: E402
 from lauren.testing.channels_contract import (  # noqa: E402
     HISTORY_CONTRACT_CHECKS,
     ORDER_CONTRACT_CHECKS,
@@ -306,9 +308,32 @@ async def running(tmp_path: Path, prefix: str, *urls: str) -> AsyncIterator[list
                 await worker.process.wait()
 
 
-async def test_clients_come_back_after_a_deploy(tmp_path: Path, prefix: str) -> None:
-    """The other worker broadcasts all the time: before, during and after the shutdown."""
-    async with running(tmp_path, prefix, REDIS_URL, REDIS_URL) as (old, new):
+@asynccontextmanager
+async def publisher(prefix: str) -> AsyncIterator[Any]:
+    """An app without a Socket.IO gateway that broadcasts to the rooms of the workers."""
+    history = {"*": HistoryConfig(size=500)}
+
+    @module(imports=[ChannelsModule.for_root(pubsub=RedisPubSub(REDIS_URL, prefix), history=history)])
+    class Publisher: ...
+
+    app = LaurenFactory.create(Publisher)
+    await app.startup()
+    channels: Any = await app.container.resolve(Channels)
+
+    async def say(room: str, n: int) -> None:
+        await channels.broadcast(room, n, event="news")
+
+    try:
+        yield say
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("by", ["the other worker", "an app without a gateway"])
+async def test_clients_come_back_after_a_deploy(tmp_path: Path, prefix: str, by: str) -> None:
+    """Somebody broadcasts all the time: before, during and after the shutdown."""
+    async with running(tmp_path, prefix, REDIS_URL, REDIS_URL) as (old, new), publisher(prefix) as other:
+        say = new.say if by == "the other worker" else other
         clients = [Client(f"user{n}", "all", f"room{n}") for n in range(10)]
         for client in clients:
             await client.connect(old.port)
@@ -317,15 +342,16 @@ async def test_clients_come_back_after_a_deploy(tmp_path: Path, prefix: str) -> 
         async def talk() -> None:
             nonlocal said
             while talking:
-                await new.say("all", said)
+                await say("all", said)
                 said += 1
+                await asyncio.sleep(0.01)  # not more than the history keeps
 
         speaker = asyncio.create_task(talk())
         await clients[0].got(5)
         await old.stop()
         assert old.process.returncode in (0, -signal.SIGTERM) and old.warnings == []
         for n in range(10):
-            await new.say(f"room{n}", -1 - n)  # nobody listens to these rooms now
+            await say(f"room{n}", -1 - n)  # nobody listens to these rooms now
         await asyncio.gather(*(client.connect(new.port) for client in clients))
         await asyncio.sleep(0.2)
         talking = False

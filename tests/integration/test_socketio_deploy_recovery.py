@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from collections import Counter
 from typing import Any
 
 import pytest
 
 from lauren import LaurenFactory, module
-from lauren.channels import ChannelsModule, HistoryConfig, InMemoryPubSub
+from lauren.channels import Channels, ChannelsModule, HistoryConfig, InMemoryPubSub
 from lauren.exceptions import DecoratorUsageError, StartupError
 from lauren.socketio import SocketIOConnection, SocketIORecovery, socketio_controller
 from lauren.stores import MemoryStore, StoresModule
@@ -357,6 +358,241 @@ async def test_a_store_that_fails(cluster: Cluster, caplog: pytest.LogCaptureFix
         await leave(*returns)
 
 
+async def crowd(worker: Worker, size: int) -> list[Peer]:
+    peers = [Peer(worker.app) for _ in range(size)]
+    await asyncio.gather(*(peer.join() for peer in peers))
+    return peers
+
+
+async def gone(worker: Worker, peers: list[Peer]) -> None:
+    for peer in peers:
+        peer.disconnect()
+    await asyncio.wait({peer.task for peer in peers})
+    for recovery in tuple(worker.store.known.values()):
+        recovery.end()
+
+
+@pytest.mark.parametrize("line", ["one connection", "many connections"])
+async def test_one_call_without_an_answer_costs_nobody_the_session(
+    cluster: Cluster, line: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one connection, everybody who is waiting behind that call runs out of time as well."""
+    monkeypatch.setattr("lauren._socketio_saved._PAUSE", 2.5)  # so that a slow machine has time enough
+    connection = asyncio.Lock()
+
+    async def call(name: str) -> None:
+        if store.calls.count("get") == 1:
+            await asyncio.Event().wait()
+
+    async def in_line(name: str) -> None:
+        async with connection:
+            if not stuck:
+                stuck.append(name)
+                await asyncio.Event().wait()
+
+    stuck: list[str] = []
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store, ask_timeout=1.5)) as (a, b):
+        peers = await crowd(a, 100)
+        await a.app.shutdown()
+        store.hook = in_line if line == "one connection" else call
+        returns = [start(b, **peer.claim) for peer in peers]
+        await joined(*returns)
+        assert [p.hello["pid"] for p in returns] == [p.hello["pid"] for p in peers]
+        assert warnings(caplog) == []
+        await gone(b, returns)
+
+
+async def test_a_slow_answer_to_the_delete(cluster: Cluster) -> None:
+    """The entry is gone by then, so a second try would find nothing."""
+    store = SharedStore(at_once)
+    delete = store.delete_if_equal
+
+    async def slowly(key: str, expected: bytes) -> bool:
+        deleted = await delete(key, expected)
+        await asyncio.sleep(1.2)
+        return deleted
+
+    store.delete_if_equal = slowly  # type: ignore[method-assign]
+    async with cluster.running(**saving(store, ask_timeout=1.0)) as (a, b):
+        first = await Peer(a.app).join()
+        await a.app.shutdown()
+        second = start(b, **first.claim)
+        await joined(second)
+        assert second.hello["pid"] == first.hello["pid"]
+        await leave(second)
+
+
+async def test_a_question_that_cannot_be_sent_in_time(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker that is busy with a crowd: the old one has stopped anyway, and the store has the client."""
+    async with cluster.running(**saving(SharedStore(at_once), ask_timeout=0.1)) as (a, b):
+        first = await Peer(a.app).join()
+        await a.app.shutdown()
+        send = b.handover._send
+
+        async def slowly(worker: str, /, **body: Any) -> None:
+            if body["op"] == "ask":
+                await asyncio.Event().wait()
+            await send(worker, **body)
+
+        monkeypatch.setattr(b.handover, "_send", slowly)
+        second = start(b, **first.claim)
+        await joined(second)
+        assert second.hello["pid"] == first.hello["pid"]
+        await leave(second)
+
+
+async def test_a_timer_that_is_early_is_no_second_pause(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store)) as (a, b):
+        first = await Peer(a.app).join()
+        await a.app.shutdown()
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "_clock_resolution", 0.05)  # how early asyncio may call a timer
+        b.store.saved._pause = loop.time() + 0.2
+        second = start(b, **first.claim)
+        await joined(second)
+        assert second.hello["pid"] == first.hello["pid"] and store.calls.count("get") == 1
+        await leave(second)
+
+
+async def test_calls_that_fail_together_are_one_pause(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("lauren._socketio_saved._PAUSE", 0.3)
+    failing = 0
+
+    async def one_after_the_other(name: str) -> None:
+        nonlocal failing
+        failing += 1
+        if failing <= 3:
+            await asyncio.sleep(failing * 0.1)
+            raise ConnectionError("cut")
+
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store)) as (a, b):
+        peers = await crowd(a, 3)
+        await a.app.shutdown()
+        store.hook = one_after_the_other
+        returns = [start(b, **peer.claim) for peer in peers]
+        await joined(*returns)
+        assert [p.hello["pid"] for p in returns] == [p.hello["pid"] for p in peers]
+        await gone(b, returns)
+
+
+async def test_a_crowd_does_not_wait_one_after_the_other_for_a_store_that_is_down(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def down(name: str) -> None:
+        raise ConnectionError("store down")
+
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store, ask_timeout=0.1)) as (a, b):
+        peers = await crowd(a, 200)
+        await a.app.shutdown()
+        store.calls.clear()
+        store.hook = down
+        returns = [start(b, **peer.claim) for peer in peers]
+        await joined(*returns)
+        assert not {p.hello["pid"] for p in returns} & {p.hello["pid"] for p in peers}
+        assert 0 < store.calls.count("get") <= 100  # two rounds of those that are served at once
+        (warning,) = warnings(caplog)
+        assert "store down" in warning
+        await gone(b, returns)
+
+
+async def test_a_running_worker_is_not_kept_waiting_by_a_busy_store(cluster: Cluster) -> None:
+    """A crowd is in line for the store, and somebody returns whose old worker still runs."""
+    release = asyncio.Event()
+
+    async def busy(name: str) -> None:
+        await release.wait()
+
+    store = SharedStore(at_once)
+    async with cluster.running(InMemoryPubSub.cluster(3), **saving(store, ask_timeout=14.0)) as (a, b, c):
+        first, peers = await Peer(a.app).join(), await crowd(c, 60)
+        await c.app.shutdown()
+        store.hook = busy
+        returns = [start(b, **peer.claim) for peer in peers]
+        await settle()
+        assert store.calls.count("get") == 50
+        claim = await first.drop()
+        second = start(b, **claim)
+        await joined(second)
+        assert second.hello["pid"] == claim["pid"] and not release.is_set()
+        await a.channels.broadcast("news", 1)
+        await settle()
+        assert second.events == [1]
+        release.set()
+        await joined(*returns)
+        assert [p.hello["pid"] for p in returns] == [p.hello["pid"] for p in peers]
+        await gone(b, [second, *returns])
+
+
+async def test_the_worker_stops_between_its_answer_and_the_take(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SharedStore(at_once)
+    async with cluster.running(**saving(store)) as (a, b):
+        first = await Peer(a.app).join()
+        hold = b.channels._hold
+
+        async def stops(*args: Any) -> Any:
+            rooms = await hold(*args)
+            if not store.calls.count("set"):
+                await a.app.shutdown()
+            return rooms
+
+        monkeypatch.setattr(b.channels, "_hold", stops)
+        second = start(b, **await first.drop())
+        await joined(second)
+        assert second.hello["pid"] == first.hello["pid"] and len(store) == 0
+        await leave(second)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_a_publisher_without_a_recovery_gateway(
+    cluster: Cluster, stopped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its messages have no key. One that arrives twice at the new worker is still sent once."""
+
+    @module(
+        imports=[ChannelsModule.for_root(pubsub=(nodes := InMemoryPubSub.cluster(3))[2], history=HISTORY)]
+    )
+    class Publisher: ...
+
+    async with cluster.running(nodes[:2], **saving(SharedStore(at_once))) as (a, b):
+        app = LaurenFactory.create(Publisher)
+        await app.startup()
+        channels: Any = await app.container.resolve(Channels)
+        first = await Peer(a.app).join()
+        await channels.broadcast("news", 1)
+        await settle()
+        claim = await first.drop()
+        if stopped:
+            await a.app.shutdown()
+        hold = b.channels._hold
+
+        async def publishes(*args: Any) -> Any:
+            rooms = await hold(*args)
+            await channels.broadcast("news", 2)  # now the old worker or the history has it as well
+            await settle()
+            return rooms
+
+        monkeypatch.setattr(b.channels, "_hold", publishes)
+        second = start(b, **claim)
+        await joined(second)
+        await channels.broadcast("news", 3)
+        await settle()
+        assert b.conn.recovered and first.events + second.events == [1, 2, 3]
+        await leave(second)
+        await app.shutdown()
+
+
 async def test_a_running_worker_that_has_it_needs_no_store(cluster: Cluster) -> None:
     async def down(name: str) -> None:
         raise ConnectionError("store down")
@@ -441,6 +677,29 @@ async def test_a_marker_pushes_nothing_out_of_the_history(cluster: Cluster) -> N
         assert not replay.gap and [m.data for m in replay.messages if not m.headers.get("lauren-marker")] == [
             str(n).encode() for n in range(1, 21)
         ]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio has no eager tasks")
+async def test_a_later_marker_waits_for_an_echo_of_its_own(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Else it could count as received while broadcasts from before it are still on their way."""
+    async with cluster.running(**saving(SharedStore(at_once))) as (a, _):
+        saved, caught_up, echoes = a.store.saved, a.handover.caught_up, []
+
+        async def counted() -> None:
+            echoes.append(len(a.pubsub._bus.rings))  # the topics with a marker by now
+            await caught_up()
+
+        monkeypatch.setattr(a.handover, "caught_up", counted)
+        loop = asyncio.get_running_loop()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            await saved._marker("news")
+            await saved._marker("sport")
+        finally:
+            loop.set_task_factory(None)
+        assert echoes == [1, 2]
 
 
 async def test_markers_are_only_for_topics_with_a_client_to_save(cluster: Cluster) -> None:

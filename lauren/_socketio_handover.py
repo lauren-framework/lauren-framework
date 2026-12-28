@@ -56,6 +56,10 @@ _MAX_SEEN = 1000
 _MAX_OFFSET = 64
 
 
+class StoreFails(Exception):
+    """The store did not answer, twice: there is no point in asking it again for this client."""
+
+
 class _Keyed(str):
     """The text of a frame, with the key of the message it was made from."""
 
@@ -196,7 +200,8 @@ class Handover:
             return replace(frame, text=self.keyed(protocol, frame.text, message))
         if isinstance(frame, str):
             frame = _Keyed(frame)
-            frame.key = message.headers.get(_KEY, "")
+            # A worker without such a gateway sends no key. The backend's id is the same in the history.
+            frame.key = message.headers.get(_KEY) or (f"{message.id} {message.topic}" if message.id else "")
         return frame
 
     async def _settled(self) -> None:
@@ -385,39 +390,70 @@ class Handover:
     async def _find(
         self, store: SharedRecoveryStore, pid: str, offset: str | None, identity: bytes, ws: Any
     ) -> tuple[Recovery, int] | None:
-        """Ask the other worker, and look into the ``Store`` when it may have stopped.
+        """Ask the other worker, and look into the ``Store`` at the same time, as it may have stopped.
 
         A worker stops listening after it has saved its clients. So when a question is too late
-        for it, the client is in the ``Store`` once the question has been sent.
+        for it, the client is in the ``Store`` once the question has been sent. A client is never
+        in both places, so whatever is found first is right.
         """
+        usable, found = store.saved is not None, None
+        looking: asyncio.Task[tuple[Recovery, int] | None] | None = None
 
         async def look() -> tuple[Recovery, int] | None:
-            if store.saved is None:
+            nonlocal usable
+            try:
+                return await store.saved.load(store, pid, offset, identity, ws) if usable else None
+            except StoreFails:
+                usable = False
                 return None
-            found: tuple[Recovery, int] | None = await store.saved.load(store, pid, offset, identity, ws)
-            return found
 
         about: dict[str, Any] = {"at": store.key, "pid": pid, "who": identity.hex(), "offset": offset}
         answer: dict[str, Any] = {"saved": True}
         worker, limit = pid.partition(".")[0], store.options.ask_timeout
-        for looked in (False, True):
-            if "saved" in answer:  # it can be on a third worker again
-                async with self._asking(worker, "ask", limit, looked=looked, **about) as asked:
-                    if (found := await look()) is not None:
+        try:
+            try:
+                for looked in (False, True):
+                    if "saved" in answer:  # it can be on a third worker again
+                        async with self._asking(worker, "ask", limit, looked=looked, **about) as asked:
+                            looking = asyncio.create_task(look())
+                            await asyncio.wait({asked, looking}, return_when=asyncio.FIRST_COMPLETED)
+                            topics = asked.done() and "topics" in asked.result()
+                            if topics and not looking.done() and pid not in store.saved.taking:
+                                looking.cancel()  # it may be in line behind a crowd
+                                await asyncio.wait({looking})
+                            elif (found := await looking) is not None:
+                                return found
+                            else:
+                                await asyncio.wait({asked}, timeout=limit)
+                            answer = asked.result() if asked.done() else {}
+            except TimeoutError:  # the question was not sent in time, but the ``Store`` may have the client
+                if not usable:
+                    raise
+                answer = {}
+            if "topics" in answer and _NAME.fullmatch(answer["worker"]):
+                async with self.returning(store, pid, identity, answer, ws) as window:
+                    # The old worker must get this worker's broadcasts from before that, which were not held back.
+                    await self._settled()
+                    async with self._asking(answer["worker"], "take", **about) as taken:
+                        looking = asyncio.create_task(look())
+                        await asyncio.wait({taken, looking}, return_when=asyncio.FIRST_COMPLETED)
+                        if looking.done() and (found := looking.result()) is not None:
+                            return found
+                        session = (await taken).get("session")
+                    if session is not None:
+                        found = await self.unpack(window, session, offset, ws)
                         return found
-                    await asyncio.wait({asked}, timeout=limit)
-                    answer = asked.result() if asked.done() else {}
-        if "topics" in answer and _NAME.fullmatch(answer["worker"]):
-            async with self.returning(store, pid, identity, answer, ws) as window:
-                # The old worker must get this worker's broadcasts from before that, which were not held back.
-                await self._settled()
-                async with self._asking(answer["worker"], "take", **about) as taken:
-                    if (found := await look()) is not None:
-                        return found
-                    session = (await taken).get("session")
-                if session is not None:
-                    return await self.unpack(window, session, offset, ws)
-        return await look()
+                if (found := await looking) is not None:
+                    return found
+            found = await look()
+            return found
+        finally:
+            if looking is not None:
+                looking.cancel()
+                await asyncio.wait({looking})
+                if found is None and not looking.cancelled() and looking.exception() is None:
+                    if (unused := looking.result()) is not None:
+                        store.end(unused[0])
 
     @asynccontextmanager
     async def returning(

@@ -21,7 +21,7 @@ from typing import Any
 
 from ._channels._hub import Channels
 from ._channels._types import MARKER, ChannelMessage
-from ._socketio_handover import _KEY, Handover, SharedRecoveryStore
+from ._socketio_handover import _KEY, Handover, SharedRecoveryStore, StoreFails
 from ._socketio_recovery import Recovery
 from ._stores._module import StoreRegistry
 from ._stores._protocol import Store
@@ -34,7 +34,7 @@ _AT_ONCE = 200
 #: How many clients are restored at the same time. After a deploy they come back together, and the
 #: time limit is for one of them, not for all that wait before it.
 _RESTORED_AT_ONCE = 50
-#: Seconds without the store after it failed, so that not every client waits for it.
+#: Seconds without the store after it answered nobody, so that not every client asks it in vain.
 _PAUSE = 1.0
 
 
@@ -62,8 +62,12 @@ class SavedClients:
         self._restoring = asyncio.Semaphore(_RESTORED_AT_ONCE)
         self._bound = asyncio.Semaphore(_AT_ONCE)
         self._echo: asyncio.Task[None] | None = None
+        #: The private ids of the clients that are being taken out of the store.
+        self.taking: set[str] = set()
         self._warned = False
-        self._pause = 0.0
+        #: When the store may be asked again, when it last answered, and why it did not.
+        self._pause = self._answered = 0.0
+        self._cause: Exception | None = None
         self._failed: str | None = None
 
     # -- The worker that shuts down --
@@ -163,6 +167,7 @@ class SavedClients:
         return place
 
     async def _caught_up(self) -> None:
+        await asyncio.sleep(0)  # an eager task would run on before it is in ``_echo``
         self._echo = None  # it is for the markers up to here
         await self._handover.caught_up()
 
@@ -171,31 +176,70 @@ class SavedClients:
     async def load(
         self, store: SharedRecoveryStore, pid: str, offset: str | None, identity: bytes, ws: Any
     ) -> tuple[Recovery, int] | None:
-        """Take a client out of the store, with the number of the last event it got."""
-        async with self._restoring:
-            return await self._load(store, pid, offset, identity, ws)
+        """Take a client out of the store, with the number of the last event it got.
 
-    async def _load(
-        self, store: SharedRecoveryStore, pid: str, offset: str | None, identity: bytes, ws: Any
-    ) -> tuple[Recovery, int] | None:
-        now = asyncio.get_running_loop().time()
-        if now < self._pause:
-            return None
+        A call that fails is repeated once. If the store answered nobody in the meantime, all
+        clients wait for a moment first, also once; ``StoreFails`` when that did not help.
+        """
+        clock = asyncio.get_running_loop().time
+        failed, waited = False, 0.0
+        while True:
+            async with self._restoring:
+                if (started := clock()) >= self._pause:
+                    try:
+                        entry = await self._claim(store, pid, identity)
+                    except Exception as exc:
+                        self._cause = exc
+                        if self._answered < started >= self._pause:  # else others have failed with it
+                            self._pause = clock() + _PAUSE
+                        if failed:
+                            break
+                        failed = True
+                    else:
+                        if entry is None:
+                            return None
+                        return await self._restore(store, pid, offset, identity, ws, entry)
+                    finally:
+                        self.taking.discard(pid)
+            if (left := self._pause - clock()) > 0:
+                if 0 < waited < self._pause:  # the same one: a timer can be a moment early
+                    break
+                waited = self._pause
+                await asyncio.sleep(left)
+        if not self._warned:
+            self._warned = True
+            logger.warning("Socket.IO recovery: clients connect as new, the store fails: %r", self._cause)
+        raise StoreFails
+
+    async def _claim(self, store: SharedRecoveryStore, pid: str, identity: bytes) -> dict[str, Any] | None:
+        """Take the entry of a client out of the store; ``None``: there is none, or another worker was faster.
+
+        When this fails, the entry may be gone. To try again is safe: then nobody gets it.
+        """
         key, who = _where(store.key, pid, identity)
-        try:
-            async with asyncio.timeout(store.options.ask_timeout):
-                raw = await self._entries.get(key)
-                entry = json.loads(raw) if raw is not None else None
-                if entry is None or not hmac.compare_digest(entry["who"], who):
-                    return None
-                if not await self._entries.delete_if_equal(key, raw):  # type: ignore[arg-type]
-                    return None  # another worker was faster
-        except Exception as exc:
-            self._pause = now + _PAUSE
-            if not self._warned:
-                self._warned = True
-                logger.warning("Socket.IO recovery: clients connect as new, the store fails: %r", exc)
+        clock = asyncio.get_running_loop().time
+        async with asyncio.timeout(store.options.ask_timeout):
+            raw = await self._entries.get(key)
+        self._answered = clock()
+        entry: dict[str, Any] | None = json.loads(raw) if raw is not None else None
+        if entry is None or not hmac.compare_digest(entry["who"], who):
             return None
+        self.taking.add(pid)
+        # Longer: when the answer is lost, so is the client.
+        async with asyncio.timeout(2 * store.options.ask_timeout):
+            taken = await self._entries.delete_if_equal(key, raw)  # type: ignore[arg-type]
+        self._answered = clock()
+        return entry if taken else None
+
+    async def _restore(
+        self,
+        store: SharedRecoveryStore,
+        pid: str,
+        offset: str | None,
+        identity: bytes,
+        ws: Any,
+        entry: dict[str, Any],
+    ) -> tuple[Recovery, int] | None:
         # From here on nobody else can restore it. What fails makes it a new connection.
         session = entry["session"]
         async with self._handover.returning(store, pid, identity, session, ws) as window:
