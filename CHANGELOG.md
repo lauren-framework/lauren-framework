@@ -28,6 +28,14 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
 
+### Fixed
+
+- **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
+  a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
+  A class that inherits from another one gave its own `total=` to the inherited keys with
+  `ValidationPolicy(stdlib_models="enforce")` and in the OpenAPI document. All of them now follow the declaration, as
+  in Pydantic; a body that lacks such a `Required` key gets a 422.
+
 ## [1.16.3] - 2026-12-25
 
 **What to do when you upgrade.** Look at this if you use `BroadcastGroup` without `ChannelsModule`: a client that does not

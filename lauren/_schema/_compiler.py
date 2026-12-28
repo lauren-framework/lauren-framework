@@ -667,9 +667,11 @@ class TypeCompiler:
                 cls, fields, forbid=forbid, limit=self.max_issues, output=output
             )
         elif kind == "typeddict":
-            total = bool(getattr(cls, "__total__", True))
+            from .._validation import typed_dict_required_keys
+
+            required_keys = typed_dict_required_keys(cls)
             for name, ann in hints.items():
-                required = _typed_dict_required(ann, total)
+                required = _typed_dict_required(ann, name in required_keys)
                 td_field = make(
                     name, _strip_typed_dict_wrappers(ann), required=required, default=MISSING, init=True
                 )
@@ -797,17 +799,16 @@ def _accepts_blank(node: Node) -> bool:
     return False
 
 
-def _typed_dict_required(ann: Any, total: bool) -> bool:
+def _typed_dict_required(ann: Any, default: bool) -> bool:
     """Whether a TypedDict key is required, read from the *resolved* annotation.
 
-    ``__required_keys__`` cannot be trusted under ``from __future__ import
-    annotations`` on Python 3.11 (``Required[...]`` is still a string when the
-    class is created), so ``Required`` / ``NotRequired`` are read here.
+    That sees an alias of ``NotRequired[...]`` local to a function, too. ``default``: what
+    ``typed_dict_required_keys`` says, for an annotation without ``Required`` / ``NotRequired``.
     """
     while True:
         origin = get_origin(ann)
         if origin is None:
-            return total
+            return default
         if origin is Annotated or origin is getattr(typing, "ReadOnly", Annotated):
             ann = get_args(ann)[0]
             continue
@@ -815,7 +816,7 @@ def _typed_dict_required(ann: Any, total: bool) -> bool:
             return True
         if origin is typing.NotRequired:
             return False
-        return total
+        return default
 
 
 def _strip_typed_dict_wrappers(ann: Any) -> Any:

@@ -510,9 +510,10 @@ class PatchCompiler:
     def _plain_fields(self, cls: type, owner: str) -> list[_Field]:
         """A stdlib dataclass / TypedDict / NamedTuple that pydantic or msgspec validates."""
         from .._di import _safe_class_hints
+        from .._validation import is_typeddict, typed_dict_required_keys
 
         hints = _safe_class_hints(cls, include_extras=True)
-        required: Any = getattr(cls, "__required_keys__", hints.keys())
+        required: Any = typed_dict_required_keys(cls) if is_typeddict(cls) else hints.keys()
         names: Any = hints
         aliased = owner == _PYDANTIC
         if dataclasses.is_dataclass(cls):
