@@ -783,3 +783,106 @@ async def test_what_a_closed_namespace_did_not_take_no_longer_counts() -> None:
         go.set()
         peer.disconnect()
         await asyncio.wait({task}, timeout=5)
+
+
+async def outcome(call: Any) -> Any:
+    try:
+        return await call
+    except (SocketIOCallError, SocketIOCallTimeout) as exc:
+        return exc.reason
+
+
+async def test_the_call_of_a_task_survives_that_of_the_handler_in_front_of_it(harness: Harness) -> None:
+    conns: list[SocketIOConnection] = []
+
+    async def connected(conn: SocketIOConnection) -> None:
+        conns.append(conn)
+
+    harness.scripts["connect"] = connected
+    harness.scripts["run"] = ask(timeout=60)
+    async with harness.connected() as peer:
+        call = asyncio.create_task(outcome(conns[0].call("ask", timeout=60)))
+        await settle()
+        peer.event("run")
+        await settle()
+        for number in range(80):
+            peer.event("note", number)
+        peer.ack(1, "yes")
+        assert await asyncio.wait_for(call, 5) == "yes"
+        assert "too_many_events" in harness.log  # the handler's own call
+
+
+@pytest.mark.parametrize("count", [1, 80], ids=["free", "full"])
+async def test_a_shutdown_fails_the_call_of_a_task_while_a_handler_is_busy(
+    harness: Harness, count: int
+) -> None:
+    go = asyncio.Event()
+    conns: list[SocketIOConnection] = []
+
+    async def connected(conn: SocketIOConnection) -> None:
+        conns.append(conn)
+
+    async def slow(conn: SocketIOConnection) -> None:
+        await go.wait()
+
+    harness.scripts["connect"], harness.scripts["run"] = connected, slow
+    async with harness.connected() as peer:
+        call = asyncio.create_task(outcome(conns[0].call("ask", timeout=60)))
+        await settle()
+        peer.event("run")
+        for number in range(count):
+            peer.event("note", number)
+        await settle()
+        ending = asyncio.create_task(harness.app.shutdown())
+        await settle()
+        assert call.done() and call.result() == "shutdown"
+        go.set()
+        await asyncio.wait_for(ending, 10)
+
+
+def auth_app(seen: list[Any], names: list[str], **options: Any) -> Any:
+    def gateway(namespace: str) -> Any:
+        class Gateway:
+            @on_socketio_event("show")
+            async def show(self, conn: SocketIOConnection) -> None:
+                seen.append(conn.auth)
+
+        return socketio_controller("/sio/", namespace=namespace, **options)(Gateway)
+
+    @module(controllers=[gateway(name) for name in names])
+    class AppModule: ...
+
+    return LaurenFactory.create(AppModule)
+
+
+@pytest.mark.parametrize("options", [{}, {"max_auth_bytes": 1000}], ids=["default", "own"])
+@pytest.mark.parametrize("shared", [False, True], ids=["root-only", "namespaces"])
+async def test_the_auth_of_a_client_is_limited(shared: bool, options: dict[str, Any]) -> None:
+    limit = options.get("max_auth_bytes", 64 * 1024)
+    prefix = "/a," if shared else ""
+    small = '{"a":"%s"}' % ("x" * (limit - 8))
+    assert len(small) == limit
+    for auth, accepted in (
+        (small, True),
+        (small.replace("x", "xx", 1), False),
+        (small.replace("x", "é", 1), False),
+    ):
+        seen: list[Any] = []
+        app = auth_app(seen, ["/", "/a"] if shared else ["/"], **options)
+        await app.startup()
+        peer = Peer(app, "/sio/")
+        task = asyncio.create_task(peer.run())
+        await settle()
+        peer.send(f"40{prefix}{auth}")
+        await settle()
+        peer.send(f'42{prefix}["show"]')
+        await settle()
+        assert bool(seen) is accepted
+        errors = [m["text"] for m in peer.sent if m.get("text", "").startswith("44")]
+        assert errors == (
+            [] if accepted else [f'44{prefix}{{"message":"auth is too large","data":{{"code":1009}}}}']
+        )
+        if not accepted:
+            assert peer.close_frames == ([] if shared else [1009])
+        peer.disconnect()
+        await asyncio.wait({task}, timeout=5)

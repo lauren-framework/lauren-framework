@@ -87,6 +87,7 @@ Mounts a class as a Socket.IO endpoint.
     ping_timeout_ms=20_000,    # Engine.IO ping timeout (default 20 s)
     max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
     max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
+    max_auth_bytes=65_536,     # Max size of the client's auth, as JSON (64 KB)
     namespace="/",             # Socket.IO namespace the class serves (default: the root)
     recovery=None,             # SocketIORecovery(): restore clients that lost their connection
 )
@@ -446,9 +447,15 @@ client's other events are kept until the handler is done. This has two consequen
 
 * The client must be able to answer without the server handling another of its events first. A client
   that emits with an acknowledgement of its own, and waits for that before it calls back, waits for
-  the handler that waits for it, until `timeout`. Call from a background task in such a case.
+  the handler that waits for it, until `timeout`. Call from a background task in such a case, and let the
+  handler end.
 * If 64 other events, or more than 32 MB of them, wait for the handler that called, the call fails at
-  once with the reason `"too_many_events"`. That does not happen to a call from a background task.
+  once with the reason `"too_many_events"`. A call from a background task does not, once the handler that
+  started the task has ended.
+
+A call from a background task still depends on the other handlers. While one of them runs and that many events
+wait for it, the server does not read from the client: the call ends with `SocketIOCallTimeout`, and a client that
+leaves is noticed only when the handler is done.
 
 | Raised | When |
 |---|---|

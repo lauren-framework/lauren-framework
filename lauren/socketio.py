@@ -223,6 +223,7 @@ class SocketIOControllerMeta:
     max_attachments: int = 10
     namespace: str = _proto.DEFAULT_NAMESPACE
     recovery: SocketIORecovery | None = None
+    max_auth_bytes: int = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +586,9 @@ _MAX_QUEUED_DURING_CALL = 64
 #: is pending or not: twice the largest message uvicorn lets through. One event alone may be larger.
 _MAX_QUEUED_BYTES = 32 * 1024 * 1024
 
+#: How large the ``auth`` of a client may be, in bytes of JSON. Tokens that fit into an HTTP header take 8 to 16 KB.
+_MAX_AUTH_BYTES = 64 * 1024
+
 #: Stands for the event handler that runs, also in the tasks it starts: tells whose ``call`` it is.
 _HANDLER: contextvars.ContextVar[object | None] = contextvars.ContextVar(
     "lauren_socketio_handler", default=None
@@ -597,7 +601,7 @@ _CALL_FAILURES = {
     "too_many_events": (
         f"{_MAX_QUEUED_DURING_CALL} other events of the client, or more than "
         f"{_MAX_QUEUED_BYTES >> 20} MB of them, wait for the running handler, so its "
-        "acknowledgement cannot be read; call from a background task instead"
+        "acknowledgement cannot be read"
     ),
 }
 
@@ -633,6 +637,14 @@ class _Calls:
             answer, _ = self.waiting.pop(packet.ack_id)
             if not answer.done():
                 answer.set_result(packet.data)
+
+    def fail_blocking(self, conn: SocketIOConnection) -> None:
+        """Fail what :meth:`block` found; the calls of tasks and of handlers that are done can still be answered."""
+        for ack_id, (answer, caller) in tuple(self.waiting.items()):
+            if caller is conn._handling:
+                del self.waiting[ack_id]
+                if not answer.done():
+                    answer.set_result("too_many_events")
 
     def fail(self, reason: str) -> None:
         waiting = tuple(self.waiting.values())
@@ -772,7 +784,7 @@ class _Inbox:
             if count < most and not heavy:
                 return
             if self._calls.block(self._conn):
-                self._calls.fail("too_many_events")
+                self._calls.fail_blocking(self._conn)
             self._room = asyncio.get_running_loop().create_future()
             await self._room
 
@@ -850,6 +862,9 @@ class SocketIOProtocol:
     also closes a connection whose binary packet has more than ``max_attachments``
     attachments (1003) or more than ``max_payload`` bytes of them in total (1009).
 
+    ``max_auth`` limits the ``auth`` payload of a client, in bytes of JSON: it is kept
+    while the client is connected. A client that sends more is refused.
+
     Gateways on the same path with different ``namespace`` values share its
     connections. The endpoint then sends ``CONNECT`` only in answer to the client's,
     once per namespace, and the ``raw`` of a gateway's ``InboundFrame`` is the decoded
@@ -868,6 +883,7 @@ class SocketIOProtocol:
         max_attachments: int = 10,
         namespace: str = _proto.DEFAULT_NAMESPACE,
         recovery: SocketIORecovery | None = None,
+        max_auth: int = _MAX_AUTH_BYTES,
     ) -> None:
         if recovery is not None and not isinstance(recovery, SocketIORecovery):
             raise DecoratorUsageError(
@@ -883,6 +899,7 @@ class SocketIOProtocol:
             ("ping_interval", ping_interval),
             ("ping_timeout", ping_timeout),
             ("max_payload", max_payload),
+            ("max_auth", max_auth),
         ):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
                 raise DecoratorUsageError(
@@ -898,6 +915,7 @@ class SocketIOProtocol:
         self.ping_timeout = float(ping_timeout)
         self.max_payload = int(max_payload)
         self.max_attachments = max_attachments
+        self.max_auth = int(max_auth)
         self.namespace = namespace
         self.recovery = recovery
         #: Gateways on one path with different keys share its connections.
@@ -925,6 +943,13 @@ class SocketIOProtocol:
         if list(protocols) == [_proto.DEFAULT_NAMESPACE] and self.recovery is None:
             return None
         return _NamespaceEndpoint(path, protocols)
+
+    def refuses(self, packet: str) -> bool:
+        """Whether the ``auth`` in this ``CONNECT`` packet is larger than ``max_auth``."""
+        text = packet[packet.find("{") :] if "{" in packet else ""
+        return len(text) > self.max_auth or (
+            len(text) * 4 > self.max_auth and len(text.encode("utf-8", "surrogatepass")) > self.max_auth
+        )
 
     async def on_open(self, ws: WebSocket) -> None:
         sid = secrets.token_urlsafe(16)
@@ -1044,6 +1069,7 @@ class _NamespaceProtocol(SocketIOProtocol):
             max_attachments=protocol.max_attachments,
             namespace=protocol.namespace,
             recovery=protocol.recovery,
+            max_auth=protocol.max_auth,
         )
         self.store = RecoveryStore(self.recovery, self._prefix) if self.recovery is not None else None
         self.heartbeat_interval = self.heartbeat_timeout = None
@@ -1114,6 +1140,7 @@ class _NamespaceSession:
     ) -> None:
         protocol = endpoint.transport
         self.ws = ws
+        ws._on_ending = self._on_ending
         self.serve = serve
         self.heartbeat_interval = protocol.heartbeat_interval
         self.heartbeat_timeout = protocol.heartbeat_timeout
@@ -1191,6 +1218,8 @@ class _NamespaceSession:
             auth = packet.data if isinstance(packet.data, dict) else {}
             if namespace not in self._namespaces:
                 await self.ws.send_text(_connect_error(namespace, "Invalid namespace"))
+            elif (member is None or member.leaving) and self._namespaces[namespace].refuses(str(frames[0])):
+                await self.ws.send_text(_connect_error(namespace, _AUTH_TOO_LARGE, {"code": 1009}))
             elif member is None:
                 self._join(namespace, auth)
             elif member.leaving:
@@ -1256,6 +1285,13 @@ class _NamespaceSession:
         """End the transport: its client does not read what a namespace has to send."""
         self._stop.set()
 
+    def _on_ending(self) -> None:
+        """The transport is about to close: no acknowledgement is read any more."""
+        for member in self.members.values():
+            if member.calls is not None:
+                member.calls.fail("shutdown" if self.ws._ending is not None else "disconnected")
+        self.wake()
+
     def wake(self) -> None:
         """Let the reader look again whether it may read on."""
         if self._room is not None and not self._room.done():
@@ -1268,7 +1304,8 @@ class _NamespaceSession:
         next packet, for any namespace. If handlers that wait for one are all that holds up the
         queue, their calls fail.
         """
-        while not member.leaving:
+        # Not when the connection ends either: the runtime has to come back from here to end it.
+        while not member.leaving and self.ws._ending is None and self.ws.close_code is None:
             pending = [m.calls for m in self.members.values() if m.calls is not None and m.calls.waiting]
             most = _MAX_QUEUED_DURING_CALL if pending else _MAX_QUEUED_EVENTS
             if member.behind >= most:
@@ -1278,11 +1315,12 @@ class _NamespaceSession:
             else:
                 return
             blocking = [
-                [calls for calls in pending if m.conn is not None and calls.block(m.conn)] for m in holding
+                [(calls, m.conn) for calls in pending if m.conn is not None and calls.block(m.conn)]
+                for m in holding
             ]
             if all(blocking):
-                for calls in {id(calls): calls for found in blocking for calls in found}.values():
-                    calls.fail("too_many_events")
+                for calls, conn in (pair for found in blocking for pair in found):
+                    calls.fail_blocking(conn)
             self._room = asyncio.get_running_loop().create_future()
             await self._room
 
@@ -1553,6 +1591,8 @@ class _NamespaceMember:
             logging.getLogger("lauren").debug("Socket.IO transport already gone", exc_info=True)
 
 
+_AUTH_TOO_LARGE = "auth is too large"
+
 #: How the frame of a CONNECT_ERROR packet starts.
 _CONNECT_ERROR_HEAD = _proto.EIO_MESSAGE + str(_proto.SIO_CONNECT_ERROR)
 
@@ -1737,6 +1777,11 @@ def _dispatch_hooks(events: dict[str, _EventHandler]) -> dict[str, Callable[...,
             # answered when the socket opened, and the JS client fires ``connect``
             # for every answer. Some clients re-send CONNECT after a transport
             # upgrade; tolerate it by re-emitting the ack.
+            protocol: Any = ws._protocol
+            if isinstance(frame.raw, _proto.EngineIOPacket) and protocol.refuses(frame.raw.inner):
+                await ws.send_text(_connect_error(pkt.namespace, _AUTH_TOO_LARGE, {"code": 1009}))
+                await ws._hang_up(1009, "auth_too_large")
+                return
             if isinstance(pkt.data, dict):
                 ws.state.set(SocketIOAuth.name, pkt.data)
             conn = ws.state.get("__sio_conn__")
@@ -1819,6 +1864,7 @@ def socketio_controller(
     max_payload_bytes: int = 1_000_000,
     max_attachments: int = 10,
     recovery: SocketIORecovery | None = None,
+    max_auth_bytes: int = _MAX_AUTH_BYTES,
 ) -> Callable[[type], type]:
     """Mount a class as a Socket.IO endpoint at ``path``.
 
@@ -1834,6 +1880,8 @@ def socketio_controller(
 
     An inbound binary packet may carry up to ``max_attachments`` attachments and
     ``max_payload_bytes`` of them in total; a connection that sends more is closed.
+    ``max_auth_bytes`` limits the ``auth`` payload a client connects with (64 KB of JSON): it is
+    kept while the client is connected. A client that sends more gets a ``connect_error``.
 
     ``namespace`` is the Socket.IO namespace the class serves. Controllers with the
     same ``path`` form one endpoint: a client joins any of their namespaces over one
@@ -1879,6 +1927,7 @@ def socketio_controller(
             max_attachments=max_attachments,
             namespace=namespace,
             recovery=recovery,
+            max_auth_bytes=max_auth_bytes,
         )
         setattr(cls, SOCKETIO_CONTROLLER_META, sio_meta)
         setattr(cls, WS_HOOK_PROVIDER, _SocketIODispatch(events))
@@ -1890,6 +1939,7 @@ def socketio_controller(
             max_attachments=max_attachments,
             namespace=namespace,
             recovery=recovery,
+            max_auth=max_auth_bytes,
         )
 
         # Finally apply @ws_controller so the routing layer mounts us.
