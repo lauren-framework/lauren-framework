@@ -129,3 +129,30 @@ async def test_streaming_without_a_request_still_sends_every_chunk() -> None:
 
     assert send.body() == b"chunkchunk"
     assert send.messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+@pytest.mark.parametrize("head", [False, True])
+@pytest.mark.parametrize("status", [204, 304])
+async def test_the_body_of_a_status_without_content_is_not_sent(status: int, head: bool) -> None:
+    send = _Recorder()
+
+    await _send_response(
+        Response(b"ignored", status=status, headers=Headers([("x-a", "1")])), send, head=head
+    )
+
+    assert send.headers()[b"x-a"] == b"1"
+    assert send.headers().get(b"content-length") == (b"0" if status == 204 else None)
+    assert send.body() == b"" and send.messages[-1]["more_body"] is False
+
+
+@pytest.mark.parametrize("status", [204, 304])
+async def test_a_stream_with_a_status_without_content_is_closed_unread(status: int) -> None:
+    stream = _TrackedStream()
+    send = _Recorder()
+    response = Response(b"", status=status, headers=Headers([("content-length", "10")]), stream=stream)
+
+    await _send_response(response, send)
+
+    assert b"content-length" not in send.headers()  # no server would find the 10 bytes
+    assert send.body() == b"" and send.messages[-1]["more_body"] is False
+    assert stream.next_calls == 0 and stream.closed

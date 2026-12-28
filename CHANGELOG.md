@@ -29,6 +29,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
       items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in
       Pydantic models.
+- **The body of a 204 could pass for the next response.** You are affected if a handler or middleware gives a response
+  with status 204 a body that contains what a client sent, such as `Response(text, status=204)`, and the app runs on
+  uvicorn with `httptools`, its default when that is installed. The body was sent although a 204 has none, and a client
+  or proxy that keeps the connection could read it as the answer to its next request. Routes declared with
+  `status_code=204` and a return type were already refused at startup. Affected: all versions up to 1.16.4. Until you
+  can upgrade, return 204 without a body, or run uvicorn with `--http h11`. What apps notice:
+    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read.
+    - With `h11`, and for a 304 with `httptools`, such a response ended the connection with an error in the log. It is
+      now a normal response.
 
 ## [1.16.4] - 2026-12-28
 
