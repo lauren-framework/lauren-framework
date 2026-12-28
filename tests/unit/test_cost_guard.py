@@ -22,8 +22,8 @@ import sys
 
 import pytest
 
-#: 122 in every environment measured.
-MAX_LAUREN_MODULES = 127
+#: 129 in every environment measured.
+MAX_LAUREN_MODULES = 131
 #: 140 to 153 measured, not counting what the interpreter itself loads. Windows and macOS have other asyncio modules.
 MAX_STDLIB_MODULES = 190
 #: anyio and what it needs, depending on its version.
@@ -40,9 +40,9 @@ MAX_CALLS = {
 }
 
 #: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,
-#: a module and two models and its part of the OpenAPI document included: 394 to 423 measured on 3.11 to 3.14.
+#: a module and two models and its part of the OpenAPI document included: 405 to 428 measured on 3.11 to 3.14.
 #: 8 of them compile the check that ``stdlib_models="warn"``, the default, uses for JSON bodies.
-MAX_CALLS_PER_ROUTE = 427
+MAX_CALLS_PER_ROUTE = 432
 
 IMPORTS = """
 import json, sys

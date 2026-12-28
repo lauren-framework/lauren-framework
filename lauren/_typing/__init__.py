@@ -37,13 +37,16 @@ def is_read_only(origin: Any) -> bool:
     """Whether ``origin`` is ``ReadOnly``: that of ``typing`` (Python 3.13) or of ``typing_extensions``."""
     if origin is None:
         return False
+    if origin is getattr(typing, "ReadOnly", None):
+        return True
     # Nobody can have used typing_extensions without importing it.
-    modules = (typing, sys.modules.get("typing_extensions"))
-    return any(origin is getattr(module, "ReadOnly", None) for module in modules)
+    return origin is getattr(sys.modules.get("typing_extensions"), "ReadOnly", None)
 
 
 def is_typed_dict_qualifier(origin: Any) -> bool:
     """Whether ``origin`` is ``Required``, ``NotRequired`` or ``ReadOnly``."""
+    if origin is None:  # most annotations, looked at for every field at startup
+        return False
     return origin is typing.Required or origin is typing.NotRequired or is_read_only(origin)
 
 

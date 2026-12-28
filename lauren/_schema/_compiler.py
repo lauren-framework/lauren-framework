@@ -812,7 +812,7 @@ def _typed_dict_required(ann: Any, default: bool) -> bool:
 
 
 def _strip_typed_dict_wrappers(ann: Any) -> Any:
-    while is_typed_dict_qualifier(get_origin(ann)):
+    while (origin := get_origin(ann)) is not None and is_typed_dict_qualifier(origin):
         ann = get_args(ann)[0]
     base, metadata = split_annotated(ann)
     if metadata and is_typed_dict_qualifier(get_origin(base)):
