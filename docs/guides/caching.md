@@ -380,6 +380,68 @@ will). OpenAPI marks cached operations with `x-cache-ttl`.
     injects `session: Session` without `key=` (or `vary` on `cookie` /
     `authorization`) logs a startup warning.
 
+### Cached routes behind a guard
+
+The guard runs before the cache, so nobody gets a response that the guard refuses. But the cache does not know *whom*
+the guard let in. If the guard reads a cookie, a session or a header such as `X-API-Key`, all admitted callers share
+one entry per URL. If it reads `Authorization`, nothing is cached at all. Say which one you want:
+
+<!-- docs-contract: run -->
+```python
+from lauren import ExecutionContext, LaurenFactory, controller, get, injectable, module, use_guards
+from lauren.cache import CacheModule, cache_response
+from lauren.testing import TestClient
+
+
+@injectable()
+class SignedIn:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        ctx.request.state.user = ctx.request.cookies.get("user")    # verify a real login here
+        return ctx.request.state.user is not None
+
+
+@controller("/account")
+@use_guards(SignedIn)
+class AccountController:
+    @get("/orders")
+    @cache_response(ttl=30, key=lambda ctx: ctx.request.state.user)    # one entry per user
+    async def orders(self, ctx: ExecutionContext) -> dict:
+        return {"orders of": ctx.request.state.user}
+
+    @get("/prices")
+    @cache_response(ttl=30, allow_authenticated=True)    # the same for everybody who is signed in
+    async def prices(self) -> dict:
+        return {"basic": 5}
+
+    @get("/profile")
+    @cache_response(ttl=30)    # wrong, and lauren warns at startup
+    async def profile(self, ctx: ExecutionContext) -> dict:
+        return {"name": ctx.request.state.user}
+
+
+@module(imports=[CacheModule.for_root()], controllers=[AccountController])
+class AccountModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AccountModule)) as client:
+
+    def fetch(path: str, user: str) -> dict:
+        return client.get(path, headers={"cookie": f"user={user}"}).json()
+
+    assert fetch("/account/orders", "ada") == {"orders of": "ada"}
+    assert fetch("/account/orders", "bob") == {"orders of": "bob"}
+    assert fetch("/account/profile", "ada") == {"name": "ada"}
+    assert fetch("/account/profile", "bob") == {"name": "ada"}    # somebody else's profile
+    assert client.get("/account/profile").status_code == 403
+```
+
+A cached route behind a guard (of the route, its controller, its module or the whole app) that has none of `key=`,
+`vary` on a header with credentials (`Cookie`, `Authorization`, `X-API-Key`, `API-Key`, `X-Auth-Token`,
+`X-Access-Token`) and `allow_authenticated=True` logs a startup warning. Lauren cannot know which header a guard reads,
+what `key=` returns, or whether a middleware does the login instead, so no warning does not mean that the entries are
+kept apart.
+
 ---
 
 ## Idempotency keys — `@idempotent`

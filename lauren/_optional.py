@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any
 from ._loaded import loaded
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ._channels._hub import Channels
     from ._config._module import PendingConfig
     from ._health._runtime import HealthRuntime
@@ -126,12 +128,16 @@ def install_cache(graph: Any, container: Any, *, encoder: Any) -> None:
 
 
 def compile_cache_routes(
-    compiled_handlers: dict[tuple[str, str], Any], container: Any, *, logger: Any
+    compiled_handlers: dict[tuple[str, str], Any],
+    container: Any,
+    *,
+    logger: Any,
+    global_guards: Sequence[type] = (),
 ) -> None:
     """``@cache_response`` / ``@idempotent`` (:func:`lauren._cache._module.compile_cache_routes`)."""
     cache = loaded("_cache._module")
     if cache is not None:
-        cache.compile_cache_routes(compiled_handlers, container, logger=logger)
+        cache.compile_cache_routes(compiled_handlers, container, logger=logger, global_guards=global_guards)
 
 
 def install_channels(graph: Any, container: Any) -> Channels | None:

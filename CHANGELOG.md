@@ -56,6 +56,13 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   session is an error, a tuple comes back as a list. Use it in development and tests to notice this before production.
 - When a session holds a value that JSON cannot store, the error names its place, such as `session['user']['born'] is a
   date`. It does not show the value.
+- A startup warning for a `@cache_response` route behind a guard that has no `key=`. The cache does not know whom the
+  guard let in, so with a guard that reads a cookie or an API key, one user's response is sent to all of them. Pass
+  `key=`, or `allow_authenticated=True` if the response is the same for every caller; both silence the warning, as does
+  `vary` on a header with credentials, such as `X-API-Key`.
+- Three guides for setups that surprise: global middlewares such as `trusted_hosts`, `rate_limit` and `cors` do not run
+  for mounted apps (`docs/guides/proxy-and-static-files.md`), a CDN in front of nginx makes `https` look like `http`
+  (`docs/guides/urls-and-proxies.md`), and cached routes behind a guard (`docs/guides/caching.md`).
 
 ### Changed
 

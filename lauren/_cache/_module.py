@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,7 +26,7 @@ from ..decorators import module
 from ..exceptions import DecoratorUsageError, StartupError
 from ..logging import Logger
 from ._codec import CacheCodec, JsonCacheCodec
-from ._idempotency import IdempotencyInterceptor
+from ._idempotency import CREDENTIAL_HEADERS, IdempotencyInterceptor
 from ._policy import CACHE_RESPONSE_META, IDEMPOTENT_META, CachePolicy, IdempotencyPolicy
 from ._response import ResponseCacheInterceptor
 from ._service import Cache
@@ -191,13 +191,18 @@ def _handler_name(ch: Any) -> str:
 
 
 def compile_cache_routes(
-    compiled_handlers: dict[tuple[str, str], Any], container: Any, *, logger: Logger
+    compiled_handlers: dict[tuple[str, str], Any],
+    container: Any,
+    *,
+    logger: Logger,
+    global_guards: Sequence[type] = (),
 ) -> None:
     """Phase 5: validate cache / idempotency policies and attach their interceptors."""
     cached: dict[Callable[..., Any], CachePolicy] = {}
     idempotent: dict[Callable[..., Any], IdempotencyPolicy] = {}
     guarded: set[Callable[..., Any]] = set()
     shared_unkeyed: list[str] = []
+    guarded_unkeyed: list[str] = []
     for (method, path), ch in compiled_handlers.items():
         policy: CachePolicy | None = getattr(ch.handler_fn, CACHE_RESPONSE_META, None)
         idem: IdempotencyPolicy | None = getattr(ch.handler_fn, IDEMPOTENT_META, None)
@@ -221,6 +226,12 @@ def compile_cache_routes(
             reads_session = any(ext.source == "session" for ext in ch.extractions)
             if reads_session and not policy.per_caller:
                 shared_unkeyed.append(f"{method} {path}")
+            elif (ch.guards or global_guards) and not (
+                policy.per_caller
+                or policy.allow_authenticated
+                or any(name in policy.vary for name in CREDENTIAL_HEADERS)
+            ):
+                guarded_unkeyed.append(f"{method} {path}")
         if idem is not None:
             idempotent[ch.handler_fn] = idem
             if ch.guards:
@@ -254,6 +265,16 @@ def compile_cache_routes(
         )
         logging.getLogger("lauren").warning(message)
         logger.warn(message, context="CacheModule", routes=sorted(shared_unkeyed))
+    if guarded_unkeyed:
+        message = (
+            "@cache_response routes behind a guard have no key= "
+            f"({', '.join(sorted(guarded_unkeyed)[:3])}); everybody the guard admits is served the same "
+            "cached response, and requests with an Authorization header are not cached — pass "
+            "key=lambda ctx: ... for per-user data, or allow_authenticated=True if the response is the "
+            "same for every caller"
+        )
+        logging.getLogger("lauren").warning(message)
+        logger.warn(message, context="CacheModule", routes=sorted(guarded_unkeyed))
 
 
 __all__ = ["CACHE_SPEC_ATTR", "CacheModule", "compile_cache_routes", "install_cache"]

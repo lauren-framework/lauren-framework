@@ -7387,7 +7387,11 @@ interceptors (they observe hits). Routes without a policy pay nothing.
   data may still be there. `@idempotent` needs its store.
 - Startup: no `Cache` provider → `StartupError(reason="cache_module_missing",
   handler=..., method=..., path=...)`; a cached route that injects `Session`
-  without `key=` (or `vary` on `cookie` / `authorization`) logs a warning.
+  without `key=` (or `vary` on `cookie` / `authorization`) logs a warning. So does
+  a cached route behind a guard (route, controller, module or global), because
+  everybody the guard admits shares one entry (`vary` on any header that `@idempotent`
+  takes for credentials, such as `X-API-Key`, is enough there); `allow_authenticated=True`
+  declares that this is meant and silences it.
 
 ### `@idempotent(*, ttl=86400.0, header="Idempotency-Key", required=True, scope=None, lock_ttl=60.0)`
 
