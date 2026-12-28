@@ -13,8 +13,14 @@ class Store
 Async key-value store with per-key TTLs (values are bytes, keys are str).
 
 ``ttl`` is seconds as a ``float``; ``None`` means "no expiry" and a
-value ``<= 0`` raises :class:`ValueError`. Every backend must pass the
-shared contract suite in :mod:`lauren.testing.store_contract`.
+value ``<= 0``, infinite or NaN raises :class:`ValueError`. Any other TTL is
+accepted; a backend may cut it to its own maximum, of 100 years or more.
+
+Values are ``bytes`` (``bytearray`` and ``memoryview`` are copied); anything else,
+such as ``str`` or ``int``, raises :class:`TypeError` instead of being converted.
+
+Every backend must pass the shared contract suite in
+:mod:`lauren.testing.store_contract`.
 
 A backend may also define ``async def startup(self)`` and
 ``async def aclose(self)``; :class:`~lauren.stores.StoresModule` and
@@ -79,6 +85,9 @@ def incr(self, key: str, amount: int = 1, ttl: float | None = None) -> int
 ```
 
 Atomically add ``amount`` (creating the key at ``0``); ``ttl`` applies only on creation.
+
+Counters are signed 64-bit integers, stored as ``str()`` writes them. A value in another
+form (``b"007"``) or a result out of range raises :class:`ValueError` and changes nothing.
 
 #### `Store.set_if_absent`
 

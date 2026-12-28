@@ -44,6 +44,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
   subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
   that appends and publishes.
+- The contract suite for a `Store` has four new checks: `counter_range`, `counter_format`, `long_ttl` and `value_types`.
+  If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
+  what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
+  [caching guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/caching.md).
 
 ### Changed
 
@@ -87,6 +91,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A `filename*` in an upload must be in UTF-8 or ISO-8859-1, the charsets of RFC 5987; browsers send UTF-8. Any other is
   answered like other malformed forms. Until now the client could name any codec of Python, and some, such as
   `punycode`, take many times the CPU time.
+- `MemoryStore.incr` follows the rules of Redis: a counter that would leave the range of 64 bits and a stored value like
+  `b"007"` raise `ValueError`. It used to count on, and the same code then failed on Redis.
 
 ### Fixed
 
@@ -130,6 +136,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   body or stream that a handler gives it; the stream is closed without being read.
 - A handler or middleware that responds with a `1xx` status now gets a `ValueError`, and the client a `500`. Such a status
   is never the final one, so the client went on waiting. `request.send_early_hints()` works as before.
+- The `RedisStore` in the `redis-caching` skill. If you copied it, copy it again:
+    - `incr` returned a wrong number above 2^53 (the stored one was right), and near 2^63 a negative one.
+    - A very long `ttl` raised an error of Redis. With `incr`, the key was then left without any expiry.
+    - A counter beyond 64 bits raises `ValueError` instead of an error of Redis.
+    - `str`, `int` and `float` values raise `TypeError` as in `MemoryStore`. They used to be stored as text.
 
 ### Security
 
