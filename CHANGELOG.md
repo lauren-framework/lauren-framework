@@ -25,10 +25,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
   as before. `Json[...]` had no effect there until now, so a handler that already uses it
   starts to validate.
-- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
-  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
-  backend that connects the workers. The old worker must still be running: after a deploy or a crash, clients get a new
-  connection (`docs/guides/socketio.md`).
 - `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
   messages of all topics in one order, which `shared=True` needs.
 - `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
@@ -63,6 +59,13 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - Three guides for setups that surprise: global middlewares such as `trusted_hosts`, `rate_limit` and `cors` do not run
   for mounted apps (`docs/guides/proxy-and-static-files.md`), a CDN in front of nginx makes `https` look like `http`
   (`docs/guides/urls-and-proxies.md`), and cached routes behind a guard (`docs/guides/caching.md`).
+- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
+  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
+  backend that connects the workers, and the old worker must still be running (`docs/guides/socketio.md`).
+- `SocketIORecovery(shared=True, store="default", save_timeout=5.0)`: clients are also restored after a deploy. A worker
+  that shuts down saves them in a store of `StoresModule`, and the worker they reach next continues from there. Events
+  sent in between come from the history of the topics, which every room needs. After a crash, clients still get a new
+  connection.
 
 ### Changed
 
