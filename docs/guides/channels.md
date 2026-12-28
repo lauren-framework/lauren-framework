@@ -151,7 +151,8 @@ for example. `Presence` can also be injected directly.
 
 Leaving the topic or disconnecting untracks. When a whole worker dies, the others
 announce its users as gone within about `PresenceConfig(ttl=30)` seconds plus a
-third of it.
+third of it. A change that could not be announced, because the backend was down, is
+announced again every third of `ttl` until it works; clients may then see it twice.
 
 !!! note "Presence data is visible to the whole topic"
     Every member sees every `key` and `meta`. Do not put e-mail addresses or

@@ -6942,7 +6942,8 @@ client `presence.state` and everyone `presence.diff` (`{"joins", "leaves"}`), bo
 `{key: {"metas": [{..., "ref"}]}}` with one meta per connection. `update(ws, topic,
 meta=...)` merges, `untrack(ws, topic)` removes, `await list(topic)` returns
 `{key: [meta, ...]}` over all nodes. Users of a crashed node disappear after `ttl`
-(plus up to a third of it). Document the events with
+(plus up to a third of it). A diff the backend refused is sent again every `ttl / 3`
+seconds. Document the events with
 `@emits(PresenceDiff, event="presence.diff")` (`lauren.channels.PresenceDiff`).
 
 ### Backends

@@ -25,6 +25,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
       may be missing. A client that reconnects before that gets everything since the last message whose place was known,
       so some messages may arrive twice.
+- **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
+  pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
+  clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
+  to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
+  works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
+  after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
 
 ## [1.16.4] - 2026-12-28
 
