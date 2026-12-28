@@ -340,6 +340,7 @@ class _Post:
     comments: _Comment | _Removed
 
 
+@by_pydantic
 def test_a_strict_model_beside_a_tree_does_not_refuse_an_ordinary_tree() -> None:
     @controller("/")
     class Posts:
