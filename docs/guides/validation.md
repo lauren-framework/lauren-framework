@@ -129,7 +129,8 @@ Construction semantics:
 * An instance of the target dataclass or `NamedTuple` is accepted as it is.
 * `TypedDict` values are new dicts holding only the declared keys;
   `Required` / `NotRequired` / `total=False` are honoured.
-* Recursive types (`children: list[Node]`) work.
+* Recursive types (`children: list[Node]`) work, also when a class of a
+  `Discriminated` union refers to the union.
 * A field type the engine does not know (an arbitrary class) is reported at
   startup: in `"enforce"` mode as `UnresolvableParameterError`, otherwise as a
   warning, and that parameter keeps the pre-engine behaviour.

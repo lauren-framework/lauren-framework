@@ -15,7 +15,8 @@ lauren speaks a single, well-tested dialect of
   imported eagerly at runtime by other lauren modules.
 
 The public surface is intentionally tiny — only
-:func:`resolve_type_hints` and :func:`resolve_forwardref` are re-exported.
+:func:`resolve_type_hints`, :func:`resolve_class_annotation` and
+:func:`resolve_forwardref` are re-exported.
 See :mod:`lauren._typing.forwardref` for the heavy lifting.
 """
 
@@ -29,6 +30,7 @@ from typing import Any
 from .forwardref import (
     ForwardRefError,
     ResolutionStrategy,
+    resolve_class_annotation,
     resolve_forwardref,
     resolve_type_hints,
 )
@@ -65,6 +67,7 @@ __all__ = [
     "is_one_of",
     "is_read_only",
     "is_typed_dict_qualifier",
+    "resolve_class_annotation",
     "resolve_forwardref",
     "resolve_type_hints",
 ]

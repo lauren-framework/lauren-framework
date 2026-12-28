@@ -230,6 +230,12 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   reported as an internal `TypeError`. It is now a `response_validation_error` with the place in the log, like for other
   models. In a union, a member that takes the value is used, such as the list in `A | B | list[int]`. Responses with
   `Discriminated` unions of `TypedDict`s always failed with a 500; they now work.
+- A `Discriminated` union whose classes refer to the union itself, such as a tree with `child: Tree | None` and
+  `Tree = Discriminated[Leaf | Branch, "kind"]`, refused every valid value with a 422: "Expected one of:
+  ["ForwardRef('leaf')", ...]". You are affected if the tag is declared as `kind: Literal["leaf"]` and the reference is a
+  string, as with `from __future__ import annotations`. Bodies, streams, WebSocket messages and checked responses
+  failed, and the OpenAPI document showed the wrong tags. If the classes spelled the union out instead of using a name
+  for it, the import of the module never ended. Both now work.
 
 ### Security
 
