@@ -211,6 +211,10 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
     - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
       may be missing. A client that reconnects before that gets everything since the last message whose place was known,
       so some messages may arrive twice.
+- **A client that reads slowly could lose its connection.** `send_timeout` (1.16.4) is for clients that take nothing, but
+  lauren saw progress only when the system took more data from the server, and with large buffers that is once per
+  megabyte or more. A client on a very slow connection, or any slow client if you set a short `send_timeout`, was then
+  cut off while it was reading. With uvicorn on Linux every byte that arrives counts now.
 - **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
   pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
   clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
