@@ -28,7 +28,8 @@ from lauren import (
 )
 from lauren.logging import InMemoryLogger, LogLevel
 from lauren.testing import TestClient
-from lauren.types import Response
+from lauren.types import Discriminated, Response
+from lauren.validation import TypeCompiler
 
 
 @dataclasses.dataclass
@@ -466,3 +467,80 @@ def test_stream_later_violation_ends_with_an_error_frame() -> None:
     ]
     issues = [r.extra["issues"] for r in log.records if r.context == "ResponseContract"]
     assert issues == [[{"loc": ["response", "item", 1, "name"], "type": "missing", "msg": "Field required"}]]
+
+
+# -- TypedDicts: Python refuses ``isinstance(value, SomeTypedDict)`` ----------
+
+
+class CatOut(typing.TypedDict):
+    kind: typing.Literal["cat"]
+    lives: int
+
+
+class DogOut(typing.TypedDict):
+    kind: typing.Literal["dog"]
+    tricks: int
+
+
+@dataclasses.dataclass
+class FishOut:
+    kind: typing.Literal["fish"]
+    fins: int
+
+
+Tagged = Discriminated[typing.Union[CatOut, DogOut, FishOut], "kind"]
+CAT = {"kind": "cat", "lives": 9, "secret": "x"}
+
+
+def _answer(declared: Any, value: Any, mode: str) -> tuple[Any, list[Any]]:
+    @controller("/")
+    class Root:
+        @get("/", response_model=declared, response_validation=mode)
+        async def answer(self) -> Any:
+            return {"pet": value}
+
+    @module(controllers=[Root])
+    class App: ...
+
+    log = InMemoryLogger(level=LogLevel.DEBUG)
+    response = TestClient(LaurenFactory.create(App, logger=log)).get("/")
+    issues = [i for r in log.records if r.context == "ResponseContract" for i in r.extra["issues"]]
+    return response.json(), issues
+
+
+@pytest.mark.parametrize("mode", ["filter", "strict"])
+@pytest.mark.parametrize("value", [[1], "text", 3])
+@pytest.mark.parametrize(
+    "pet", [CatOut, typing.Union[CatOut, DogOut], typing.Union[CatOut, list[CatOut]], Tagged]
+)
+def test_a_value_that_is_no_typed_dict_is_a_violation(pet: Any, value: Any, mode: str) -> None:
+    body, issues = _answer(dict[str, pet], value, mode)
+
+    assert body["error"]["code"] == "response_validation_error"
+    assert issues and all(issue["loc"][:2] == ["response", "pet"] for issue in issues)
+    assert "model_type" in {issue["type"] for issue in issues}
+
+
+@pytest.mark.parametrize("mode", ["filter", "strict"])
+def test_a_list_beside_typed_dicts_is_taken_by_its_own_member(mode: str) -> None:
+    union = typing.Union[CatOut, DogOut, list[int]]
+    assert _answer(dict[str, union], [1], mode) == ({"pet": [1]}, [])
+    assert _answer(dict[str, typing.Union[CatOut, Any]], [1], mode) == ({"pet": [1]}, [])
+
+
+@pytest.mark.parametrize("mode", ["filter", "strict"])
+@pytest.mark.parametrize("pet", [Tagged, typing.Union[Tagged, list[int]]])
+def test_the_tag_picks_a_typed_dict(pet: Any, mode: str) -> None:
+    assert _answer(dict[str, pet], CAT, mode) == ({"pet": {"kind": "cat", "lives": 9}}, [])
+    assert _answer(dict[str, pet], FishOut("fish", 2), mode) == ({"pet": {"kind": "fish", "fins": 2}}, [])
+    body, issues = _answer(dict[str, pet], {"kind": "bird"}, mode)
+    assert body["error"]["code"] == "response_validation_error"
+    assert "union_tag_invalid" in {issue["type"] for issue in issues}
+
+
+def test_the_native_node_recognises_typed_dicts_by_their_tag() -> None:
+    node = TypeCompiler().compile(Tagged).node
+    assert node.is_instance(CAT) and node.is_instance(FishOut("fish", 2))
+    assert not node.is_instance([1]) and not node.is_instance({"kind": "bird"})
+    assert node.project(CAT) == {"kind": "cat", "lives": 9}
+    assert node.project([1]) == [1]
