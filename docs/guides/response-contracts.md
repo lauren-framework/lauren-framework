@@ -95,7 +95,8 @@ async def remove(self, id: int) -> None: ...
 A tuple that came with the request is data, not a status: `return body.pair` sends a list, also when its second value is
 a number (since 1.16.6). lauren finds the tuples in parameters and fields that are declared as tuples, and recognises one
 that is returned, also as the body in `return body.pair, 201`. A default that you declared, such as
-`Field(default=NOT_FOUND)`, keeps its meaning. Only what the `default_factory` of a dataclass or Struct makes is data.
+`Field(default=NOT_FOUND)`, keeps its meaning. What the `default_factory` of a dataclass or Struct makes is data, and so
+is what a `__post_init__`, a model validator or a pipe puts in a field or parameter that is declared as a tuple.
 
 **This does not cover every tuple whose values come from the client.** To be sure, set
 [`response_tuples="data"`](#returned-tuples-as-data-response_tuples), which turns the tuple form off. Without it, return
@@ -104,7 +105,7 @@ with an `int` as the second:
 
 | Returned | Why lauren does not know the tuple |
 |---|---|
-| a tuple that a pipe makes, or picks from the body | it may be an answer of the pipe, such as `{"error": "denied"}, 403` |
+| a tuple that a pipe makes, or picks from the body, for a parameter that is not declared as a tuple | it may be an answer of the pipe, such as `{"error": "denied"}, 403` |
 | a tuple that a validator makes for a field that is not declared as a tuple | the same |
 | a tuple in a `dict` or `Any` that a codec such as MessagePack makes | the type does not say that there is one |
 | `tuple(body.items)`, `ids[:2]` of a longer tuple | your handler made it |

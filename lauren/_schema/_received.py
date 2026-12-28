@@ -110,7 +110,8 @@ class _Walk:
         todo.append((node, [value]))
         while todo:
             node, values = todo.pop()
-            node.look(values, self)
+            if values:  # else a type that contains itself would never end
+                node.look(values, self)
 
     def fresh(self, node: _Node, values: list[Any]) -> list[Any]:
         """The ``values`` that ``node`` has not seen. They stay alive, as the arguments of the handler hold them."""
@@ -257,13 +258,15 @@ class _Keys(_Record):
         return id(kind) in _MAPPING_IDS
 
     def look(self, values: list[Any], walk: _Walk) -> None:
+        known = walk.seen.setdefault(self, set())
+        new = [value for value in values if id(value) not in known]
         super().look(values, walk)
         if self.extra is not None and self.extra.useful:
             names = {field.name for field in self.fields}
             others = [
                 item
-                for value in values
-                if self._takes(type(value))
+                for value in new
+                if id(value) in known
                 for key, item in dict.items(value)
                 if key not in names
             ]
@@ -482,7 +485,7 @@ class Types:
         known = self._known.get(key)
         if known is not None:
             return known
-        env = dict(zip(getattr(base, "__parameters__", ()), args))
+        env = _bound(base, dict(zip(getattr(base, "__parameters__", ()), args)))
         model, keys = is_pydantic_model(base), is_typeddict(base)
         defaults = None if model or keys else _defaults(base)
         if not (model or keys or defaults):
@@ -512,6 +515,18 @@ class Types:
             self._known[key] = _NO_TUPLE
             return _NO_TUPLE
         return record
+
+
+def _bound(cls: Any, env: dict[Any, Any]) -> dict[Any, Any]:
+    """``env`` with what a class gives its bases for their type variables: ``class Entry(Item[tuple[str, int]])``."""
+    env = dict(env)
+    for base in cls.__mro__:  # a class before its bases, so that what it passes on is known
+        for generic in base.__dict__.get("__orig_bases__", ()):
+            parameters = getattr(typing.get_origin(generic), "__parameters__", ())
+            for parameter, arg in zip(parameters, typing.get_args(generic)):
+                if arg is not parameter:
+                    env[parameter] = _given(arg, env)
+    return env
 
 
 def _given(tp: Any, env: dict[Any, Any]) -> Any:

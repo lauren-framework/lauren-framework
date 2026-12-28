@@ -9,11 +9,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 **What to do when you upgrade.** A handler that returns a tuple it got with the request, such as `return body.pair`, now
 sends that tuple as a list, with the status any other list gets. Until now lauren read a tuple of two or three values
-with a number in second place as `(body, status)`. Look at two cases:
+with a number in second place as `(body, status)`. Look at three cases:
 
 - A dataclass or Struct with a field that is declared as a tuple and whose `default_factory` makes an answer, such as
   `({"error": "none"}, 404)`: returned by the handler, it is now data with status 200. A plain default and the factory
   of a Pydantic model keep the status.
+- An answer that your own code puts in such a field or parameter: `self.answer = ({"error": "denied"}, 403)` in a
+  `__post_init__` or a model validator, or a pipe that returns one for a parameter declared as a tuple. It is now data
+  with status 200 as well. Raise an `HTTPError` there, or return a `Response`.
 - A status outside 100-999 in a returned tuple, such as `("a", 1000)` or `("a", True)`, is now an error (500).
   Earlier versions passed such a number on to the server.
 

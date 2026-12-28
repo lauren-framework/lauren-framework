@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import sys
 import typing
 from collections.abc import Callable, Iterable
 from typing import Annotated, Any, Generic, NamedTuple, Optional, TypeVar
@@ -29,6 +30,7 @@ from lauren import (
     use_exception_handlers,
     use_interceptors,
 )
+from lauren._schema._received import Types, _Walk
 from lauren.testing import TestClient
 from lauren.validation import ValidationPolicy
 
@@ -467,3 +469,80 @@ class Lazy(pydantic.BaseModel):
 def test_what_is_not_covered_keeps_its_meaning(tp: Any, sent: Any, answer: Any) -> None:
     assert _app(Json[tp], answer, **ENFORCE).post("/x", json=sent).status_code == 404
     assert _send(Json[tp], sent, answer, response_tuples="data") == (200, PAIR)
+
+
+# ---------------------------------------------------------------------------
+# Types that contain themselves, and classes that say what a base left open
+# ---------------------------------------------------------------------------
+
+#: ``type`` is no syntax before Python 3.12.
+ALIASES = """
+type J = dict[str, J] | list[J] | tuple[str, int] | str | int | None
+type S = typing.Mapping[str, S] | typing.Sequence[S] | str | int | None
+
+class Tree2(pydantic.BaseModel):
+    j: J = None
+    s: S = None
+
+type More = Open | tuple[str, int]
+
+class Open(typing_extensions.TypedDict, extra_items=More):
+    a: int
+"""
+
+
+@pytest.fixture
+def aliases() -> dict[str, Any]:
+    if sys.version_info < (3, 12):
+        pytest.skip("needs the type statement")
+    names: dict[str, Any] = {
+        "__name__": __name__,
+        "pydantic": pydantic,
+        "typing": typing,
+        "typing_extensions": typing_extensions,
+    }
+    exec(ALIASES, names)
+    names["Tree2"].model_rebuild(_types_namespace=names)
+    return names
+
+
+class Item(msgspec.Struct, Generic[T]):
+    pair: T
+
+
+class Middle(Item[T], Generic[T]):
+    n: int = 0
+
+
+class Entry(Item[P]):
+    pass
+
+
+class Deep(Middle[P]):
+    pass
+
+
+def _found(tp: Any, value: Any) -> list[Any]:
+    walk = _Walk(1000)
+    walk.run(Types().node(tp), value)
+    return [item for batch in walk.found for item in batch]
+
+
+def test_a_type_that_contains_itself_ends(aliases: dict[str, Any]) -> None:
+    pair = ("a", 404)
+    assert _found(aliases["J"], {"x": {"y": pair}}) == [pair]
+    assert _found(aliases["Open"], {"a": 1, "b": {"a": 1, "c": pair}}) == [pair]
+    loop: dict[str, Any] = {"a": 1}
+    loop["b"] = loop
+    assert _found(aliases["Open"], loop) == []
+
+
+@pytest.mark.parametrize("sent", [{}, {"j": {}}, {"j": {"a": {"b": 1}}}, {"s": {"a": [{"b": None}]}}])
+def test_a_json_type_that_contains_itself(sent: Any, aliases: dict[str, Any]) -> None:
+    model = aliases["Tree2"]
+    assert _send(Annotated[model, Json], sent, lambda v: {"ok": 1}) == (200, {"ok": 1})
+
+
+@pytest.mark.parametrize("tp", [Entry, Deep])
+def test_a_struct_that_fills_in_the_type_variable_of_its_base(tp: Any) -> None:
+    assert _send(Annotated[tp, Json], SENT, lambda v: v.pair) == (200, PAIR)
