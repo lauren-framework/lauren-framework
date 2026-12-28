@@ -28,10 +28,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A body is refused with 422 and "the value is nested too deeply" if several models of a union accept the same large
       part, their own `__post_init__` refuses it, and this repeats over about five levels or more. For such a body
       1.16.4 read that part hundreds of times. Small bodies are only refused when they are nested far deeper.
-    - What Pydantic validates itself is not covered, because its own validator works in the same way: Pydantic models
-      with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
-      items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in
-      Pydantic models.
+    - WebSocket messages and stream items of such types get the same value from Pydantic as before, also with the
+      default `ValidationPolicy`. Only for a value that would need far more work than its size does lauren now ask
+      Pydantic part by part. `detail.errors` of a refused one then lists what lauren found, at most `max_issues`
+      entries. Beyond about 20 levels a very large one is refused with "the value is nested too deeply".
+    - This release covers dataclasses, `TypedDict`s and `NamedTuple`s. For recursive unions that contain a Pydantic
+      model or are part of one, put a discriminator on each of them (`Field(discriminator="kind")`) and limit how
+      deeply a body may be nested.
 - **The body of a 204 could pass for the next response.** You are affected if a handler or middleware gives a response
   with status 204 a body that contains what a client sent, such as `Response(text, status=204)`, and the app runs on
   uvicorn with `httptools`, its default when that is installed. The body was sent although a 204 has none, and a client
