@@ -67,6 +67,8 @@ else:
         color: Annotated[typing_extensions.ReadOnly[Annotated[NotRequired[str], "css"]], "x"]
 
     REQUIRED[Frozen] = {"name"}
+#: The other tests need no pydantic for these: lauren reads them itself.
+NEEDS_PYDANTIC_2_11 = {"Item", "PartialOverTotal", "Quoted", "Frozen"}
 VALUES = {"name": "a", "note": "b", "size": 1, "tags": ["c"], "color": "red"}
 
 
@@ -137,6 +139,8 @@ needs_pydantic_support = pytest.mark.skipif(
 @pytest.mark.parametrize("model", REQUIRED)
 def test_the_compiled_type_and_its_schema_agree_with_pydantic(model: Any) -> None:
     pydantic = pytest.importorskip("pydantic")
+    if model.__name__ in NEEDS_PYDANTIC_2_11 and tuple(map(int, pydantic.VERSION.split(".")[:2])) < (2, 11):
+        pytest.skip("pydantic before 2.11 refuses ReadOnly, and NotRequired inside Annotated")
     compiled = TypeCompiler().compile(model)
     with pytest.raises(ValidationFailed) as info:
         compiled.validate({})
@@ -154,7 +158,7 @@ def test_a_patch_recognises_a_value_without_its_optional_keys() -> None:
     pydantic = pytest.importorskip("pydantic")
     title = Annotated[str, pydantic.Field(alias="carTitle")]
     car = TypedDict("car", {"title": title, "color": "NotRequired[str]"})  # type: ignore[misc]
-    order = pydantic.create_model("Order", what=(Item | car, ...))
+    order = pydantic.create_model("Order", what=(Partial | car, ...))
 
     async def change(self: Any, changes: Any) -> Any:
         return changes.apply(order(what={"carTitle": "a"})).model_dump()
