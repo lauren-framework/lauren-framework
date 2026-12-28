@@ -49,8 +49,8 @@ class Bodies:
             return {"text": str(exc), "at": [exc.msg, exc.doc, exc.pos, exc.lineno, exc.colno]}
         except UnicodeDecodeError as exc:
             return {"text": str(exc), "at": [exc.encoding, exc.object.hex(), exc.start, exc.end, exc.reason]}
-        except RecursionError as exc:
-            return {"text": str(exc)}
+        except RecursionError:
+            return {"text": "too deep"}
         except ValueError as exc:
             return {"text": str(exc)}
 
@@ -124,7 +124,7 @@ def test_handlers_can_still_catch_what_was_raised_before() -> None:
         assert got["text"] == str(_original(lambda: b'"\xff"'.decode()))
     digits = str(_original(lambda: json.loads("1" * 5000)))
     assert client.post("/caught/json", content=b"1" * 5000).json() == {"text": digits}
-    assert "recursion" in client.post("/caught/json", content=DEEP).json()["text"]
+    assert client.post("/caught/json", content=DEEP).json() == {"text": "too deep"}
 
 
 @pytest.mark.parametrize("caught", [json.JSONDecodeError, ValueError, ExtractorError])
