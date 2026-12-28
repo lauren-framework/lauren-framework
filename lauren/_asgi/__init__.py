@@ -153,7 +153,6 @@ from .._schema._params import (
     failure_weight as _failure_weight,
     merge_failures as _merge_failures,
 )
-from .._schema._received import Received, Watch, checked_status, watch
 from .._forms._plan import build_form_plan
 from .._openapi._runtime import (
     UNSET as _OPENAPI_UNSET,
@@ -240,9 +239,10 @@ from ._contracts import (
     refuse_status_tuples,
     describe_responses,
 )
-from ..responses import RESULT_TYPES as _RESULT_TYPES
+from ..responses import RESULT_TYPES as _RESULT_TYPES, _checked_status, _looks_like_status
 
 if TYPE_CHECKING:
+    from .._schema._received import Received, Watch
     from .._pagination import PaginationConfig, ResolvedPagination
     from .._plugins import AppOptions, LaurenPlugin, PluginRun
     from .._scheduling._module import SchedulingRuntime
@@ -1401,6 +1401,8 @@ class LaurenApp:
         self._json_fallback = _FallbackPolicy(json_fallback, logger=self._logger)
         #: ``response_tuples="status"``: a returned ``(body, status)`` sets the status.
         self._tuple_status = response_tuples == "status"
+        #: Routes whose tuples were reported by :meth:`_note_tuple`.
+        self._noted_tuples: set[str] = set()
         #: (route, error class) pairs already reported by the debug-mode
         #: undeclared-``@raises`` check.
         self._undeclared_raise_warned: set[tuple[str, type]] = set()
@@ -2162,6 +2164,7 @@ class LaurenApp:
                 if inspect.isawaitable(result):
                     result = await result
                 encoder = (compiled.encoder if compiled is not None else None) or self._json_encoder
+                self._note_tuple(result, request)
                 if request._received is not None:
                     result = request._received.as_data(result)
                 return _coerce_to_response(result, encoder=encoder, tuple_status=self._tuple_status)
@@ -2448,6 +2451,22 @@ class LaurenApp:
             origin="exception_handler",
             handler=failure.handler_name,
             cause=type(failure.original).__name__,
+        )
+
+    def _note_tuple(self, value: Any, request: Request) -> None:
+        """``response_tuples="data"``: warn once for each route that returns what looks like ``(body, status)``."""
+        if self._tuple_status or not _looks_like_status(value):
+            return
+        route = f"{request.method} {request._route_template or '(no route)'}"
+        if route in self._noted_tuples:
+            return
+        self._noted_tuples.add(route)
+        logger.warning(
+            "%s returned a tuple that looks like (body, status) with the status %d. This app has "
+            'response_tuples="data", so it was sent as a JSON array. If the status was meant, return a Response or '
+            "a typed result such as Created(...), or raise an HTTPError; if it is data, return a list.",
+            route,
+            value[1],
         )
 
     def _log_contract_violation(self, violation: ResponseContractViolation, request: Request | None) -> None:
@@ -3069,6 +3088,8 @@ class LaurenApp:
 
                         async def _coerced_invoke() -> Response:
                             raw = returned = await _invoke_handler()
+                            if type(raw) is tuple:
+                                self._note_tuple(raw, _captured_req2)
                             if _received is not None:
                                 raw = _received.as_data(returned)
                             #: A tuple from the request does not have the status that ``-> tuple[T, int]`` declares.
@@ -3127,6 +3148,7 @@ class LaurenApp:
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
                         if not isinstance(result, Response):
+                            self._note_tuple(result, req2)
                             if _received is not None:
                                 result = _received.as_data(result)
                             result = _coerce_to_response(
@@ -3920,7 +3942,7 @@ def _coerce_to_response(
         status = value[1]
         headers = value[2] if len(value) == 3 else None
         if isinstance(status, int):
-            status = checked_status(status)
+            status = _checked_status(status)
             resp = _coerce_to_response(body_val, encoder=encoder, pagination=pagination).with_status(status)
             if headers:
                 resp = resp.with_headers(headers)
@@ -4566,7 +4588,9 @@ class LaurenFactory:
         every returned tuple is a JSON array, and only a ``Response``, a typed
         result such as ``Created(...)`` and ``status_code=`` set a status or
         headers. A return annotation such as ``-> tuple[User, int]`` then
-        raises :class:`~lauren.exceptions.DecoratorUsageError`.
+        raises :class:`~lauren.exceptions.DecoratorUsageError`. Another
+        tuple that looks like a status is logged once for each route. This is
+        for this app; mounted apps have their own setting.
 
         ``pagination`` (a :class:`~lauren.pagination.PaginationConfig`) sets the
         app-wide paging defaults, maxima, parameter names, page envelope and
@@ -4708,6 +4732,9 @@ class LaurenFactory:
                 detail={"reason": "invalid_response_tuples", "got": repr(response_tuples)},
             )
         tuple_status = response_tuples == "status"
+        from .._schema._received import Types, watch
+
+        tuple_types = Types()
         if problem_type_base is not None and (
             not isinstance(problem_type_base, str) or not problem_type_base
         ):
@@ -5294,7 +5321,7 @@ class LaurenFactory:
                         path_template=entry.path_template,
                         host=entry.host,
                         extractions=extractions,
-                        watch=watch(extractions) if tuple_status else None,
+                        watch=watch(extractions, tuple_types) if tuple_status else None,
                         # Module-level policies are the outermost layer (ancestors first).
                         middleware_chain=(*module_policies.middlewares, *ctrl_mw, *fn_mw),
                         guards=(*module_policies.guards, *ctrl_guards, *fn_guards),

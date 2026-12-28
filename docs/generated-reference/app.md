@@ -111,7 +111,9 @@ sends ``body`` with that status and those headers. With ``"data"``
 every returned tuple is a JSON array, and only a ``Response``, a typed
 result such as ``Created(...)`` and ``status_code=`` set a status or
 headers. A return annotation such as ``-> tuple[User, int]`` then
-raises :class:`~lauren.exceptions.DecoratorUsageError`.
+raises :class:`~lauren.exceptions.DecoratorUsageError`. Another
+tuple that looks like a status is logged once for each route. This is
+for this app; mounted apps have their own setting.
 
 ``pagination`` (a :class:`~lauren.pagination.PaginationConfig`) sets the
 app-wide paging defaults, maxima, parameter names, page envelope and

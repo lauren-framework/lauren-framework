@@ -36,10 +36,9 @@ from .._optional import page_type
 from .._schema._compiler import TypeCompiler, split_annotated, type_name
 from .._schema._contract import Projector, build_projector
 from .._schema._issues import ValidationIssue, _Invalid, make_issue
-from .._schema._received import checked_status
 from ..decorators import RouteMeta
 from ..exceptions import DecoratorUsageError, UnresolvableParameterError
-from ..responses import RESULT_TYPES, Accepted, Created, NoContent, Status
+from ..responses import RESULT_TYPES, Accepted, Created, NoContent, Status, _checked_status
 from ..serialization import JSONEncoder, writes_plain_json
 from ..types import Response
 
@@ -466,7 +465,7 @@ class ResponsePlan:
         projector: Projector | None
         written: bytes | None = None
         if type(raw) is tuple and self._tuple_status and len(raw) in (2, 3) and isinstance(raw[1], int):
-            body, status = raw[0], checked_status(raw[1])
+            body, status = raw[0], _checked_status(raw[1])
             headers = raw[2] if len(raw) == 3 else None
             projector = self._bare
         elif isinstance(raw, RESULT_TYPES):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import collections
 import dataclasses
 import functools
 import json
@@ -203,12 +202,6 @@ class Tree(pydantic.BaseModel):
     ("tp", "sent", "answer"),
     [
         (Extended, SENT, lambda v: v["pair"]),
-        (After, SENT, lambda v: v.pair),
-        (Before, SENT, lambda v: v.pair),
-        (Plain, SENT, lambda v: v.pair),
-        (Wrap, SENT, lambda v: v.pair),
-        (FieldValidator, SENT, lambda v: v.pair),
-        (ModelValidator, SENT, lambda v: v.copy_),
         (Bound, SENT, lambda v: v.pair),
         (Constrained, SENT, lambda v: v.pair),
         (Defaulted, SENT, lambda v: v.pair),
@@ -243,8 +236,9 @@ def test_a_subscripted_alias() -> None:
     assert _send(Json[Alias[P]], {"k": PAIR}, lambda v: v["k"]) == (200, PAIR)
 
 
-@pytest.mark.parametrize("tp", [dict[Any, Any], Any, dict[P, int]])
-def test_a_codec_that_makes_tuples(tp: Any) -> None:
+@pytest.mark.parametrize(("tp", "status"), [(dict[P, int], 200), (dict[Any, Any], 404), (Any, 404)])
+def test_a_codec_that_makes_tuples(tp: Any, status: int) -> None:
+    """Only where the type says that there is one."""
     media = "application/msgpack"
     method = functools.partial(post, consumes=[media])
     app = _app(
@@ -253,7 +247,7 @@ def test_a_codec_that_makes_tuples(tp: Any) -> None:
     response = app.post(
         "/x", content=msgspec.msgpack.encode({("a", 404): 1}), headers={"content-type": media}
     )
-    assert (response.status_code, response.json()) == (200, PAIR)
+    assert (response.status_code, response.text) == (status, '["a",404]' if status == 200 else "a")
 
 
 class Pairs:
@@ -264,34 +258,6 @@ class Pairs:
 
 def _split(value: str) -> tuple[str, int]:
     return Pairs(value).pair
-
-
-@pytest.mark.parametrize(
-    ("make", "answer"),
-    [
-        (lambda value: [_split(value)], lambda v: v.pop()),
-        (lambda value: collections.OrderedDict(k=_split(value)), lambda v: v["k"]),
-        (lambda value: ({"k": [_split(value)]},), lambda v: v[0]["k"][0]),
-    ],
-)
-def test_what_a_pipe_makes_of_the_value(make: Any, answer: Any) -> None:
-    @pipe()
-    def convert(value: str) -> Any:
-        return make(value)
-
-    response = _app(Annotated[str, Query, convert], answer, method=get).get("/x?v=a:404")
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
-def test_a_value_that_contains_itself() -> None:
-    @pipe()
-    def convert(value: str) -> Any:
-        ring: list[Any] = [_split(value)]
-        ring += [ring, {"ring": ring}, ring]
-        return ring
-
-    response = _app(Annotated[str, Query, convert], lambda v: v[1][0], method=get).get("/x?v=a:404")
-    assert (response.status_code, response.json()) == (200, PAIR)
 
 
 # ---------------------------------------------------------------------------
@@ -365,10 +331,11 @@ def test_but_the_client_does_not_get_it_by_sending_a_tuple() -> None:
         assert _send(Json[Both], {name: PAIR}, lambda v: getattr(v, name)) == (200, PAIR)
 
 
-def test_a_default_in_a_container() -> None:
+def test_the_default_factory_of_a_dataclass_makes_data() -> None:
+    """The one way in which an answer of the app loses its status; the changelog says so."""
     options = {"validation": ValidationPolicy(stdlib_models="enforce")}
     first = lambda v: v.answers[0]  # noqa: E731
-    assert _send(Json[ListDefaults], SENT, first, **options) == (404, NOT_FOUND[0])
+    assert _send(Json[ListDefaults], SENT, first, **options) == (200, list(NOT_FOUND))
     assert _send(Json[ListDefaults], {**SENT, "answers": [PAIR]}, first, **options) == (200, PAIR)
 
 
@@ -488,6 +455,11 @@ class Lazy(pydantic.BaseModel):
         (Lazy, {"pairs": [PAIR]}, lambda v: next(iter(v.pairs))),
         (Annotated[dict, pipe()(lambda value: Pairs("a:404"))], {}, lambda v: v.pair),
         (Annotated[dict, pipe()(lambda value: iter([("a", 404)]))], {}, next),
+        *[(tp, SENT, lambda v: v.pair) for tp in (After, Before, Plain, Wrap, FieldValidator)],
+        (ModelValidator, SENT, lambda v: v.copy_),
+        (Annotated[dict, pipe()(lambda value: ("a", 404))], {}, lambda v: v),
+        (Annotated[dict, pipe()(lambda value: [("a", 404)])], {}, lambda v: v[0]),
+        (Annotated[Tree, pipe()(lambda value: value.pair)], SENT, lambda v: v),
         (dict[str, int], {"a": 404}, lambda v: v.popitem()),
         (list[Any], PAIR, tuple),
     ],

@@ -30,10 +30,9 @@ from lauren import (
     injectable,
     module,
     patch,
-    pipe,
     post,
 )
-from lauren._schema._received import Received, _Types, watch
+from lauren._schema._received import Received, Types, watch
 from lauren.testing import TestClient
 from lauren.validation import ValidationPolicy
 
@@ -243,17 +242,12 @@ def test_a_tuple_of_a_merge_patch(policy: str) -> None:
     assert (response.status_code, response.json()) == (200, PAIR)
 
 
-def test_a_tuple_of_a_pipe_and_a_sync_handler() -> None:
-    @pipe()
-    def split(value: str) -> tuple[str, int]:
-        name, _, number = value.partition(":")
-        return name, int(number)
-
+def test_a_sync_handler() -> None:
     def handler(self: Any, v: Any) -> Any:
         return v
 
-    response = _ask(_app(Annotated[str, Query, split], handler, route=get), "GET", "/x?v=a:404")
-    assert (response.status_code, response.json()) == (200, PAIR)
+    response = _ask(_app(Query[tuple[int, ...]], handler, route=get), "GET", "/x?v=1&v=404")
+    assert (response.status_code, response.json()) == (200, [1, 404])
 
 
 @pytest.mark.parametrize(("wrap", "status"), [(lambda v: (v, 201), 201), (Created, 201), (Accepted, 202)])
@@ -347,13 +341,13 @@ def test_headers_nobody_can_send_are_an_error(headers: Any) -> None:
 def test_only_parameters_that_can_have_a_tuple_are_watched(tp: Any, expected: Any) -> None:
     app = _app(tp, _returns(lambda v: {}))
     compiled = next(h for h in app._handlers.values() if h.path_template == "/x")
-    found = watch(compiled.extractions)
+    found = watch(compiled.extractions, Types())
     assert (() if found is None else found.names) == expected
 
 
 def test_a_stream_without_end_does_not_fill_the_memory() -> None:
-    received, kept = Received({}, []), []
-    node = _Types(loose=False).node(Model)
+    received, kept = Received([]), []
+    node = Types().node(Model)
     for number in range(20_000):
         item = Model(pair=("a", number))
         received.note(node, item, 10)

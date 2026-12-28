@@ -2872,7 +2872,8 @@ always a JSON array, also from exception handlers and interceptors. Set a status
 With `"data"`, an annotation that says status (`-> tuple[User, int]`, `-> tuple[User, int, dict[str, str]]`, also in a
 union, on routes, exception handlers and interceptors) raises `DecoratorUsageError` (`reason="status_tuple"`) at
 startup. For data of that shape use `-> Ok[tuple[str, int]]` and `return Ok(value)`. A `return x, 404` without such an
-annotation is not noticed: it becomes a 200 with an array. Mounted lauren apps have their own setting.
+annotation becomes a 200 with an array, and the log gets one warning for that route. The setting is for this app;
+mounted apps have their own.
 
 ### `json_fallback="dict" | "warn" | "error"`
 

@@ -7,12 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-**What to do when you upgrade.** A handler that returns a tuple it got with the request, such as `return body.pair`, now sends that tuple as a list,
-with the status any other list gets. Until now lauren read a tuple of two or three values with a number in second place
-as `(body, status)`. **Look at your pipes and validators:** a tuple that they make, such as
-`return {"error": "none"}, 404`, is data too when the handler returns it. Only a constant that exists when the app
-starts keeps its meaning. Raise an `HTTPError` in the pipe instead, or write `return body, status` in the handler. A
-status outside 100-999 in a returned tuple is now an error (500).
+**What to do when you upgrade.** A handler that returns a tuple it got with the request, such as `return body.pair`, now
+sends that tuple as a list, with the status any other list gets. Until now lauren read a tuple of two or three values
+with a number in second place as `(body, status)`. Look at two cases:
+
+- A dataclass or Struct with a field that is declared as a tuple and whose `default_factory` makes an answer, such as
+  `({"error": "none"}, 404)`: returned by the handler, it is now data with status 200. A plain default and the factory
+  of a Pydantic model keep the status.
+- A status outside 100-999 in a returned tuple, such as `("a", 1000)` or `("a", True)`, is now an error (500).
+  Earlier versions passed such a number on to the server.
 
 ### Security
 
@@ -21,24 +24,25 @@ status outside 100-999 in a returned tuple is now an error (500).
   `(body, status, headers)`. With `tuple[str, int, dict[str, str]]` the client set any header, `Content-Type` and
   `Set-Cookie` included, so another website could make a visitor's browser run its script on your origin. Affected: all
   versions up to 1.16.5. Until you can upgrade, return a list: `return list(body.pair)`.
-    - The fix covers the declared fields of request parameters, what a pipe or validator returns (the value itself and
-      plain lists, tuples and dicts around it), a tuple as the body of another answer, as in `return body.pair, 201`,
-      and what exception handlers and interceptors return.
-    - **lauren does not recognise every tuple whose values come from the client.** Return a list for data. This concerns
-      tuples that your code, a library or a dependency makes, such as `tuple(body.items)`,
-      `body.model_dump()["pair"]`, `d.popitem()` and `cursor.fetchone()`, one that an earlier request stored, and one
-      inside an object or iterator that a pipe returned. "Tuples from the request" in
-      `docs/guides/response-contracts.md` has the whole list.
-    - `response_tuples="data"` (see Added) closes the hole completely: no returned tuple sets a status any more.
+    - **The complete fix is `response_tuples="data"`** (see Added): no returned tuple sets a status any more. It is off
+      by default, because it changes what `return body, 404` means.
+    - Without it, tuples in parameters and fields that are declared as tuples are sent as data. So are they as the body
+      of another answer, as in `return body.pair, 201`, and when an exception handler or interceptor returns them.
+    - **Other tuples with values of the client can still set the status.** Return a list for data. This concerns a tuple
+      that a pipe makes or picks from the body, one that a validator makes for a field that is not declared as a tuple,
+      and one that a codec such as MessagePack makes in a `dict` or `Any`. It also concerns tuples that your handler or
+      a library makes, such as `tuple(body.items)`, `body.model_dump()["pair"]`, `d.popitem()` and `cursor.fetchone()`.
+      "Tuples from the request" in `docs/guides/response-contracts.md` has the whole list.
 
 ### Added
 
-- `LaurenFactory.create(..., response_tuples="data")` turns off the short form `return body, status` for the whole app.
-  Every returned tuple is then a JSON array, so a database row such as `("ann", 404)` can no longer set the status or
-  headers of a response. Only a `Response`, a typed result such as `Created(...)` and `status_code=` do. This also holds
-  for exception handlers and interceptors. The default, `"status"`, stays. Replace your `return body, status`
-  before you switch: an annotation such as `-> tuple[User, int]` stops the app at startup, but without one
-  `return {"error": "gone"}, 404` becomes a 200. The
+- `LaurenFactory.create(..., response_tuples="data")` turns off the short form `return body, status` for this app;
+  mounted apps have their own setting. Every returned tuple is then a JSON array, so a database row such as
+  `("ann", 404)` can no longer set the status or headers of a response. Only a `Response`, a typed result such as
+  `Created(...)` and `status_code=` do. This also holds for exception handlers and interceptors. The default,
+  `"status"`, stays. Replace your `return body, status` before you switch: an annotation such as `-> tuple[User, int]`
+  stops the app at startup, but without one `return {"error": "gone"}, 404` becomes a 200. A warning in the log, once
+  for each route, names those that still return such a tuple. The
   [guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/response-contracts.md) shows how.
 
 ## [1.16.5] - 2026-12-28

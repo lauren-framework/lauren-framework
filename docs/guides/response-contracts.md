@@ -93,31 +93,29 @@ async def remove(self, id: int) -> None: ...
 ### Tuples from the request
 
 A tuple that came with the request is data, not a status: `return body.pair` sends a list, also when its second value is
-a number (since 1.16.6). lauren finds the tuples in the handler's arguments and recognises one that is returned, also as
-the body in `return body.pair, 201`. A default that you declared, such as `Field(default=NOT_FOUND)`, keeps its meaning.
+a number (since 1.16.6). lauren finds the tuples in parameters and fields that are declared as tuples, and recognises one
+that is returned, also as the body in `return body.pair, 201`. A default that you declared, such as
+`Field(default=NOT_FOUND)`, keeps its meaning. Only what the `default_factory` of a dataclass or Struct makes is data.
 
-If a pipe or validator returns a tuple, alone or in plain lists, tuples and dicts, that tuple is data too. Only a
-constant that the module, class or code of the pipe already had when the app started keeps its meaning.
-
-lauren does not recognise every tuple whose values come from the client. It never looks into objects it does not know,
-as that could load data or run your code. These are still read as `(body, status)` if they have two or three values with
-an `int` as the second:
+**This does not cover every tuple whose values come from the client.** To be sure, set
+[`response_tuples="data"`](#returned-tuples-as-data-response_tuples), which turns the tuple form off. Without it, return
+a list when you mean data: `return list(row)`. These are still read as `(body, status)` if they have two or three values
+with an `int` as the second:
 
 | Returned | Why lauren does not know the tuple |
 |---|---|
+| a tuple that a pipe makes, or picks from the body | it may be an answer of the pipe, such as `{"error": "denied"}, 403` |
+| a tuple that a validator makes for a field that is not declared as a tuple | the same |
+| a tuple in a `dict` or `Any` that a codec such as MessagePack makes | the type does not say that there is one |
 | `tuple(body.items)`, `ids[:2]` of a longer tuple | your handler made it |
 | `body.model_dump()["pair"]`, `dataclasses.asdict(body)["pair"]` | the copy has its own tuples |
 | `next(iter(d.items()))`, `d.popitem()`, `max(d.items())` | Python makes the pair |
 | `cursor.fetchone()`, a tuple a dependency or your own extractor made | a library or your code made it |
 | a tuple that an earlier request stored | it did not come with this request |
-| a tuple in an object, iterator or generator that a pipe returned | lauren does not open these |
 | `body._pair`, `body.made`: private attributes, and others that are not declared fields | only declared fields are read |
 | a tuple in a class with its own `__get_pydantic_core_schema__`, or an item of a Pydantic `Iterable[...]` field | lauren does not know the class, or the item is made later |
-| a tuple behind more than 10,000 values, plus one for each byte of the request, that pipes and validators made | the search ends there |
 
-**Return a list when you mean data:** `return list(row)`. To be sure for the whole app, set
-[`response_tuples="data"`](#returned-tuples-as-data-response_tuples), which turns the tuple form off. A status outside
-100-999 is an error (500).
+A status outside 100-999 in a returned tuple is an error (500).
 
 `status_code=` is documented in OpenAPI; the tuple form is not (a status chosen
 at runtime cannot be seen at startup), so prefer `status_code=` or typed results.
@@ -349,7 +347,7 @@ assert client.get("/scores/none").status_code == 404
 
 With `"data"`, every returned tuple is a JSON array, whoever returns it: a route, an exception
 handler or an interceptor. Only a `Response`, a typed result and `status_code=` set a status or
-headers. It is a setting of the whole app; a mounted lauren app has its own.
+headers. The setting is for this app; mounted apps have their own.
 
 **To change an existing app**, first replace the tuples. Both ways work with either setting:
 
@@ -376,7 +374,8 @@ grep -rnE "return .*, *([2-5][0-9]{2}|HTTPStatus\.[A-Z_]+|status[a-z_.]*)( *, *.
 ```
 
 It does not find tuples over several lines or a status in a variable with another name. Tests that check the status of
-your error responses find the rest.
+your error responses find the rest. A warning in the log, once for each route, also names a route that returned a tuple
+which looks like `(body, status)`.
 
 ## The `__dict__` fallback: `json_fallback=`
 

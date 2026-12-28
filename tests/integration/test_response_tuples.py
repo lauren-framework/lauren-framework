@@ -317,3 +317,66 @@ def test_the_option() -> None:
     with pytest.raises(StartupError) as info:
         _app(_returns({}), response_tuples="off")
     assert info.value.detail["reason"] == "invalid_response_tuples"
+
+
+# -- the warning -----------------------------------------------------------------
+
+
+def test_one_warning_for_each_route_that_seems_to_mean_a_status(caplog: pytest.LogCaptureFixture) -> None:
+    @controller("/")
+    class Routes:
+        gone = get("/gone")(_returns(({"error": "gone"}, 404)))
+        made = get("/made/{id}")(_returns(({"id": 1}, 201, {"x-a": "1"})))
+        row = get("/row")(_returns(("ann", 7)))
+        three = get("/three")(_returns(("ann", 404, "b")))
+        flag = get("/flag")(_returns(("ann", True)))
+        typed = get("/typed")(_returns(Ok(("ann", 404))))
+
+    @module(controllers=[Routes])
+    class Root: ...
+
+    def warned(**options: Any) -> list[str]:
+        caplog.clear()
+        client = TestClient(LaurenFactory.create(Root, **options))
+        for path in ("/gone", "/made/1", "/made/2", "/row", "/three", "/flag", "/typed") * 2:
+            client.get(path)
+        return [
+            r.getMessage().split(" returned")[0] for r in caplog.records if "looks like" in r.getMessage()
+        ]
+
+    assert warned(response_tuples="data") == ["GET /gone", "GET /made/{id}"]
+    del Routes.flag
+    assert warned() == []
+
+
+def test_the_warning_for_an_exception_handler_and_an_interceptor(caplog: pytest.LogCaptureFixture) -> None:
+    @exception_handler(LookupError)
+    async def missing(exc: Any, request: Any) -> Any:
+        return {"error": "missing"}, 404
+
+    @interceptor()
+    class Replaces:
+        async def intercept(self, ctx: Any, call_handler: Any) -> Any:
+            await call_handler.handle()
+            return {"own": 1}, 202
+
+    @controller("/")
+    class Routes:
+        @get("/raise")
+        @use_exception_handlers(missing)
+        async def fails(self) -> Any:
+            raise LookupError
+
+        @get("/replace")
+        @use_interceptors(Replaces)
+        async def replaced(self) -> Any:
+            return {}
+
+    @module(controllers=[Routes])
+    class Root: ...
+
+    client = TestClient(LaurenFactory.create(Root, response_tuples="data"))
+    for path in ("/raise", "/replace") * 2:
+        assert client.get(path).status_code == 200
+    warnings = [r.getMessage() for r in caplog.records if "looks like" in r.getMessage()]
+    assert [text.split(" returned")[0] for text in warnings] == ["GET /raise", "GET /replace"]

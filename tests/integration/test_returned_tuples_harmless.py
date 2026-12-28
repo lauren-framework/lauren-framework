@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
-import struct
 import time
 from collections.abc import Iterator, Mapping
 from typing import Annotated, Any
@@ -15,15 +14,9 @@ from typing import Annotated, Any
 import pytest
 
 from lauren import (
-    ByteStream,
-    Bytes,
-    Header,
     Json,
     LaurenFactory,
-    OffsetPagination,
     Query,
-    QueryField,
-    UploadFile,
     controller,
     get,
     module,
@@ -31,7 +24,8 @@ from lauren import (
     post,
 )
 from lauren._schema import _received
-from lauren._schema._received import _LIMIT, _Types, _Walk, sets_status
+from lauren._schema._received import _LIMIT, Types, _Walk
+from lauren.responses import _sets_status
 from lauren.testing import TestClient
 from lauren.validation import ValidationPolicy
 
@@ -112,49 +106,9 @@ def test_a_graph_of_the_app_is_looked_at_once() -> None:
     assert time.process_time() - started < 5  # it did not end before
 
 
-def test_a_big_table_of_the_app_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    walk = _Walk(_LIMIT)
-    walk.run(_Types(loose=False).node(Any, plain=True), [{"n": number} for number in range(100_000)])
-    assert sum(map(len, walk.seen.values())) <= _LIMIT + 1
-
-
-def test_but_a_client_cannot_hide_a_tuple_behind_many() -> None:
-    def pairs(value: Any) -> Any:
-        return [_split(item) for item in value]
-
-    client = _app(Annotated[list[str], Json, pipe()(pairs)], lambda v: v[-1])
-    response = client.post("/x", json=["b:1"] * 3 * _LIMIT + ["a:404"])
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
-def _numbers(value: str) -> Any:
-    return [("a", int(number)) for number in value.split(",")]
-
-
-def test_nor_in_a_header_a_file_or_a_stream() -> None:
-    many = ",".join(["1"] * 3 * _LIMIT + ["404"])
-    header = _app(Annotated[str, Header, pipe()(_numbers)], lambda v: v[-1], method=get)
-    response = header.get("/x", headers={"v": many})
-    assert (response.status_code, response.json()) == (200, PAIR)
-    form = _app(Annotated[UploadFile, pipe()(_first_line)], lambda v: v[-1])
-    response = form.post("/x", files={"v": ("f", many.encode())})
-    assert (response.status_code, response.json()) == (200, PAIR)
-    stream = _app(Annotated[ByteStream, pipe()(_drained)], lambda v: v[-1])
-    response = stream.post("/x", content=many.encode())
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
-async def _drained(value: Any) -> Any:
-    return _numbers(b"".join([chunk async for chunk in value]).decode())
-
-
-async def _first_line(value: Any) -> Any:
-    return _numbers((await value.read()).decode())
-
-
 def test_a_big_table_of_the_declared_type_is_not_read() -> None:
     walk = _Walk(_LIMIT)
-    walk.run(_Types(loose=False).node(list[Node]), [Node() for _ in range(3 * _LIMIT)])
+    walk.run(Types().node(list[Node]), [Node() for _ in range(3 * _LIMIT)])
     assert max(map(len, walk.seen.values())) <= _LIMIT
 
 
@@ -249,65 +203,49 @@ def test_iterators_are_neither_replaced_nor_advanced() -> None:
 
 # -- which tuple is whose --------------------------------------------------------------------
 
-CACHE: dict[str, Any] = {}
-LAST: Any = None
-MISSING = {"none": ({"error": "none"}, 404)}
-
-
-class Answers:
-    GONE = ({"error": "gone"}, 410)
-
-
-def _cached(value: str) -> Any:
-    return CACHE.setdefault(value, _split(value))
-
-
-def _kept(value: str) -> Any:
-    global LAST
-    LAST = _split(value)
-    return LAST
-
-
-class Remembers:
-    seen: dict[str, Any] = {}
-
-    def transform(self, value: str) -> Any:
-        return self.seen.setdefault(value, _split(value))
-
-
-@pytest.mark.parametrize("make", [_cached, _kept, Remembers])
-def test_a_tuple_that_a_pipe_keeps_is_no_constant(make: Any) -> None:
-    client = _app(Annotated[str, Query, pipe()(make)], lambda v: v, method=get)
-    for _ in range(2):
-        response = client.get("/x?v=a:404")
-        assert (response.status_code, response.json()) == (200, PAIR)
-
-
-def test_a_pipe_made_after_the_start_of_another_app_does_not_trust_its_cache() -> None:
-    CACHE.clear()
-    first = _app(Annotated[str, Query, pipe()(_cached)], lambda v: v, method=get)
-    assert first.get("/x?v=a:404").status_code == 200
+LATER: dict[str, Any] = {}
+MISSING = ({"error": "none"}, 404)
 
 
 @pytest.mark.parametrize(
-    ("make", "status"), [(lambda value: MISSING["none"], 404), (lambda value: Answers.GONE, 410)]
+    "make",
+    [
+        lambda value: ({"error": "denied"}, 404),
+        lambda value: MISSING,
+        lambda value: LATER.setdefault(value, ({"error": "made"}, 404)),
+    ],
 )
-def test_constants_keep_their_meaning(make: Any, status: int) -> None:
-    assert _piped(make, lambda v: v).status_code == status
+def test_the_answer_of_a_pipe_keeps_its_status(make: Any) -> None:
+    client = _app(Annotated[str, Query, pipe()(make)], lambda v: v, method=get)
+    assert [client.get("/x?v=1").status_code for _ in range(2)] == [404, 404]
 
 
-def test_a_constant_that_a_validator_returns() -> None:
+def test_the_answer_of_a_validator_keeps_its_status() -> None:
     class Entry(pydantic.BaseModel):
+        id: int
         answer: Any = None
 
-        @pydantic.field_validator("answer", mode="before")
-        @classmethod
-        def look_up(cls, value: Any) -> Any:
-            return MISSING["none"] if value == "none" else tuple(value)
+        @pydantic.model_validator(mode="after")
+        def check(self) -> Any:
+            if self.id < 0:
+                self.answer = ({"error": "negative"}, 403)
+            return self
 
-    client = _app(Json[Entry], lambda v: v.answer)
-    assert client.post("/x", json={"answer": "none"}).status_code == 404
-    assert client.post("/x", json={"answer": PAIR}).status_code == 200
+    client = _app(Json[Entry], lambda v: v.answer or {"ok": 1})
+    assert client.post("/x", json={"id": -1}).status_code == 403
+
+
+def test_a_default_factory_runs_once_for_each_request() -> None:
+    calls = []
+
+    @dataclasses.dataclass
+    class Entry:
+        id: int = 0
+        pair: Pair = dataclasses.field(default_factory=lambda: calls.append(1) or ("made", 409))  # type: ignore[func-returns-value]
+
+    client = _app(Json[Entry], lambda v: v.pair, validation=ValidationPolicy(stdlib_models="enforce"))
+    assert client.post("/x", json={"id": 1}).json() == ["made", 409]
+    assert len(calls) == 1
 
 
 @dataclasses.dataclass
@@ -330,42 +268,6 @@ def test_a_default_that_only_compares_equal() -> None:
         assert (response.status_code, response.json()) == (200, PAIR)
 
 
-def test_the_pipes_of_other_sources() -> None:
-    unpacked = _app(Annotated[bytes, Bytes, pipe()(lambda value: struct.unpack("!HH", value))], lambda v: v)
-    response = unpacked.post("/x", content=struct.pack("!HH", 1, 404))
-    assert (response.status_code, response.json()) == (200, [1, 404])
-    upload = _app(Annotated[UploadFile, pipe()(lambda value: _split(value.filename))], lambda v: v)
-    response = upload.post("/x", files={"v": ("a:404", b"")})
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
-def test_the_pipe_of_a_pagination_parameter() -> None:
-    @controller("/")
-    class Pages:
-        @get("/x")
-        async def page(self, v: OffsetPagination = pipe()(lambda value: ("a", value.offset))) -> Any:  # type: ignore[assignment]
-            return v
-
-    @module(controllers=[Pages])
-    class PagesModule: ...
-
-    response = TestClient(LaurenFactory.create(PagesModule)).get("/x?offset=404")
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
-def test_a_default_in_a_field_descriptor() -> None:
-    declared = Annotated[
-        str,
-        Query,
-        QueryField(default=({"error": "missing"}, 404)),
-        pipe()(lambda value: value if isinstance(value, tuple) else _split(value)),
-    ]
-    client = _app(declared, lambda v: v, method=get)
-    assert client.get("/x").status_code == 404
-    response = client.get("/x?v=a:404")
-    assert (response.status_code, response.json()) == (200, PAIR)
-
-
 def test_a_pipe_that_returns_the_declared_model() -> None:
     client = _app(Annotated[Node, Json, pipe()(lambda value: value)], lambda v: v.pair)
     assert client.post("/x", json={"pair": PAIR}).status_code == 200
@@ -378,7 +280,7 @@ def test_an_unusual_annotation_does_not_stop_the_app(monkeypatch: pytest.MonkeyP
     def fails(self: Any, tp: Any, env: Any) -> Any:
         raise RuntimeError("cannot read this type")
 
-    monkeypatch.setattr(_Types, "_node", fails)
+    monkeypatch.setattr(Types, "_node", fails)
     response = _app(Json[Pair], lambda v: v).post("/x", json=PAIR)
     assert (response.status_code, response.json()) == (200, PAIR)
 
@@ -394,16 +296,22 @@ def test_a_type_that_grows_for_ever_ends() -> None:
         next: Any
 
     Grows.__annotations__.update(value=T, next=Grows[list[T]])
-    assert not _Types(loose=False).node(Grows[int]).useful
+    assert not Types().node(Grows[int]).useful
 
 
-def test_proxies_are_not_asked_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Proxy:
-        @property
-        def __class__(self) -> Any:  # type: ignore[override]
-            raise RuntimeError("outside of a request")
+class Proxy:
+    """As ``current_user`` of a web framework: it has no class outside of a request."""
 
-    monkeypatch.setitem(globals(), "PROXY", Proxy())
-    monkeypatch.setitem(globals(), "TABLE", [Proxy(), {"a": Proxy()}])
-    assert _piped(_split, lambda v: v).status_code == 200
-    assert any(map(sets_status, _received._constants([_split]).values()))
+    @property
+    def __class__(self) -> Any:  # type: ignore[override]
+        raise RuntimeError("outside of a request")
+
+
+LAZY = ("current user", Proxy())
+
+
+def test_a_lazy_proxy_is_not_asked_for_its_class() -> None:
+    assert _piped(lambda value: value, lambda v: {"v": v}).json() == {"v": "a:404"}
+    assert not _sets_status(LAZY)
+    received = _received.Received([[LAZY]])
+    assert received.as_data(LAZY) is LAZY
