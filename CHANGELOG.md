@@ -114,6 +114,8 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - `MemoryStore.incr` follows the rules of Redis: a counter that would leave the range of 64 bits and a stored value like
   `b"007"` raise `ValueError`. It used to count on, and the same code then failed on Redis.
 - `Response.file(filename=)` replaces a control character by `_`; until now it raised `ValueError`.
+- `request.form()` answers 413 to more than `MultipartConfig.max_fields` fields, 1000 by default, as `Form[...]` does.
+  Raise it with `LaurenFactory.create(..., content=ContentConfig(multipart=MultipartConfig(max_fields=...)))`.
 
 ### Fixed
 

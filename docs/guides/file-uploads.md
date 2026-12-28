@@ -169,7 +169,7 @@ charset must be `UTF-8` or `ISO-8859-1`; any other is a malformed body.
 `get`, indexing and `items()` select the first value; `getall(name)` returns an
 independent list; `multi_items()` preserves every pair in wire order.
 `await request.multipart()` shares this cache. `request.form()` retains its
-URL-encoded `dict[str, list[str]]` contract. Raw `Form[dict]` and bare `Form`
+URL-encoded `dict[str, list[str]]` contract, with the same `max_fields`. Raw `Form[dict]` and bare `Form`
 return the same dictionary shape for URL-encoded or multipart text fields.
 Legacy raw-dict routes retain lenient content-type behavior unless strict
 checking is enabled; typed forms reject unsupported media with 415.

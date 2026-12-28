@@ -264,6 +264,20 @@ async def _parse_multipart(request: Request, config: MultipartConfig) -> FormDat
             await owner.close()
 
 
+def _parse_urlencoded(text: str, config: MultipartConfig) -> list[tuple[str, str]]:
+    limit = min(config.max_fields, config.max_parts)
+    try:
+        return parse_qsl(text, keep_blank_values=True, max_num_fields=limit)
+    except ValueError as exc:
+        raise _limit("too_many_fields", max_fields=limit) from exc
+
+
+def parse_urlencoded(request: Request, text: str) -> list[tuple[str, str]]:
+    """The fields of a URL-encoded body, at most as many as ``MultipartConfig`` allows."""
+    content = request.__dict__.get(_CONTENT)
+    return _parse_urlencoded(text, content.multipart if content is not None else resolve_multipart(None))
+
+
 async def _read_form_data_locked(request: Request) -> FormData:
     """Read and cache a form while holding its request-owned parse lock."""
     cached = request.__dict__.get(_FORM_CACHE)
@@ -292,12 +306,7 @@ async def _read_form_data_locked(request: Request) -> FormData:
                 text = body.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise _malformed("form body is not UTF-8") from exc
-            try:
-                pairs = parse_qsl(
-                    text, keep_blank_values=True, max_num_fields=min(config.max_fields, config.max_parts)
-                )
-            except ValueError as exc:
-                raise _limit("too_many_fields", max_fields=min(config.max_fields, config.max_parts)) from exc
+            pairs = _parse_urlencoded(text, config)
             for name, value in pairs:
                 if len(value.encode("utf-8")) > config.max_field_size:
                     raise _limit("field_too_large", field=name, max_field_size=config.max_field_size)

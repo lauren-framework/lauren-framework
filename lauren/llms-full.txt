@@ -559,7 +559,7 @@ URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `ho
 
 Body methods (async): `await request.body() -> bytes`, `await request.text()`,
 `await request.json()`, `await request.form() -> dict[str, list[str]]`
-(URL-encoded), `await request.multipart() -> FormData` (shared
+(URL-encoded, at most `MultipartConfig.max_fields`), `await request.multipart() -> FormData` (shared
 multipart text/file cache), `request.stream()`. Parsed uploads remain open
 through response streaming and `BackgroundTasks`, then close automatically.
 A body `json()` / `text()` / `form()` cannot decode raises the malformed-body error of the extractors (422

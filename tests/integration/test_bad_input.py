@@ -16,6 +16,7 @@ from lauren import (
     ContentConfig,
     Headers,
     LaurenFactory,
+    MultipartConfig,
     Path,
     Request,
     Response,
@@ -373,3 +374,17 @@ def test_the_name_of_a_file_is_cleaned(tmp_path: FilePath, name: str, header: st
     assert response.status_code == 200
     assert response.header("content-disposition") == header
     assert response.header("set-cookie") is None
+
+
+@pytest.mark.parametrize("config", [None, MultipartConfig(max_fields=3)], ids=["default", "own"])
+def test_request_form_has_the_field_limit_of_form_parameters(config: MultipartConfig | None) -> None:
+    limit = 1000 if config is None else 3
+    client = _client(Bodies, content=None if config is None else ContentConfig(multipart=config))
+    headers = {"content-type": "application/x-www-form-urlencoded"}
+
+    within = client.post("/form", content=b"&".join([b"a=1"] * limit), headers=headers)
+    above = client.post("/form", content=b"&".join([b"a=1"] * (limit + 1)), headers=headers)
+
+    assert within.json() == {"got": {"a": ["1"] * limit}}
+    assert above.status_code == 413
+    assert above.json()["error"]["detail"] == {"reason": "too_many_fields", "max_fields": limit}

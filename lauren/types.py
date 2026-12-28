@@ -29,7 +29,7 @@ from typing import (
     overload,
     runtime_checkable,
 )
-from urllib.parse import parse_qsl, quote, unquote_plus
+from urllib.parse import quote, unquote_plus
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._config._secret import REDACTED, is_secret
@@ -1126,14 +1126,19 @@ class Request(UrlAccess):
             raise _malformed_body(self, exc, "json_invalid", f"invalid JSON: {exc}") from exc
 
     async def form(self) -> dict[str, list[str]]:
-        """The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes."""
+        """The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes.
+
+        More than ``MultipartConfig.max_fields`` raise ``RequestBodyTooLarge`` (413).
+        """
+        from ._forms._runtime import parse_urlencoded
+
         data = await self.body()
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise _malformed_body(self, exc, "body_invalid", "the form body is not UTF-8") from exc
         parsed: dict[str, list[str]] = {}
-        for k, v in parse_qsl(text, keep_blank_values=True):
+        for k, v in parse_urlencoded(self, text):
             parsed.setdefault(k, []).append(v)
         return parsed
 
