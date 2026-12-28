@@ -9,6 +9,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [1.16.5] - 2026-12-28
 
+**What to do when you upgrade.** Look at this if a route takes `Stream[T]`: one record larger than `max_body_size`, 1 MB
+by default, is now answered with 413. If your clients send larger ones, raise it with `@post(..., max_body_size=)` or
+`LaurenFactory.create(..., max_body_size=)`.
+
 ### Security
 
 - **A tiny body could keep a worker busy for minutes.** You are affected if a request body, WebSocket message or stream
@@ -29,6 +33,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
       items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in
       Pydantic models.
+- **One record of a `Stream[T]` body could fill the memory.** You are affected if a route takes `Stream[T]` and clients
+  reach your app without a proxy that limits the size of a request body. `max_body_size` did not count for such routes: a
+  client that never ended its record made the worker keep everything it sent. The work grew with the square of the size
+  as well, because every chunk copied what was there already. Affected: all versions up to 1.16.4. Until you can
+  upgrade, limit the size of request bodies in the proxy, or use the `body_size_limit` middleware (since 1.15.0); both
+  limit the stream as a whole.
+    - One record may now be as large as `max_body_size` of the route or of `LaurenFactory.create`. A larger one raises
+      `RequestBodyTooLarge` (413). The stream as a whole still has no limit, because a feed may have no end.
+    - A server-sent event counts as it was sent, up to the blank line: all of its lines, with field names, comments and
+      the line breaks between them.
 - **The body of a 204 could pass for the next response.** You are affected if a handler or middleware gives a response
   with status 204 a body that contains what a client sent, such as `Response(text, status=204)`, and the app runs on
   uvicorn with `httptools`, its default when that is installed. The body was sent although a 204 has none, and a client
