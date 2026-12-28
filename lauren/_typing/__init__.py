@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import sys
 import typing
-from collections.abc import Iterable
+from collections.abc import Container
 from typing import Any
 
 from .forwardref import (
@@ -44,9 +44,12 @@ def is_read_only(origin: Any) -> bool:
     return origin is getattr(sys.modules.get("typing_extensions"), "ReadOnly", None)
 
 
-def is_one_of(tp: Any, types: Iterable[Any]) -> bool:
+def is_one_of(tp: Any, types: Container[Any]) -> bool:
     """``tp in types`` for any annotation; ``list[Annotated[int, {"unit": "ms"}]]`` has no hash for a set to use."""
-    return any(tp is item for item in types)
+    try:
+        return tp in types
+    except TypeError:
+        return False
 
 
 def is_typed_dict_qualifier(origin: Any) -> bool:
