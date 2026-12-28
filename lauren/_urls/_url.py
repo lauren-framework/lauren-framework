@@ -87,6 +87,11 @@ def encode_non_ascii(url: str, encoding: str = "utf-8") -> str:
     return _NON_ASCII_RE.sub(lambda found: quote(found[0], encoding=encoding, errors="replace"), url)
 
 
+def query_text(query: bytes) -> str:
+    """The query string of a request as text, with the bytes outside ASCII percent-encoded."""
+    return encode_non_ascii(query.decode("latin-1"), "latin-1")
+
+
 def compose_origin(scheme: str, host: str, port: int | None) -> str:
     """``scheme://host[:port]``, leaving out the scheme's default port."""
     if port is None or port == DEFAULT_PORTS.get(scheme):
@@ -109,7 +114,7 @@ def same_site_location(path: str, query: bytes) -> str:
     reach them: leading slashes become one, and ``path`` has to have ``\\`` encoded.
     """
     location = "/" + path.lstrip("/")
-    return f"{location}?{query.decode('latin-1')}" if query else location
+    return f"{location}?{query_text(query)}" if query else location
 
 
 def format_value(value: Any) -> str:

@@ -58,6 +58,7 @@ from ._urls._url import (
     encode_non_ascii,
     join_root,
     parse_authority,
+    query_text,
 )
 from .exceptions import (
     BadRequestError,
@@ -756,8 +757,11 @@ class Request(UrlAccess):
 
     @property
     def url(self) -> str:
-        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL."""
-        qs = self._raw_query_string.decode("latin-1")
+        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL.
+
+        Bytes outside ASCII in the query are percent-encoded; the path is decoded, like ``path``.
+        """
+        qs = query_text(self._raw_query_string)
         if qs:
             return f"{self._path}?{qs}"
         return self._path
@@ -820,7 +824,7 @@ class Request(UrlAccess):
         """The absolute request URL: ``scheme://host[:port]{root_path}{path}[?query]``."""
         scheme, host, port, root, _ = self._url_parts()
         url = compose_origin(scheme, host, port) + join_root(root, quote(self._path, safe=PATH_SAFE))
-        qs = self._raw_query_string.decode("latin-1")
+        qs = query_text(self._raw_query_string)
         return URL(f"{url}?{qs}" if qs else url)
 
     @property
@@ -1191,8 +1195,25 @@ _EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
 @functools.cache
 def _also(base: type[HTTPError], cause: type[Exception]) -> type[HTTPError]:
     """``base``, caught by ``except cause`` as well. Named like ``base``; the error catalog leaves it out."""
-    members = {"__module__": base.__module__, "__doc__": base.__doc__, "__lauren_combined_error__": True}
+    members = {
+        "__module__": base.__module__,
+        "__doc__": base.__doc__,
+        "__lauren_combined_error__": True,
+        "__reduce__": lambda self: (_combine, (base, cause, self.args, self.__dict__)),
+    }
     return type(base.__name__, (base, cause), members)
+
+
+def _combine(
+    base: type[HTTPError], cause: type[Exception], args: tuple[Any, ...], state: dict[str, Any]
+) -> HTTPError:
+    """An error of the class :func:`_also` makes. ``copy`` and ``pickle`` call it as well."""
+    both = _also(base, cause)  # type: ignore[arg-type]
+    error = both.__new__(both, *args)
+    if isinstance(error, UnicodeDecodeError):
+        UnicodeDecodeError.__init__(error, *args)  # keeps them outside of ``__dict__``
+    error.__dict__.update(state)
+    return error
 
 
 def _malformed_body(
@@ -1219,13 +1240,7 @@ def _malformed_body(
         for t in (jsonlib.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError)
         if isinstance(cause, t)
     )
-    both = _also(type(error), kind)  # type: ignore[arg-type]
-    raised = both.__new__(both, *cause.args)
-    if isinstance(raised, UnicodeDecodeError):
-        UnicodeDecodeError.__init__(raised, *cause.args)  # keeps them outside of ``__dict__``
-    raised.__dict__.update(cause.__dict__)
-    raised.__dict__.update(error.__dict__)
-    return raised
+    return _combine(type(error), kind, cause.args, {**cause.__dict__, **error.__dict__})  # type: ignore[arg-type]
 
 
 async def _empty_receive() -> dict[str, Any]:

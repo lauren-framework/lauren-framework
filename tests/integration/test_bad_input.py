@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
-from pathlib import Path
+import pickle
+from pathlib import Path as FilePath
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote_from_bytes
 
 import pytest
 
@@ -12,8 +16,10 @@ from lauren import (
     ContentConfig,
     Headers,
     LaurenFactory,
+    Path,
     Request,
     Response,
+    RoutingConfig,
     Stream,
     controller,
     exception_handler,
@@ -21,11 +27,14 @@ from lauren import (
     module,
     post,
     use_exception_handlers,
+    use_guards,
 )
-from lauren.exceptions import BadRequestError, ExtractorError
+from lauren.exceptions import BadRequestError, ExtractorError, HTTPError
 from lauren.middlewares import https_redirect, trusted_hosts
 from lauren.reflect import error_catalog
+from lauren.streaming import StreamReader
 from lauren.testing import TestClient
+from lauren.urls import UrlSigningConfig, ValidSignature
 
 
 @controller("/")
@@ -130,6 +139,24 @@ def test_a_broken_record_of_a_stream_is_the_fault_of_the_client(
     assert client.post("/caught", content=body).text == cause
 
 
+@pytest.mark.parametrize(
+    ("media_type", "body"),
+    [
+        ("application/x-ndjson", b'\n\r\n{"a": 1}\n\n \n{"a": 2}\n\n'),
+        ("text/event-stream", b'\n\n: hello\n\ndata: {"a": 1}\n\n\n\n: ping\n\ndata: {"a": 2}\n\n'),
+    ],
+)
+def test_blank_lines_between_records_are_skipped(media_type: str, body: bytes) -> None:
+    response = _client(Records).post("/", content=body, headers={"content-type": media_type})
+    assert (response.status_code, response.json()) == (200, [{"a": 1}, {"a": 2}])
+
+
+def test_many_blank_lines_take_no_time_each() -> None:
+    reader: Any = StreamReader(request=None, inner_type=dict, format="ndjson", field_name="records")
+    reader._buffer = b"\n" * 1_000_000 + b"{}\n"
+    assert reader._pop_line() == b"{}"
+
+
 def test_the_position_is_reported_with_400_as_the_extractor_does() -> None:
     client = _client(Bodies, content=ContentConfig(malformed_body_status=400))
     detail = client.post("/json", content=b'{\n"a" 1}').json()["error"]["detail"]
@@ -167,6 +194,28 @@ def test_handlers_can_still_catch_what_was_raised_before() -> None:
     digits = str(_original(lambda: json.loads("1" * 5000)))
     assert client.post("/caught/json", content=b"1" * 5000).json() == {"text": digits}
     assert client.post("/caught/json", content=DEEP).json() == {"text": "too deep"}
+
+
+@pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy, lambda exc: pickle.loads(pickle.dumps(exc))])
+@pytest.mark.parametrize(
+    "body", [b"{", b'"\xff"', b"1" * 5000, DEEP], ids=["syntax", "utf-8", "digits", "deep"]
+)
+@pytest.mark.parametrize("status", [422, 400])
+async def test_the_error_can_be_copied_and_pickled(copied: Any, body: bytes, status: int) -> None:
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request = Request(method="POST", path="/", raw_query_string=b"", receive=receive)
+    request.__dict__["__lauren_content__"] = SimpleNamespace(malformed_status=status)
+    with pytest.raises(HTTPError) as info:
+        await request.json()
+    error = info.value
+    other = copied(error)
+    assert type(other) is type(error) and other is not error
+    assert (str(other), other.args, other.__dict__) == (str(error), error.args, error.__dict__)
+    assert other.__dict__ is not error.__dict__
+    if isinstance(error, UnicodeDecodeError):
+        assert (other.encoding, other.object, other.start, other.end, other.reason) == error.args
 
 
 @pytest.mark.parametrize("caught", [json.JSONDecodeError, ValueError, ExtractorError])
@@ -217,6 +266,73 @@ def test_a_redirect_still_refuses_a_line_break() -> None:
         Response.redirect("/é\r\nset-cookie: a=1")
 
 
+async def _location(app: Any, path: str, query: bytes) -> str:
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query,
+        "root_path": "",
+        "headers": [(b"host", b"a.example")],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 80),
+        "state": {},
+    }
+    await app(scope, receive, send)
+    return str(dict(sent[0]["headers"]).get(b"location", b"none"), "latin-1")
+
+
+@pytest.mark.parametrize("name", ["url", "path_with_query", "full_url", "header", "slash/"])
+@pytest.mark.parametrize("query", ["q=é&r=%C3%A9".encode(), b"q=\xe9&r=%C3%A9"])
+async def test_a_redirect_to_the_url_of_the_request_keeps_the_bytes_of_its_query(
+    name: str, query: bytes
+) -> None:
+    @controller("/")
+    class Page:
+        @get("/{name}")
+        async def read(self, name: Path[str], request: Request) -> Response:
+            if name == "header":
+                return Response(b"", status=307, headers=Headers([("location", request.url)]))
+            return Response.redirect(getattr(request, name))
+
+    @module(controllers=[Page])
+    class App: ...
+
+    app = LaurenFactory.create(App, routing=RoutingConfig(trailing_slash="redirect"))
+    location = await _location(app, f"/{name}", query)
+    assert location.partition("?")[2] == quote_from_bytes(query, safe="=&%")
+
+
+async def test_a_signed_url_is_refused_with_other_bytes_in_the_query() -> None:
+    @controller("/")
+    class Page:
+        @use_guards(ValidSignature)
+        @get("/", name="page")
+        async def read(self, request: Request) -> Response:
+            return Response(b"", headers=Headers([("location", "served")]))
+
+    @module(controllers=[Page])
+    class App: ...
+
+    app = LaurenFactory.create(App, url_signing=UrlSigningConfig(secret="test-secret"))
+    query = app.urls.signed_url_for("page", query={"q": "é"}).partition("?")[2].encode()
+    assert await _location(app, "/", query) == "served"
+    # The handler would read "Ã©" from these bytes, which nobody signed.
+    assert await _location(app, "/", query.replace(b"%C3%A9", "é".encode())) == "none"
+
+
 async def test_redirecting_middlewares_keep_the_bytes_of_the_query() -> None:
     async def passthrough(request: Request) -> Response:
         return Response.text("ok")
@@ -241,7 +357,7 @@ async def test_redirecting_middlewares_keep_the_bytes_of_the_query() -> None:
         ("a\udcff.txt", 'attachment; filename="a_.txt"'),
     ],
 )
-def test_the_name_of_a_file_is_cleaned(tmp_path: Path, name: str, header: str) -> None:
+def test_the_name_of_a_file_is_cleaned(tmp_path: FilePath, name: str, header: str) -> None:
     (tmp_path / "x.txt").write_bytes(b"abc")
 
     @controller("/")

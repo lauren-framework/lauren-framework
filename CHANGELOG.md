@@ -11,7 +11,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Clients that read slowly are not affected. If yours may pause for longer, such as phones that sleep during an event
 stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the waiting without a limit.
 Look at your exception handlers if you call `request.json()`, `text()` or `form()`: for a broken body, a handler for
-`ExtractorError` or `HTTPError` now runs too.
+`ExtractorError` or `HTTPError` now matches as well. If you registered it before one for `ValueError` or
+`json.JSONDecodeError`, it runs instead of that one, and its status is sent.
 
 ### Security
 
@@ -43,6 +44,9 @@ Look at your exception handlers if you call `request.json()`, `text()` or `form(
   around them works as before.
 - `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
   misread. Both are now percent-encoded as UTF-8.
+- `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
+  were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
+- A blank line between two records of a `Stream[T]` body gave a 500. It is skipped now.
 
 ## [1.16.3] - 2026-12-25
 

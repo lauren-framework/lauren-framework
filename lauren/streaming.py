@@ -231,6 +231,8 @@ class StreamReader(Generic[T]):
         while True:
             line = self._pop_line()
             if line is not None:
+                if not line.strip():
+                    continue  # a blank line, or an SSE event without data
                 return self._decode_and_validate(line)
             if self._done:
                 raise StopAsyncIteration
@@ -276,13 +278,15 @@ class StreamReader(Generic[T]):
         with existing SSE clients.
         """
         if self._format == "sse":
+            self._buffer = self._buffer.lstrip(b"\r\n")
             sep = b"\n\n"
             idx = self._buffer.find(sep)
             if idx < 0:
                 return None
             block, self._buffer = self._buffer[:idx], self._buffer[idx + len(sep) :]
             return _sse_extract_data(block)
-        # NDJSON / JSON Lines — frame on newline.
+        # NDJSON / JSON Lines — frame on newline. All blank lines go at once: one by one, each copies the rest.
+        self._buffer = self._buffer.lstrip()
         idx = self._buffer.find(b"\n")
         if idx < 0:
             return None
@@ -291,10 +295,6 @@ class StreamReader(Generic[T]):
 
     def _decode_and_validate(self, line: bytes) -> Any:
         stripped = line.strip()
-        if not stripped:
-            # Blank line between records is legal in all three formats —
-            # just recurse on the next record.
-            return self.__anext__().__await__().__next__()  # type: ignore[attr-defined]
         try:
             data = jsonlib.loads(stripped)
         except (ValueError, RecursionError) as e:  # RecursionError: absurdly deep nesting
