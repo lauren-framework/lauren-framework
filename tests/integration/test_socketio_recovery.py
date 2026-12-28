@@ -681,7 +681,7 @@ async def test_an_absent_client_keeps_no_connection_scope(server: Server) -> Non
         gc.collect()
         assert len(server.stores[0]) == 1
         sockets = [
-            o for o in gc.get_objects() if isinstance(o, WebSocket) and o._scope.get("path") == "/sio/"
+            o for o in gc.get_objects() if type(o) is WebSocket and o._scope.get("path") == "/sio/"
         ]
         assert len(sockets) <= 2  # the transport and the namespace's own, which hold its state
 

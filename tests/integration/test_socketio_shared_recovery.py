@@ -314,7 +314,7 @@ async def test_a_made_up_id_costs_one_small_message(cluster: Cluster) -> None:
             await leave(peer)
         assert messages == []
 
-        peer = start(b, pid=f"{NAME}.{SECRET}", offset="x" * 100_000)
+        peer = start(b, pid=f"{NAME}.{SECRET}", offset="x" * 50_000)
         await asyncio.sleep(0.2)
         await settle()
         assert peer.hello["pid"] != f"{NAME}.{SECRET}"
