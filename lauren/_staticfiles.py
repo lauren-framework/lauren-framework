@@ -68,7 +68,6 @@ attached to every served file; ``max_age=0`` omits it.  Clients that echo the
 from __future__ import annotations
 
 import logging
-import mimetypes
 import os
 import posixpath
 import re
@@ -80,7 +79,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from ._http._encoding import accepted_codings
-from ._http._file import FileResponse
+from ._http._file import FileResponse, guess_media_type, is_svgz
 from ._modules.configurable import ConfigurableModule, ModuleParts
 from ._static_cache import FileStore, Identity, StaticFileCache, StoredFile, identity, read_small_file
 from ._urls._url import PATH_SAFE, same_site_location
@@ -102,15 +101,6 @@ _ENCODING_SUFFIX: dict[str, str] = {"br": ".br", "gzip": ".gz", "zstd": ".zst"}
 _CHARSET_TYPES: frozenset[str] = frozenset(
     {"application/javascript", "application/json", "application/xml", "image/svg+xml"}
 )
-
-#: What a compressed file is when it is asked for by its own name. The keys are the codings of ``mimetypes``.
-_COMPRESSED_TYPES: dict[str, str] = {
-    "br": "application/x-brotli",
-    "bzip2": "application/x-bzip2",
-    "compress": "application/x-compress",
-    "gzip": "application/gzip",
-    "xz": "application/x-xz",
-}
 
 #: ``Cache-Control`` lifetime of a fingerprinted (``immutable=``) asset: one year.
 _IMMUTABLE_MAX_AGE = 31_536_000
@@ -278,7 +268,7 @@ def _lookup(
         return found
     if not stat_module.S_ISREG(info.st_mode):
         return 404
-    if _is_svgz(resolved.name):
+    if is_svgz(resolved.name):  # browsers show it only with the encoding
         return _Hit(str(resolved), info, str(resolved), "gzip")
     if opts.precompressed and accepted:
         for encoding in opts.precompressed:
@@ -289,23 +279,9 @@ def _lookup(
     return _Hit(str(resolved), info, str(resolved))
 
 
-def _is_svgz(path: str) -> bool:
-    return path.lower().endswith(".svgz")
-
-
 def _content_type(path: str) -> str:
-    """The media type of ``path``, which for ``app.js.gz`` is that of a gzip file and not of a script.
-
-    Whoever asks for such a file by name wants it as it is, so it gets no
-    ``Content-Encoding`` that a browser would undo. ``.svgz`` is the exception:
-    it is an image, and browsers show it only with ``Content-Encoding: gzip``.
-    """
-    guessed, coding = mimetypes.guess_type(path)
-    if _is_svgz(path):
-        guessed = "image/svg+xml"
-    elif coding is not None:
-        guessed = _COMPRESSED_TYPES.get(coding)
-    guessed = guessed or "application/octet-stream"
+    """The media type of ``path``, with a charset for text."""
+    guessed = guess_media_type(path)
     if guessed.startswith("text/") or guessed in _CHARSET_TYPES:
         return f"{guessed}; charset=utf-8"
     return guessed

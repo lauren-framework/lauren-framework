@@ -85,6 +85,28 @@ def _client(tmp_path: Path, **file_options: Any) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("name", "media_type"),
+    [
+        ("app.js.gz", "application/gzip"),
+        ("backup.tgz", "application/gzip"),
+        ("notes.txt.br", "application/x-brotli"),
+        ("backup.tar.xz", "application/x-xz"),
+        ("ICON.SVGZ", "image/svg+xml"),
+        ("app.css", "text/css"),
+        ("data.unknown-type", "application/octet-stream"),
+    ],
+)
+async def test_the_type_of_a_compressed_file_is_not_that_of_its_content(
+    tmp_path: Path, name: str, media_type: str
+) -> None:
+    (tmp_path / name).write_bytes(b"x")
+    response = await Response.file(tmp_path / name)
+    assert response.headers.get("content-type") == media_type
+    assert response.headers.get("content-encoding") is None
+    assert (await Response.file(tmp_path / name, media_type="a/b")).headers.get("content-type") == "a/b"
+
+
 def test_a_file_response_declares_its_length_validators_and_ranges(tmp_path: Path) -> None:
     response = _client(tmp_path).get("/f/data")
 

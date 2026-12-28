@@ -35,8 +35,8 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 - `StaticFilesModule` sent `app.js.gz`, requested by that name, as `text/javascript`, although its content is gzip. Such
   files are now downloads with the type of the compressed file: `application/gzip` for `.gz` and `.tgz`,
-  `application/x-brotli` for `.br`, and so on. `.svgz` stays `image/svg+xml` and now has the `Content-Encoding: gzip`
-  without which browsers do not show it. If you link to `app.js.gz` and add the `Content-Encoding` in a middleware, link
+  `application/x-brotli` for `.br`, and so on. `Response.file` without `media_type=` guesses the same types. `.svgz` stays
+  `image/svg+xml`; `StaticFilesModule` now adds the `Content-Encoding: gzip` without which browsers do not show it. If you link to `app.js.gz` and add the `Content-Encoding` in a middleware, link
   to `app.js` and use `precompressed=("gzip",)` instead.
 
 ## [1.16.3] - 2026-12-25
