@@ -14,6 +14,7 @@ from lauren import (
     LaurenFactory,
     Request,
     Response,
+    Stream,
     controller,
     exception_handler,
     get,
@@ -62,6 +63,20 @@ def _client(*controllers: type, **options: Any) -> TestClient:
     return TestClient(LaurenFactory.create(App, **options))
 
 
+@controller("/")
+class Records:
+    @post("/")
+    async def read(self, records: Stream[dict[str, Any]]) -> Any:
+        return [record async for record in records]
+
+    @post("/caught")
+    async def caught(self, records: Stream[dict[str, Any]]) -> Any:
+        try:
+            return [record async for record in records]
+        except (UnicodeDecodeError, RecursionError, ValueError) as exc:
+            return type(exc.__cause__).__name__
+
+
 DEEP = b"[" * 200_000
 BROKEN = [
     ("/json", b'{"a": '),
@@ -86,6 +101,33 @@ def test_a_broken_body_is_the_fault_of_the_client(path: str, body: bytes, status
     (issue,) = error["detail"]["issues"]
     assert issue["loc"] == ["body"]
     assert issue["type"] == ("json_invalid" if path == "/json" else "body_invalid")
+
+
+BROKEN_RECORDS = [
+    (b"nope", "JSONDecodeError"),
+    (b'{"a": "\xff"}', "UnicodeDecodeError"),
+    (b'{"a": ' + b"1" * 5000 + b"}", "ValueError"),
+    (DEEP, "RecursionError"),
+]
+
+
+@pytest.mark.parametrize(("record", "cause"), BROKEN_RECORDS)
+@pytest.mark.parametrize("status", [422, 400])
+def test_a_broken_record_of_a_stream_is_the_fault_of_the_client(
+    record: bytes, cause: str, status: int
+) -> None:
+    client = _client(Records, content=ContentConfig(malformed_body_status=status))
+    body = b'{"a": 1}\n' + record + b"\n"
+    response = client.post("/", content=body)
+    assert response.status_code == status
+    error = response.json()["error"]
+    assert error["code"] == ("extractor_error" if status == 422 else "bad_request")
+    detail = error["detail"]
+    assert (detail["reason"], detail["field"]) == ("malformed_body", "records")
+    assert detail["fragment"] == record[:120].decode(errors="replace")
+    (issue,) = detail["issues"]
+    assert (issue["type"], issue["loc"]) == ("json_invalid", ["item", 1])
+    assert client.post("/caught", content=body).text == cause
 
 
 def test_the_position_is_reported_with_400_as_the_extractor_does() -> None:

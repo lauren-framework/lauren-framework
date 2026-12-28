@@ -37,8 +37,10 @@ Look at your exception handlers if you call `request.json()`, `text()` or `form(
 ### Fixed
 
 - **A broken body was answered with 500 by routes that read it themselves.** `request.json()`, `text()` and `form()` now
-  raise the error the extractors raise: 422, or 400 with `ContentConfig(malformed_body_status=400)`. Code that catches
-  `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError` around them works as before.
+  raise the error the extractors raise: 422, or 400 with `ContentConfig(malformed_body_status=400)`. So does `Stream[T]`
+  for a record that is not UTF-8 or has a number of more than 4300 digits; its other JSON errors were always 422 and now
+  follow `malformed_body_status` too. Code that catches `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError`
+  around them works as before.
 - `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
   misread. Both are now percent-encoded as UTF-8.
 

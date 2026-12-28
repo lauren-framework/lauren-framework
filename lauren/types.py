@@ -1195,19 +1195,21 @@ def _also(base: type[HTTPError], cause: type[Exception]) -> type[HTTPError]:
     return type(base.__name__, (base, cause), members)
 
 
-def _malformed_body(request: Request, cause: Exception, issue: str, message: str) -> HTTPError:
+def _malformed_body(
+    request: Any, cause: Exception, issue: str, message: str, loc: tuple[str | int, ...] = ("body",)
+) -> HTTPError:
     """The 4xx for a body that cannot be decoded; it is an error of the type of ``cause`` too.
 
-    The ``Request`` methods used to raise ``cause`` itself, so handlers catch that type and
+    The ``Request`` methods and ``StreamReader`` used to raise ``cause`` itself, so handlers catch that type and
     read its attributes.
     """
     error: HTTPError = ExtractorError.from_issues(
-        [{"loc": ["body"], "type": issue, "msg": message, "ctx": {"error": str(cause)}}],
+        [{"loc": loc, "type": issue, "msg": message, "ctx": {"error": str(cause)}}],
         field="body",
         message=message,
         detail={"reason": "malformed_body"},
     )
-    content = request.__dict__.get("__lauren_content__")
+    content = getattr(request, "__dict__", {}).get("__lauren_content__")
     if content is not None and content.malformed_status == 400:
         if isinstance(cause, jsonlib.JSONDecodeError):
             error.detail.update(line=cause.lineno, col=cause.colno)

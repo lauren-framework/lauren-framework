@@ -297,15 +297,17 @@ class StreamReader(Generic[T]):
             return self.__anext__().__await__().__next__()  # type: ignore[attr-defined]
         try:
             data = jsonlib.loads(stripped)
-        except jsonlib.JSONDecodeError as e:
-            raise ExtractorError(
-                f"invalid JSON in streaming body: {e}",
-                detail={
-                    "field": self._field_name,
-                    "format": self._format,
-                    "fragment": stripped[:120].decode("utf-8", errors="replace"),
-                },
-            ) from e
+        except (ValueError, RecursionError) as e:  # RecursionError: absurdly deep nesting
+            from .types import _malformed_body
+
+            message = f"invalid JSON in streaming body: {e}"
+            error = _malformed_body(self._request, e, "json_invalid", message, ("item", self._index))
+            error.detail.update(
+                field=self._field_name,
+                format=self._format,
+                fragment=stripped[:120].decode("utf-8", errors="replace"),
+            )
+            raise error from e
         index = self._index
         self._index += 1
         plan = self._plan
