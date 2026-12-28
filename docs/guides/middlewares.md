@@ -114,6 +114,11 @@ global_middlewares = [
 When a middleware answers itself, for example with a `429`, those inside it do not run, and
 those outside it still see the response.
 
+!!! warning "Mounted apps have their own list"
+    Global middlewares do not run for `app.mount(...)` or `mounts=`. `trusted_hosts`, `rate_limit` and `cors`
+    protect a mounted app only if you pass them to that app too, see
+    [Your global middlewares do not run for a mount](proxy-and-static-files.md#your-global-middlewares-do-not-run-for-a-mount).
+
 ## Behind a reverse proxy
 
 Behind a proxy or load balancer, every request comes from the proxy's address over plain HTTP.

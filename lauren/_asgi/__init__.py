@@ -5298,7 +5298,7 @@ class LaurenFactory:
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
-        compile_cache_routes(compiled_handlers, container, logger=_log)
+        compile_cache_routes(compiled_handlers, container, logger=_log, global_guards=effective_global_guards)
 
         # ``@cache_control`` / ``@etag`` / ``@require_if_match``: one compiled policy per route.
         compile_http_policies(
