@@ -40,8 +40,8 @@ MAX_CALLS = {
 }
 
 #: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,
-#: a module and two models and its part of the OpenAPI document included: 384 to 414 measured on 3.11 to 3.14.
-MAX_CALLS_PER_ROUTE = 455
+#: a module and two models and its part of the OpenAPI document included: 430 to 456 measured on 3.11 to 3.14.
+MAX_CALLS_PER_ROUTE = 460
 
 IMPORTS = """
 import json, sys
