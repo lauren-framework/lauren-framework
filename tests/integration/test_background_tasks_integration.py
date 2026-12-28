@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
-
 from lauren import (
     BackgroundTaskComplete,
     BackgroundTaskFailed,
@@ -26,6 +24,7 @@ from lauren import (
     use_guards,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------

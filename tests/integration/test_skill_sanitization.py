@@ -7,6 +7,9 @@ import hmac
 import html
 import re
 import secrets
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import (

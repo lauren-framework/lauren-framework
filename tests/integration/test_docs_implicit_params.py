@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Optional
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     Json,
@@ -27,6 +26,7 @@ from lauren import (
 )
 from lauren.exceptions import UnresolvableParameterError
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -93,17 +93,20 @@ class TestQuickExample:
 
         self.client = _app(ItemController)
 
+    @pytest.mark.pydantic
     def test_get_with_path_and_optional_query(self):
         """item_id auto-Path, format auto-Query with default."""
         r = self.client.get("/items/42?format=yaml")
         assert r.status_code == 200
         assert r.json() == {"item_id": 42, "format": "yaml"}
 
+    @pytest.mark.pydantic
     def test_get_uses_default_when_query_absent(self):
         r = self.client.get("/items/42")
         assert r.status_code == 200
         assert r.json()["format"] == "json"
 
+    @pytest.mark.pydantic
     def test_post_query_and_body(self):
         """warehouse auto-Query, item auto-Json body; returns 201."""
         r = self.client.post(
@@ -113,6 +116,7 @@ class TestQuickExample:
         assert r.status_code == 201
         assert r.json() == {"warehouse": "EU", "name": "widget"}
 
+    @pytest.mark.pydantic
     def test_put_path_query_and_body(self):
         """item_id auto-Path, notify auto-Query bool, item auto-Json body."""
         r = self.client.put(
@@ -125,6 +129,7 @@ class TestQuickExample:
         assert body["notify"] is True
         assert body["name"] == "gadget"
 
+    @pytest.mark.pydantic
     def test_delete_path_only(self):
         r = self.client.delete("/items/99")
         assert r.status_code == 200
@@ -335,6 +340,7 @@ class PatchUser(BaseModel):
 class TestPydanticBodyParams:
     """'Pydantic models in detail' section of the guide."""
 
+    @pytest.mark.pydantic
     def test_simple_model_auto_extracted_from_body(self):
         @controller("/users")
         class UserController:
@@ -353,6 +359,7 @@ class TestPydanticBodyParams:
         assert r.status_code == 201
         assert r.json() == {"name": "Alice", "city": "Paris"}
 
+    @pytest.mark.pydantic
     def test_optional_body_present(self):
         @controller("/users")
         class UserController:
@@ -384,6 +391,7 @@ class TestPydanticBodyParams:
         assert r.status_code == 200
         assert r.json() == {"user_id": 5, "changed": False}
 
+    @pytest.mark.pydantic
     def test_required_body_absent_returns_422(self):
         """When body is required (no default), an absent body returns 422."""
 
@@ -410,6 +418,7 @@ class OrderBody(BaseModel):
 class TestMixingSources:
     """'Mixing sources' section — all three auto-detected sources in one handler."""
 
+    @pytest.mark.pydantic
     def test_path_query_and_body_together(self):
         @controller("/")
         class C:
@@ -440,6 +449,7 @@ class TestMixingSources:
             "product": 7,
         }
 
+    @pytest.mark.pydantic
     def test_default_priority_and_dry_run(self):
         @controller("/")
         class C:
@@ -481,6 +491,7 @@ class Filters(BaseModel):
 class TestQueryModelExtraction:
     """'Extracting a model from the query string' section."""
 
+    @pytest.mark.pydantic
     def test_model_fields_from_query_string(self):
         @controller("/")
         class C:
@@ -495,6 +506,7 @@ class TestQueryModelExtraction:
         assert r.status_code == 200
         assert r.json() == {"active": False, "min_price": 5.0}
 
+    @pytest.mark.pydantic
     def test_query_model_uses_defaults_when_absent(self):
         @controller("/")
         class C:
@@ -515,6 +527,7 @@ class TestQueryModelExtraction:
 class TestExplicitMarkersCoexistWithImplicit:
     """'Explicit markers still work' section."""
 
+    @pytest.mark.pydantic
     def test_explicit_header_alongside_implicit_path_and_query(self):
 
         @controller("/")
@@ -577,6 +590,7 @@ class TestDIRunsFirst:
         assert r.status_code == 200
         assert r.json() == {"debug": False}
 
+    @pytest.mark.pydantic
     def test_pydantic_model_without_di_registration_becomes_body(self):
         """Same model, not registered → auto-promoted to JSON body."""
 

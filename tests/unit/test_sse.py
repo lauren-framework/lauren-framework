@@ -564,6 +564,7 @@ async def _drain_stream(stream: EventStream) -> list[bytes]:
 class TestEncodeDataPydanticModel:
     """Cover _encode_data with pydantic model (lines 228-231)."""
 
+    @pytest.mark.pydantic
     def test_pydantic_model_encode(self):
         from pydantic import BaseModel
 

@@ -24,6 +24,9 @@ from lauren import (
 )
 from lauren.testing import TestClient
 from lauren.webhooks import StandardWebhooks, webhook_guard
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"

@@ -21,7 +21,6 @@ import json as stdlib_json
 from dataclasses import dataclass
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -32,6 +31,7 @@ from lauren import (
     get,
     module,
 )
+from tests.fixtures.optional import BaseModel
 from lauren.serialization import (
     JSONEncoder,
     MsgspecEncoder,
@@ -137,6 +137,7 @@ def encoder(request: pytest.FixtureRequest) -> JSONEncoder:
     raise AssertionError(f"unknown encoder param: {request.param}")
 
 
+@pytest.mark.pydantic
 def test_pydantic_model_roundtrips_through_every_encoder(
     encoder: JSONEncoder,
 ) -> None:
@@ -148,6 +149,7 @@ def test_pydantic_model_roundtrips_through_every_encoder(
     assert (r.header("content-type") or "").startswith("application/json")
 
 
+@pytest.mark.pydantic
 def test_list_of_pydantic_models_roundtrips_through_every_encoder(
     encoder: JSONEncoder,
 ) -> None:
@@ -249,6 +251,7 @@ def test_response_body_has_no_whitespace_with_any_encoder(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.pydantic
 def test_auto_encoder_wired_through_factory_produces_valid_responses() -> None:
     app = LaurenFactory.create(_ItemsModule, json_encoder=auto_encoder())
     r = TestClient(app).get("/items/one")
@@ -339,6 +342,7 @@ def _pydantic_client(handler_cls: type) -> "TestClient":
 class TestPydanticEncoderIntegration:
     """End-to-end: PydanticEncoder plugged into a real LaurenApp."""
 
+    @pytest.mark.pydantic
     def test_pydantic_model_handler_correct_body(self) -> None:
         class Item(BaseModel):
             id: int
@@ -354,6 +358,7 @@ class TestPydanticEncoderIntegration:
         assert r.status_code == 200
         assert r.json() == {"id": 7, "name": "widget"}
 
+    @pytest.mark.pydantic
     def test_content_type_is_application_json(self) -> None:
         class Simple(BaseModel):
             ok: bool
@@ -367,6 +372,7 @@ class TestPydanticEncoderIntegration:
         r = _pydantic_client(C).get("/pict/")
         assert (r.header("content-type") or "").startswith("application/json")
 
+    @pytest.mark.pydantic
     def test_honours_field_serializer(self) -> None:
         from pydantic import field_serializer
 
@@ -386,6 +392,7 @@ class TestPydanticEncoderIntegration:
         r = _pydantic_client(C).get("/pfs/")
         assert r.json() == {"score": "3.14"}
 
+    @pytest.mark.pydantic
     def test_list_of_models(self) -> None:
         class Point(BaseModel):
             x: int
@@ -400,6 +407,7 @@ class TestPydanticEncoderIntegration:
         r = _pydantic_client(C).get("/plom/")
         assert r.json() == [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
 
+    @pytest.mark.pydantic
     def test_plain_dict_handler_still_works(self) -> None:
         @controller("/pdict")
         class C:
@@ -410,6 +418,7 @@ class TestPydanticEncoderIntegration:
         r = _pydantic_client(C).get("/pdict/")
         assert r.json() == {"key": "value", "num": 42}
 
+    @pytest.mark.pydantic
     def test_error_response_uses_pydantic_encoder(self) -> None:
         from lauren.exceptions import ForbiddenError
 
@@ -424,6 +433,7 @@ class TestPydanticEncoderIntegration:
         body = r.json()
         assert "error" in body
 
+    @pytest.mark.pydantic
     def test_nested_model(self) -> None:
         class Inner(BaseModel):
             v: str
@@ -441,6 +451,7 @@ class TestPydanticEncoderIntegration:
         r = _pydantic_client(C).get("/pnest/")
         assert r.json() == {"inner": {"v": "hello"}, "count": 3}
 
+    @pytest.mark.pydantic
     def test_parity_with_stdlib_encoder(self) -> None:
         """PydanticEncoder and StdlibJSONEncoder produce semantically equal output."""
 

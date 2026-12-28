@@ -19,6 +19,9 @@ from lauren import (
 )
 from lauren.testing import TestClient, TestResponse
 from lauren.types import Request, Response
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 
