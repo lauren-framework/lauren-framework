@@ -36,6 +36,14 @@ DOC_FILES = [
 ]
 
 
+def _param(path: Path) -> object:
+    """The examples of a page share one namespace: one that needs Pydantic makes the page need it."""
+    blocks = contract.extract_blocks(path.read_text(encoding="utf-8"))
+    needs_pydantic = any("run" in b.markers and "from pydantic import" in b.source for b in blocks)
+    marks = [pytest.mark.pydantic] if needs_pydantic else []
+    return pytest.param(path, id=path.relative_to(ROOT).as_posix(), marks=marks)
+
+
 def test_llms_full_has_a_curated_set_of_runnable_examples() -> None:
     text = (ROOT / "lauren" / "llms-full.txt").read_text(encoding="utf-8")
     runnable = [b for b in contract.extract_blocks(text) if b.is_python and "run" in b.markers]
@@ -43,7 +51,7 @@ def test_llms_full_has_a_curated_set_of_runnable_examples() -> None:
     assert len(runnable) >= 40
 
 
-@pytest.mark.parametrize("path", DOC_FILES, ids=lambda p: p.relative_to(ROOT).as_posix())
+@pytest.mark.parametrize("path", map(_param, DOC_FILES))
 def test_run_examples_execute(path: Path) -> None:
     rel = path.relative_to(ROOT).as_posix()
     blocks = contract.extract_blocks(path.read_text(encoding="utf-8"), rel)

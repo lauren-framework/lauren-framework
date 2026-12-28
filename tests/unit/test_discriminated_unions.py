@@ -17,7 +17,6 @@ from __future__ import annotations
 from typing import Annotated, Literal, Union
 
 import pytest
-from pydantic import BaseModel, Field
 
 from lauren.exceptions import ExtractorError
 from lauren.extractors import _validate_json
@@ -26,6 +25,7 @@ from lauren.streaming import (
     discriminator_variants,
     is_discriminated_union,
 )
+from tests.fixtures.optional import BaseModel, Field
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +47,7 @@ Event = Annotated[Union[ImageEvent, TextEvent], Field(discriminator="kind")]
 
 
 class TestDiscriminatedUnionDetection:
+    @pytest.mark.pydantic
     def test_is_discriminated_union_true(self):
         assert is_discriminated_union(Event) is True
 
@@ -56,6 +57,7 @@ class TestDiscriminatedUnionDetection:
     def test_is_discriminated_union_false_for_plain_union(self):
         assert is_discriminated_union(Union[ImageEvent, TextEvent]) is False
 
+    @pytest.mark.pydantic
     def test_discriminator_key(self):
         assert discriminator_key(Event) == "kind"
 
@@ -65,18 +67,21 @@ class TestDiscriminatedUnionDetection:
 
 
 class TestValidateJsonDiscriminatedUnion:
+    @pytest.mark.pydantic
     def test_image_variant_selected(self):
         payload = {"kind": "image", "url": "https://example.com/x.png"}
         result = _validate_json(payload, Event, "body")
         assert isinstance(result, ImageEvent)
         assert result.url == "https://example.com/x.png"
 
+    @pytest.mark.pydantic
     def test_text_variant_selected(self):
         payload = {"kind": "text", "content": "hello"}
         result = _validate_json(payload, Event, "body")
         assert isinstance(result, TextEvent)
         assert result.content == "hello"
 
+    @pytest.mark.pydantic
     def test_unknown_tag_raises_extractor_error(self):
         with pytest.raises(ExtractorError) as exc_info:
             _validate_json({"kind": "video", "url": "..."}, Event, "body")
@@ -89,6 +94,7 @@ class TestValidateJsonDiscriminatedUnion:
         codes = {e.get("type") for e in serialized["error"]["detail"]["errors"]}
         assert any("tag" in c for c in codes)
 
+    @pytest.mark.pydantic
     def test_missing_tag_raises_extractor_error(self):
         with pytest.raises(ExtractorError) as exc_info:
             _validate_json({"url": "x"}, Event, "body")
@@ -97,6 +103,7 @@ class TestValidateJsonDiscriminatedUnion:
         errors = exc_info.value.detail["errors"]
         assert isinstance(errors, list) and len(errors) >= 1
 
+    @pytest.mark.pydantic
     def test_invalid_variant_field_points_to_that_variant(self):
         # ``kind=image`` pins the variant; the missing ``url`` should be
         # attributed to ImageEvent rather than a vague ``Union`` error.
@@ -110,6 +117,7 @@ class TestValidateJsonDiscriminatedUnion:
 class TestPlainPathsUnchanged:
     """Regression guard \u2014 the feature must not affect non-discriminated paths."""
 
+    @pytest.mark.pydantic
     def test_plain_pydantic_model_still_validates(self):
         out = _validate_json({"kind": "image", "url": "x"}, ImageEvent, "body")
         assert isinstance(out, ImageEvent)

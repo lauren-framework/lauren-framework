@@ -17,6 +17,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Union
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel, Field
 
 from lauren import (

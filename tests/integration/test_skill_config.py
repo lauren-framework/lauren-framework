@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import LaurenFactory, Path, Scope, controller, get, injectable, module

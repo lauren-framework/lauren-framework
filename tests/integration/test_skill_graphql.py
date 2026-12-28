@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import LaurenFactory, Json, controller, module, post

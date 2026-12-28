@@ -39,7 +39,8 @@ The `Content-Disposition` header becomes `inline; filename="logo.png"`.
 
 ### Overriding the MIME type
 
-`Response.file()` uses `mimetypes.guess_type()` automatically. Override it when the extension is absent or wrong:
+`Response.file()` uses `mimetypes.guess_type()` automatically; a compressed file such as `app.js.gz` gets the type of the
+compressed file (`application/gzip`). Override it when the extension is absent or wrong:
 
 <!-- docs-contract: fragment -->
 ```python

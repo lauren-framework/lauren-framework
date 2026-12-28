@@ -24,6 +24,9 @@ from __future__ import annotations
 import json
 from typing import Annotated, AsyncIterator, Literal, Union
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel, Field
 
 from lauren import (

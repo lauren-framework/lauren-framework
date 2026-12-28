@@ -84,6 +84,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `session["cart"].append(x)`. Call the new `session.mark_modified()` afterwards to save it. Other stores
   never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
   even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- A `filename*` in an upload must be in UTF-8 or ISO-8859-1, the charsets of RFC 5987; browsers send UTF-8. Any other is
+  answered like other malformed forms. Until now the client could name any codec of Python, and some, such as
+  `punycode`, take many times the CPU time.
 
 ### Fixed
 
@@ -117,6 +120,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   entries any more, and after a `ttl` all of its users were gone for everybody although they were connected. The
   heartbeat now gives up on a call after `ttl / 6` seconds and does not wait for the rest of the upkeep. When a client
   leaves, the store also has `ttl / 6` seconds, then the others are told and the removal is tried again later.
+- `StaticFilesModule` sent `app.js.gz`, requested by that name, as `text/javascript`, although its content is gzip. Such
+  files are now downloads with the type of the compressed file: `application/gzip` for `.gz` and `.tgz`,
+  `application/x-brotli` for `.br`, and so on. `Response.file` without `media_type=` guesses the same types. `.svgz` stays
+  `image/svg+xml`; `StaticFilesModule` now adds the `Content-Encoding: gzip` without which browsers do not show it. If you
+  link to `app.js.gz` and add the `Content-Encoding` in a middleware, link to `app.js` and use `precompressed=("gzip",)`
+  instead.
+- A `204` had `Content-Length: 0`, which RFC 9110 forbids. The header is gone. A `204` or `304` is also sent without the
+  body or stream that a handler gives it; the stream is closed without being read.
+- A handler or middleware that responds with a `1xx` status now gets a `ValueError`, and the client a `500`. Such a status
+  is never the final one, so the client went on waiting. `request.send_early_hints()` works as before.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ## [1.16.4] - 2026-12-28
 

@@ -22,6 +22,9 @@ from lauren import (
     post_construct,
 )
 from lauren.testing import TestClient
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 

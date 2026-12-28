@@ -9,7 +9,6 @@ import uuid
 from decimal import Decimal
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -20,6 +19,7 @@ from lauren import (
     post,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 class Color(enum.Enum):
@@ -172,6 +172,7 @@ class TestCollections:
 
 
 class TestPydantic:
+    @pytest.mark.pydantic
     def test_model(self, client):
         body = client.get("/serialize/model").json()
         assert body["id"] == 1
@@ -181,6 +182,7 @@ class TestPydantic:
         # Enum serialized to its value
         assert body["color"] == "red"
 
+    @pytest.mark.pydantic
     def test_list_of_models(self, client):
         body = client.get("/serialize/models").json()
         assert isinstance(body, list)

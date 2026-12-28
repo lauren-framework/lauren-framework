@@ -16,7 +16,6 @@ import json as _stdlib_json
 from typing import AsyncIterator
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -31,6 +30,7 @@ from lauren.exceptions import ForbiddenError
 from lauren.serialization import MsgspecEncoder, PydanticEncoder
 from lauren.sse import EventStream, ServerSentEvent
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +268,7 @@ class TestRealEncoders:
         assert r.status_code == 200
         assert _stdlib_json.loads(r.body) == {"encoder": "msgspec"}
 
+    @pytest.mark.pydantic
     def test_pydantic_route_encoder_honours_field_serializer(self):
         from pydantic import field_serializer
 

@@ -1063,7 +1063,8 @@ beyond the request. Manually constructed uploads should be closed explicitly
 
 Use application-generated storage names, never client filenames as paths.
 `safe_filename` is a convenience, not authorization. RFC 5987/2231 `filename*`
-is decoded and preferred over `filename`. Cookie-authenticated form routes
+is decoded and preferred over `filename`; a charset other than UTF-8 or ISO-8859-1
+is a malformed body. Cookie-authenticated form routes
 still need CSRF protection; form content types are browser-simple requests.
 
 Budgets and per-file byte limits answer 413; missing/wrong-kind fields,
@@ -7972,7 +7973,8 @@ or a `\` detour is judged like its `/` form); missing file → empty 404.
 - `immutable=r"\.[0-9a-f]{8,}\."` — a regex searched in the request path; matches get `public, max-age=31536000, immutable`.
 - `index` — the file a directory serves (`/`, `/docs/`); `/docs` redirects (308) to `/docs/` first; `None` serves no index.
 - `spa_fallback="index.html"` — a `GET` / `HEAD` that would be a 404 but asks for `text/html` (explicitly: `*/*` does not count) gets this file with `Cache-Control: no-cache`; API clients still get the 404. Off by default.
-- `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`.
+- `precompressed=("br", "gzip", "zstd")` (preference order) — `app.js.br` / `.gz` / `.zst` siblings are served as `app.js` with `Content-Encoding` when `Accept-Encoding` allows; every response carries `Vary: Accept-Encoding`, and each variant has its own `ETag`. A variant that is a symlink to a hidden dotfile is not used.
+- Compressed files requested by their own name are downloads: `app.js.gz` / `.tgz` → `application/gzip`, `.br` → `application/x-brotli`, no `Content-Encoding`. `.svgz` → `image/svg+xml` with `Content-Encoding: gzip`.
 - `follow_symlinks=False` — also refuse a symlink *inside* the tree (a link out of it is always a 403).
 - `cache=StaticFileCache(max_bytes=16 MiB, max_file_size=256 KiB, check_interval=1.0)` (from `lauren.static_files`) — keep small files in memory (LRU, per process and tree). A changed or deleted file is served as it was for at most `check_interval` seconds; `0` checks every request. `spa_fallback` deep links are answered from memory too (missing paths are remembered for `check_interval`, about 1 MB at most, outside `max_bytes`). Same headers, `304` and ranges. Off by default. With the `compression` middleware, cached files are also sent compressed: once per coding, kept inside `max_bytes`, at `zstd` 9 / `br` 8 / `gzip` 6 or your higher level (uncompressed when the cache is too small to keep them); weak `ETag`, no `Accept-Ranges`, while a `Range` request gets the uncompressed file.
 - `check_dir` — `True` raises `StartupError` (`reason="static_dir_missing"`, or `"static_fallback_missing"` for a missing `spa_fallback`) from `for_root`; `"warn"` (default) logs a warning; `False` skips the checks. Invalid `immutable` / `index` / `precompressed` / `check_dir` values raise `StartupError` (`reason="invalid_static_option"`).

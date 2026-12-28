@@ -19,6 +19,9 @@ _CRLF_CRLF = b"\r\n\r\n"
 _HEADER_TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 
+#: The charsets of RFC 5987. The client names one, and other codecs of Python can cost far more CPU time.
+_FILENAME_CHARSETS = frozenset({"utf-8", "iso-8859-1"})
+
 
 @dataclass
 class _Part:
@@ -112,12 +115,14 @@ def _extended_filename(parts: list[tuple[bool, str]]) -> str:
     if len(first) != 3 or not first[0]:
         raise _malformed("extended filename needs charset'language'value")
     charset, _, first_value = first
+    if charset.lower() not in _FILENAME_CHARSETS:
+        raise _malformed("extended filename charset must be UTF-8 or ISO-8859-1")
     try:
         chunks = [_percent_bytes(first_value)]
         for encoded, value in parts[1:]:
             chunks.append(_percent_bytes(value) if encoded else value.encode("ascii"))
         return b"".join(chunks).decode(charset)
-    except (UnicodeError, LookupError) as exc:
+    except UnicodeError as exc:
         raise _malformed("invalid extended filename encoding") from exc
 
 

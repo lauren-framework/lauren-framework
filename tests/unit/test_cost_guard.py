@@ -36,7 +36,7 @@ MAX_CALLS = {
     "item": (75, 13),  # 72, 10
     "create": (66, 16),  # 63, 13
     "guarded": (54, 12),  # 51, 9
-    "stream": (126, None),  # 117; 123 on Windows with 3.11
+    "stream": (126, None),  # 117; 123 on 3.11
 }
 
 #: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,

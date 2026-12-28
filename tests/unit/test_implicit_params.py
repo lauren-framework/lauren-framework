@@ -22,7 +22,6 @@ import inspect
 from typing import Optional
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -37,6 +36,7 @@ from lauren.extractors import (
     _is_pydantic_model_type,
     _SCALAR_TYPES,
 )
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -122,18 +122,21 @@ class TestIsImplicitQueryType:
 class TestIsPydanticModelType:
     """Unit tests for ``_is_pydantic_model_type``."""
 
+    @pytest.mark.pydantic
     def test_plain_model(self):
         class M(BaseModel):
             x: int
 
         assert _is_pydantic_model_type(M) is True
 
+    @pytest.mark.pydantic
     def test_optional_model(self):
         class M(BaseModel):
             x: int
 
         assert _is_pydantic_model_type(Optional[M]) is True
 
+    @pytest.mark.pydantic
     def test_union_model_none(self):
         class M(BaseModel):
             x: int
@@ -237,6 +240,7 @@ class TestImplicitQueryParamCompilation:
 class TestImplicitBodyParamCompilation:
     """Verify that Pydantic model params compile to source='json'."""
 
+    @pytest.mark.pydantic
     def test_model_compiles_to_json(self):
         class Payload(BaseModel):
             name: str
@@ -252,6 +256,7 @@ class TestImplicitBodyParamCompilation:
         assert exts["body"].source == "json"
         assert exts["body"].reads_body is True
 
+    @pytest.mark.pydantic
     def test_optional_model_compiles_to_json(self):
         class Payload(BaseModel):
             name: str
@@ -266,6 +271,7 @@ class TestImplicitBodyParamCompilation:
         assert exts["body"].source == "json"
         assert exts["body"].reads_body is True
 
+    @pytest.mark.pydantic
     def test_model_union_none_compiles_to_json(self):
         class Payload(BaseModel):
             name: str
@@ -283,6 +289,7 @@ class TestImplicitBodyParamCompilation:
 class TestMixedImplicitAndExplicit:
     """Verify mixed handler signatures compile correctly."""
 
+    @pytest.mark.pydantic
     def test_path_and_query_and_body(self):
         class Payload(BaseModel):
             title: str
