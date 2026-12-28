@@ -280,6 +280,8 @@ ones, raise it with `@post(..., max_body_size=)` or `LaurenFactory.create(..., m
       default `ValidationPolicy`. Only for a value that would need far more work than its size does lauren now ask
       Pydantic part by part. `detail.errors` of a refused one then lists what lauren found, at most `max_issues`
       entries. Beyond about 20 levels a very large one is refused with "the value is nested too deeply".
+      If a model with strict fields is part of the same type, lauren cannot ask for a part: then a value is refused
+      that way when it is large and nested deeper than about 10 levels, or fewer with many models in the union.
     - This release covers dataclasses, `TypedDict`s and `NamedTuple`s. For recursive unions that contain a Pydantic
       model or a dataclass from `pydantic.dataclasses`, or are part of one, put a discriminator on each of them
       (`Field(discriminator="kind")`) and limit how deeply a body may be nested.

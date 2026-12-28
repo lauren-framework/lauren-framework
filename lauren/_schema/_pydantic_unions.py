@@ -11,6 +11,7 @@ This costs more than one plain validation, so it is only done for values that wo
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from typing import Any
@@ -28,7 +29,7 @@ MOST = 500_000
 MOST_REPEATS = 20
 #: Decoded JSON for types with a strict part follows the rules of JSON (:mod:`lauren._json_rules`), which cannot be
 #: asked for a part of a value. It is validated in one go up to this, or this many reads of each part, and refused above.
-MOST_STRICT = 300_000
+MOST_STRICT = 2_000_000
 MOST_STRICT_REPEATS = 32
 
 #: Schemas around another one that reads the same value.
@@ -122,6 +123,7 @@ class PydanticUnions:
         self._ours = self._recursive()
         self._decide: dict[int, Any] = {}
         self._final: Any = None
+        self._plain: Any = None
 
     def _recursive(self) -> set[int]:
         """The unions of stdlib models that can meet themselves again further down, in two members or more."""
@@ -222,12 +224,12 @@ class PydanticUnions:
         """Whether one plain validation would read the parts of ``value`` far more than once."""
         return self._plan(value, stop=True) is None
 
-    def _plan(self, value: Any, *, stop: bool) -> list[tuple[Any, Any]] | None:
+    def _plan(
+        self, value: Any, *, stop: bool, most: int = SMALL, repeats: int = REPEATS
+    ) -> list[tuple[Any, Any]] | None:
         """The unions and the parts they have to decide, from the outside in. ``None``: it costs too much to finish."""
         level: dict[tuple[int, int], list[Any]] = {(id(self._root), id(value)): [self._root, value, 1]}
         work = size = 0
-        whole = self._strict and from_json.get()
-        most, repeats = (MOST_STRICT, MOST_STRICT_REPEATS) if whole else (SMALL, REPEATS)
         pairs: dict[tuple[int, int], tuple[Any, Any]] = {}
         while level:
             below: dict[tuple[int, int], list[Any]] = {}
@@ -260,7 +262,7 @@ class PydanticUnions:
     def validate(self, value: Any) -> Any:
         """What Pydantic makes of ``value``. Raises what it raises, though not with every issue."""
         if self._strict and from_json.get():
-            raise TooMuchWork
+            return self._whole(value)
         pairs = self._plan(value, stop=False) or []
         self._check_cost(value, pairs)
         chosen: dict[tuple[int, int], str | None] = {}
@@ -279,6 +281,27 @@ class PydanticUnions:
             return self._final.validate_python(value)
         finally:
             _CHOSEN.reset(token)
+
+    def _whole(self, value: Any) -> Any:
+        """As :func:`~lauren._json_rules.validate_decoded`, but without the list of errors: it can be endless."""
+        from pydantic import ValidationError
+
+        if self._plan(value, stop=True, most=MOST_STRICT, repeats=MOST_STRICT_REPEATS) is None:
+            raise TooMuchWork
+        if self._plain is None:
+            from pydantic_core import SchemaValidator
+
+            self._plain = SchemaValidator(self._root)
+        try:
+            text = json.dumps(value)
+        except (TypeError, ValueError, RecursionError):
+            return self._plain.validate_python(value)
+        try:
+            return self._plain.validate_json(text)
+        except ValidationError as exc:
+            if exc.error_count() > 1 or exc.errors()[0]["type"] != "json_invalid":
+                raise
+        return self._plain.validate_python(value)
 
     def _check_cost(self, value: Any, pairs: list[tuple[Any, Any]]) -> None:
         """Each decision reads all that is below the part again."""

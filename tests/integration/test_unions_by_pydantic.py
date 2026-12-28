@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import random
 from typing import Annotated, Any, Literal, NamedTuple, Union
@@ -314,6 +315,55 @@ class _Strict(TypedDict, total=False):
 class _Strict2(TypedDict, total=False):
     child: _Strict | _Strict2 | None
     b: int
+
+
+class _Strict3(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    when: datetime.date
+
+
+@dataclasses.dataclass
+class _Comment:
+    text: str
+    replies: list[_Comment | _Removed] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class _Removed:
+    reason: str
+    replies: list[_Comment | _Removed] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class _Post:
+    meta: _Strict3
+    comments: _Comment | _Removed
+
+
+def test_a_strict_model_beside_a_tree_does_not_refuse_an_ordinary_tree() -> None:
+    @controller("/")
+    class Posts:
+        @post("/")
+        async def add(self, items: Stream[_Post]) -> dict:
+            return {"dates": [str(item.meta.when) async for item in items]}
+
+    client = TestClient(LaurenFactory.create(module(controllers=[Posts])(type("App", (), {}))))
+    comment: dict[str, Any] = {"text": "x", "replies": []}
+    for _ in range(10):
+        comment = {"text": "x", "replies": [comment, *({"text": "y", "replies": []} for _ in range(16))]}
+    item: dict[str, Any] = {"meta": {"when": "2026-01-02"}, "comments": comment}
+
+    def send() -> Any:
+        return client.post(
+            "/", content=json.dumps(item).encode() + b"\n", headers={"content-type": "application/x-ndjson"}
+        )
+
+    response = send()
+    assert (response.status_code, response.json()) == (200, {"dates": ["2026-01-02"]})
+    comment["replies"][3]["text"] = 5
+    response = send()
+    assert response.status_code == 422
+    assert len(response.json()["error"]["detail"]["errors"]) <= 100  # not one for each way to read it
 
 
 def test_strict_types_by_the_rules_of_json_are_validated_whole_or_not_at_all() -> None:
