@@ -19,7 +19,10 @@ import secrets
 import threading
 from typing import Any, Callable, ClassVar, Protocol, runtime_checkable
 
+from .._failure_log import FailureLog
 from .._stores._memory import DEFAULT_MAX_ENTRIES, TTLMap
+from ._outage import decode_stored
+from ._serializer import JSONSessionSerializer, SessionSerializer
 from ._session import copy_data
 
 
@@ -52,8 +55,8 @@ class SessionStore(Protocol):
     def new_id(self) -> str: ...
 
 
-#: How long a store remembers that a session has ended. A request that loaded the session before
-#: and saves it later than this could bring it back.
+#: How long a request may run after it loaded a session and still save it. A store remembers that a
+#: session has ended for this long plus the lifetime of what such a request saves.
 ENDED_TTL = 86_400
 
 
@@ -75,6 +78,11 @@ class InMemorySessionStore:
     and load, nested ones too, so changing one in place does not change the
     stored session; other objects are shared.
 
+    A shared store or a cookie holds serialized data instead: a ``date`` is an
+    error there, a tuple comes back as a list. With ``strict=True`` this store
+    does the same, with the ``serializer`` of the ``SessionConfig``, so that
+    development and tests show it before production does.
+
     Multi-worker production swaps in a shared backend: pass any
     :class:`~lauren.stores.Store` (e.g. a Redis store) as
     ``SessionConfig(store=...)`` and it is adapted automatically.
@@ -89,19 +97,24 @@ class InMemorySessionStore:
         max_entries: int = DEFAULT_MAX_ENTRIES,
         sweep_interval: float = 60.0,
         clock: Callable[[], float] | None = None,
+        strict: bool = False,
     ) -> None:
-        self._entries: TTLMap[dict[str, Any]] = TTLMap(
+        #: Objects, or with ``strict`` what the serializer makes of them.
+        self._entries: TTLMap[dict[str, Any] | bytes] = TTLMap(
             max_entries=max_entries, sweep_interval=sweep_interval, clock=clock
         )
         #: Ended session -> the session its data moved to, or ``""``.
         self._ended: TTLMap[str] = TTLMap(max_entries=max_entries, sweep_interval=sweep_interval, clock=clock)
+        #: ``None``: not strict.
+        self._serializer: SessionSerializer | None = JSONSessionSerializer() if strict else None
+        self._failures = FailureLog()
         self._lock = threading.Lock()
 
     def new_id(self) -> str:
         return _new_id()
 
-    async def _end(self, session_id: str, successor: str) -> str | None:
-        """Note that the session has ended; see ``_SessionEngine``.
+    async def _end(self, session_id: str, successor: str, ttl: float | None) -> str | None:
+        """Note for ``ttl`` seconds that the session has ended; see ``_SessionEngine``.
 
         ``None``: noted now. Otherwise somebody else was first, and this is the successor they noted.
         """
@@ -111,7 +124,7 @@ class InMemorySessionStore:
             entry = self._ended.get(session_id, now)
             if entry is not None:
                 return entry[0]
-            self._ended.put(session_id, successor, now + ENDED_TTL, now)
+            self._ended.put(session_id, successor, None if ttl is None else now + ttl, now)
             return None
 
     async def _has_ended(self, session_id: str) -> bool:
@@ -124,13 +137,18 @@ class InMemorySessionStore:
             if entry is None:
                 return None
             self._entries.touch(session_id)
-            return copy_data(entry[0])
+            stored = entry[0]
+        if isinstance(stored, dict):
+            return copy_data(stored)
+        assert self._serializer is not None
+        return decode_stored(self._serializer, stored, self._failures)
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
+        stored = copy_data(data) if self._serializer is None else self._serializer.dumps(data)
         with self._lock:
             now = self._entries.clock()
             self._entries.maybe_sweep(now)
-            self._entries.put(session_id, copy_data(data), (now + max_age) if max_age else None, now)
+            self._entries.put(session_id, stored, (now + max_age) if max_age else None, now)
 
     async def delete(self, session_id: str) -> None:
         with self._lock:

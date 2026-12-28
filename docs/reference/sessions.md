@@ -38,3 +38,5 @@ the pluggable store Protocol, and the built-in backends.
 ## Errors
 
 ::: lauren.SessionConfigError
+
+::: lauren.SessionUnavailableError

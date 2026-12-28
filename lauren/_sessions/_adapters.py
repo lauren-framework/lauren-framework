@@ -13,11 +13,13 @@ import secrets
 import time
 from typing import Any, ClassVar
 
+from .._failure_log import FailureLog
 from .._stores._lock import Lock
 from .._stores._protocol import Store
+from ._outage import decode_stored
 from ._revocation import user_key
 from ._serializer import JSONSessionSerializer, SessionSerializer
-from ._store import ENDED_TTL
+from ._store import InMemorySessionStore
 
 
 def _namespaced(store: Store, namespace: str | None) -> Store:
@@ -69,6 +71,7 @@ class StoreSessionStore:
         self._serializer: SessionSerializer = (
             serializer if serializer is not None else JSONSessionSerializer()
         )
+        self._failures = FailureLog()
         # The object whose lifecycle (startup / aclose) this adapter depends on.
         self._lauren_backend = store
 
@@ -82,7 +85,7 @@ class StoreSessionStore:
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         raw = await self._store.get(session_id)
-        return None if raw is None else self._serializer.loads(raw)
+        return None if raw is None else decode_stored(self._serializer, raw, self._failures)
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
         write, ttl = _entry_ttl(max_age)
@@ -92,9 +95,9 @@ class StoreSessionStore:
     async def delete(self, session_id: str) -> None:
         await self._store.delete(session_id)
 
-    async def _end(self, session_id: str, successor: str) -> str | None:
+    async def _end(self, session_id: str, successor: str, ttl: float | None) -> str | None:
         """See ``InMemorySessionStore._end``."""
-        return await _end_once(self._store, f"ended:{session_id}", successor, ENDED_TTL)
+        return await _end_once(self._store, f"ended:{session_id}", successor, ttl)
 
     async def _has_ended(self, session_id: str) -> bool:
         return await self._store.exists(f"ended:{session_id}")
@@ -179,6 +182,8 @@ def adapt_session_store(store: Any, serializer: SessionSerializer | None) -> Any
     """Wrap a bare :class:`Store` in :class:`StoreSessionStore`; pass anything else through."""
     if _is_store(store) and not (hasattr(store, "load") and hasattr(store, "save")):
         return StoreSessionStore(store, serializer=serializer)
+    if isinstance(store, InMemorySessionStore) and store._serializer is not None and serializer is not None:
+        store._serializer = serializer  # ``strict=True``: as the other stores would do it
     return store
 
 

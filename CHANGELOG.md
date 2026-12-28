@@ -52,6 +52,10 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
   what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
   [caching guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/caching.md).
+- `InMemorySessionStore(strict=True)` treats session data like the shared stores and the cookie store: a `date` in the
+  session is an error, a tuple comes back as a list. Use it in development and tests to notice this before production.
+- When a session holds a value that JSON cannot store, the error names its place, such as `session['user']['born'] is a
+  date`. It does not show the value.
 
 ### Changed
 
@@ -162,6 +166,21 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   OpenAPI document, and in `Json[...]` with `ValidationPolicy(stdlib_models="enforce")`. All of them now follow the
   declaration, as in Pydantic. So a form or body that lacks a key its base class requires gets a 422 where it was
   accepted, and one that lacks only optional keys is accepted. `ReadOnly` of `typing_extensions` is known as well.
+- When the session or revocation store fails, routes that do not use the session answer as usual instead of with a `500`.
+  Every use of the session gives a `503` with the new `SessionUnavailableError` (`session_unavailable`), and so does a
+  change that cannot be saved. The cause is logged, at most once a minute. See "When a store fails" in
+  `docs/guides/sessions.md`.
+- A logout that ran while the store failed could be undone: another request of the same session wrote it back, and then
+  could not check whether it had ended. lauren now also looks for the note about an ended session when it loads one.
+  What apps notice, with a `Store` such as Redis:
+    - Each request with a valid session makes one more request to the store.
+    - The note (`ended:<id>`) is kept for a day longer than a session lasts, 15 days by default, instead of for one day.
+      Without `max_age` and `idle_timeout` it never expires, as the sessions themselves.
+    - While workers with an older version share the store, those do not look for the note.
+- With the cookie store and a revocation store, `regenerate_id()` no longer revokes the old cookie when the new one would
+  be too large to send.
+- A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
+  `500` until the stored session expired.
 
 ### Security
 
