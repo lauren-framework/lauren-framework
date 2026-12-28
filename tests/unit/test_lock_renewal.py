@@ -231,6 +231,40 @@ async def test_a_subclass_that_does_not_know_expire_if_equal_renews_with_its_own
     assert not lock.lost
 
 
+class Proxy:
+    """Passes everything on to another store, for example to count or to log."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_a_proxy_uses_the_atomic_renewal_of_the_store_behind_it() -> None:
+    store = CountingStore()
+    async with Lock(Proxy(store), "job", ttl=0.3, renew=True) as lock:  # type: ignore[arg-type]
+        await asyncio.sleep(0.2)
+    assert not lock.lost
+    assert store.calls["expire_if_equal"] >= 1 and store.calls["get"] == store.calls["expire"] == 0
+
+
+async def test_a_renewal_that_is_on_its_way_ends_with_the_block() -> None:
+    """It must neither delay the release nor extend the lease of the next holder."""
+    store = CountingStore()
+    store.hang = True
+    lock = Lock(store, "job", ttl=30, renew=True)
+    assert await lock.acquire()
+    lock._start_renewal()
+    renewal = lock._renewal
+    async with asyncio.timeout(5):
+        while not store.calls["expire_if_equal"]:
+            await asyncio.sleep(0)
+        assert await lock.release()
+    assert renewal is not None and renewal.cancelled() and not lock.lost
+    assert await Lock(store, "job", ttl=5).acquire()
+
+
 def test_renew_must_be_a_bool() -> None:
     with pytest.raises(TypeError, match="renew"):
         Lock(MemoryStore(max_entries=1), "x", ttl=1, renew=5)  # type: ignore[arg-type]

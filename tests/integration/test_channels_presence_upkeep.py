@@ -477,3 +477,69 @@ async def test_who_leaves_while_the_join_is_announced_again_disappears() -> None
             assert await screen.names() == ["ann", "bob"]
             await cluster.clock.advance(TTL / 3)
             assert await screen.names() == ["ann"]
+
+
+async def test_a_user_whose_registration_arrived_although_it_failed_is_no_ghost() -> None:
+    """The store has the entry, but its answer was lost, so the application was told that it failed."""
+    async with running() as cluster, cluster.connect(0, "ann:t2"):
+        hub = cluster.hubs[0]
+        (ann,) = hub.local_members("t2")
+        await hub.join(ann, "t1")
+        track = InMemoryPresenceStore.track
+
+        async def lose_the_answer(entry: Any, ttl: float) -> None:
+            await track(cluster.store, entry, ttl)
+            raise ConnectionError("the answer was lost")
+
+        cluster.store.track = lose_the_answer  # type: ignore[method-assign]
+        with pytest.raises(ConnectionError):
+            await hub.presence.track(ann, "t1", key="ann")
+        del cluster.store.track
+        assert await cluster.listed("t1") == {"ann"}
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == set()
+        assert await cluster.listed("t2") == {"ann"}
+
+
+async def test_who_leaves_while_others_are_registered_again_stays_away(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The store was restarted; the worker registers its users one after the other, and one leaves meanwhile."""
+    async with running() as cluster, cluster.connect(0, "ann:t1"), cluster.connect(0, "bob:t1"):
+        presence = cluster.hubs[0].presence
+        users = {member.presence["t1"].key: member for member in cluster.hubs[0]._connections.values()}
+        cluster.store._nodes.clear()
+        cluster.store._topics.clear()
+        left = False
+
+        async def trouble(operation: str, *arguments: str) -> None:
+            nonlocal left
+            if operation == "track" and not left:
+                left = True
+                await presence.untrack(users["bob"].ws, "t1")
+
+        cluster.store.trouble = trouble
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert left and await cluster.listed("t1") == {"ann"}
+        assert [record.getMessage() for record in caplog.records if "upkeep" in record.getMessage()] == []
+
+
+async def test_a_join_that_was_replaced_before_it_was_announced_is_not_announced() -> None:
+    """Nobody would ever announce that it left."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, link = Screen(cluster, ann), cluster.links[0]
+        async with cluster.connect(0, "bob:t2"):
+            hub = cluster.hubs[0]
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            link.down = True
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            link.down = False
+            await hub.presence.update(bob, "t1", meta={"new": True})
+            refs = dict(screen.shown)
+            await cluster.clock.advance(TTL / 3)
+            assert not hub.presence._unsent
+            assert await screen.names() == ["ann", "bob"], refs
+        assert await screen.names() == ["ann"]

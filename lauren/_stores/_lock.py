@@ -169,8 +169,7 @@ class Lock:
     async def _renew_lease(self) -> None:
         token = self._token
         started = time.monotonic()
-        if token is None:
-            return
+        assert token is not None  # ``release()`` cancels this before it can start
         # Past the deadline another worker may have had the lock, even if the key looks free.
         if started < self._deadline:
             try:

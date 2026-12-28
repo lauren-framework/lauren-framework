@@ -203,8 +203,7 @@ class HmacScheme:
 
         Everything else in the message has a fixed length, so this leaves one way to split it.
         """
-        if self._id_border is None:
-            return
+        assert self._id_border is not None  # there is no ``id_header`` without a signed id
         text, first = self._id_border
         value = message_id.encode("latin-1")
         if (value + text).find(text) != len(value) if first else (text + value).rfind(text) != 0:

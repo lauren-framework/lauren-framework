@@ -591,6 +591,22 @@ def test_a_stored_session_that_cannot_be_decoded_is_replaced(
         assert client.get("/s/").json() == {"user_id": "u1", "new": False}
 
 
+@pytest.mark.parametrize("revocable", [False, True])
+@pytest.mark.parametrize("error", GARBAGE)
+def test_a_cookie_that_cannot_be_decoded_is_replaced(error: Any, revocable: bool) -> None:
+    """Its signature is right, for example after the application changed its serializer."""
+    serializer = Serializer()
+    revocation = {"revocation_store": InMemoryRevocationStore()} if revocable else {}
+    client, _ = build(store=SignedCookieSessionStore(), serializer=serializer, **revocation)
+    with client:
+        client.post("/s/login")
+        serializer.fail = error
+        assert client.get("/s/").json() == {"user_id": None, "new": True}
+        serializer.fail = None
+        assert client.post("/s/login").status_code == 200
+        assert client.get("/s/").json() == {"user_id": "u1", "new": False}
+
+
 @pytest.mark.parametrize("raw", [b"[]", b"1", b"null", b"\xff", b"{"])
 async def test_a_payload_that_is_no_session_is_no_session(raw: bytes) -> None:
     backend = MemoryStore(max_entries=10)
