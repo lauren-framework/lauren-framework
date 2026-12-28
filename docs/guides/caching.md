@@ -411,7 +411,10 @@ with TestClient(LaurenFactory.create(AccountModule)) as client:
 ```
 
 A cached route behind a guard (of the route, its controller, its module or the whole app) that has none of `key=`,
-`vary` on `cookie` / `authorization` and `allow_authenticated=True` logs a startup warning.
+`vary` on a header with credentials (`Cookie`, `Authorization`, `X-API-Key`, `API-Key`, `X-Auth-Token`,
+`X-Access-Token`) and `allow_authenticated=True` logs a startup warning. Lauren cannot know which header a guard reads,
+what `key=` returns, or whether a middleware does the login instead, so no warning does not mean that the entries are
+kept apart.
 
 ---
 

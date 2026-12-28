@@ -106,8 +106,9 @@ with TestClient(LaurenFactory.create(SkillShopModule)) as client:
   that were *returned*, non-streamed bodies without `Set-Cookie`, without
   `Cache-Control: private|no-store|no-cache`, with `Vary` covered by `vary=`.
   Guards run before the lookup, but everybody a guard admits shares one entry: a
-  guarded route needs `key=`, or `allow_authenticated=True` when the response is the
-  same for every caller. Without either, startup logs a warning.
+  guarded route needs `key=`, `vary=` on the header the guard reads (`X-API-Key`), or
+  `allow_authenticated=True` when the response is the same for every caller. Without
+  one of them, startup logs a warning.
 - Without `type=`, a cache hit is JSON data (`dict`) while a miss returns the
   factory's object — pass `type=Model` (or `cache.typed(Model)`) for models.
 - A `stale_ttl` refresh runs in the background, possibly after the request:

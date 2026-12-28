@@ -29,7 +29,8 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
 - A startup warning for a `@cache_response` route behind a guard that has no `key=`. The cache does not know whom the
   guard let in, so with a guard that reads a cookie or an API key, one user's response is sent to all of them. Pass
-  `key=`, or `allow_authenticated=True` if the response is the same for every caller; both silence the warning.
+  `key=`, or `allow_authenticated=True` if the response is the same for every caller; both silence the warning, as does
+  `vary` on a header with credentials, such as `X-API-Key`.
 - Three guides for setups that surprise: global middlewares such as `trusted_hosts`, `rate_limit` and `cors` do not run
   for mounted apps (`docs/guides/proxy-and-static-files.md`), a CDN in front of nginx makes `https` look like `http`
   (`docs/guides/urls-and-proxies.md`), and cached routes behind a guard (`docs/guides/caching.md`).

@@ -540,6 +540,12 @@ class _Plans:
     async def vary(self) -> dict:
         return {}  # pragma: no cover
 
+    @get("/api-key")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5, vary=("X-API-Key",))
+    async def api_key(self) -> dict:
+        return {}  # pragma: no cover
+
     @get("/declared")
     @use_guards(AdminOnly)
     @cache_response(ttl=5, allow_authenticated=True)

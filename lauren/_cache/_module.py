@@ -26,7 +26,7 @@ from ..decorators import module
 from ..exceptions import DecoratorUsageError, StartupError
 from ..logging import Logger
 from ._codec import CacheCodec, JsonCacheCodec
-from ._idempotency import IdempotencyInterceptor
+from ._idempotency import CREDENTIAL_HEADERS, IdempotencyInterceptor
 from ._policy import CACHE_RESPONSE_META, IDEMPOTENT_META, CachePolicy, IdempotencyPolicy
 from ._response import ResponseCacheInterceptor
 from ._service import Cache
@@ -226,7 +226,11 @@ def compile_cache_routes(
             reads_session = any(ext.source == "session" for ext in ch.extractions)
             if reads_session and not policy.per_caller:
                 shared_unkeyed.append(f"{method} {path}")
-            elif (ch.guards or global_guards) and not (policy.per_caller or policy.allow_authenticated):
+            elif (ch.guards or global_guards) and not (
+                policy.per_caller
+                or policy.allow_authenticated
+                or any(name in policy.vary for name in CREDENTIAL_HEADERS)
+            ):
                 guarded_unkeyed.append(f"{method} {path}")
         if idem is not None:
             idempotent[ch.handler_fn] = idem
