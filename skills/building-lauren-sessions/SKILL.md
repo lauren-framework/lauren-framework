@@ -186,6 +186,9 @@ await run_session_store_contract(lambda: store, advance=asyncio.sleep)
 
 ## Key points
 
+- **Store plain JSON data with string keys.** The default in-memory store keeps any
+  object, every other store fails on a `date` and turns tuples into lists. Use
+  `InMemorySessionStore(strict=True)` in development and tests to notice.
 - **A failing store is a 503, not a logout.** Every use of the session raises
   `SessionUnavailableError`; routes that do not use it answer as usual. Never
   catch it to treat the visitor as anonymous.

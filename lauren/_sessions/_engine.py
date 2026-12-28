@@ -43,7 +43,7 @@ from ._config import ResolvedSessionConfig
 from ._outage import UnavailableSession, is_outage, unavailable
 from ._revocation import own_cutoffs, user_key
 from ._session import Session
-from ._store import ENDED_TTL
+from ._store import ENDED_TTL, InMemorySessionStore
 
 #: The state slot the engine fills (``request.state.session``). Declared with
 #: ``@provides_state`` so a ``StateKey("session", require_provider=True)``
@@ -139,7 +139,7 @@ class _SessionEngine:
         self.user_id_key = resolved.user_id_key
         self._named: set[str] = set()
         self._failures = FailureLog(logger)
-        if isinstance(self.store, StoreSessionStore):
+        if isinstance(self.store, (StoreSessionStore, InMemorySessionStore)):
             self.store._failures = self._failures
 
     # -- middleware entry point ---------------------------------------

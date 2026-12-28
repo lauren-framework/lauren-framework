@@ -155,9 +155,30 @@ The default: process-local and **bounded**. Sessions expire after `max_age`
 (checked on load and swept proactively, so a session written once and never
 revisited — an anonymous visitor, a bot — does not linger), and at most
 `max_entries` (default 100 000) are kept, least recently used dropped first.
-`InMemorySessionStore(max_entries=..., sweep_interval=60.0, clock=None)`; the
+`InMemorySessionStore(max_entries=..., sweep_interval=60.0, clock=None, strict=False)`; the
 `clock` exists for tests. Fine for development and single-worker deployments —
 **not** for multi-worker production (each worker has its own map).
+
+It keeps your objects as they are. Every other store **serializes** the session, so some code works
+only until you change the store. With `strict=True` the in-memory store serializes too, and you
+notice in development and tests:
+
+| Value in the session | Default | `strict=True`, a shared store or the cookie store |
+|---|---|---|
+| `date`, `set`, `bytes`, your own object | Kept | `TypeError` that names the place, so a `500` |
+| Dict with keys of different types, such as `1` and `"a"` | Kept | `TypeError` that names the place, so a `500` |
+| `(1, 2)` | A tuple | A list |
+| `{1: "a"}` | Key `1` | Key `"1"` |
+| Order of dict keys | Kept | Sorted |
+
+```python
+from lauren import InMemorySessionStore, SessionConfig
+
+sessions = SessionConfig(secret="…", store=InMemorySessionStore(strict=True))
+```
+
+The table is for the default JSON serializer. With a `serializer` of your own in the
+`SessionConfig`, `strict=True` uses that one.
 
 ### `SignedCookieSessionStore`
 

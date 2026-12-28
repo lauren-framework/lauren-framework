@@ -19,6 +19,7 @@ from .._stores._protocol import Store
 from ._outage import decode_stored
 from ._revocation import user_key
 from ._serializer import JSONSessionSerializer, SessionSerializer
+from ._store import InMemorySessionStore
 
 
 def _namespaced(store: Store, namespace: str | None) -> Store:
@@ -181,6 +182,8 @@ def adapt_session_store(store: Any, serializer: SessionSerializer | None) -> Any
     """Wrap a bare :class:`Store` in :class:`StoreSessionStore`; pass anything else through."""
     if _is_store(store) and not (hasattr(store, "load") and hasattr(store, "save")):
         return StoreSessionStore(store, serializer=serializer)
+    if isinstance(store, InMemorySessionStore) and store._serializer is not None and serializer is not None:
+        store._serializer = serializer  # ``strict=True``: as the other stores would do it
     return store
 
 

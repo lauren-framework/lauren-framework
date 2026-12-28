@@ -103,6 +103,7 @@ class OwnRevocations:
 
 KINDS: dict[str, Callable[[Failures], dict[str, Any]]] = {
     "memory": lambda f: {"store": failing(InMemorySessionStore(), f, SESSIONS)},
+    "strict": lambda f: {"store": failing(InMemorySessionStore(strict=True), f, SESSIONS)},
     "store": lambda f: {"store": shared(f)},
     "store-revocable": lambda f: {"store": shared(f), "revocation_store": shared(f)},
     "cookie-memory": lambda f: {
