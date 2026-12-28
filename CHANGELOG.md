@@ -41,9 +41,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   deletion, ids and parallel use.
 - `session.mark_modified()` saves the session after a change the session cannot notice, such as
   `session["cart"].append(x)`.
-- `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
-  subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
-  that appends and publishes.
 - The contract suite for a `Store` has four new checks: `counter_range`, `counter_format`, `long_ttl` and `value_types`.
   If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
   what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
@@ -66,6 +63,11 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   that shuts down saves them in a store of `StoresModule`, and the worker they reach next continues from there. Events
   sent in between come from the history of the topics, which every room needs. After a crash, clients still get a new
   connection.
+- `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
+  subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
+  that appends and publishes. `history_live` now also checks that a node gets its own retained messages back, with their
+  `headers`. `broadcast()` waits for them, because they tell it the place of the message among the others. Without them
+  the first broadcast on a topic with history takes 5 seconds, and clients that reconnect may get messages twice.
 
 ### Changed
 
@@ -124,22 +126,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
-- **An event stream could lose a message without a `channels.gap`.** You are affected if you use `history=` with several
-  workers. When two workers published on a topic at the same moment, a client could get the second message first. If it
-  lost its connection right then, it resumed after the second one and never got the first. Clients of all workers now get
-  the messages of such a topic in the order of the history. What apps notice:
-    - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
-      when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
-      in the history.
-    - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
-      may be missing. A client that reconnects before that gets everything since the last message whose place was known,
-      so some messages may arrive twice.
-- **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
-  pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
-  clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
-  to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
-  works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
-  after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
 - **A presence store that did not answer stopped the heartbeat.** You are affected if a call to your `PresenceStore`
   can hang, for example on a connection without a timeout. One such call was enough: the worker did not renew its
   entries any more, and after a `ttl` all of its users were gone for everybody although they were connected. The
@@ -210,6 +196,31 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   stays; until now it was told that the logout had worked. Responses stored before the upgrade are replayed as before.
   While workers with 1.16 and 1.17 share a store, a retry deletes the cookie only if both requests reach a worker with
   1.17.
+- **An event stream could lose a message without a `channels.gap`.** You are affected if you use `history=` with several
+  workers. When two workers published on a topic at the same moment, a client could get the second message first. If it
+  lost its connection right then, it resumed after the second one and never got the first. Clients of all workers now get
+  the messages of such a topic in the order of the history. What apps notice:
+    - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
+      when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
+      in the history. When a subscription that used to work delivers nothing at all for 30 seconds after that, the
+      worker subscribes again.
+    - A message whose `broadcast()` raised or was cancelled, but which was published all the same, now reaches the
+      clients of this worker too. Only those of the other workers got it.
+    - When the caller of `broadcast()` is cancelled, the backend has 5 more seconds to take the message. At most 1000
+      such messages are waited for at a time.
+    - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
+      may be missing. A client that reconnects before that gets everything since the last message whose place was known,
+      so some messages may arrive twice.
+- **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
+  pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
+  clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
+  to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
+  works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
+  after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
+  The news is sent in parts of 100 users.
+- **A user who came back could be missing from the list of a room.** You are affected if your presence store fails at
+  times. When it had refused to remove a user, and the user was tracked again on the same connection just when the
+  removal was tried again, the new entry could be removed.
 
 ### Security
 

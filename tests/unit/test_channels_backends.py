@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -110,6 +111,28 @@ async def test_contract_suite_catches_a_broken_backend(backend: type[InMemoryPub
 
 
 # -- bounds --------------------------------------------------------------------
+
+
+class _HistoryWithoutHeaders(InMemoryPubSub):
+    async def publish_retained(self, message: ChannelMessage, history: HistoryConfig) -> str:
+        return await super().publish_retained(replace(message, headers={}), history)
+
+
+class _HistoryWithoutOwn(InMemoryPubSub):
+    """Skips own messages, as if the hub had delivered them already."""
+
+    def subscribe(self, *topics: str, patterns: Any = ()) -> Any:
+        subscription, offer = super().subscribe(*topics, patterns=patterns), None
+        offer = subscription._offer
+        subscription._offer = lambda m: None if m.origin_node == self.node_id else offer(m)  # type: ignore[method-assign]
+        return subscription
+
+
+@pytest.mark.parametrize("backend", [_HistoryWithoutHeaders, _HistoryWithoutOwn])
+async def test_history_needs_own_messages_with_their_headers(backend: type[InMemoryPubSub]) -> None:
+    """The hub waits for them: without, every broadcast on such a topic would time out."""
+    with pytest.raises(AssertionError):
+        await run_pubsub_contract(backend.cluster, checks=["history_live"], settle=0.1)
 
 
 async def test_a_subscription_that_is_not_read_keeps_only_its_buffer() -> None:

@@ -7037,7 +7037,8 @@ Startup errors (`StartupError`, `detail["reason"]`): `channels_config`,
 - Topics with `history=` give SSE events an `id`; `last_event_id` replays what was
   missed or yields one `channels.gap` event (`{"topic"}`). A live stream gets it too after the
   backend subscription was lost.
-- `broadcast` raises when the backend is unreachable; local members may have the message.
+- `broadcast` raises when the backend is unreachable; local members may have the message. There is
+  no time limit for the backend: set one on its client.
 
 ### Presence
 
@@ -7055,7 +7056,8 @@ seconds. Document the events with
 `PubSub` is a protocol: `node_id`, `start()`, `close()`, `publish(message) -> id`,
 `subscribe(*topics, patterns=()) -> Subscription`. `HistoryPubSub` adds
 `publish_retained(message, history)` and `replay(topic, after) -> HistoryReplay`; it must
-append and publish atomically, so that subscriptions get the order of the history.
+append and publish atomically, so that subscriptions get the order of the history, and
+return the node's own messages with their `headers`.
 `ChannelMessage.to_wire()` / `from_wire(raw)` is the shared wire format. A presence
 store implements `PresenceStore` (`track`, `untrack`, `list`, `touch_node`, `expire`).
 `InMemoryPubSub.cluster(n)` returns `n` linked nodes, to test several workers in one
