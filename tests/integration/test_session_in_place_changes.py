@@ -85,8 +85,83 @@ def test_a_change_in_place_is_not_saved_and_logged_once(
         c.post("/s/act")
         assert c.get("/s/").json()["cart"] == ["apple"]
     (message,) = warnings(caplog)
-    assert "session['cart'] = session['cart']" in message
+    assert "'cart'" in message and "session.mark_modified()" in message
     assert "secret-item" not in message
+
+
+@pytest.mark.parametrize("make", STORES.values(), ids=STORES)
+def test_mark_modified_saves_a_change_in_place(
+    make: Callable[[], Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    def act(session: Session) -> None:
+        session["cart"].append("pear")
+        session.mark_modified()
+        assert session.is_modified
+        session["user"]["tags"].append("later")
+
+    with client(make(), act) as c:
+        c.post("/s/start")
+        c.post("/s/act")
+        assert c.get("/s/").json()["cart"] == ["apple", "pear"]
+        assert c.get("/s/").json()["user"] == {"tags": ["later"]}
+    assert warnings(caplog) == []
+
+
+class Recording(InMemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.saved: list[dict[str, Any]] = []
+
+    async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
+        self.saved.append(data)
+        await super().save(session_id, data, max_age=max_age)
+
+
+def test_mark_modified_saves_a_change_inside_an_object_of_your_own() -> None:
+    class Basket:
+        def __init__(self) -> None:
+            self.items: list[str] = []
+
+    def act(session: Session) -> None:
+        if "basket" not in session:
+            session["basket"] = Basket()
+        else:
+            session["basket"].items.append("pear")
+            session.mark_modified()
+
+    store = Recording()
+    with client(store, act) as c:
+        c.post("/s/act")
+        c.post("/s/act")
+    assert len(store.saved) == 2
+    assert store.saved[1]["basket"].items == ["pear"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_mark_modified_does_not_bring_back_a_destroyed_session(order: int) -> None:
+    def act(session: Session) -> None:
+        for step in (Session.invalidate, Session.mark_modified)[::order]:
+            step(session)
+
+    store = Recording()
+    with client(store, act) as c:
+        c.post("/s/start")
+        response = c.post("/s/act")
+        assert "Max-Age=0" in response.headers["set-cookie"]
+        assert c.get("/s/").status_code == 500  # no "cart" any more
+    assert len(store.saved) == 1
+
+
+def test_mark_modified_starts_an_empty_session_in_a_server_side_store() -> None:
+    store = Recording()
+    with client(store, Session.mark_modified) as c:
+        assert "set-cookie" in c.post("/s/act").headers
+    assert store.saved == [{}]
+
+
+def test_mark_modified_sends_no_cookie_for_a_new_empty_session_in_the_cookie_store() -> None:
+    with client(SignedCookieSessionStore(), Session.mark_modified) as c:
+        assert "set-cookie" not in c.post("/s/act").headers
 
 
 def test_every_changed_key_is_named(caplog: pytest.LogCaptureFixture) -> None:
@@ -176,7 +251,7 @@ def test_a_key_that_is_not_a_string(caplog: pytest.LogCaptureFixture) -> None:
 
     with client(InMemorySessionStore(), act) as c:
         assert [c.post("/s/act").status_code for _ in range(2)] == [200, 200]
-    assert "session[1] = session[1]" in warnings(caplog)[0]
+    assert "value 1 was" in warnings(caplog)[0]
 
 
 def test_names_from_a_client_cannot_fill_the_log(caplog: pytest.LogCaptureFixture) -> None:

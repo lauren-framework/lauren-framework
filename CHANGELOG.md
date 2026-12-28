@@ -39,6 +39,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
   `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
   deletion, ids and parallel use.
+- `session.mark_modified()` saves the session after a change the session cannot notice, such as
+  `session["cart"].append(x)`.
 
 ### Changed
 
@@ -67,10 +69,6 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
     - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
       at 00:00 UTC.
-- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
-  `session["cart"].append(x)`. Assign the value afterwards to save it: `session["cart"] = session["cart"]`. Other stores
-  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
-  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
 - With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
 - Every request takes about 1.7 to 3.4 µs less: about a fifth for a small JSON route, a 404 or a small JSON body. The
   request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
@@ -79,6 +77,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Path, query, header and cookie parameters reach the handler sooner: a request with four query parameters takes about
   a sixth less time, one with five parameters from all four places about the same. Values and error responses are
   unchanged.
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Call the new `session.mark_modified()` afterwards to save it. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
 
 ### Fixed
 

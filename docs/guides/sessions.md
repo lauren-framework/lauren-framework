@@ -96,6 +96,7 @@ It also carries identity and lifecycle:
 | `session.id` | Opaque server-side id (`""` for the cookie store before first save). |
 | `session.is_new` | `True` when no valid session cookie was presented. |
 | `session.is_modified` | `True` after any mutation, regeneration, or invalidation. |
+| `session.mark_modified()` | Save the session, for a value you [changed in place](#pay-for-what-you-touch-persistence). |
 | `session.is_invalidated` | `True` after `invalidate()`. |
 | `session.regenerate_id()` | Issue a fresh id, keeping the data — see [Login / logout](#login-logout-and-session-fixation). |
 | `session.invalidate()` | Clear the session, delete the server row, expire the cookie. |
@@ -114,16 +115,21 @@ async def whoami(self, session: Session) -> dict:
 ```
 
 Changing a value **in place** does not count as a modification, so it is lost, whatever the store.
-Assign the value again to save it:
+Call `mark_modified()` to save it:
 
 <!-- docs-contract: fragment -->
 ```python
-session["cart"].append(item)          # not saved on its own
-session["cart"] = session["cart"]     # saved
+session["cart"].append(item)     # not saved on its own
+session.mark_modified()          # saved
 ```
 
 When a request loses such a change, lauren logs a warning, once per name. It names the key, never the
-value. It notices changes in plain dicts, lists, tuples and sets, not in your own objects.
+value. It notices changes in plain dicts, lists, tuples and sets, not in your own objects;
+`mark_modified()` saves those too. Assigning the value again (`session["cart"] = session["cart"]`) also works.
+
+`mark_modified()` does nothing after `invalidate()`. On a new, empty session, a server-side store
+saves it and the visitor gets a cookie; the cookie store sends none until there is data.
+
 With `rolling=True` every request saves the session, so nothing is lost.
 
 ---
@@ -399,6 +405,11 @@ the `RevocationStore` Protocol and [test it](#testing-a-store-of-your-own). Revo
 `idle_timeout`) so entries can self-prune — `SessionConfigError` at startup
 otherwise.
 
+**Several workers need synchronised clocks** (NTP or chrony, which most servers run already). The cutoff is
+the time of the worker that calls `revoke_user()`, and a session carries the time of the worker that started
+it. If that worker's clock was 5 seconds ahead, a session it started less than 5 seconds before the call counts
+as newer and stays valid. The end of a cookie's lifetime is compared in the same way.
+
 !!! note "Cost"
     Revocation trades a little of the cookie store's statelessness for true
     logout: each authenticated request does one small deny-list / cutoff lookup.
@@ -575,5 +586,5 @@ the session and populates `request.state.user`.
 - **A bundled Redis backend** — Lauren core has no third-party runtime deps; the
   Redis store above is a recipe, and any Redis implementation of the
   [`Store`](caching.md) protocol works as a session store too.
-- **WebSocket session writes** — a gateway may read the session off the upgrade
-  cookie, but there is no response frame to attach a `Set-Cookie` to.
+- **Sessions in WebSocket gateways** — sessions are loaded and saved for HTTP requests only, and a
+  WebSocket has no response to attach a `Set-Cookie` to. A gateway cannot inject `Session`.

@@ -72,7 +72,7 @@ new-with-content, modified, regenerated, invalidated, or (under `rolling=True`)
 refreshed. A pure read costs no store write and no `Set-Cookie`.
 
 Changing a value in place is not a modification: `session["cart"].append(x)` alone is lost,
-and a warning is logged. Assign the value afterwards: `session["cart"] = session["cart"]`.
+and a warning is logged. Call `session.mark_modified()` afterwards.
 
 ## Choose a store
 
