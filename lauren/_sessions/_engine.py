@@ -372,7 +372,7 @@ class _SessionEngine:
 
         The logout before may have ended that session, but failed at the one its data moved to.
         """
-        if inbound.valid or not inbound.presented or not (session.is_invalidated or session._cleared):
+        if inbound.valid or not inbound.presented or not (session.is_invalidated or session._clear_called):
             return
         if not self.client_side:
             if hasattr(self.store, "_end"):
@@ -385,7 +385,7 @@ class _SessionEngine:
         try:
             return await self._write_row(session, inbound)
         except SessionUnavailableError:
-            if session.is_modified or session._cleared:
+            if session.is_modified:
                 raise
             return False, None  # only its lifetime was to be renewed, so the cookie's is not either
 
@@ -517,7 +517,7 @@ class _SessionEngine:
         # So does a logout that empties the session or takes the user out of it, but not an anonymous
         # session that loses its last key (a flash message that was shown): a login running at the
         # same time goes on with that lineage.
-        emptied = (session.is_modified or session._cleared) and not session
+        emptied = session.is_modified and not session
         left = inbound.valid and self._left(session, inbound)
         rotate = session._regenerated or left
         jti = _token() if rotate or original is None else original

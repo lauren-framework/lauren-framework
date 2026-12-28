@@ -73,6 +73,7 @@ class UnavailableSession(Session):
     _invalidated = property(_refuse, _refuse)  # type: ignore[assignment]
     _regenerated = property(_refuse, _refuse)  # type: ignore[assignment]
     _cleared = property(_refuse, _refuse)  # type: ignore[assignment]
+    _clear_called = property(_refuse, _refuse)  # type: ignore[assignment]
     _started_at = property(_refuse, _refuse)  # type: ignore[assignment]
     _new_id_factory = property(_refuse, _refuse)  # type: ignore[assignment]
 
