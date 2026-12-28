@@ -31,6 +31,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
+from .._validation import is_typeddict
 from ._issues import (
     MISSING,
     ValidationFailed,
@@ -1363,7 +1364,7 @@ class UnionNode(Node):
 class DiscriminatedNode(Node):
     """``Discriminated[A | B, "kind"]``: the tag picks the variant, variant issues nest under the tag."""
 
-    __slots__ = ("key", "variants", "classes", "strip_key", "_expected")
+    __slots__ = ("key", "variants", "classes", "strip_key", "_expected", "_typed_dicts")
     KIND = "discriminated"
 
     def __init__(
@@ -1377,6 +1378,8 @@ class DiscriminatedNode(Node):
         #: key is removed before validating them so ``extra="forbid"`` holds.
         self.strip_key = strip_key
         self._expected = ", ".join(repr(t) for t in variants)
+        #: ``isinstance(value, SomeTypedDict)`` raises.
+        self._typed_dicts = frozenset(tag for tag, cls in classes.items() if is_typeddict(cls))
         self.explicit = any(n.explicit for n in variants.values())
 
     def validate(self, value: Any) -> Any:
@@ -1426,16 +1429,27 @@ class DiscriminatedNode(Node):
         return verdicts.keep(known, value, result, None, start)
 
     def project(self, value: Any) -> Any:
-        for tag, cls in self.classes.items():
-            if isinstance(value, cls):
-                out = self.variants[tag].project(value)
-                if isinstance(out, dict) and tag in self.strip_key:
-                    out = {self.key: tag, **out}
-                return out
-        return to_builtins(value)
+        tag = self.tag_of(value)
+        if tag is None:
+            return to_builtins(value)
+        out = self.variants[tag].project(value)
+        if isinstance(out, dict) and tag in self.strip_key:
+            out = {self.key: tag, **out}
+        return out
 
     def is_instance(self, value: Any) -> bool:
-        return any(isinstance(value, cls) for cls in self.classes.values())
+        return self.tag_of(value) is not None
+
+    def tag_of(self, value: Any) -> str | None:
+        """The tag of the variant that ``value`` is an instance of; a ``TypedDict`` is known by its tag only."""
+        if isinstance(value, Mapping):
+            tag = str(value.get(self.key))
+            if tag in self._typed_dicts:
+                return tag
+        for tag, cls in self.classes.items():
+            if tag not in self._typed_dicts and isinstance(value, cls):
+                return tag
+        return None
 
     def schema(self, ctx: Any) -> dict[str, Any]:
         one_of = []

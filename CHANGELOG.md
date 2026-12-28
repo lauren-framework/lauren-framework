@@ -250,6 +250,10 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   query, header, cookie, path and form parameters were affected; with `stdlib_models="enforce"` or
   `response_validation="filter"` or `"strict"` also `Json[...]`, `Stream[...]` and return types. Such types now work
   like the same type with other metadata.
+- With `response_validation="filter"` or `"strict"`, a list, string or number where a `TypedDict` is declared was
+  reported as an internal `TypeError`. It is now a `response_validation_error` with the place in the log, like for other
+  models. In a union, a member that takes the value is used, such as the list in `A | B | list[int]`. Responses with
+  `Discriminated` unions of `TypedDict`s always failed with a 500; they now work.
 
 ## [1.16.5] - 2026-12-28
 
