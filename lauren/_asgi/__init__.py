@@ -3212,6 +3212,8 @@ class LaurenApp:
                             # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
                             # runs under a cancel scope (routes without either skip this).
                             chain = functools.partial(_lifetime.run, run_handler)
+                        if compiled.middleware_chain:
+                            req.state  # as for the global ones below
                         # Controller → route middlewares; the global ones already wrap
                         # _route_and_run. They resolve within the controller's module.
                         for mw_cls in reversed(compiled.middleware_chain):
@@ -3252,6 +3254,9 @@ class LaurenApp:
                     try:
                         global_chain: CallNext = _route_and_run
                         if self._global_middlewares:
+                            # Make ``state`` now: a middleware may pass on a copy of the request,
+                            # which has to share it with this one.
+                            request.state
                             global_chain = _wrap_attributed(_route_and_run, "request pipeline", _attribute)
                         for mw_cls in reversed(self._global_middlewares):
                             try:

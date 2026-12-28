@@ -14,7 +14,12 @@ Two invariants, both driven through a real ``TestClient``:
 
 from __future__ import annotations
 
+import copy
+
+import pytest
+
 from lauren import (
+    BackgroundTasks,
     CallNext,
     LaurenFactory,
     Request,
@@ -178,3 +183,34 @@ class TestPathParamsContainerNotMutated:
 
         assert _recorded_path_params[: len(expected)] == expected
         assert len(set(_recorded_request_ids)) == 1  # one pooled instance throughout
+
+
+@middleware()
+class PassesOnACopy:
+    """Hand a copy of the request on; what the route puts into ``state`` is still read from the original."""
+
+    async def dispatch(self, request: Request, call_next: CallNext) -> Response:
+        response = await call_next(copy.copy(request))
+        return response.with_header("x-seen", str(request.state.get("user")))
+
+
+@pytest.mark.parametrize("where", ["global", "route"])
+def test_a_copied_request_shares_its_state_and_background_tasks(where: str) -> None:
+    ran: list[str] = []
+
+    class Controller:
+        @get("/")
+        async def index(self, request: Request, tasks: BackgroundTasks) -> dict:
+            request.state.user = "ada"
+            tasks.add_task(ran.append, "task")
+            return {}
+
+    route = use_middlewares(PassesOnACopy)(Controller) if where == "route" else Controller
+
+    @module(controllers=[controller("/copied")(route)])
+    class Module: ...
+
+    middlewares = [PassesOnACopy] if where == "global" else []
+    with TestClient(LaurenFactory.create(Module, global_middlewares=middlewares)) as client:
+        assert client.get("/copied").headers["x-seen"] == "ada"
+    assert ran == ["task"]
