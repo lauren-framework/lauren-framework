@@ -211,6 +211,9 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   While workers with 1.16 and 1.17 share a store, a retry deletes the cookie only if both requests reach a worker with
   1.17.
 
+- With a revocation store and without `rolling` or `idle_timeout`, a cookie that was logged out was valid again in the
+  last second before it expired. The entry about it now stays until the cookie has expired.
+
 ### Security
 
 - **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
