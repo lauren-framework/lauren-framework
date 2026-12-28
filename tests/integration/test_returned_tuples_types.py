@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import subprocess
 import sys
 import typing
 from collections.abc import Callable, Iterable
@@ -30,7 +31,7 @@ from lauren import (
     use_exception_handlers,
     use_interceptors,
 )
-from lauren._schema._received import Types, _Walk
+from lauren._schema._received import Types, _Entries, _Node, _Walk
 from lauren.testing import TestClient
 from lauren.validation import ValidationPolicy
 
@@ -524,7 +525,9 @@ class Deep(Middle[P]):
 
 def _found(tp: Any, value: Any) -> list[Any]:
     walk = _Walk(1000)
-    walk.run(Types().node(tp), value)
+    types = Types()
+    node = types.node(tp)
+    walk.run(node, value, types.ways(node))
     return [item for batch in walk.found for item in batch]
 
 
@@ -546,3 +549,96 @@ def test_a_json_type_that_contains_itself(sent: Any, aliases: dict[str, Any]) ->
 @pytest.mark.parametrize("tp", [Entry, Deep])
 def test_a_struct_that_fills_in_the_type_variable_of_its_base(tp: Any) -> None:
     assert _send(Annotated[tp, Json], SENT, lambda v: v.pair) == (200, PAIR)
+
+
+class Chain(pydantic.BaseModel, Generic[T]):
+    """Pydantic has only a ``PydanticRecursiveRef`` for the ``Chain[T]`` inside of ``Chain[P]``."""
+
+    pair: T
+    after: Optional[Chain[T]] = None
+
+
+def test_a_generic_model_that_contains_itself() -> None:
+    sent = {**SENT, "after": {**SENT, "after": SENT}}
+    assert _send(Annotated[Chain[P], Json], sent, lambda v: v.after.after.pair) == (200, PAIR)
+
+
+def test_a_declared_key_of_a_typed_dict_is_no_extra_item() -> None:
+    class Known(typing_extensions.TypedDict, extra_items=P):  # type: ignore[call-arg]
+        a: Any
+
+    assert _found(Known, {"a": ("a", 404), "b": ("b", 404)}) == [("b", 404)]
+
+
+# -- a walk always ends: each would hang the worker, so they run in a process of their own ---------------------------
+
+ENDLESS = """
+import typing, typing_extensions
+from lauren._schema._received import Types, _Walk
+
+type Self = Self | tuple[str, int]
+type One = Two | tuple[str, int]
+type Two = One | int
+type Doubles[T] = tuple[str, int] | list[Doubles[tuple[T, T]]]
+type Grows[T] = tuple[str, int] | list[Grows[list[T]]]
+type Way0 = tuple[str, int]
+for n in range(1, 40):  # 2 ** 39 ways from the last to the first
+    exec(f"type A{n} = Way{n - 1} | set[int]; type B{n} = Way{n - 1} | list[int]; type Way{n} = A{n} | B{n}")
+type More = Open | tuple[str, int]
+
+class Open(typing_extensions.TypedDict, extra_items=More):
+    a: int
+
+pair, twice, loop = ("a", 404), {"a": 1}, []
+for _ in range(40):  # one object, 2 ** 40 ways to it
+    twice = {"a": 1, "x": twice, "y": twice}
+twice["z"] = pair
+loop += [loop, pair]
+
+for tp, value in [
+    (Self, pair), (One, pair), (Two, pair), (Way39, pair), (Doubles[int], [pair]), (Grows[int], [pair]),
+    (Grows[int], [[[]]]), (Open, twice), (Doubles[int], loop),
+]:
+    types, walk = Types(), _Walk(1000)
+    node = types.node(tp)
+    walk.run(node, value, types.ways(node))
+    assert walk.left > 0
+    found = [item for batch in walk.found for item in batch]
+    assert all(item is pair for item in found), tp
+    print(tp, len(found))
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+def test_types_and_values_without_end() -> None:
+    done = subprocess.run([sys.executable, "-c", ENDLESS], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert len(done.stdout.splitlines()) == 9
+
+
+def test_a_walk_ends_even_when_the_places_lead_in_a_circle() -> None:
+    """What ``Types`` never makes: the limit in the code itself."""
+    circle = _Node()
+    circle.useful = True
+    circle.parts = [circle, circle]
+    walk = _Walk(1000)
+    walk.run(circle, ("a", 404), 3)
+    assert walk.left < 0
+    assert walk.todo == []
+
+
+def test_what_a_client_sends_never_reaches_the_limit() -> None:
+    """Or a client could make lauren miss a tuple."""
+    tp = dict[str, list[P]]
+    for sent in (
+        {"a": [["a", 1]] * 2000},
+        {str(n): [["a", 1]] for n in range(2000)},
+        {str(n): [] for n in range(2000)},
+    ):
+        value = pydantic.TypeAdapter(tp).validate_json(json.dumps(sent))
+        types, walk = Types(), _Walk(len(json.dumps(sent)))
+        node = types.node(tp)
+        assert isinstance(node, _Entries)
+        walk.run(node, value, types.ways(node))
+        assert walk.left > 0
+        assert sum(map(len, walk.found)) == sum(map(len, sent.values()))

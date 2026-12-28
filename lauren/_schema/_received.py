@@ -7,8 +7,11 @@ is sent as a list.
 
 This must never cost an app that works anything. So only what the client sent is looked into, along the declared type
 of the parameter (:class:`Types`); a type without tuples costs nothing. Objects of other classes are never opened, no
-property or other code of the app runs, nothing is replaced or wrapped, and each object is looked at once per place in
-the type, so cycles end. Tuples that pipes, validators and codecs make are not known. All that is missed is listed in
+property or other code of the app runs, and nothing is replaced or wrapped.
+
+It must never hold up the worker either. Each place in the type opens an object once, and only places that open objects
+lead to others: aliases and unions that lead to each other are resolved at startup. So a walk ends, also for types and
+values that contain themselves. Should that be wrong somewhere, ``_Walk.left`` ends it. Tuples that pipes, validators and codecs make are not known. All that is missed is listed in
 ``docs/guides/response-contracts.md``; ``response_tuples="data"`` closes it.
 """
 
@@ -23,6 +26,7 @@ import enum
 import functools
 import ipaddress
 import pathlib
+import re
 import sys
 import types
 import typing
@@ -78,7 +82,8 @@ _QUALIFIERS = ("Required", "NotRequired", "ReadOnly")
 #: How many containers and records one place in a type opens for each request, besides one for each byte of the body. A
 #: client cannot send more; only a value that a pipe took from elsewhere, such as a table of the app, gets there.
 _LIMIT = 10_000
-#: A type that is larger is not followed further. Only a type that contains ever larger ones gets there.
+#: A type that is larger is not followed further, nor a generic one with larger arguments. Only a type that contains
+#: ever larger ones gets there, such as ``type G[T] = list[G[tuple[T, T]]]``.
 _MOST_NODES = 5_000
 
 #: Where the client chooses the values.
@@ -96,7 +101,7 @@ _NOTHING: Any = object()
 class _Walk:
     """The tuples found in one value or one request."""
 
-    __slots__ = ("found", "todo", "seen", "limit")
+    __slots__ = ("found", "todo", "seen", "limit", "left")
 
     def __init__(self, limit: int) -> None:
         self.found: list[list[Any]] = []
@@ -104,14 +109,22 @@ class _Walk:
         self.seen: dict[_Node, set[int]] = {}
         #: See ``_LIMIT``.
         self.limit = limit
+        self.left = 0
 
-    def run(self, node: _Node, value: Any) -> None:
+    def run(self, node: _Node, value: Any, ways: int) -> None:
+        """``ways``: see :meth:`Types.ways`. What a client sent has at most ``limit`` values for each of them."""
         todo = self.todo
         todo.append((node, [value]))
+        self.left = ways * self.limit
         while todo:
             node, values = todo.pop()
-            if values:  # else a type that contains itself would never end
-                node.look(values, self)
+            if not values:
+                continue
+            self.left -= len(values)
+            if self.left < 0:  # only for values of the app, or a mistake in this module
+                todo.clear()
+                return
+            node.look(values, self)
 
     def fresh(self, node: _Node, values: list[Any]) -> list[Any]:
         """The ``values`` that ``node`` has not seen. They stay alive, as the arguments of the handler hold them."""
@@ -180,6 +193,8 @@ class _Entries(_Node):
 
     def look(self, values: list[Any], walk: _Walk) -> None:
         values = walk.fresh(self, [value for value in values if id(type(value)) in _MAPPING_IDS])
+        if not values:
+            return
         keys, items = self.parts
         if keys.useful:
             walk.todo.append((keys, list(chain.from_iterable(values))))
@@ -200,7 +215,7 @@ class _Field:
 class _Record(_Node):
     """A model, dataclass, ``TypedDict`` ... with the fields that can have a tuple in them."""
 
-    __slots__ = ("cls", "fields", "sent_only", "extra", "_known")
+    __slots__ = ("cls", "fields", "sent_only", "extra", "names", "_known")
 
     def __init__(self, cls: Any) -> None:
         super().__init__()
@@ -210,6 +225,8 @@ class _Record(_Node):
         self.sent_only = False
         #: For the keys that are not declared.
         self.extra: _Node | None = None
+        #: All fields, also those without a tuple.
+        self.names: frozenset[str] = frozenset()
         self._known: dict[int, tuple[Any, bool]] = {}
 
     def _takes(self, kind: Any) -> bool:
@@ -226,7 +243,10 @@ class _Record(_Node):
             return
         if self.sent_only:
             self._look_at_sent(values, walk)
-            return
+        else:
+            self._look_at_all(values, walk)
+
+    def _look_at_all(self, values: list[Any], walk: _Walk) -> None:
         for field in self.fields:
             if not field.node.useful:
                 continue
@@ -257,19 +277,10 @@ class _Keys(_Record):
     def _takes(self, kind: Any) -> bool:
         return id(kind) in _MAPPING_IDS
 
-    def look(self, values: list[Any], walk: _Walk) -> None:
-        known = walk.seen.setdefault(self, set())
-        new = [value for value in values if id(value) not in known]
-        super().look(values, walk)
+    def _look_at_all(self, values: list[Any], walk: _Walk) -> None:
+        super()._look_at_all(values, walk)
         if self.extra is not None and self.extra.useful:
-            names = {field.name for field in self.fields}
-            others = [
-                item
-                for value in new
-                if id(value) in known
-                for key, item in dict.items(value)
-                if key not in names
-            ]
+            others = [item for value in values for key, item in dict.items(value) if key not in self.names]
             walk.todo.append((self.extra, others))
 
 
@@ -350,12 +361,15 @@ def _reader(cls: Any, name: str) -> Callable[[Any], Any]:
 class Types:
     """Finds the places for tuples in the types of one app. A type that several routes have is read once."""
 
-    __slots__ = ("_nodes", "_known", "_kept")
+    __slots__ = ("_nodes", "_known", "_kept", "_ways", "_generic")
 
     def __init__(self) -> None:
         self._nodes: list[_Node] = []
         self._known: dict[Any, _Node] = {}
         self._kept: list[Any] = []
+        self._ways: dict[_Node, int] = {}
+        #: The records for ``Node[int]``, ``Node[str]`` ... of a Pydantic model, by the ``id`` of ``Node``.
+        self._generic: dict[int, list[_Node]] = {}
 
     def node(self, tp: Any) -> _Node:
         """The place for the type ``tp``."""
@@ -366,6 +380,20 @@ class Types:
         if node is not _NO_TUPLE:
             self._mark()
         return node
+
+    def ways(self, node: _Node) -> int:
+        """In how many ways one place below ``node`` leads to another, and one for ``node`` itself."""
+        count = self._ways.get(node)
+        if count is None:
+            seen, todo, count = {node}, [node], 1
+            while todo:
+                below = _below(todo.pop())
+                count += len(below)
+                new = set(below) - seen
+                seen |= new
+                todo += new
+            self._ways[node] = count
+        return count
 
     def _add(self, node: Any) -> Any:
         self._nodes.append(node)
@@ -385,10 +413,7 @@ class Types:
         above: dict[_Node, list[_Node]] = {}
         useful: list[_Node] = []
         for node in nodes:
-            below = list(node.parts)
-            if isinstance(node, _Record):
-                below += [field.node for field in node.fields]
-                below += [node.extra] if node.extra is not None else []
+            below = _below(node)
             for part in below:
                 above.setdefault(part, []).append(node)
             if (isinstance(node, _Items) and node.tuples) or any(part.useful for part in below):
@@ -398,6 +423,9 @@ class Types:
             if not node.useful:
                 node.useful = True
                 useful.extend(above.get(node, ()))
+        for node in nodes:
+            if type(node) is _Node:
+                node.parts = _opening(node)
 
     def _node(self, tp: Any, env: dict[Any, Any]) -> _Node:  # noqa: PLR0911, PLR0912
         """``env``: the types that a generic class was given for its type variables."""
@@ -438,6 +466,8 @@ class Types:
             entries = self._add(_Entries())
             entries.parts = parts
             return entries
+        if type(base).__name__ == "PydanticRecursiveRef":
+            return self._recursive(base.type_ref)
         if not isinstance(base, type):
             return self._alias(tp, base, args, env)
         if issubclass(base, enum.Enum):
@@ -460,6 +490,8 @@ class Types:
     def _alias(self, tp: Any, base: Any, args: Any, env: dict[Any, Any]) -> _Node:
         """``NewType`` and ``type X = ...``, which may contain itself."""
         key, args = self._key(base, args, env)
+        if _is_large(args):
+            return _NO_TUPLE
         node = self._known.get(key)
         if node is None:
             node = self._known[key] = self._add(_Node())
@@ -468,11 +500,22 @@ class Types:
                 node.parts.append(self._node(target, dict(zip(getattr(base, "__type_params__", ()), args))))
         return node
 
+    def _recursive(self, ref: str) -> _Node:
+        """What Pydantic has for the ``Node[T]`` inside of ``Node[int]``. A record only takes objects of its class."""
+        found = re.search(r":(\d+)\[", ref)
+        if found is None:
+            return _NO_TUPLE
+        node: _Node = self._add(_Node())
+        node.parts = self._generic.setdefault(int(found[1]), [])
+        return node
+
     def _key(self, base: Any, args: Any, env: dict[Any, Any]) -> tuple[Any, tuple[Any, ...]]:
         self._kept.append((base, args))
         if not args:
             return (id(base), ()), ()
         args = tuple(_given(arg, env) for arg in args)
+        if _is_large(args):  # its hash alone could take for ever
+            return (id(base), ()), args
         self._kept.append(args)
         try:
             hash(args)
@@ -482,6 +525,8 @@ class Types:
 
     def _class(self, tp: Any, base: Any, args: Any, env: dict[Any, Any]) -> _Node:
         key, args = self._key(base, args, env)
+        if _is_large(args):
+            return _NO_TUPLE
         known = self._known.get(key)
         if known is not None:
             return known
@@ -494,6 +539,9 @@ class Types:
         record.sent_only = model
         self._known[key] = self._add(record)  # before its fields, which may contain it
         if model:
+            origin = getattr(base, "__pydantic_generic_metadata__", {}).get("origin")
+            if origin is not None:
+                self._generic.setdefault(id(origin), []).append(record)
             hints = {name: info.annotation for name, info in base.model_fields.items()}
             if base.model_config.get("extra") == "allow":
                 record.extra = self._node(_hints(base).get("__pydantic_extra__", Any), env)
@@ -504,6 +552,7 @@ class Types:
             extra = getattr(base, "__extra_items__", None)
             if keys and getattr(extra, "__name__", "") not in ("NoExtraItems", "Never"):
                 record.extra = self._node(extra, env)
+        record.names = frozenset(hints)
         for name, hint in hints.items():
             if id(hint) in _ATOM_IDS or (defaults is not None and name not in defaults):
                 continue
@@ -515,6 +564,37 @@ class Types:
             self._known[key] = _NO_TUPLE
             return _NO_TUPLE
         return record
+
+
+def _below(node: _Node) -> list[_Node]:
+    below = list(node.parts)
+    if isinstance(node, _Record):
+        below += [field.node for field in node.fields]
+        if node.extra is not None:
+            below.append(node.extra)
+    return below
+
+
+def _opening(node: _Node) -> list[_Node]:
+    """What the union or alias ``node`` stands for: the places that open values, each once."""
+    seen, todo = {node}, [node]
+    found: list[_Node] = []
+    while todo:
+        for part in todo.pop().parts:
+            if part.useful and part not in seen:
+                seen.add(part)
+                (todo if type(part) is _Node else found).append(part)
+    return found
+
+
+def _is_large(args: tuple[Any, ...]) -> bool:
+    """Whether the ``args`` of a generic type are more than :data:`_MOST_NODES` types."""
+    todo = list(args)
+    for _ in range(_MOST_NODES):
+        if not todo:
+            return False
+        todo += typing.get_args(todo.pop())
+    return True
 
 
 def _bound(cls: Any, env: dict[Any, Any]) -> dict[Any, Any]:
@@ -590,10 +670,10 @@ class Received:
         self._later: dict[int, tuple[Any]] = {}
         self._limit = 256
 
-    def note(self, node: _Node, value: Any, size: int) -> None:
+    def note(self, node: _Node, ways: int, value: Any, size: int) -> None:
         """Remember what is in a ``value`` that the handler gets while it runs."""
         walk = _Walk(_LIMIT + size)
-        walk.run(node, value)
+        walk.run(node, value, ways)
         for batch in walk.found:
             for item in batch:
                 if _sets_status(item):
@@ -634,13 +714,13 @@ class Watch:
 
     __slots__ = ("_parameters",)
 
-    def __init__(self, parameters: list[tuple[str, _Node, Any]]) -> None:
-        #: The name, where its tuples are, and the default the app declared.
+    def __init__(self, parameters: list[tuple[str, _Node, int, Any]]) -> None:
+        #: The name, where its tuples are, :meth:`Types.ways`, and the default the app declared.
         self._parameters = parameters
 
     @property
     def names(self) -> tuple[str, ...]:
-        return tuple(name for name, _, _ in self._parameters)
+        return tuple(name for name, _, _, _ in self._parameters)
 
     def begin(self, arguments: dict[str, Any], request: Any) -> Received:
         """Look into the ``arguments`` before the handler gets them."""
@@ -650,14 +730,14 @@ class Watch:
         size = _size(request)
         walk = _Walk(_LIMIT + size)
         received = Received(walk.found)
-        for name, node, default in self._parameters:
+        for name, node, ways, default in self._parameters:
             value = arguments[name]
             if type(value) is StreamReader:
-                value._received = functools.partial(received.note, node)
+                value._received = functools.partial(received.note, node, ways)
             elif type(value) is MergePatch:
-                value._received = functools.partial(received.note, node, size=size)
+                value._received = functools.partial(received.note, node, ways, size=size)
             elif value is not default:
-                walk.run(node, value)
+                walk.run(node, value, ways)
         walk.seen.clear()
         return received
 
@@ -675,7 +755,7 @@ def watch(extractions: Iterable[Any], types: Types) -> Watch | None:
         if id(ext.inner_type) not in _ATOM_IDS and ext.source in _CLIENT_SOURCES:
             node = types.node(ext.inner_type)
             if node.useful:
-                parameters.append((ext.name, node, _declared_default(ext)))
+                parameters.append((ext.name, node, types.ways(node), _declared_default(ext)))
     return Watch(parameters) if parameters else None
 
 
