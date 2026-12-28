@@ -221,6 +221,11 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - **A user who came back could be missing from the list of a room.** You are affected if your presence store fails at
   times. When it had refused to remove a user, and the user was tracked again on the same connection just when the
   removal was tried again, the new entry could be removed.
+- Metadata without a hash stopped the app at startup with "unhashable type: 'dict'", for example in `size:
+  Annotated[int, {"unit": "ms"}]` or `Query[list[Annotated[int, {"unit": "ms"}]]]`. Parameters without a marker and
+  query, header, cookie, path and form parameters were affected; with `stdlib_models="enforce"` or
+  `response_validation="filter"` or `"strict"` also `Json[...]`, `Stream[...]` and return types. Such types now work
+  like the same type with other metadata.
 
 ### Security
 
