@@ -199,6 +199,38 @@ async def test_the_renewal_check_passes_on_a_store_that_runs_on_real_time() -> N
     await run_store_contract(CountingStore, advance=asyncio.sleep, checks=["lock_renewal"])
 
 
+class TenantStore(MemoryStore):
+    """A subclass written before ``expire_if_equal`` existed, which keeps its keys under other names."""
+
+    def __init__(self) -> None:
+        super().__init__(max_entries=100)
+
+    async def get(self, key: str) -> bytes | None:
+        return await super().get(f"tenant/{key}")
+
+    async def expire(self, key: str, ttl: float) -> bool:
+        return await super().expire(f"tenant/{key}", ttl)
+
+    async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        return await super().set_if_absent(f"tenant/{key}", value, ttl=ttl)
+
+    async def delete_if_equal(self, key: str, expected: bytes) -> bool:
+        return await super().delete_if_equal(f"tenant/{key}", expected)
+
+
+@pytest.mark.parametrize("namespaced", [False, True])
+async def test_a_subclass_that_does_not_know_expire_if_equal_renews_with_its_own_methods(
+    namespaced: bool,
+) -> None:
+    backend = TenantStore()
+    store = backend.namespace("app") if namespaced else backend
+    lock = Lock(store, "job", ttl=0.3, renew=True)
+    async with lock:
+        await asyncio.sleep(0.5)
+        assert not await Lock(store, "job", ttl=0.3).acquire()
+    assert not lock.lost
+
+
 def test_renew_must_be_a_bool() -> None:
     with pytest.raises(TypeError, match="renew"):
         Lock(MemoryStore(max_entries=1), "x", ttl=1, renew=5)  # type: ignore[arg-type]

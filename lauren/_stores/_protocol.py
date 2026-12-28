@@ -107,11 +107,25 @@ async def expire_if_equal(store: Store, key: str, expected: bytes, ttl: float) -
     change hands between the two calls; the new holder's TTL is then replaced once.
     """
     atomic = getattr(store, "expire_if_equal", None)
-    if atomic is not None:
+    if atomic is not None and not _is_outdated(type(store)):
         return bool(await atomic(key, expected, ttl))
     if await store.get(key) != expected:
         return False
     return await store.expire(key, ttl)
+
+
+def _is_outdated(cls: type) -> bool:
+    """Whether ``cls`` replaces ``get`` or ``expire`` but only inherits ``expire_if_equal``.
+
+    Such a subclass, for example of ``MemoryStore``, may use other keys or values than the
+    inherited method, which would not find the key and let a running holder's lock end.
+    """
+    for base in cls.__mro__:
+        if "expire_if_equal" in vars(base):
+            return False
+        if "get" in vars(base) or "expire" in vars(base):
+            return True
+    return False
 
 
 def check_key(key: str) -> str:
