@@ -577,12 +577,17 @@ _MAX_QUEUED_EVENTS = 16
 #: The same while a ``call`` is pending, whose acknowledgement may be behind them.
 _MAX_QUEUED_DURING_CALL = 64
 
+#: Bytes (characters of text) of events that may wait, whether a ``call`` is pending or not. It is
+#: the largest message uvicorn lets through, and 16 events of the default ``max_payload_bytes``.
+_MAX_QUEUED_BYTES = 16 * 1024 * 1024
+
 _CALL_FAILURES = {
     "disconnected": "the client is not connected any more",
     "shutdown": "the app is shutting down",
     "too_many_calls": f"the client has {_MAX_PENDING_CALLS} calls to acknowledge already",
     "too_many_events": (
-        f"{_MAX_QUEUED_DURING_CALL} other events of the client wait for the running handler, so its "
+        f"{_MAX_QUEUED_DURING_CALL} other events of the client, or more than "
+        f"{_MAX_QUEUED_BYTES >> 20} MB of them, wait for the running handler, so its "
         "acknowledgement cannot be read; call from a background task instead"
     ),
 }
@@ -618,6 +623,10 @@ class _Calls:
                 answer.set_result(reason)
 
 
+def _size(message: dict[str, Any]) -> int:
+    return len(message.get("bytes") or message.get("text") or "")
+
+
 class _Inbox:
     """Reads a connection that serves only ``/`` once a handler waits for its client.
 
@@ -633,6 +642,7 @@ class _Inbox:
         "_calls",
         "_read",
         "_queue",
+        "_queued_bytes",
         "_task",
         "_loop",
         "_room",
@@ -649,6 +659,7 @@ class _Inbox:
         self._calls = calls
         self._read = ws._receive
         self._queue: deque[dict[str, Any]] = deque()
+        self._queued_bytes = 0
         self._task: asyncio.Task[None] | None = None
         #: The frame loop waits for a message.
         self._loop: asyncio.Future[None] | None = None
@@ -690,14 +701,21 @@ class _Inbox:
             finally:
                 self._loop = None
         self.wake()
-        return self._queue.popleft()
+        message = self._queue.popleft()
+        self._queued_bytes -= _size(message)
+        return message
 
     async def _run(self) -> None:
+        limits = self._ws._limits
         try:
             while self._end is None:
                 message = await self._read()
                 if message.get("type") == "websocket.disconnect":
                     self._end = message
+                elif limits is not None and limits.exceeded_by(message.get("bytes") or message.get("text")):
+                    # Here, not when the loop gets it: that may be long after.
+                    self._end = {"type": "websocket.disconnect", "code": 1009}
+                    await self._ws._abort(1009, "message_too_big")
                 elif await self._take(message):
                     if self._loop is None or self._ws._busy:
                         continue
@@ -705,14 +723,17 @@ class _Inbox:
                     self._queue.append({"type": "lauren.activity"})
                 else:
                     self._queue.append(message)
+                    self._queued_bytes += _size(message)
                     if message.get("text") in ("1", "41", "41/,"):  # Engine.IO CLOSE, Socket.IO DISCONNECT
                         self._leave()
                 self._deliver()
-                while len(self._queue) >= _MAX_QUEUED_EVENTS:
+                while len(self._queue) >= _MAX_QUEUED_EVENTS or self._queued_bytes > _MAX_QUEUED_BYTES:
                     if not self._calls.waiting:
                         self._room = asyncio.get_running_loop().create_future()
                         await self._room
-                    elif len(self._queue) >= _MAX_QUEUED_DURING_CALL:
+                    elif (
+                        len(self._queue) >= _MAX_QUEUED_DURING_CALL or self._queued_bytes > _MAX_QUEUED_BYTES
+                    ):
                         self._calls.fail("too_many_events")
                     else:
                         break
@@ -1069,6 +1090,8 @@ class _NamespaceSession:
         self._decoder = _proto.PacketDecoder(
             max_attachments=protocol.max_attachments, max_bytes=protocol.max_payload
         )
+        #: The size of a binary packet that still waits for attachments.
+        self._received = 0
         self._closed = False
         #: The reader waits until a namespace has room for another event.
         self._room: asyncio.Future[None] | None = None
@@ -1096,6 +1119,8 @@ class _NamespaceSession:
 
     async def feed(self, raw: Any) -> None:
         """Act on one Socket.IO packet, or pass it to the namespace it names."""
+        size = self._received + len(raw.inner if isinstance(raw, _proto.EngineIOPacket) else raw)
+        self._received = 0
         try:
             if isinstance(raw, _proto.EngineIOPacket):
                 packet = self._decoder.add_text(raw.inner)
@@ -1110,13 +1135,14 @@ class _NamespaceSession:
             await self.ws.send_text(self.encode_error(error, encode=self.ws._encode_json))
             return
         if packet is None:  # a binary packet that still waits for attachments
+            self._received = size
             return
         namespace = packet.namespace
         member = self.members.get(namespace)
         if packet.type == _proto.SIO_EVENT:
             # Before the namespace has accepted the client, events have no receiver.
             if member is not None and member.joined:
-                await member.put(packet)
+                await member.put(packet, size)
         elif packet.type == _proto.SIO_CONNECT:
             auth = packet.data if isinstance(packet.data, dict) else {}
             if namespace not in self._namespaces:
@@ -1189,12 +1215,12 @@ class _NamespaceSession:
         The acknowledgement could be the next packet, for any namespace. If too many
         events are in front of it, the calls fail at once.
         """
-        while not member.leaving and member.behind >= _MAX_QUEUED_EVENTS:
+        while not member.leaving and member.full:
             pending = [m.calls for m in self.members.values() if m.calls is not None and m.calls.waiting]
             if not pending:
                 self._room = asyncio.get_running_loop().create_future()
                 await self._room
-            elif member.behind >= _MAX_QUEUED_DURING_CALL:
+            elif member.behind >= _MAX_QUEUED_DURING_CALL or member.behind_bytes > _MAX_QUEUED_BYTES:
                 for calls in pending:
                     calls.fail("too_many_events")
             else:
@@ -1260,6 +1286,7 @@ class _NamespaceMember:
         "recovered",
         "parked",
         "behind",
+        "behind_bytes",
         "_claim",
         "_code",
         "_queue",
@@ -1302,20 +1329,26 @@ class _NamespaceMember:
         self.calls: _Calls | None = None
         #: Events that wait in the queue.
         self.behind = 0
+        self.behind_bytes = 0
         self._code = 1000
-        self._queue: asyncio.Queue[_proto.SocketIOPacket | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[_proto.SocketIOPacket | None, int]] = asyncio.Queue()
 
     @property
     def transport_open(self) -> bool:
         return self.session.ws.connected
 
-    async def put(self, packet: _proto.SocketIOPacket) -> None:
-        """Queue one event; waits while the gateway is ``_MAX_QUEUED_EVENTS`` behind."""
-        if self.behind >= _MAX_QUEUED_EVENTS:
+    @property
+    def full(self) -> bool:
+        return self.behind >= _MAX_QUEUED_EVENTS or self.behind_bytes > _MAX_QUEUED_BYTES
+
+    async def put(self, packet: _proto.SocketIOPacket, size: int) -> None:
+        """Queue one event of ``size`` bytes; waits while the gateway is too far behind."""
+        if self.full:
             await self.session.wait_for_room(self)
         if not self.leaving:
             self.behind += 1
-            self._queue.put_nowait(packet)
+            self.behind_bytes += size
+            self._queue.put_nowait((packet, size))
 
     def leave(self, code: int) -> None:
         """End the input, after what is already queued."""
@@ -1323,7 +1356,7 @@ class _NamespaceMember:
             return
         self.leaving = True
         self._code = code
-        self._queue.put_nowait(None)
+        self._queue.put_nowait((None, 0))
         self.session.wake()
         if self.calls is not None:
             self.calls.fail("shutdown" if self.ending is not None else "disconnected")
@@ -1366,7 +1399,7 @@ class _NamespaceMember:
         await self.session.ws.send_text(_proto.encode_message(ack))
 
     async def receive(self) -> dict[str, Any]:
-        packet = await self._queue.get()
+        packet, size = await self._queue.get()
         ws = self.ws
         if packet is None and self.ending is not None and ws is not None and not (self.left or ws._busy):
             # The runtime ends the gateway as it ends any connection at shutdown: frames that
@@ -1378,6 +1411,7 @@ class _NamespaceMember:
             self.finished.set()
             return {"type": "websocket.disconnect", "code": self._code}
         self.behind -= 1
+        self.behind_bytes -= size
         if self.session._room is not None:
             self.session.wake()
         return {"type": "websocket.receive", "text": packet}

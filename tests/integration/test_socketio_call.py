@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from lauren import LaurenFactory, WsShutdown, module
+from lauren import LaurenFactory, WsLimits, WsShutdown, module
 from lauren.socketio import (
     SocketIOCallError,
     SocketIOCallTimeout,
@@ -487,3 +487,155 @@ async def test_a_slow_namespace_does_not_hold_up_the_call_of_another() -> None:
     release.set()
     peer.disconnect(1000)
     await asyncio.wait_for(task, 5)
+
+
+#: What may wait for a busy handler, however few messages it takes.
+QUEUE_LIMIT = 16 * 1024 * 1024
+MEGABYTE = "x" * (1024 * 1024 - 100)
+
+
+def big_note(peer: Peer, binary: bool) -> None:
+    """One event of almost 1 MB."""
+    if binary:
+        peer.send(f'451-{peer.prefix}["note",{{"_placeholder":true,"num":0}}]')
+        peer.send(MEGABYTE.encode())
+    else:
+        peer.event("note", MEGABYTE)
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+async def test_large_events_in_front_of_the_acknowledgement_fail_the_call(
+    harness: Harness, binary: bool
+) -> None:
+    go = asyncio.Event()
+
+    async def script(conn: SocketIOConnection) -> None:
+        try:
+            await conn.call("ask", timeout=60)
+        except SocketIOCallError as exc:
+            harness.log.append(exc.reason)
+        await go.wait()
+
+    harness.scripts["run"] = script
+    async with harness.connected(max_payload_bytes=2_000_000) as peer:
+        peer.event("run")
+        for _ in range(40):
+            big_note(peer, binary)
+        await settle()
+        assert harness.log == ["too_many_events"]
+        frames = 2 if binary else 1
+        assert peer.inbox.qsize() >= 22 * frames  # the rest stays with the client
+        go.set()
+        await settle()
+        assert peer.inbox.qsize() == 0  # and is read once the handler is done
+        assert len(harness.log) == 42
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+async def test_large_events_wait_without_a_call(harness: Harness, binary: bool) -> None:
+    go = asyncio.Event()
+
+    async def script(conn: SocketIOConnection) -> None:
+        await conn.call("ask")
+        await go.wait()
+
+    harness.scripts["run"] = script
+    async with harness.connected(max_payload_bytes=9_000_000) as peer:
+        peer.event("run")
+        await settle()
+        peer.ack(1)
+        await settle()
+        value = "x" * 8_000_000
+        for _ in range(8):
+            if binary:
+                peer.send(f'451-{peer.prefix}["note",{{"_placeholder":true,"num":0}}]')
+                peer.send(value.encode())
+            else:
+                peer.event("note", value)
+        await settle()
+        assert peer.inbox.qsize() >= 4
+        go.set()
+        await settle()
+        assert peer.inbox.qsize() == 0
+        assert len(harness.log) == 9
+
+
+@pytest.mark.parametrize("sizes", [[len(MEGABYTE)] * 15, [QUEUE_LIMIT - 100]], ids=["many", "one"])
+async def test_an_acknowledgement_behind_events_within_the_limit_arrives(
+    harness: Harness, sizes: list[int]
+) -> None:
+    harness.scripts["run"] = ask()
+    async with harness.connected() as peer:
+        peer.event("run")
+        await settle()
+        for size in sizes:
+            peer.event("note", "x" * size)
+        peer.ack(1, "yes")
+        await settle()
+        assert harness.log[0] == "yes"
+        assert [len(value) for value in harness.log[1:]] == sizes
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "idle"])
+@pytest.mark.parametrize(
+    "message",
+    ['42["note","%s"]' % ("x" * 2000), '431["%s"]' % ("é" * 600), b"x" * 2000],
+    ids=["event", "ack", "binary"],
+)
+async def test_a_message_above_the_limit_closes_the_connection_at_once(
+    message: str | bytes, busy: bool
+) -> None:
+    log: list[Any] = []
+    conns: list[SocketIOConnection] = []
+
+    class Gateway:
+        @on_socketio_event("connect")
+        async def hello(self, conn: SocketIOConnection) -> None:
+            conns.append(conn)
+
+        @on_socketio_event("run")
+        async def run(self, conn: SocketIOConnection) -> None:
+            await self.ask(conn)
+
+        async def ask(self, conn: SocketIOConnection) -> None:
+            try:
+                log.append(await conn.call("ask", timeout=60))
+            except SocketIOCallError as exc:
+                log.append(exc.reason)
+
+        @on_socketio_event("note")
+        async def note(self, value: Any) -> None:
+            log.append(value)
+
+    gateway = socketio_controller("/sio/")(Gateway)
+
+    @module(controllers=[gateway])
+    class AppModule: ...
+
+    app = LaurenFactory.create(AppModule, ws_limits=WsLimits(max_message_bytes=1000))
+    await app.startup()
+    peer = Peer(app, "/sio/")
+    task = asyncio.create_task(peer.run())
+    await settle()
+    if busy:
+        peer.event("run")
+        await settle()
+        peer.event("note", "x" * 900)
+    else:
+        asking = asyncio.create_task(Gateway().ask(conns[0]))
+        await settle()
+        peer.event("note", "first")  # from here on the messages are read past the frame loop
+        await settle()
+        log.clear()
+    peer.send(message)
+    peer.event("note", "late")
+    try:
+        await asyncio.wait({task}, timeout=3)
+        assert task.done()
+        assert peer.close_frames == [1009]
+        assert log == ["disconnected"]
+    finally:
+        peer.disconnect()
+        await asyncio.wait({task}, timeout=3)
+        if not busy:
+            await asking

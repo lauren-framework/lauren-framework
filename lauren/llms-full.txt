@@ -6546,8 +6546,8 @@ to the event's callback: `None` for nothing, the value for one argument, a `tupl
 several. It works in any handler (the ack is read past the running handler; the
 client's other events wait) and in background tasks. `SocketIOCallTimeout` after
 `timeout`; `SocketIOCallError` at once with `reason` `"disconnected"`, `"shutdown"`,
-`"too_many_calls"` (100 pending) or `"too_many_events"` (64 events in front of the
-ack). Late and unknown acks are ignored. A client that needs an answer to another of
+`"too_many_calls"` (100 pending) or `"too_many_events"` (64 events, or more than
+16 MB of them, in front of the ack). Late and unknown acks are ignored. A client that needs an answer to another of
 its events before it acknowledges waits for the handler, so call from a task then.
 
 Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
