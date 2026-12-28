@@ -49,6 +49,7 @@ from ._issues import ValidationIssue, _Invalid, make_issue
 from ._model_parts import ModelCheck, compile_model_check, whole_check
 from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode, UnionNode
 from ._nodes import OptionalNode as _OptionalNode
+from ._pydantic_unions import PydanticUnions, TooMuchWork, bounded_unions
 
 NATIVE, LEGACY, WARN, ENFORCE = "native", "legacy", "warn", "enforce"
 
@@ -788,6 +789,7 @@ class ItemPlan:
         "fits",
         "refusal",
         "has_strict_model",
+        "unions",
     )
 
     def __init__(
@@ -820,6 +822,8 @@ class ItemPlan:
             # Pydantic is missing, or does not handle the type (``Discriminated``, a ``Struct`` in it),
             # the native validator has to: the other adapters are shallow and accept nearly everything.
             self.refusal = whole_check(judged)
+        #: Where Pydantic would repeat its work for every level of a recursive union (``A.child: A | B``).
+        self.unions: PydanticUnions | None = bounded_unions(tp, node or judged) if by_pydantic else None
         #: Decoded JSON has to be validated by the rules of JSON (``Stream[T]`` items).
         rules = node if self.refusal is None or by_pydantic else judged
         self.has_strict_model = rules is not None and has_strict_model(rules)
@@ -839,6 +843,20 @@ class ItemPlan:
             return None
         return []
 
+    def _decide_unions(self, unions: PydanticUnions, data: Any) -> Any:
+        """The value Pydantic makes of ``data``. ``errors`` lists what lauren found: Pydantic's list would be endless."""
+        cause: Exception
+        try:
+            return unions.validate(data)
+        except TooMuchWork as exc:
+            found, cause = [make_issue("value_error", ctx={"error": "the value is nested too deeply"})], exc
+        except Exception as exc:
+            refused = make_issue(
+                "value_error", ctx={"error": "no member of a union takes a part of the value"}
+            )
+            found, cause = (self._native_issues(data) if self.node is not None else None) or [refused], exc
+        raise ItemFailure(found, [issue.to_dict() for issue in found], cause) from cause
+
     def validate(self, data: Any) -> Any:
         """Return the validated item or raise :class:`ItemFailure`."""
         strategy = self.strategy
@@ -855,17 +873,21 @@ class ItemPlan:
                 except Exception as exc:  # noqa: BLE001 — collecting the 1.x error list
                     errors = _legacy_errors(exc)
             raise ItemFailure(issues, errors, None)
-        try:
-            value = self._legacy(data)
-        except Exception as exc:
-            found = (self._native_issues(data) if self.node is not None else None) or issues_from_exception(
-                exc
-            )
-            if not found:
-                found = [
-                    make_issue("value_error", ctx={"error": str(exc)}, msg=str(exc) or type(exc).__name__)
-                ]
-            raise ItemFailure(found, _legacy_errors(exc), exc) from exc
+        unions = self.unions
+        if unions is not None and unions.costs_too_much(data):
+            value = self._decide_unions(unions, data)
+        else:
+            try:
+                value = self._legacy(data)
+            except Exception as exc:
+                found = (
+                    self._native_issues(data) if self.node is not None else None
+                ) or issues_from_exception(exc)
+                if not found:
+                    found = [
+                        make_issue("value_error", ctx={"error": str(exc)}, msg=str(exc) or type(exc).__name__)
+                    ]
+                raise ItemFailure(found, _legacy_errors(exc), exc) from exc
         if _fits(self.fits, data):
             return value
         # See ``ParamPlan.run``. Without Pydantic most of what comes here is refused, so that is checked first.

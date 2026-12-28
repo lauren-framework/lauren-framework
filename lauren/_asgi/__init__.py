@@ -4329,7 +4329,8 @@ async def _send_response(
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
     A 204 or 304 response has no content (RFC 9110 §15.3.5, §15.4.5): it is sent like
-    a HEAD response, and without a ``content-length``. §8.6 forbids it for a 204; for a
+    a HEAD response, without a ``transfer-encoding`` (some servers end a chunked body even if
+    there is none) and without a ``content-length``. §8.6 forbids it for a 204; for a
     304 it may be that of the 200, but uvicorn with httptools then waits for the body.
     A 1xx is not a final response: it raises ``ValueError`` before anything is sent.
 
@@ -4358,7 +4359,7 @@ async def _send_response(
         raw_headers = [
             (k.encode("latin-1"), v.encode("latin-1"))
             for k, v in response.headers.raw()
-            if k != "content-length"
+            if k != "content-length" and not (no_content and k == "transfer-encoding")
         ]
         body = response.body
         if not no_content:
@@ -4369,7 +4370,7 @@ async def _send_response(
         raw_headers = [
             (k.encode("latin-1"), v.encode("latin-1"))
             for k, v in response.headers.raw()
-            if not (no_content and k == "content-length")
+            if not (no_content and k in ("content-length", "transfer-encoding"))
         ]
         try:
             await send(

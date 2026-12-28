@@ -139,6 +139,10 @@ The last record needs no line end (in SSE: no blank line). If the client leaves 
 middle of a record, iteration raises `ConnectionResetError`; if it leaves between two
 records, iteration ends.
 
+One record may be as large as the `max_body_size` of the route or app (1 MB by default);
+a larger one raises `RequestBodyTooLarge` (413). An SSE event counts with all of its
+lines. The stream as a whole has no limit.
+
 Each line (or SSE block) is JSON-decoded and Pydantic-validated against `T`. Validation
 errors surface as `ExtractorError` (422):
 
