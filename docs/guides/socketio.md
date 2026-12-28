@@ -333,7 +333,7 @@ async def test_my_backend_keeps_one_order() -> None:
 
 #### Recovery after a deploy
 
-With `store=`, a worker that shuts down puts its clients into a [store](stores.md), and whichever worker a client reaches
+With `store=`, a worker that shuts down puts its clients into a [store](caching.md#the-store-model), and whichever worker a client reaches
 next continues from there:
 
 <!-- docs-contract: fragment -->
