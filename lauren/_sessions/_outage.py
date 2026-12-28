@@ -62,8 +62,12 @@ class UnavailableSession(Session):
 
     __slots__ = ()
 
-    def __init__(self) -> None:
-        self._handed_out = None
+    @classmethod
+    def create(cls) -> UnavailableSession:
+        """Without ``Session.__init__``, which would set what nobody may read or write here."""
+        session = cls.__new__(cls)
+        session._handed_out = None
+        return session
 
     # All methods of ``Session`` go through one of these.
     _data = property(_refuse, _refuse)  # type: ignore[assignment]

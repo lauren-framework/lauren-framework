@@ -301,7 +301,7 @@ def test_a_visitor_without_a_cookie_is_new_during_an_outage() -> None:
 
 
 def test_every_part_of_a_session_is_refused() -> None:
-    session = UnavailableSession()
+    session = UnavailableSession.create()
     for name in Session.__slots__:
         if name != "_handed_out":
             with pytest.raises(SessionUnavailableError):
@@ -309,7 +309,7 @@ def test_every_part_of_a_session_is_refused() -> None:
 
 
 def test_everything_but_repr_counts_as_use() -> None:
-    session = UnavailableSession()
+    session = UnavailableSession.create()
     uses: list[Callable[[], Any]] = [
         lambda: bool(session),
         lambda: len(session),

@@ -154,7 +154,7 @@ class _SessionEngine:
         except Exception as exc:
             # Not "no session": that would log the user out, or skip a revocation check.
             self._failures.error(_LOAD_FAILED, exc)
-            request.state.session = UnavailableSession()
+            request.state.session = UnavailableSession.create()
             return await call_next(request)
         request.state.session = session
         if not self.rolling and not session.is_new:
