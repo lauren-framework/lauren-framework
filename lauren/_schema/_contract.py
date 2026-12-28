@@ -192,18 +192,17 @@ class _Builder:
         fields = tuple(
             (f.name, f.wire, self.build(f.node), f.required and f.init, f.default) for f in node._output
         )
-        cls = node.cls
-        class_name = cls.__name__
+        class_name = node.cls.__name__
         positional = isinstance(node, NamedTupleNode)
         limit = self.limit
 
         def project(value: Any) -> Any:
             from_mapping = isinstance(value, Mapping)
             if not from_mapping:
-                if positional and isinstance(value, (list, tuple)) and not isinstance(value, cls):
+                if positional and isinstance(value, (list, tuple)) and not node.is_instance(value):
                     value = {wire: item for (_, wire, _, _, _), item in zip(fields, value)}
                     from_mapping = True
-                elif value is None or (isinstance(value, _NOT_A_MODEL) and not isinstance(value, cls)):
+                elif value is None or (isinstance(value, _NOT_A_MODEL) and not node.is_instance(value)):
                     raise invalid("model_type", value, {"class_name": class_name})
             out: dict[str, Any] = {}
             issues: list[ValidationIssue] | None = None
@@ -361,18 +360,14 @@ class _Builder:
         return project
 
     def _discriminated(self, node: DiscriminatedNode) -> Projector:
-        variants = {tag: (cls, self.build(node.variants[tag])) for tag, cls in node.classes.items()}
+        variants = {tag: self.build(node.variants[tag]) for tag in node.classes}
         key = node.key
         strip = node.strip_key
         names = " | ".join(cls.__name__ for cls in node.classes.values())
         expected = ", ".join(repr(t) for t in variants)
 
         def project(value: Any) -> Any:
-            chosen: str | None = None
-            for tag, (cls, _) in variants.items():
-                if isinstance(value, cls):
-                    chosen = tag
-                    break
+            chosen = node.tag_of(value)
             if chosen is None:
                 if not isinstance(value, Mapping):
                     raise invalid("model_type", value, {"class_name": names})
@@ -387,7 +382,7 @@ class _Builder:
                         {"discriminator": repr(key), "tag": chosen, "expected_tags": expected},
                     )
             try:
-                out = variants[chosen][1](value)
+                out = variants[chosen](value)
             except _Invalid as exc:
                 raise _Invalid([issue.prefixed(chosen) for issue in exc.issues]) from None
             if isinstance(out, dict) and chosen in strip:
