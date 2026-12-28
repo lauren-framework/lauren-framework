@@ -34,7 +34,7 @@ import typing
 import uuid
 from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin
 
-from .._typing import is_read_only, is_typed_dict_qualifier
+from .._typing import is_one_of, is_read_only, is_typed_dict_qualifier
 from ._issues import MISSING, ValidationFailed, _Invalid
 from ._jsonschema import emit
 from ._markers import Alias, Strict, ValidationPolicy, check_pattern, own_validation_config, to_camel
@@ -449,7 +449,7 @@ class TypeCompiler:
             return self._build_union(get_args(tp), flavor)
         if origin is Literal:
             return LiteralNode(get_args(tp), strict=flavor == STRICT)
-        if tp in _SEQUENCE_ORIGINS or origin in _SEQUENCE_ORIGINS:
+        if is_one_of(tp, _SEQUENCE_ORIGINS) or origin in _SEQUENCE_ORIGINS:
             return self._build_sequence(tp, origin, flavor)
         if tp in _MAPPING_ORIGINS or origin in _MAPPING_ORIGINS:
             args = get_args(tp)

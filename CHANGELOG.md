@@ -151,6 +151,11 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   for a record that is not UTF-8 or has a number of more than 4300 digits; its other JSON errors were always 422 and now
   follow `malformed_body_status` too. Code that catches `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError`
   around them works as before.
+- Metadata without a hash stopped the app at startup with "unhashable type: 'dict'", for example in `size:
+  Annotated[int, {"unit": "ms"}]` or `Query[list[Annotated[int, {"unit": "ms"}]]]`. Parameters without a marker and
+  query, header, cookie, path and form parameters were affected; with `stdlib_models="enforce"` or
+  `response_validation="filter"` or `"strict"` also `Json[...]`, `Stream[...]` and return types. Such types now work
+  like the same type with other metadata.
 - `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
   misread. Both are now percent-encoded as UTF-8.
 - `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They

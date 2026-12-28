@@ -32,6 +32,7 @@ from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .._codecs._media import is_json_media, media_type_of
 from .._json_rules import from_json
+from .._typing import is_one_of
 from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 from ..exceptions import BadRequestError, ExtractorError, ExtractorFieldError, HTTPError
 from ._backends import (
@@ -933,7 +934,7 @@ def _is_backend_node(node: Node) -> bool:
 
 def _is_equivalent_scalar(inner: Any) -> bool:
     base, _ = split_annotated(inner)
-    if base in _EQUIVALENT_SCALARS:
+    if is_one_of(base, _EQUIVALENT_SCALARS):
         return True
     if get_origin(base) in (list, tuple):
         args = get_args(base)
@@ -941,7 +942,7 @@ def _is_equivalent_scalar(inner: Any) -> bool:
             return True
         if get_origin(base) is tuple and not (len(args) == 2 and args[1] is Ellipsis) and len(args) != 1:
             return False
-        return args[0] in _EQUIVALENT_SCALARS
+        return is_one_of(args[0], _EQUIVALENT_SCALARS)
     return False
 
 

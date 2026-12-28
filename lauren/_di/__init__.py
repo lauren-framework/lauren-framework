@@ -1440,7 +1440,10 @@ class DIContainer:
         if keyed_base is not None:
             return bool(self._keyed_providers(keyed_base, owning_module))
         effective = _multi_binding_element_type(token) or token
-        bindings = self._token_bindings.get(effective)
+        try:
+            bindings = self._token_bindings.get(effective)
+        except TypeError:  # ``Annotated[int, {...}]`` has no hash, so nothing can be registered under it
+            return False
         if not bindings:
             return False
         if owning_module is None:

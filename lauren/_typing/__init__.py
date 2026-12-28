@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import sys
 import typing
+from collections.abc import Iterable
 from typing import Any
 
 from .forwardref import (
@@ -43,6 +44,11 @@ def is_read_only(origin: Any) -> bool:
     return origin is getattr(sys.modules.get("typing_extensions"), "ReadOnly", None)
 
 
+def is_one_of(tp: Any, types: Iterable[Any]) -> bool:
+    """``tp in types`` for any annotation; ``list[Annotated[int, {"unit": "ms"}]]`` has no hash for a set to use."""
+    return any(tp is item for item in types)
+
+
 def is_typed_dict_qualifier(origin: Any) -> bool:
     """Whether ``origin`` is ``Required``, ``NotRequired`` or ``ReadOnly``."""
     if origin is None:  # most annotations, looked at for every field at startup
@@ -53,6 +59,7 @@ def is_typed_dict_qualifier(origin: Any) -> bool:
 __all__ = [
     "ForwardRefError",
     "ResolutionStrategy",
+    "is_one_of",
     "is_read_only",
     "is_typed_dict_qualifier",
     "resolve_forwardref",
