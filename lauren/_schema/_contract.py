@@ -34,6 +34,7 @@ from .._encoders._models import writes_same_json
 from ._compiler import _Explicit
 from ._issues import MISSING, ValidationIssue, _Invalid, invalid, make_issue
 from ._nodes import (
+    VERDICTS,
     AnyNode,
     ConstrainedNode,
     DictNode,
@@ -46,6 +47,8 @@ from ._nodes import (
     SequenceNode,
     TupleNode,
     UnionNode,
+    replay,
+    verdicts_of,
 )
 
 #: ``value -> projected value``; raises ``_Invalid``.
@@ -339,24 +342,42 @@ class _Builder:
                 not fallbacks or any(isinstance(m, AnyNode) for m, _ in members)
             )
 
+        limit = self.limit
+
+        def attempts(value: Any) -> list[tuple[Node, Projector]]:
+            own = [(m, p) for m, p in members if m.is_instance(value)]
+            return own + [(m, p) for m, p in fallbacks if not m.is_instance(value)]
+
         def project(value: Any) -> Any:
-            issues: list[ValidationIssue] = []
-            for member, proj in members:
-                if member.is_instance(value):
+            # As in ``UnionNode.validate``: the work must not double with every level of a recursive type.
+            token = VERDICTS.set({}) if VERDICTS.get() is None else None
+            try:
+                verdicts = verdicts_of(project, value)
+                if verdicts is not None:
+                    verdict = verdicts.get(id(value))
+                    if verdict is not None:
+                        return replay(verdict)
+                issues: list[ValidationIssue] = []
+                for member, proj in attempts(value):
                     try:
-                        return proj(value)
+                        result = proj(value)
                     except _Invalid as exc:
-                        issues.extend(issue.prefixed(member.label) for issue in exc.issues)
-            for member, proj in fallbacks:
-                if member.is_instance(value):
-                    continue
-                try:
-                    return proj(value)
-                except _Invalid as exc:
-                    issues.extend(issue.prefixed(member.label) for issue in exc.issues)
-            if passthrough:
-                return value
-            raise _Invalid(issues or [make_issue("union_no_match", value)])
+                        issues.extend(
+                            issue.prefixed(member.label) for issue in exc.issues[: limit - len(issues)]
+                        )
+                    else:
+                        if verdicts is not None:
+                            verdicts[id(value)] = (value, result, None)
+                        return result
+                if passthrough:
+                    return value
+                issues = issues or [make_issue("union_no_match", value)]
+                if verdicts is not None:
+                    verdicts[id(value)] = (value, None, issues)
+                raise _Invalid(issues)
+            finally:
+                if token is not None:
+                    VERDICTS.reset(token)
 
         return project
 

@@ -7,6 +7,38 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.5] - 2026-12-28
+
+### Security
+
+- **A tiny body could keep a worker busy for minutes.** You are affected if a request body, WebSocket message or stream
+  item has a type in which unions of models contain each other, such as a dataclass or `TypedDict` with the field
+  `child: A | B | None` in both `A` and `B`. The work doubled with every level of nesting: 150 bytes with 12 levels took
+  over a second, and each further level twice as long. Nothing else ran in that worker meanwhile. `TypedDict`s were
+  affected by valid bodies too, and so were responses of such types with `response_validation=`. Affected: 1.11.0 to
+  1.16.4, also with the default `ValidationPolicy`, which only logs what does not fit. Until you can upgrade, refuse
+  bodies nested deeper than you need, about 8 levels, before such a route reads them. For JSON bodies,
+  `ValidationPolicy(stdlib_models="legacy")` helps as well, but it turns their validation off.
+  Each member of a union now judges the same part of a value once. What apps notice:
+    - `lauren.validation.validate()` and request errors are the same as before. Only the checks of `app.reflect`
+      can list fewer issues for a union: at most `max_issues`.
+    - Unions take somewhat more time: 0.17 instead of 0.12 seconds for 100,000 small models in one body.
+    - If the same Python object stands in several places of a value you pass to `validate()`, the result can also share
+      one model. Decoded JSON has no such objects.
+    - What Pydantic validates itself is not covered, because its own validator works in the same way: Pydantic models
+      with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
+      items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in
+      Pydantic models.
+- **The body of a 204 could pass for the next response.** You are affected if a handler or middleware gives a response
+  with status 204 a body that contains what a client sent, such as `Response(text, status=204)`, and the app runs on
+  uvicorn with `httptools`, its default when that is installed. The body was sent although a 204 has none, and a client
+  or proxy that keeps the connection could read it as the answer to its next request. Routes declared with
+  `status_code=204` and a return type were already refused at startup. Affected: all versions up to 1.16.4. Until you
+  can upgrade, return 204 without a body, or run uvicorn with `--http h11`. What apps notice:
+    - The body or stream of a 204 or 304 is no longer sent; a stream is closed without being read.
+    - With `h11`, and for a 304 with `httptools`, such a response ended the connection with an error in the log. It is
+      now a normal response.
+
 ## [1.16.4] - 2026-12-28
 
 **What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.

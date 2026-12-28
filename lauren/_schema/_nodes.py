@@ -27,6 +27,7 @@ import pathlib
 import re
 import uuid
 from collections.abc import Mapping
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
@@ -42,6 +43,40 @@ from ._issues import (
 from ._scalars import format_iso_duration, parse_bool_token, parse_iso_duration
 
 _NoneType = type(None)
+
+#: What a node made of a value: the value (kept, so that its ``id`` stays taken), the result, or the issues.
+Verdict = tuple[Any, Any, "list[ValidationIssue] | None"]
+
+#: The verdicts of the validation that is running, by node and ``id`` of the value. The outermost union opens it.
+#: The members of a union read the same parts of a value: without this, the work for a recursive type such as
+#: ``A.child: A | B`` would double with every level of nesting, and a few hundred bytes could stop a worker.
+VERDICTS: ContextVar[dict[Any, dict[int, Verdict]] | None] = ContextVar("lauren_verdicts", default=None)
+
+_ATOMS = frozenset({str, int, float, bool, bytes, _NoneType})
+
+
+def verdicts_of(node: Any, value: Any) -> dict[int, Verdict] | None:
+    """Where ``node`` keeps its verdict on ``value``; ``None`` outside unions.
+
+    Also ``None`` for scalars and for objects and arrays of scalars: judging these again costs less than a memory.
+    """
+    kind = type(value)
+    if kind in _ATOMS:
+        return None
+    if kind is dict or kind is list:
+        parts = value.values() if kind is dict else value
+        if _ATOMS.issuperset(map(type, parts)):
+            return None
+    memo = VERDICTS.get()
+    return None if memo is None else memo.setdefault(node, {})
+
+
+def replay(verdict: Verdict) -> Any:
+    """Return or raise what the node returned or raised before."""
+    _, result, issues = verdict
+    if issues is not None:
+        raise _Invalid(issues)
+    return result
 
 
 class Node:
@@ -159,7 +194,19 @@ class RefNode(Node):
         return self.target
 
     def validate(self, value: Any) -> Any:
-        return self._node().validate(value)
+        verdicts = verdicts_of(self, value)
+        if verdicts is None:
+            return self._node().validate(value)
+        verdict = verdicts.get(id(value))
+        if verdict is not None:
+            return replay(verdict)
+        try:
+            result = self._node().validate(value)
+        except _Invalid as exc:
+            verdicts[id(value)] = (value, None, exc.issues)
+            raise
+        verdicts[id(value)] = (value, result, None)
+        return result
 
     def project(self, value: Any) -> Any:
         return self._node().project(value)
@@ -1083,19 +1130,29 @@ class UnionNode(Node):
     members strictly left to right, then (lax mode) laxly left to right.
     String sources (path, query, header, cookie, form) try the members laxly
     left to right, so ``int | str`` reads ``"5"`` as ``5``.
+
+    Each union and each recursive reference judges a value once per validation (:data:`VERDICTS`), and a union
+    passes on at most ``limit`` issues: nobody reports more, and their number would double with every level.
     """
 
-    __slots__ = ("members", "strict_members", "left_to_right", "strict")
+    __slots__ = ("members", "strict_members", "left_to_right", "strict", "limit")
     KIND = "union"
 
     def __init__(
-        self, members: list[Node], strict_members: list[Node], *, left_to_right: bool, strict: bool
+        self,
+        members: list[Node],
+        strict_members: list[Node],
+        *,
+        left_to_right: bool,
+        strict: bool,
+        limit: int,
     ) -> None:
         super().__init__()
         self.members = tuple(members)
         self.strict_members = tuple(strict_members)
         self.left_to_right = left_to_right
         self.strict = strict
+        self.limit = limit
         self.explicit = any(m.explicit for m in members)
         exact: tuple[type, ...] = ()
         for m in members:
@@ -1103,33 +1160,47 @@ class UnionNode(Node):
         self.exact_types = exact
 
     def validate(self, value: Any) -> Any:
+        # All in one function: recursive types need Python's stack.
+        scalar = type(value) in _ATOMS
+        token = None if scalar or VERDICTS.get() is not None else VERDICTS.set({})
+        try:
+            verdicts = None if scalar else verdicts_of(self, value)
+            if verdicts is not None:
+                verdict = verdicts.get(id(value))
+                if verdict is not None:
+                    return replay(verdict)
+            issues: list[ValidationIssue] = []
+            for members, report in self._rounds(type(value)):
+                for member in members:
+                    try:
+                        result = member.validate(value)
+                    except _Invalid as exc:
+                        if report:
+                            label, room = member.label, self.limit - len(issues)
+                            issues.extend(issue.prefixed(label) for issue in exc.issues[:room])
+                    else:
+                        if verdicts is not None:
+                            verdicts[id(value)] = (value, result, None)
+                        return result
+            issues = issues or [make_issue("union_no_match", value)]
+            if verdicts is not None:
+                verdicts[id(value)] = (value, None, issues)
+            raise _Invalid(issues)
+        finally:
+            if token is not None:
+                VERDICTS.reset(token)
+
+    def _rounds(self, vtype: type) -> tuple[tuple[tuple[Node, ...], bool], ...]:
+        """The members to try, in order. The issues of the last round are the ones to report."""
         if self.left_to_right:
-            return self._first_success(self.members, value)
-        vtype = type(value)
+            return ((self.members, True),)
+        rounds: tuple[tuple[tuple[Node, ...], bool], ...] = ((self.strict_members, self.strict),)
+        if not self.strict:
+            rounds = (*rounds, (self.members, True))
         for member, strict_member in zip(self.members, self.strict_members):
             if vtype in member.exact_types:
-                try:
-                    return strict_member.validate(value)
-                except _Invalid:
-                    break
-        if self.strict:
-            return self._first_success(self.strict_members, value)
-        for strict_member in self.strict_members:
-            try:
-                return strict_member.validate(value)
-            except _Invalid:
-                continue
-        return self._first_success(self.members, value)
-
-    def _first_success(self, members: tuple[Node, ...], value: Any) -> Any:
-        issues: list[ValidationIssue] = []
-        for member in members:
-            try:
-                return member.validate(value)
-            except _Invalid as exc:
-                label = member.label
-                issues.extend(issue.prefixed(label) for issue in exc.issues)
-        raise _Invalid(issues or [make_issue("union_no_match", value)])
+                return (((strict_member,), False), *rounds)
+        return rounds
 
     def project(self, value: Any) -> Any:
         for member in self.members:
@@ -1184,11 +1255,21 @@ class DiscriminatedNode(Node):
                 value,
                 {"discriminator": repr(key), "tag": tag, "expected_tags": self._expected},
             )
+        verdicts = verdicts_of(self, value)
+        verdict = None if verdicts is None else verdicts.get(id(value))
+        if verdict is not None:
+            return replay(verdict)
         payload = {k: v for k, v in value.items() if k != key} if tag in self.strip_key else value
         try:
-            return node.validate(payload)
+            result = node.validate(payload)
         except _Invalid as exc:
-            raise _Invalid([issue.prefixed(tag) for issue in exc.issues]) from None
+            issues = [issue.prefixed(tag) for issue in exc.issues]
+            if verdicts is not None:
+                verdicts[id(value)] = (value, None, issues)
+            raise _Invalid(issues) from None
+        if verdicts is not None:
+            verdicts[id(value)] = (value, result, None)
+        return result
 
     def project(self, value: Any) -> Any:
         for tag, cls in self.classes.items():
