@@ -151,10 +151,13 @@ def test_blank_lines_between_records_are_skipped(media_type: str, body: bytes) -
     assert (response.status_code, response.json()) == (200, [{"a": 1}, {"a": 2}])
 
 
-def test_many_blank_lines_take_no_time_each() -> None:
-    reader: Any = StreamReader(request=None, inner_type=dict, format="ndjson", field_name="records")
-    reader._buffer = b"\n" * 1_000_000 + b"{}\n"
-    assert reader._pop_line() == b"{}"
+async def test_many_blank_lines_take_no_time_each() -> None:
+    class Upload:
+        async def _receive(self) -> Any:
+            return {"type": "http.request", "body": b"\n" * 300_000 + b"{}\n", "more_body": False}
+
+    reader: Any = StreamReader(request=Upload(), inner_type=Any, format="ndjson", field_name="records")
+    assert [record async for record in reader] == [{}]
 
 
 def test_the_position_is_reported_with_400_as_the_extractor_does() -> None:

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from lauren import LaurenFactory, Stream, controller, module, post
+from lauren import LaurenFactory, Stream, controller, module, post, streaming
 from lauren.exceptions import RequestBodyTooLarge
 from lauren.streaming import StreamReader
 
@@ -16,6 +16,7 @@ FRAMINGS = {
     "jsonlines": ("application/json+stream", "", b"\n"),
     "ndjson": ("application/x-ndjson", "", b"\n"),
     "sse": ("text/event-stream", "data: ", b"\n\n"),
+    "sse-crlf": ("text/event-stream", "data: ", b"\r\n\r\n"),
 }
 
 
@@ -134,16 +135,32 @@ class Counted(bytearray):
         return super().__iadd__(other)
 
 
+class CountedSearch:
+    """Counts what a pattern searches in the same way."""
+
+    def __init__(self, pattern: Any) -> None:
+        self.pattern = pattern
+
+    def search(self, buffer: Any, start: int) -> Any:
+        found = self.pattern.search(buffer, start)
+        Counted.work += (found.end() if found is not None else len(buffer)) - start
+        return found
+
+
 async def work(name: str, chunks: list[bytes]) -> int:
     class Double:
         async def _receive(self) -> Any:
             return {"type": "http.request", "body": chunks.pop(0), "more_body": bool(chunks)}
 
-    reader: StreamReader[Any] = StreamReader(request=Double(), inner_type=Any, format=name, field_name="x")
+    reader: StreamReader[Any] = StreamReader(
+        request=Double(), inner_type=Any, format=name[:3] if name[:3] == "sse" else name, field_name="x"
+    )
     reader._buffer = Counted()  # type: ignore[assignment]
     Counted.work = 0
-    async for _ in reader:
-        pass
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(streaming, "_SSE_BLANK_LINE", CountedSearch(streaming._SSE_BLANK_LINE))
+        async for _ in reader:
+            pass
     return Counted.work
 
 
