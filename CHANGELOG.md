@@ -90,6 +90,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The Redis session store and the Redis scheduler lock in the guides and skills had the connection problem that 1.16.1
   fixed in `RedisRateLimitStore`. If you copied one, replace `redis.from_url(url)` with
   `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
+- A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
+  `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
+  `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
 
 ## [1.16.4] - 2026-12-28
 
