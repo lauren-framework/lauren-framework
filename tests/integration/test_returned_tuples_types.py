@@ -143,8 +143,16 @@ class Aliased(pydantic.BaseModel):
     pairs: Alias[P]
 
 
+#: What old versions of Pydantic do not have is not tested with them.
+PYDANTIC = tuple(map(int, pydantic.VERSION.split(".")[:2]))
+
+
+def needs(*version: int) -> Any:
+    return pytest.mark.skipif(PYDANTIC < version, reason=f"needs Pydantic {version}")
+
+
 class Hidden(pydantic.BaseModel):
-    pair: pydantic.Secret[P]
+    pair: pydantic.Secret[P] if PYDANTIC >= (2, 8) else P
 
 
 class NamedLikeOurs(pydantic.BaseModel):
@@ -152,9 +160,13 @@ class NamedLikeOurs(pydantic.BaseModel):
     pair: P
 
 
-class Extra(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="allow")
-    __pydantic_extra__: dict[str, P]
+if PYDANTIC >= (2, 8):
+
+    class Extra(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(extra="allow")
+        __pydantic_extra__: dict[str, P]
+else:
+    Extra = None  # type: ignore[assignment, misc]
 
 
 class OwnSchema:
@@ -209,10 +221,10 @@ class Tree(pydantic.BaseModel):
         (Constrained, SENT, lambda v: v.pair),
         (Defaulted, SENT, lambda v: v.pair),
         (Aliased, {"pairs": {"k": PAIR}}, lambda v: v.pairs["k"]),
-        (Hidden, SENT, lambda v: v.pair.get_secret_value()),
+        pytest.param(Hidden, SENT, lambda v: v.pair.get_secret_value(), marks=needs(2, 8)),
         (NamedLikeOurs, SENT, lambda v: v.pair),
-        (Extra, {"k": PAIR}, lambda v: v.k),
-        (Nested, {"extra": {"n": 1, "k": PAIR}}, lambda v: v.extra["k"]),
+        pytest.param(Extra, {"k": PAIR}, lambda v: v.k, marks=needs(2, 8)),
+        pytest.param(Nested, {"extra": {"n": 1, "k": PAIR}}, lambda v: v.extra["k"], marks=needs(2, 12)),
         (Nested, {"data": SENT}, lambda v: v.data.pair),
         (Tree, {"pair": ["z", 1], "children": [{**SENT, "children": []}]}, lambda v: v.children[0].pair),
     ],
@@ -453,7 +465,7 @@ class Lazy(pydantic.BaseModel):
     ("tp", "sent", "answer"),
     [
         (PostInit, SENT, lambda v: v._made),
-        (FromData, SENT, lambda v: v.made),
+        pytest.param(FromData, SENT, lambda v: v.made, marks=needs(2, 10)),
         (Holder, SENT, lambda v: v.pair.pair),
         (Lazy, {"pairs": [PAIR]}, lambda v: next(iter(v.pairs))),
         (Annotated[dict, pipe()(lambda value: Pairs("a:404"))], {}, lambda v: v.pair),
@@ -494,8 +506,8 @@ class Open(typing_extensions.TypedDict, extra_items=More):
 
 @pytest.fixture
 def aliases() -> dict[str, Any]:
-    if sys.version_info < (3, 12):
-        pytest.skip("needs the type statement")
+    if sys.version_info < (3, 12) or PYDANTIC < (2, 10):
+        pytest.skip("needs the type statement, in Pydantic too")
     names: dict[str, Any] = {
         "__name__": __name__,
         "pydantic": pydantic,
@@ -561,6 +573,14 @@ class Chain(pydantic.BaseModel, Generic[T]):
 def test_a_generic_model_that_contains_itself() -> None:
     sent = {**SENT, "after": {**SENT, "after": SENT}}
     assert _send(Annotated[Chain[P], Json], sent, lambda v: v.after.after.pair) == (200, PAIR)
+
+
+def test_a_generic_model_in_another_generic_type() -> None:
+    @dataclasses.dataclass
+    class Page(Generic[T]):
+        first: Chain[T]
+
+    assert _found(Page[P], Page(first=Chain[P](pair=("a", 404)))) == [("a", 404)]
 
 
 def test_a_declared_key_of_a_typed_dict_is_no_extra_item() -> None:

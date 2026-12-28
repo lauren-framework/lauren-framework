@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import tracemalloc
 import pytest
 
 from lauren._socketio import (
@@ -206,3 +207,21 @@ def test_nesting_is_bounded() -> None:
     assert reassemble(100) is not None
     with pytest.raises(SocketIOBinaryError, match="nested"):
         reassemble(101)
+
+
+def test_a_large_packet_waits_for_its_attachments_as_text() -> None:
+    """Decoded, its JSON takes over 20 times the memory, for as long as the client likes."""
+    parts = 200_000
+    payload = '51-["x",{"_placeholder":true,"num":0},[' + ",".join(["[]"] * parts) + "]]"
+    decoder = PacketDecoder(max_attachments=1, max_bytes=10)
+    tracemalloc.start()
+    try:
+        assert decoder.add_text(payload) is None
+        assert tracemalloc.get_traced_memory()[0] < len(payload)
+    finally:
+        tracemalloc.stop()
+    packet = decoder.add_binary(b"a")
+    assert packet is not None and packet.type == SIO_EVENT and packet.attachments == 0
+    assert packet.data == ["x", b"a", [[]] * parts]
+    with pytest.raises(SocketIOBinaryError):  # nothing is left of it
+        decoder.add_binary(b"a")

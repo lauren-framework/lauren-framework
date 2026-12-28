@@ -599,7 +599,7 @@ The per-connection facade passed to every event handler.
 |---|---|---|
 | `conn.sid` | `str` | Stable session identifier, generated at handshake time. |
 | `conn.namespace` | `str` | Socket.IO namespace: the controller's `namespace=` (`"/"` by default). |
-| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called. |
+| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called, and a client whose `auth` is too large sees `connect` first and then `connect_error`. |
 | `conn.recovered` | `bool` | `True` when the client is back after a lost connection and was [restored](#connection-state-recovery). |
 | `conn.connected` | `bool` | `True` while the client is in the namespace and the transport is open. |
 | `conn.websocket` | `WebSocket` | Escape hatch to the Lauren `WebSocket` (one per [namespace](#namespaces)). |

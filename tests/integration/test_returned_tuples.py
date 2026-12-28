@@ -59,9 +59,16 @@ class Root(pydantic.RootModel[Pair]):
     pass
 
 
-class Typed(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="allow")
-    __pydantic_extra__: dict[str, Pair]
+#: Old versions of Pydantic do not read this annotation as text, which ``from __future__ import annotations`` makes of it.
+Typed: Any = type(
+    "Typed",
+    (pydantic.BaseModel,),
+    {
+        "__module__": __name__,
+        "__annotations__": {"__pydantic_extra__": dict[str, Pair]},
+        "model_config": pydantic.ConfigDict(extra="allow"),
+    },
+)
 
 
 class Record(msgspec.Struct):
@@ -360,6 +367,7 @@ def test_a_stream_without_end_does_not_fill_the_memory() -> None:
     assert all(type(received.as_data(item.pair)) is list for item in kept)
 
 
+@pytest.mark.skipif(pydantic.VERSION.startswith("2.0."), reason="Pydantic 2.0 cannot read the type")
 def test_metadata_that_cannot_be_hashed_does_not_stop_the_app() -> None:
     class Entry(pydantic.BaseModel):
         sizes: dict[str, Annotated[int, {"unit": "ms"}, ["note"]]] = {}
