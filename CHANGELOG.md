@@ -7,9 +7,34 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-**What to do when you upgrade.** Look at your exception handlers if you call `request.json()`, `text()` or `form()`: for a
-broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. If you registered it before one for
-`ValueError` or `json.JSONDecodeError`, it runs instead of that one, and its status is sent.
+**What to do when you upgrade.** Most apps need only the first two points.
+
+1. **Changes inside a session value are no longer saved by the in-memory store**, as with every other store. After
+   `session["cart"].append(x)`, call `session.mark_modified()`. A warning in the log names the keys.
+2. **Sessions while the store is down:** what uses the session gets a `503`. Let global middlewares and exception
+   handlers that read the session catch `SessionUnavailableError`, and do not treat such visitors as logged out. If you
+   wrote your own `SessionStore`, return `None` from `load` for data you cannot decode.
+3. **Exception handlers and broken bodies:** a broken body read with `request.json()`, `text()` or `form()` now also
+   matches a handler for `ExtractorError` or `HTTPError`. If you registered it before one for `ValueError` or
+   `json.JSONDecodeError`, it runs instead, and its status is sent.
+4. **Large forms:** `request.form()` answers 413 to more than 1000 fields, as `Form[...]` does. If yours have more, raise
+   `MultipartConfig.max_fields`.
+5. **`@interval` jobs with `exclusive=True` and a shared lock** no longer run when a worker starts, but at fixed times.
+   Add a `@run_once` job if you need the run at the start.
+6. **Socket.IO handlers that already mark arguments with `Json[...]`** start to validate them.
+7. **A `TypedDict` that inherits from another** may now require keys it did not, or the reverse. So may one with
+   `Required` or `NotRequired` in a module with `from __future__ import annotations`.
+8. **Your own `Store` or `HistoryPubSub`:** run the contract suites again; they have new checks.
+
+**During the deploy**, workers with 1.16 and 1.17 can share a store. Two things hold only once all workers are updated: a
+retried `@idempotent` logout always deletes the cookie, and a session whose logout met a failing store is refused
+everywhere. Turn on `SocketIORecovery(store=...)` only after that.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ### Added
 
@@ -23,8 +48,7 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   (`docs/guides/socketio.md`). A refused event does not reach the handler. The client gets the issues in its
   acknowledgement and in an `error` event, and AsyncAPI lists the event with its types. Marked arguments are always
   enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
-  as before. `Json[...]` had no effect there until now, so a handler that already uses it
-  starts to validate.
+  as before. `Json[...]` had no effect there until now, so a handler that already uses it starts to validate.
 - `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
   messages of all topics in one order, which `shared=True` needs.
 - `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
@@ -139,8 +163,7 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   `image/svg+xml`; `StaticFilesModule` now adds the `Content-Encoding: gzip` without which browsers do not show it. If you
   link to `app.js.gz` and add the `Content-Encoding` in a middleware, link to `app.js` and use `precompressed=("gzip",)`
   instead.
-- A `204` had `Content-Length: 0`, which RFC 9110 forbids. The header is gone. A `204` or `304` is also sent without the
-  body or stream that a handler gives it; the stream is closed without being read.
+- A `204` had `Content-Length: 0`, which RFC 9110 forbids. The header is gone.
 - A handler or middleware that responds with a `1xx` status now gets a `ValueError`, and the client a `500`. Such a status
   is never the final one, so the client went on waiting. `request.send_early_hints()` works as before.
 - The `RedisStore` in the `redis-caching` skill. If you copied it, copy it again:
@@ -157,7 +180,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   misread. Both are now percent-encoded as UTF-8.
 - `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
   were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
-- A blank line between two records of a `Stream[T]` body gave a 500. It is skipped now.
 - **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
   a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
   A class that inherits from another one gave its own `total=` to the inherited keys in every `Form[...]`, in the
@@ -186,7 +208,7 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
   does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
   `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are
-  invalid. SSE bodies with `\r\n` line ends lost all of their events in the same way and work now.
+  invalid. SSE bodies with `\r\n` line ends, whose events never reached the handler, work now.
 - A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
   raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
   stream.
@@ -228,12 +250,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   query, header, cookie, path and form parameters were affected; with `stdlib_models="enforce"` or
   `response_validation="filter"` or `"strict"` also `Json[...]`, `Stream[...]` and return types. Such types now work
   like the same type with other metadata.
-
-### Security
-
-- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
-  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
-  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ## [1.16.5] - 2026-12-28
 
