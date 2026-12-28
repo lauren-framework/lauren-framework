@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+**What to do when you upgrade.** Look at your exception handlers if you call `request.json()`, `text()` or `form()`: for a
+broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. If you registered it before one for
+`ValueError` or `json.JSONDecodeError`, it runs instead of that one, and its status is sent.
+
 ### Added
 
 - Signed webhooks (`lauren.webhooks`): `@use_guards(webhook_guard(secret=...))` checks the signature of a request
