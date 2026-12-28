@@ -120,7 +120,10 @@ class RedisSessionStore:
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         raw = await self._r.get(f"sess:{session_id}")
-        return json.loads(raw) if raw else None
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None                       # any error means "not reachable": a 503 every time
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
         await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)

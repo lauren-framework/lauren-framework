@@ -265,7 +265,10 @@ class RedisSessionStore:
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         raw = await self._r.get(f"sess:{session_id}")
-        return json.loads(raw) if raw else None
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None                       # any error means "not reachable": a 503 every time
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
         await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)
@@ -310,6 +313,14 @@ Every use of such a session raises `SessionUnavailableError`, also `bool(session
 and never in the response. The session is loaded for every request that has a cookie, so a store that hangs
 delays all of these until its client gives up: set a short timeout there.
 
+A global middleware that reads the session, for example to log the user, turns every route into a `503` for
+visitors with a cookie. Let it catch `SessionUnavailableError` and log "unknown" instead. The same goes for an exception
+handler that reads the session: an error in a handler is a `500`. Never treat such a visitor as logged out.
+
+If a route with `@idempotent` changes the session and that cannot be saved, the client gets a `503`, but the handler's
+response is stored. A retry with the same key gets that response, and the change to the session is missing. A retried
+logout does end the session.
+
 A `503` does not say whether the store carried out the last step: a connection can break after it. So data may have been
 saved, and after a failed logout or `regenerate_id()` the old session may have ended. The visitor then has to log in
 again. The reverse does not happen: a logout that was answered normally is done, and no later request brings the
@@ -318,8 +329,9 @@ session back. With a store of your own, this has the limits described
 
 A stored session that the serializer cannot decode counts as an invalid cookie: the visitor gets a new session
 and has to log in again. If your serializer needs a service, for example for a key, let its connection
-and timeout errors through, or raise your own error `from` them. They then give a `503`. In a session store of your own,
-return `None` from `load` for data you cannot decode: any error it raises is a `503`.
+and timeout errors through, or raise your own error `from` them. They then give a `503`. Any other error, such as
+"too many requests" from a key service, counts as undecodable unless you raise `SessionUnavailableError` for it. In a
+session store of your own, return `None` from `load` for data you cannot decode: any error it raises is a `503`.
 
 ---
 

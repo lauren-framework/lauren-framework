@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -26,6 +27,8 @@ from lauren import (
     post,
     use_guards,
 )
+from lauren._sessions._config import resolve_session_config
+from lauren._sessions._engine import _SessionEngine
 from lauren._sessions._outage import UnavailableSession, is_outage
 from lauren.cache import idempotent
 from lauren.exceptions import SessionUnavailableError
@@ -282,6 +285,24 @@ def test_every_use_of_the_session_is_a_503(failing: Any, method: str, path: str,
     assert runs == []
     repair()
     assert client.get("/s/").json() == {"user_id": "u1", "new": False}
+
+
+async def test_other_errors_of_the_request_are_not_blamed_on_the_store() -> None:
+    """Else every error in the log starts with the store's traceback, and names what no client may see."""
+    store = Sessions()
+    engine = _SessionEngine(resolve_session_config(SessionConfig(secret="s" * 32, store=store)))
+    store.down = {"load"}
+    request = SimpleNamespace(
+        cookies={engine.cookie_name: engine.signer.sign("some-id")}, state=SimpleNamespace()
+    )
+
+    async def fails(_: Any) -> Any:
+        raise RuntimeError("the handler's own")
+
+    with pytest.raises(RuntimeError) as caught:
+        await engine.dispatch(request, fails)  # type: ignore[arg-type]
+    assert "unavailable" in repr(request.state.session)
+    assert caught.value.__context__ is None
 
 
 def test_idempotency_with_a_scope_of_its_own_does_not_need_the_session(failing: Any) -> None:
