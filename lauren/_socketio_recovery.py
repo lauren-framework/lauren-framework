@@ -47,6 +47,10 @@ class SocketIORecovery:
     ``shared=True`` also restores a client that comes back to another worker. It needs
     ``ChannelsModule`` with a ``PubSub`` backend that connects the workers. The worker the
     client was connected to must still run; the new one waits ``ask_timeout`` seconds for it.
+
+    With ``store="default"``, the name of a store in ``StoresModule``, a worker that shuts down
+    saves its clients there, for at most ``save_timeout`` seconds, and they can come back later.
+    Their topics must have a history (``ChannelsModule.for_root(history=...)``).
     """
 
     max_disconnection: float = 120.0
@@ -55,11 +59,21 @@ class SocketIORecovery:
     max_sessions: int = 10_000
     shared: bool = False
     ask_timeout: float = 1.0
+    store: str | None = None
+    save_timeout: float = 5.0
 
     def __post_init__(self) -> None:
-        for field in ("max_disconnection", "max_events", "max_bytes", "max_sessions", "ask_timeout"):
+        numbers = (
+            "max_disconnection",
+            "max_events",
+            "max_bytes",
+            "max_sessions",
+            "ask_timeout",
+            "save_timeout",
+        )
+        for field in numbers:
             value = getattr(self, field)
-            seconds = field in ("max_disconnection", "ask_timeout")
+            seconds = field in ("max_disconnection", "ask_timeout", "save_timeout")
             number = (int, float) if seconds else int
             if isinstance(value, bool) or not isinstance(value, number) or not 0 < value < math.inf:
                 kind = "number" if seconds else "integer"
@@ -67,6 +81,11 @@ class SocketIORecovery:
                     f"SocketIORecovery({field}=...) must be a positive {kind}, got {value!r}",
                     detail={"decorator": "SocketIORecovery", "field": field},
                 )
+        if self.store is not None and not self.shared:
+            raise DecoratorUsageError(
+                "SocketIORecovery(store=...) needs shared=True",
+                detail={"decorator": "SocketIORecovery", "field": "store"},
+            )
 
 
 class ParkedRooms(Protocol):

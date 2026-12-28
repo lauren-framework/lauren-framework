@@ -25,10 +25,6 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
   as before. `Json[...]` had no effect there until now, so a handler that already uses it
   starts to validate.
-- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
-  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
-  backend that connects the workers. The old worker must still be running: after a deploy or a crash, clients get a new
-  connection (`docs/guides/socketio.md`).
 - `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
   messages of all topics in one order, which `shared=True` needs.
 - `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
@@ -57,6 +53,20 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   session is an error, a tuple comes back as a list. Use it in development and tests to notice this before production.
 - When a session holds a value that JSON cannot store, the error names its place, such as `session['user']['born'] is a
   date`. It does not show the value.
+- A startup warning for a `@cache_response` route behind a guard that has no `key=`. The cache does not know whom the
+  guard let in, so with a guard that reads a cookie or an API key, one user's response is sent to all of them. Pass
+  `key=`, or `allow_authenticated=True` if the response is the same for every caller; both silence the warning, as does
+  `vary` on a header with credentials, such as `X-API-Key`.
+- Three guides for setups that surprise: global middlewares such as `trusted_hosts`, `rate_limit` and `cors` do not run
+  for mounted apps (`docs/guides/proxy-and-static-files.md`), a CDN in front of nginx makes `https` look like `http`
+  (`docs/guides/urls-and-proxies.md`), and cached routes behind a guard (`docs/guides/caching.md`).
+- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
+  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
+  backend that connects the workers, and the old worker must still be running (`docs/guides/socketio.md`).
+- `SocketIORecovery(shared=True, store="default", save_timeout=5.0)`: clients are also restored after a deploy. A worker
+  that shuts down saves them in a store of `StoresModule`, and the worker they reach next continues from there. Events
+  sent in between come from the history of the topics, which every room needs. After a crash, clients still get a new
+  connection.
 
 ### Changed
 
@@ -190,6 +200,21 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   be too large to send.
 - A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
   `500` until the stored session expired.
+- **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
+  does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
+  `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are
+  invalid. SSE bodies with `\r\n` line ends lost all of their events in the same way and work now.
+- A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
+  raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
+  stream.
+- **A retried logout did not delete the session cookie.** You are affected if a logout route has `@idempotent`. When the
+  browser did not get the first response, the replayed one said that the logout had worked, but the browser kept its
+  cookie. With the cookie store and no `revocation_store` the user was still logged in. Now a retry of a request that
+  called `session.invalidate()`, or `session.clear()` without putting a user back in, ends the session and deletes the
+  cookie. A retry that comes with another valid session gets a `422` (`idempotency_caller_mismatch`) and that session
+  stays; until now it was told that the logout had worked. Responses stored before the upgrade are replayed as before.
+  While workers with 1.16 and 1.17 share a store, a retry deletes the cookie only if both requests reach a worker with
+  1.17.
 
 ### Security
 

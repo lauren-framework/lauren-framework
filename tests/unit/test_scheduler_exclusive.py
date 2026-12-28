@@ -217,6 +217,37 @@ async def test_a_claim_that_ran_out_is_not_handed_back() -> None:
     assert await store.get(key) == b"other worker"
 
 
+async def test_shutdown_gives_the_running_lock_back_although_the_store_hangs() -> None:
+    """Else its renewal goes on for as long as the process lives, and no worker can start the job."""
+    held, go_on = asyncio.Event(), asyncio.Event()
+    released: list[str] = []
+
+    class Held:
+        lost = False
+
+        async def release(self) -> None:
+            released.append("running")
+
+    class HangingLock(InMemorySchedulerLock):
+        async def hold_running(self, key: str, *, ttl: float) -> Any:
+            held.set()
+            await go_on.wait()
+            return Held()
+
+        async def release(self, key: str) -> None:
+            await asyncio.Event().wait()
+
+    h = Harness(lock=HangingLock())
+    h.registry.add_interval("job", lambda: None, seconds=60, exclusive=True)
+    await h.start()
+    await asyncio.wait_for(held.wait(), 5)
+    h.scheduler.stop_firing()
+    go_on.set()
+    await h.scheduler.drain(0.05)
+    assert released == ["running"]
+    assert not h.of(JobStarted)
+
+
 @pytest.mark.parametrize("broken", ["hold_running", "release"])
 async def test_a_store_that_fails_is_logged(broken: str) -> None:
     class Held:

@@ -22,7 +22,7 @@ from lauren.channels import (
     InMemoryPubSub,
     TopicPolicy,
 )
-from lauren.exceptions import DecoratorUsageError, StartupError
+from lauren.exceptions import DecoratorUsageError, LifecycleViolationError, StartupError
 from lauren.socketio import (
     SocketIOConnection,
     SocketIOError,
@@ -30,6 +30,7 @@ from lauren.socketio import (
     on_socketio_event,
     socketio_controller,
 )
+from lauren.stores import MemoryStore, StoresModule
 
 from .test_socketio_recovery import Peer, settle
 
@@ -54,6 +55,7 @@ class Worker:
         history = options.pop("history", None)
         policies = options.pop("policies", [])
         namespace = options.pop("namespace", "/")
+        imports = options.pop("imports", [])
         worker = self
 
         @use_guards(*guards)
@@ -74,7 +76,7 @@ class Worker:
 
         channels = ChannelsModule.for_root(pubsub=pubsub, history=history, policies=policies)
 
-        @module(controllers=[Gateway], imports=[channels])
+        @module(controllers=[Gateway], imports=[channels, *imports])
         class AppModule: ...
 
         self.app = LaurenFactory.create(AppModule)
@@ -601,10 +603,40 @@ class LaggyPubSub(InMemoryPubSub):
         return subscription
 
 
-@pytest.mark.parametrize("history", [None, {"*": HistoryConfig(size=10)}], ids=["plain", "history"])
-@pytest.mark.parametrize("seed", range(6))
-async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int, history: Any) -> None:
-    """Three workers broadcast to two rooms, and one emits, while three clients move about."""
+class SharedStore(MemoryStore):
+    """One store for several workers, as a server would be; ``hook`` runs before each call."""
+
+    def __init__(self, hook: Callable[[str], Awaitable[None]]) -> None:
+        super().__init__(max_entries=20_000)
+        self.hook = hook
+        #: The names of the calls.
+        self.calls: list[str] = []
+
+    async def _called(self, name: str) -> None:
+        self.calls.append(name)
+        await self.hook(name)
+
+    async def get(self, key: str) -> bytes | None:
+        await self._called("get")
+        return await super().get(key)
+
+    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        await self._called("set")
+        await super().set(key, value, ttl=ttl)
+
+    async def delete_if_equal(self, key: str, expected: bytes) -> bool:
+        await self._called("delete_if_equal")
+        return await super().delete_if_equal(key, expected)
+
+
+@pytest.mark.parametrize("mode", ["plain", "history", "restarts"])
+@pytest.mark.parametrize("seed", range(5))
+async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int, mode: str) -> None:
+    """Three workers broadcast to two rooms, and one emits, while three clients move about.
+
+    With ``restarts``, workers are also stopped and replaced all the time.
+    """
+    history = None if mode == "plain" else {"*": HistoryConfig(size=10 if mode == "history" else 5000)}
     conns: dict[int, SocketIOConnection] = {}
 
     async def connected(worker: Worker, conn: SocketIOConnection) -> None:
@@ -617,7 +649,12 @@ async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int
     # Beyond the default limits, some returns would rightly be new connections: this is about the others.
     options: dict[str, Any] = {"on_connect": connected, "history": history}
     options |= {"ask_timeout": 60.0, "max_events": 5000, "max_bytes": 10_000_000}
-    async with cluster.running(LaggyPubSub.cluster(3), **options) as workers:
+    nodes = LaggyPubSub.cluster(100)
+    if mode == "restarts":
+        entries = SharedStore(lambda name: nodes[0].lag())
+        options |= {"store": "default", "save_timeout": 60.0}
+        options["imports"] = [StoresModule.for_root(default=entries)]
+    async with cluster.running(nodes[:3], **options) as workers:
         roaming = True
 
         async def pause(turns: int) -> None:
@@ -628,7 +665,10 @@ async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int
             sent: list[Any] = []
             while roaming:
                 event = [worker.name, topic, len(sent)]
-                await worker.channels.broadcast(topic, event)
+                try:
+                    await worker.channels.broadcast(topic, event)
+                except (RuntimeError, LifecycleViolationError):
+                    break  # the worker was stopped
                 sent.append(event)
                 await pause(60)
             return sent
@@ -645,6 +685,16 @@ async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int
                 await pause(60)
             return sent
 
+        async def arrive(client: int, claim: dict[str, Any]) -> Peer:
+            while True:
+                following = start(rng.choice(workers), client=client, **claim)
+                async with asyncio.timeout(100):
+                    while not following.texts[1:] and not following.task.done():
+                        await asyncio.sleep(0)
+                if following.texts[1:]:
+                    return following
+                await asyncio.sleep(0)  # that worker is shutting down
+
         async def roam(client: int, peer: Peer) -> tuple[Peer, list[Any]]:
             received: list[Any] = []
             for _ in range(10):
@@ -657,32 +707,52 @@ async def test_every_event_arrives_once_and_in_order(cluster: Cluster, seed: int
                 received += peer.events[:got] if got > 0 else peer.events
                 if not half_open:
                     peer.disconnect(1006)
-                following = start(rng.choice(workers), client=client, **claim)
-                for _ in range(20_000):
-                    if following.texts[1:]:
-                        break
-                    await asyncio.sleep(0)
+                following = await arrive(client, claim)
                 assert following.hello["pid"] == claim["pid"], cluster.log
                 if not following.raw_events:
                     await settle()
                 peer = following
             return peer, received
 
+        async def restart() -> None:
+            """Replace one worker after the other, as a rolling deploy does."""
+            stopping = set()
+            for number, node in enumerate(nodes[3:]):
+                await pause(1500)
+                if not roaming:
+                    break
+                new = Worker(f"{'abc'[number % 3]}{number}", node, cluster.log, **options)
+                await new.start()
+                talks.extend(asyncio.create_task(talk(new, topic)) for topic in ("one", "two"))
+                old, workers[number % 3] = workers[number % 3], new
+                stopping.add(asyncio.create_task(old.app.shutdown()))
+            await asyncio.gather(*stopping)
+
         first = [await Peer(workers[n].app).join(client=n) for n in range(3)]
         emits = [asyncio.create_task(emit(n)) for n in range(3)]
         talks = [asyncio.create_task(talk(w, topic)) for w in workers for topic in ("one", "two")]
+        last: list[Peer] = []
+        restarts = asyncio.create_task(restart()) if mode == "restarts" else None
         try:
             stays = await asyncio.gather(*(roam(n, peer) for n, peer in enumerate(first)))
         finally:
             roaming = False
+            if restarts is not None:
+                await restarts
             rooms, direct = await asyncio.gather(*talks), await asyncio.gather(*emits)
         await settle()
         await settle()
         for n, (peer, received) in enumerate(stays):
             received += peer.events
-            for sent in (*rooms, direct[n]):
+            if peer.task.done():  # its worker was stopped at the end
+                peer = await arrive(n, peer.claim)
+                await settle()
+                received += peer.events
+                last.append(peer)
+            for sent in filter(None, (*rooms, direct[n])):
                 assert [event for event in received if event[:2] == sent[0][:2]] == sent
-        await leave(*(peer for peer, _ in stays))
+            assert len(received) == sum(map(len, rooms)) + len(direct[n])
+        await leave(*last, *(peer for peer, _ in stays))
 
 
 async def test_several_clients_return_at_once(cluster: Cluster) -> None:

@@ -56,6 +56,9 @@ class Session(MutableMapping[str, Any]):
     __slots__ = (
         "_data",
         "_id",
+        "_origin",
+        "_user_key",
+        "_had_user",
         "_is_new",
         "_modified",
         "_invalidated",
@@ -77,6 +80,12 @@ class Session(MutableMapping[str, Any]):
     ) -> None:
         self._data: dict[str, Any] = dict(data or {})
         self._id = id
+        #: What the session was recognised by when it was loaded: ``""`` for a new one, ``None`` if that is
+        #: not known. It does not change during the request. ``@idempotent`` compares it.
+        self._origin: str | None = "" if is_new else id or None
+        #: Set by the engine: the key of the user id, and whether the loaded session had a user.
+        self._user_key = ""
+        self._had_user = False
         self._is_new = is_new
         self._modified = False
         self._invalidated = False
@@ -204,6 +213,14 @@ class Session(MutableMapping[str, Any]):
             self._modified = True
             self._cleared = True
         self._data.clear()
+
+    def _logged_out(self) -> bool:
+        """Whether this request ended the session, rather than starting anew in it after ``clear()``."""
+        if self._invalidated or not self._cleared:
+            return self._invalidated
+        if self._data.get(self._user_key) not in (None, ""):
+            return False
+        return self._had_user or not self._data
 
     # -- lifecycle -----------------------------------------------------
 

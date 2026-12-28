@@ -135,6 +135,10 @@ chunk is framed according to the request's `Content-Type`:
 | `application/x-ndjson` | NDJSON (newline-delimited) |
 | `application/json+stream` or absent | JSON Lines (default) |
 
+The last record needs no line end (in SSE: no blank line). If the client leaves in the
+middle of a record, iteration raises `ConnectionResetError`; if it leaves between two
+records, iteration ends.
+
 Each line (or SSE block) is JSON-decoded and Pydantic-validated against `T`. Validation
 errors surface as `ExtractorError` (422):
 

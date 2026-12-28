@@ -380,6 +380,68 @@ will). OpenAPI marks cached operations with `x-cache-ttl`.
     injects `session: Session` without `key=` (or `vary` on `cookie` /
     `authorization`) logs a startup warning.
 
+### Cached routes behind a guard
+
+The guard runs before the cache, so nobody gets a response that the guard refuses. But the cache does not know *whom*
+the guard let in. If the guard reads a cookie, a session or a header such as `X-API-Key`, all admitted callers share
+one entry per URL. If it reads `Authorization`, nothing is cached at all. Say which one you want:
+
+<!-- docs-contract: run -->
+```python
+from lauren import ExecutionContext, LaurenFactory, controller, get, injectable, module, use_guards
+from lauren.cache import CacheModule, cache_response
+from lauren.testing import TestClient
+
+
+@injectable()
+class SignedIn:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        ctx.request.state.user = ctx.request.cookies.get("user")    # verify a real login here
+        return ctx.request.state.user is not None
+
+
+@controller("/account")
+@use_guards(SignedIn)
+class AccountController:
+    @get("/orders")
+    @cache_response(ttl=30, key=lambda ctx: ctx.request.state.user)    # one entry per user
+    async def orders(self, ctx: ExecutionContext) -> dict:
+        return {"orders of": ctx.request.state.user}
+
+    @get("/prices")
+    @cache_response(ttl=30, allow_authenticated=True)    # the same for everybody who is signed in
+    async def prices(self) -> dict:
+        return {"basic": 5}
+
+    @get("/profile")
+    @cache_response(ttl=30)    # wrong, and lauren warns at startup
+    async def profile(self, ctx: ExecutionContext) -> dict:
+        return {"name": ctx.request.state.user}
+
+
+@module(imports=[CacheModule.for_root()], controllers=[AccountController])
+class AccountModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AccountModule)) as client:
+
+    def fetch(path: str, user: str) -> dict:
+        return client.get(path, headers={"cookie": f"user={user}"}).json()
+
+    assert fetch("/account/orders", "ada") == {"orders of": "ada"}
+    assert fetch("/account/orders", "bob") == {"orders of": "bob"}
+    assert fetch("/account/profile", "ada") == {"name": "ada"}
+    assert fetch("/account/profile", "bob") == {"name": "ada"}    # somebody else's profile
+    assert client.get("/account/profile").status_code == 403
+```
+
+A cached route behind a guard (of the route, its controller, its module or the whole app) that has none of `key=`,
+`vary` on a header with credentials (`Cookie`, `Authorization`, `X-API-Key`, `API-Key`, `X-Auth-Token`,
+`X-Access-Token`) and `allow_authenticated=True` logs a startup warning. Lauren cannot know which header a guard reads,
+what `key=` returns, or whether a middleware does the login instead, so no warning does not mean that the entries are
+kept apart.
+
 ---
 
 ## Idempotency keys — `@idempotent`
@@ -404,7 +466,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K`, same payload, finished | Stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
-| Same `K`, same payload, not clearly the same caller, or another host | `422`, `code="idempotency_caller_mismatch"` |
+| Same `K`, same payload, not clearly the same caller, another host, or a logout of another session | `422`, `code="idempotency_caller_mismatch"` |
 | Same `K`, finished, but the response was streamed or the store rejected it | `409`, `code="idempotency_response_not_stored"` |
 | Handler raised, answered 5xx or ran out of time | Nothing stored — the retry runs the handler again |
 
@@ -415,7 +477,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
   somebody else than user 7 of another, return both:
   `scope=lambda ctx: f"{ctx.request.host}:{ctx.request.state.get('user_id')}"`.
 - `Set-Cookie` is dropped from stored responses, so a retry gets the body but no
-  cookie.
+  cookie. A logout is the exception, see [Sessions and retries](#sessions-and-retries).
 - The OpenAPI document lists the header and the `400`, `409` and `422` answers.
 - After `ttl` (one day by default) the key is forgotten, and a request with it
   runs the handler.
@@ -465,6 +527,27 @@ Consequences:
   the same service. The port does not matter. With `scope`, the host does not matter.
 - lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
   routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
+
+### Sessions and retries
+
+A replay never contains the session cookie of the first response: whoever gets it would be in that session.
+
+- **Logout.** If the handler called `session.invalidate()` or `session.clear()`, a retry ends its session as well: the
+  answer deletes the cookie, and the session is removed from the store or revoked. So a browser that lost the first
+  answer is logged out after the retry.
+- **`clear()` and then new data** is a logout only if no user is left: lauren looks at `SessionConfig(user_id_key=)`,
+  by default `"user_id"`. If the session had no user under that key before either, it counts as ended only when it is
+  empty. If you keep the user under another key, set `user_id_key` or log out with `invalidate()`. `clear()` in a
+  request without a session, or with an empty one, is not recorded as a logout, so a retry is answered like any other.
+- **Another session.** If the retry comes with a session that is still valid and not the one that was ended, it gets
+  `422` (`idempotency_caller_mismatch`) and its session stays as it is. This happens when a `scope` covers several
+  users, and when somebody logged in again before the retry. With the cookie store and no `revocation_store`, lauren
+  knows a session only by its cookie, so a cookie that was renewed or changed in the meantime counts as another
+  session too. The client then sends the logout with a new key. A valid `Session` that your own middleware made
+  without an `id` gets the `422` always.
+- **A key taken out of the session** (`del session["user"]`) is not recognised as a logout. Use `invalidate()`.
+- **Login.** A retry gets the body but no session cookie, so the user is not logged in. Do not put `@idempotent` on a
+  login route.
 
 ---
 

@@ -1288,6 +1288,8 @@ class LaurenApp:
         self._streams_open = OpenStreams()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
+        #: Puts Socket.IO clients into a ``Store`` for the next worker, when asked to.
+        self._save_clients: Callable[[], Awaitable[None]] | None = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
         # factory sets it and ``startup()`` resolves it before any hook runs.
         self._config_pending: Any = None
@@ -2059,6 +2061,8 @@ class LaurenApp:
                         context="Shutdown",
                         error=type(exc).__name__,
                     )
+        if self._save_clients is not None:  # while the store and the pub/sub backend still run
+            await self._save_clients()
         # 3. DI lifecycle hooks.
         self._logger.log("Running @pre_destruct hooks", context="Shutdown")
         errors = await self._lifecycle.run_pre_destruct(timeout=drain_timeout)
@@ -3213,6 +3217,8 @@ class LaurenApp:
                             # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
                             # runs under a cancel scope (routes without either skip this).
                             chain = functools.partial(_lifetime.run, run_handler)
+                        if compiled.middleware_chain:
+                            req.state  # as for the global ones below
                         # Controller → route middlewares; the global ones already wrap
                         # _route_and_run. They resolve within the controller's module.
                         for mw_cls in reversed(compiled.middleware_chain):
@@ -3253,6 +3259,9 @@ class LaurenApp:
                     try:
                         global_chain: CallNext = _route_and_run
                         if self._global_middlewares:
+                            # Make ``state`` now: a middleware may pass on a copy of the request,
+                            # which has to share it with this one.
+                            request.state
                             global_chain = _wrap_attributed(_route_and_run, "request pipeline", _attribute)
                         for mw_cls in reversed(self._global_middlewares):
                             try:
@@ -4861,7 +4870,7 @@ class LaurenFactory:
         # Stores (``StoresModule.for_root``): lifecycle-managed singletons,
         # registered before sessions so a backend shared with
         # ``SessionConfig(store=...)`` has its hooks owned by its Store token.
-        install_stores(graph, container)
+        store_registry = install_stores(graph, container)
         # Sessions (optional). Validate the config, build + register the
         # session engine and store, then install the engine as the
         # OUTERMOST global middleware so it loads the session before any
@@ -5370,7 +5379,7 @@ class LaurenFactory:
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
-        compile_cache_routes(compiled_handlers, container, logger=_log)
+        compile_cache_routes(compiled_handlers, container, logger=_log, global_guards=effective_global_guards)
 
         # ``@cache_control`` / ``@etag`` / ``@require_if_match``: one compiled policy per route.
         compile_http_policies(
@@ -5706,9 +5715,9 @@ class LaurenFactory:
             if gw.shared is not None and getattr(getattr(gw.protocol, "recovery", None), "shared", False)
         }
         if shared_stores:
-            from .._socketio_handover import connect_workers
+            from .._socketio_saved import connect_workers
 
-            connect_workers(channels, shared_stores)
+            app._save_clients = connect_workers(channels, shared_stores, store_registry)
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]

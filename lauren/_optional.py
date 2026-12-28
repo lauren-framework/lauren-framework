@@ -17,10 +17,13 @@ from typing import TYPE_CHECKING, Any
 from ._loaded import loaded
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ._channels._hub import Channels
     from ._config._module import PendingConfig
     from ._health._runtime import HealthRuntime
     from ._scheduling._module import CompiledScheduling, PreparedScheduling
+    from ._stores._module import StoreRegistry
 
 
 #: The built-in pagination defaults, as every reader of ``LaurenApp._pagination`` accepts them.
@@ -60,11 +63,11 @@ def page_type(annotation: Any) -> tuple[type, Any] | None:
     return found
 
 
-def install_stores(graph: Any, container: Any) -> None:
+def install_stores(graph: Any, container: Any) -> StoreRegistry | None:
     """``StoresModule.for_root`` (:func:`lauren._stores._module.install_stores`)."""
     stores = loaded("_stores._module")
-    if stores is not None:
-        stores.install_stores(graph, container)
+    registry: StoreRegistry | None = stores.install_stores(graph, container) if stores is not None else None
+    return registry
 
 
 def install_config(graph: Any, container: Any, *, logger: Any) -> PendingConfig | None:
@@ -126,12 +129,16 @@ def install_cache(graph: Any, container: Any, *, encoder: Any) -> None:
 
 
 def compile_cache_routes(
-    compiled_handlers: dict[tuple[str, str], Any], container: Any, *, logger: Any
+    compiled_handlers: dict[tuple[str, str], Any],
+    container: Any,
+    *,
+    logger: Any,
+    global_guards: Sequence[type] = (),
 ) -> None:
     """``@cache_response`` / ``@idempotent`` (:func:`lauren._cache._module.compile_cache_routes`)."""
     cache = loaded("_cache._module")
     if cache is not None:
-        cache.compile_cache_routes(compiled_handlers, container, logger=logger)
+        cache.compile_cache_routes(compiled_handlers, container, logger=logger, global_guards=global_guards)
 
 
 def install_channels(graph: Any, container: Any) -> Channels | None:

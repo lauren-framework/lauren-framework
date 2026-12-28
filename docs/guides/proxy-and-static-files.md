@@ -90,6 +90,76 @@ registration order, so `/api/v2` always wins over `/api` when both are mounted.
 The sub-app therefore sees itself as serving from the root, while browsers and
 CDNs see the full `root_path` for relative-URL generation.
 
+### Your global middlewares do not run for a mount
+
+Lauren hands the request to the sub-app before its own request handling starts. So nothing that you pass to the
+outer `LaurenFactory.create` as `global_middlewares=`, `global_guards=`, `global_interceptors=`,
+`global_exception_handlers=` or `sessions=` applies to it. That includes
+[`trusted_hosts`, `rate_limit` and `cors`](middlewares.md): a mount accepts every host, has no rate limit and answers
+no preflight request, until the sub-app does so itself.
+
+What the outer app does pass on is the address, scheme and host that [`ProxyConfig`](urls-and-proxies.md#trusted-reverse-proxies)
+found.
+
+Give a mounted Lauren app the same list:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, controller, get, module
+from lauren.middlewares import cors, rate_limit, trusted_hosts
+from lauren.testing import TestClient
+
+
+@controller("/ping")
+class PingController:
+    @get("/")
+    async def ping(self) -> dict:
+        return {"ok": True}
+
+
+@module(controllers=[PingController])
+class AppModule:
+    pass
+
+
+@module(controllers=[PingController])
+class AdminModule:
+    pass
+
+
+shared = [
+    trusted_hosts(allowed_hosts=["api.example.com"]),
+    cors(allow_origins=["https://app.example.com"]),
+    rate_limit(per_minute=100),
+]
+app = LaurenFactory.create(
+    AppModule,
+    global_middlewares=shared,
+    mounts={
+        "/open": LaurenFactory.create(AdminModule),                                # none of them runs
+        "/admin": LaurenFactory.create(AdminModule, global_middlewares=shared),    # all of them run
+    },
+)
+
+with TestClient(app) as client:
+    stranger = {"host": "evil.example"}
+    assert client.get("/ping/", headers=stranger).status_code == 400
+    assert client.get("/open/ping/", headers=stranger).status_code == 200
+    assert client.get("/admin/ping/", headers=stranger).status_code == 400
+
+    ours = {"host": "api.example.com", "origin": "https://app.example.com"}
+    first = client.get("/ping/", headers=ours)
+    second = client.get("/admin/ping/", headers=ours)
+    assert second.headers["access-control-allow-origin"] == "https://app.example.com"
+    # One rate_limit() counts for both apps. Call it twice for separate limits.
+    assert [first.headers["x-ratelimit-remaining"], second.headers["x-ratelimit-remaining"]] == ["99", "98"]
+```
+
+Lauren middlewares do not fit a foreign app such as Starlette's `StaticFiles`. Use the middlewares of its own
+framework, or let the reverse proxy check hosts and limit requests. If you only want a prefix and a policy for one
+part of your own app, you do not need a mount: a module with
+[`prefix=` and `guards=`](module-routing.md) stays inside the outer app, and the global middlewares run.
+
 ### lifespan
 
 Lifespan events (`startup` / `shutdown`) of the sub-app are **not** forwarded.

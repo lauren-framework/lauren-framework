@@ -154,7 +154,7 @@ class _SessionEngine:
         except Exception as exc:
             # Not "no session": that would log the user out, or skip a revocation check.
             self._failures.error(_LOAD_FAILED, exc)
-            request.state.session = UnavailableSession()
+            request.state.session = UnavailableSession.create()
             return await call_next(request)
         request.state.session = session
         if not self.rolling and not session.is_new:
@@ -206,6 +206,10 @@ class _SessionEngine:
             is_new=is_new,
             new_id_factory=self.store.new_id,
         )
+        if not is_new:
+            session._origin = inbound.original_id or inbound.original_jti or cookie_val
+            session._user_key = self.user_id_key
+            session._had_user = self._user(data) is not None
         return session, inbound
 
     async def _load_plain(self, unsigned: str, inbound: _Inbound) -> tuple[dict[str, Any], bool]:

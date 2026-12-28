@@ -62,8 +62,12 @@ class UnavailableSession(Session):
 
     __slots__ = ()
 
-    def __init__(self) -> None:
-        self._handed_out = None
+    @classmethod
+    def create(cls) -> UnavailableSession:
+        """Without ``Session.__init__``, which would set what nobody may read or write here."""
+        session = cls.__new__(cls)
+        session._handed_out = None
+        return session
 
     # All methods of ``Session`` go through one of these.
     _data = property(_refuse, _refuse)  # type: ignore[assignment]
@@ -76,6 +80,12 @@ class UnavailableSession(Session):
     _clear_called = property(_refuse, _refuse)  # type: ignore[assignment]
     _started_at = property(_refuse, _refuse)  # type: ignore[assignment]
     _new_id_factory = property(_refuse, _refuse)  # type: ignore[assignment]
+    _origin = property(_refuse, _refuse)  # type: ignore[assignment]
+    _user_key = property(_refuse, _refuse)  # type: ignore[assignment]
+    _had_user = property(_refuse, _refuse)  # type: ignore[assignment]
+
+    def _logged_out(self) -> bool:
+        return False  # ``invalidate()`` and ``clear()`` raise
 
     def __eq__(self, other: object) -> bool:
         return True if self is other else _refuse()

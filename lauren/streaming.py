@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import inspect as _inspect
 import json as jsonlib
+import re
 from dataclasses import dataclass
 from typing import (
     Annotated,
@@ -40,6 +41,7 @@ from typing import (
     get_origin,
 )
 
+from ._disconnect import TRUNCATED_BODY_MESSAGE
 from .exceptions import ExtractorError
 from ._json_rules import from_json, has_strict_part, validate_decoded
 from .extractors import ExtractionMarker
@@ -56,6 +58,8 @@ def _pydantic_available() -> bool:
 
 
 T = TypeVar("T")
+
+_SSE_BLANK_LINE = re.compile(rb"\n\r?\n")
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +234,8 @@ class StreamReader(Generic[T]):
     async def __anext__(self) -> T:
         while True:
             line = self._pop_line()
+            if line is None and self._done:
+                line = self._pop_rest()
             if line is not None:
                 if not line.strip():
                     continue  # a blank line, or an SSE event without data
@@ -241,16 +247,16 @@ class StreamReader(Generic[T]):
             if mtype == "http.disconnect":
                 self._done = True
                 # An endless client stream legitimately ends when the client
-                # closes the connection, so this still ends the iteration; the
-                # request just learns the client is gone.
+                # closes the connection, so between two records this ends the
+                # iteration; the request just learns the client is gone. What
+                # is left of a record is no record, even if it is valid JSON.
+                cut, self._buffer = bool(self._buffer.strip()), b""
+                if cut:
+                    truncated = getattr(self._request, "_truncated_body", None)
+                    raise ConnectionResetError(TRUNCATED_BODY_MESSAGE) if truncated is None else truncated()
                 note = getattr(self._request, "_note_disconnect", None)
                 if note is not None:
                     note()
-                # Flush any trailing fragment as a final record.
-                if self._buffer.strip():
-                    line = self._buffer
-                    self._buffer = b""
-                    return self._decode_and_validate(line)
                 raise StopAsyncIteration
             if mtype == "http.request":
                 chunk = msg.get("body", b"") or b""
@@ -261,29 +267,31 @@ class StreamReader(Generic[T]):
                     complete = getattr(self._request, "_mark_body_complete", None)
                     if complete is not None:
                         complete()
-                    # Drain full lines first; any trailing partial line is
-                    # still yielded on the next loop iteration via
-                    # ``_pop_line`` or the disconnect branch above.
-                    continue
                 continue
             # Unknown message type — keep waiting; ASGI servers generally
             # only emit http.request / http.disconnect on the request side.
 
+    def _pop_rest(self) -> bytes | None:
+        """The last record of a complete body, which needs no line end (SSE: no blank line)."""
+        rest, self._buffer = self._buffer, b""
+        if self._format == "sse":
+            rest = _sse_extract_data(rest)
+        return rest if rest.strip() else None
+
     def _pop_line(self) -> bytes | None:
         """Return the next complete framed record, or ``None`` if incomplete.
 
-        SSE frames end with a blank line (``\\n\\n``); NDJSON and JSON Lines
+        SSE frames end with a blank line (``\\n\\n`` or ``\\r\\n\\r\\n``); NDJSON and JSON Lines
         both frame on a single ``\\n``. The SSE parser consumes the whole
         block and extracts the ``data:`` payload to preserve back-compat
         with existing SSE clients.
         """
         if self._format == "sse":
             self._buffer = self._buffer.lstrip(b"\r\n")
-            sep = b"\n\n"
-            idx = self._buffer.find(sep)
-            if idx < 0:
+            end = _SSE_BLANK_LINE.search(self._buffer)
+            if end is None:
                 return None
-            block, self._buffer = self._buffer[:idx], self._buffer[idx + len(sep) :]
+            block, self._buffer = self._buffer[: end.start()], self._buffer[end.end() :]
             return _sse_extract_data(block)
         # NDJSON / JSON Lines — frame on newline. All blank lines go at once: one by one, each copies the rest.
         self._buffer = self._buffer.lstrip()
