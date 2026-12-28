@@ -2184,7 +2184,7 @@ class LaurenApp:
             code=code,
             error_format=self._error_format,
             encoder=encoder or self._json_encoder,
-            instance=_instance_reference(request.path) if request is not None else None,
+            instance=self._problem_instance(request.path) if request is not None else None,
             problem_type_base=self._problem_type_base,
             debug=debug,
         )
@@ -2522,13 +2522,17 @@ class LaurenApp:
         logger.warning(message)
         self._logger.warn(message, context="ResponseContract", route=route, error=type(exc).__name__)
 
+    def _problem_instance(self, path: str) -> str | None:
+        """The ``instance`` member for ``path``; only RFC 9457 responses have one."""
+        return _instance_reference(path) if self._error_format == "rfc9457" else None
+
     def _render_middleware_error(self, err: LaurenError, path: str) -> Response:
         """Render an error a built-in middleware answers with (reached through the request context)."""
         return _error_response(
             err,
             error_format=self._error_format,
             encoder=self._json_encoder,
-            instance=_instance_reference(path),
+            instance=self._problem_instance(path),
             problem_type_base=self._problem_type_base,
         )
 
@@ -2738,7 +2742,8 @@ class LaurenApp:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
             # resolution of global middleware instances.
-            async with self._arena.lease() as alloc:
+            alloc = self._arena._acquire()  # ``lease()`` without its context manager
+            try:
                 # ``request_cache`` holds request-scoped DI instances; the
                 # extractor/guard/controller paths all receive the same
                 # pooled dict so a single cache entry is visible to every
@@ -2926,8 +2931,20 @@ class LaurenApp:
                             if _negotiation.vary:
                                 req2._negotiated_media_type = _negotiated or _negotiation.offers[0]  # type: ignore[attr-defined]
 
+                        # Response contract (declared status, typed results,
+                        # filter/strict projection) — ``None`` keeps the plain path.
+                        _plan = compiled.response_plan
+
                         # ------------ inner invocation (wrapped by interceptors) ---
-                        async def _invoke_handler() -> Any:
+                        #
+                        # The result is coerced here, so that every layer of the
+                        # chain — including the outermost interceptor — receives a
+                        # fully coerced ``Response`` from ``call_handler.handle()``.
+                        # This removes the burden of understanding the full coercion
+                        # table from interceptor authors: they always see a stable
+                        # ``Response`` object with ``.status_code``, ``.headers``,
+                        # ``.body``, etc.
+                        async def _coerced_invoke() -> Response:
                             _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
@@ -2953,11 +2970,12 @@ class LaurenApp:
                             failures: list[tuple[Extraction, ExtractorError]] | None = None
                             reported = 0
                             for ext in compiled.extractions:
-                                if ext.source == "request":
+                                source = ext.source
+                                if source == "request":
                                     kwargs_dict[ext.name] = req2
-                                elif ext.source == "execution_context":
+                                elif source == "execution_context":
                                     kwargs_dict[ext.name] = ctx
-                                elif ext.source == "background_tasks":
+                                elif source == "background_tasks":
                                     # Lazy-create once per request; same instance
                                     # for all bg params in the same handler.
                                     _bg: _BackgroundTasks | None = req2.state.get(_BG_TASKS_ATTR)
@@ -2965,32 +2983,38 @@ class LaurenApp:
                                         _bg = _BackgroundTasks()
                                         req2.state._lauren_bg_tasks = _bg
                                     kwargs_dict[ext.name] = _bg
-                                elif ext.source == "deadline":
+                                elif source == "deadline":
                                     kwargs_dict[ext.name] = _deadline_of(req2)
-                                elif ext.source == "request_context":
+                                elif source == "request_context":
                                     kwargs_dict[ext.name] = (
                                         _ctx if _ctx is not None else _observe.detached_context(req2)
                                     )
-                                elif ext.source == "session":
+                                elif source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
                                     # routing; startup validation guarantees it is
                                     # present whenever a handler injects Session.
                                     kwargs_dict[ext.name] = req2.state.session
-                                elif ext.source == "state_key" and not ext.pipes:
+                                elif source == "state_key" and not ext.pipes:
                                     # ``Annotated[T, Key]``: a dict read; a missing
                                     # value raises the key's error (500 by default).
                                     kwargs_dict[ext.name] = read_state_key(req2, ext)
                                 else:
+                                    # The plans of path / query / header / cookie
+                                    # parameters have nothing to await.
+                                    read = getattr(ext.compiled, "read", None)
                                     try:
-                                        kwargs_dict[ext.name] = await extract_parameter(
-                                            req2,
-                                            ext,
-                                            container=self._container,
-                                            request_cache=request_cache,
-                                            owning_module=owning_module,
-                                            execution_context=ctx,
-                                        )
+                                        if read is not None and not ext.pipes:
+                                            kwargs_dict[ext.name] = read(req2, ext)
+                                        else:
+                                            kwargs_dict[ext.name] = await extract_parameter(
+                                                req2,
+                                                ext,
+                                                container=self._container,
+                                                request_cache=request_cache,
+                                                owning_module=owning_module,
+                                                execution_context=ctx,
+                                            )
                                     except ExtractorError as extraction_error:
                                         if failures is None:
                                             failures = []
@@ -3026,42 +3050,23 @@ class LaurenApp:
                                 if _descriptor is not None
                                 else compiled.handler_fn.__get__(controller, compiled.controller_cls)
                             )
+                            raw: Any
                             if _tm is not None:
-                                return await _observe.timed_call(
+                                raw = await _observe.timed_call(
                                     compiled, _bound, kwargs, req2, _tm, _t_extract
                                 )
-                            if compiled.is_coroutine:
-                                return await _bound(**kwargs)
-                            _bnd, _kw = _bound, kwargs
-                            if compiled.lifetime is not None:
-                                return await compiled.lifetime.run_sync(req2, _bnd, _kw)
-                            return await anyio.to_thread.run_sync(lambda: _bnd(**_kw))
-
-                        # Build interceptor chain (innermost first, then wrap
-                        # outward so the first declared interceptor is outermost).
-                        #
-                        # The innermost CallHandler wraps a coercing shim so that
-                        # every layer of the chain — including the outermost
-                        # interceptor — receives a fully coerced ``Response`` from
-                        # ``call_handler.handle()``.  This removes the burden of
-                        # understanding the full coercion table from interceptor
-                        # authors: they always see a stable ``Response`` object
-                        # with ``.status_code``, ``.headers``, ``.body``, etc.
-                        _captured_streaming_item_type = compiled.streaming_item_type
-                        _captured_req2 = req2
-                        _captured_effective_encoder = effective_encoder
-                        # Response contract (declared status, typed results,
-                        # filter/strict projection) — ``None`` keeps the plain path.
-                        _plan = compiled.response_plan
-
-                        async def _coerced_invoke() -> Response:
-                            raw = await _invoke_handler()
-                            if _captured_streaming_item_type is not None and not isinstance(raw, Response):
+                            elif compiled.is_coroutine:
+                                raw = await _bound(**kwargs)
+                            elif compiled.lifetime is not None:
+                                raw = await compiled.lifetime.run_sync(req2, _bound, kwargs)
+                            else:
+                                raw = await anyio.to_thread.run_sync(functools.partial(_bound, **kwargs))
+                            if compiled.streaming_item_type is not None and not isinstance(raw, Response):
                                 return await _coerce_streaming_response(
                                     raw,
-                                    item_type=_captured_streaming_item_type,
-                                    request=_captured_req2,
-                                    encoder=_captured_effective_encoder,
+                                    item_type=compiled.streaming_item_type,
+                                    request=req2,
+                                    encoder=effective_encoder,
                                     adapter=compiled.streaming_adapter,
                                     plan=_plan,
                                     on_violation=self._log_contract_violation,
@@ -3073,16 +3078,18 @@ class LaurenApp:
                                     raw,
                                     _negotiation,
                                     _negotiated,
-                                    _captured_effective_encoder,
+                                    effective_encoder,
                                     _plan,
-                                    _captured_req2,
+                                    req2,
                                 )
                             if _plan is not None:
-                                return _plan.coerce(raw, _captured_effective_encoder)
+                                return _plan.coerce(raw, effective_encoder)
                             return _coerce_to_response(
-                                raw, encoder=_captured_effective_encoder, pagination=self._pagination
+                                raw, encoder=effective_encoder, pagination=self._pagination
                             )
 
+                        # Build interceptor chain (innermost first, then wrap
+                        # outward so the first declared interceptor is outermost).
                         invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
@@ -3286,6 +3293,8 @@ class LaurenApp:
                 self._log_request(request, response, t0, handler=handler_qualname)
                 final_response = response
                 return response
+            finally:
+                self._arena._release(alloc)
         finally:
             # Fire RequestComplete on every exit path (success, handled
             # HTTPError, internal error, routing miss). Skipped only
@@ -3398,13 +3407,10 @@ class LaurenApp:
                 authority = _forwarded_authority(forwarded, headers)
                 if forwarded.prefix:
                     public_root = forwarded.prefix + public_root
-        # Acquire a Request through the arena so pooled instances are
-        # reused where possible. ``acquire_request`` dispatches to
-        # :meth:`Request.reset` for pooled instances and to the
-        # ``factory`` for fresh ones — the caller need not know which
-        # path was taken.
-        request = self._arena.acquire_request(
-            Request,
+        # Reuse a pooled Request where possible: ``reset`` takes the
+        # arguments of the constructor.
+        pooled: Request | None = self._arena._take_request()
+        fresh = (Request if pooled is None else pooled.reset)(
             method=scope["method"],
             path=effective_path,
             raw_query_string=scope.get("query_string", b"") or b"",
@@ -3420,6 +3426,7 @@ class LaurenApp:
             authority=authority,
             urls=self._urls,
         )
+        request: Request = fresh if pooled is None else pooled  # type: ignore[assignment]
         request.__dict__["__lauren_content__"] = self._content
         if self._send_timeout is not None:
             send.on_stall = request._note_disconnect  # type: ignore[attr-defined]
@@ -3457,7 +3464,10 @@ class LaurenApp:
                 # follow a *sent* response, so they are discarded, not run.
                 _cancel_background_tasks(request)
                 return
-            _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
+            # No ``state``, no background tasks: do not make one to find out.
+            _bg: _BackgroundTasks | None = (
+                None if request._state is None else request._state.get(_BG_TASKS_ATTR)
+            )
             pathsend = "http.response.pathsend" in (scope.get("extensions") or ())
             _file: OpenFile | None = None
             try:
@@ -3570,7 +3580,11 @@ class LaurenApp:
                 self._in_flight.discard(task)
             # Whatever ended the request (abandoned, send failed, cancelled, an error): it
             # finishes exactly once, then the context slot is reset.
-            await _observe.end_http(_ctx, request, response, _cancelled)
+            try:
+                if not _ctx._finished:
+                    await _observe.finish_http(_ctx, request, response, cancelled=_cancelled)
+            finally:
+                _observe.close_context(_ctx)
             # Return the Request instance to the pool for reuse. Done
             # *after* ``_send_response`` (and background tasks) so any
             # awaitable body finishes first — if the body is a streaming
@@ -4314,24 +4328,22 @@ async def _send_response(
     instead of being streamed through Python. An event stream is entered in ``streams`` while
     it is sent, for the app to end it at shutdown.
     """
-    raw_headers: list[tuple[bytes, bytes]] = [
-        (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
-    ]
+    raw_headers: list[tuple[bytes, bytes]]
     stream = response.stream_body
     if stream is None:
+        raw_headers = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in response.headers.raw()
+            if k != "content-length"
+        ]
         body = response.body
-        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
-            raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
-        )
+        status = response.status
+        if status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+            raw_headers.append((b"content-length", b"%d" % len(body)))
+        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
+        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()]
         try:
             await send(
                 {

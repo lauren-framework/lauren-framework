@@ -260,8 +260,10 @@ def has_strict_model(node: Node) -> bool:
             if item.strict:
                 return True
         elif isinstance(item, (Node, Field)):
-            names = (name for cls in type(item).__mro__ for name in getattr(cls, "__slots__", ()))
-            todo.extend(getattr(item, name, None) for name in names)
+            # Loops, not generators: this runs for every body and result type at startup.
+            for cls in type(item).__mro__:
+                for name in getattr(cls, "__slots__", ()):
+                    todo.append(getattr(item, name, None))
         elif isinstance(item, (list, tuple)):
             todo.extend(item)
         elif isinstance(item, dict):

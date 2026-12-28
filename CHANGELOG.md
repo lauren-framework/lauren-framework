@@ -72,6 +72,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
   even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
 - With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
+- Every request takes about 1.7 to 3.4 µs less: about a fifth for a small JSON route, a 404 or a small JSON body. The
+  request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
+  makes fewer Python calls. Messages, logs, signals and the bytes of a response are unchanged. The app no longer calls
+  `lease()` and `acquire_request()` of its `RequestArena`, so a subclass that overrides them has no effect.
+- Path, query, header and cookie parameters reach the handler sooner: a request with four query parameters takes about
+  a sixth less time, one with five parameters from all four places about the same. Values and error responses are
+  unchanged.
 
 ### Fixed
 

@@ -42,11 +42,11 @@ dispatcher hand the same object to a new request without
 re-running ``__init__`` — the saving is small per-call but
 compounds measurably under load.
 
-Every attribute set by ``__init__`` is re-set here; per-request
-caches (``_query_params``, ``_cookies``, ``_body``) are cleared
-so the previous request's data cannot leak across the pool.
-The route-metadata slots (``_matched_route`` etc.) are wiped
-too — the dispatcher re-populates them after routing.
+Every attribute set by ``__init__`` is re-set here. Per-request
+caches (``_query_params``, ``_cookies``, ``_body``), ``_state`` and
+the route metadata (``_matched_route`` etc.) go back to their
+class-level defaults, so the previous request's data cannot leak
+across the pool.
 
 ``Request`` is deliberately **not** slotted, so *all* state —
 the canonical fields below and anything user code, middleware,
