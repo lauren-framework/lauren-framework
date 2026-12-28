@@ -59,7 +59,7 @@ def _pydantic_available() -> bool:
 
 T = TypeVar("T")
 
-_SSE_BLANK_LINE = re.compile(rb"\n\r?\n")
+_SSE_BLANK_LINE = re.compile(rb"\r?\n\r?\n")
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +192,7 @@ class StreamReader(Generic[T]):
         "_format",
         "_field_name",
         "_buffer",
+        "_searched",
         "_done",
         "_adapter",
         "_plan",
@@ -211,7 +212,9 @@ class StreamReader(Generic[T]):
         self._inner_type = inner_type
         self._format = format
         self._field_name = field_name
-        self._buffer = b""
+        self._buffer = bytearray()
+        #: Where the search for the end of the record goes on: there is none before.
+        self._searched = 0
         self._done = False
         self._plan = plan
         self._index = 0
@@ -236,7 +239,6 @@ class StreamReader(Generic[T]):
             line = self._pop_line()
             if line is None and self._done:
                 line = self._pop_rest()
-            self._check_size(self._buffer if line is None else line)
             if line is not None:
                 if not line.strip():
                     continue  # a blank line, or an SSE event without data
@@ -251,7 +253,8 @@ class StreamReader(Generic[T]):
                 # closes the connection, so between two records this ends the
                 # iteration; the request just learns the client is gone. What
                 # is left of a record is no record, even if it is valid JSON.
-                cut, self._buffer = bool(self._buffer.strip()), b""
+                cut = bool(self._buffer.strip())
+                self._buffer.clear()
                 if cut:
                     truncated = getattr(self._request, "_truncated_body", None)
                     raise ConnectionResetError(TRUNCATED_BODY_MESSAGE) if truncated is None else truncated()
@@ -272,18 +275,10 @@ class StreamReader(Generic[T]):
             # Unknown message type — keep waiting; ASGI servers generally
             # only emit http.request / http.disconnect on the request side.
 
-    def _check_size(self, record: bytes) -> None:
-        """One record, complete or not, may be as large as a body. The stream itself may have no end."""
-        limit = getattr(self._request, "_max_body_size", None)
-        if limit is not None and len(record) > limit:
-            self._buffer, self._done = b"", True
-            raise RequestBodyTooLarge(
-                f"a record of the streaming body exceeds {limit} bytes", detail={"max_body_size": limit}
-            )
-
     def _pop_rest(self) -> bytes | None:
         """The last record of a complete body, which needs no line end (SSE: no blank line)."""
-        rest, self._buffer = self._buffer, b""
+        rest = bytes(self._buffer)
+        self._buffer.clear()
         if self._format == "sse":
             rest = _sse_extract_data(rest)
         return rest if rest.strip() else None
@@ -294,22 +289,40 @@ class StreamReader(Generic[T]):
         SSE frames end with a blank line (``\\n\\n`` or ``\\r\\n\\r\\n``); NDJSON and JSON Lines
         both frame on a single ``\\n``. The SSE parser consumes the whole
         block and extracts the ``data:`` payload to preserve back-compat
-        with existing SSE clients.
+        with existing SSE clients. An SSE event counts for the size limit as it
+        was sent: all of its lines, with field names and comments.
         """
+        buffer = self._buffer
         if self._format == "sse":
-            self._buffer = self._buffer.lstrip(b"\r\n")
-            end = _SSE_BLANK_LINE.search(self._buffer)
-            if end is None:
-                return None
-            block, self._buffer = self._buffer[: end.start()], self._buffer[end.end() :]
-            return _sse_extract_data(block)
-        # NDJSON / JSON Lines — frame on newline. All blank lines go at once: one by one, each copies the rest.
-        self._buffer = self._buffer.lstrip()
-        idx = self._buffer.find(b"\n")
-        if idx < 0:
+            found = _SSE_BLANK_LINE.search(buffer, self._searched)
+            size, end = found.span() if found is not None else (-1, -1)
+        else:
+            size = buffer.find(b"\n", self._searched)
+            end = size + 1
+        if size < 0:
+            size = self._searched = len(buffer)
+            if self._format == "sse":
+                # The last three bytes may begin the blank line, and are no part of the event then.
+                self._searched = max(size - 3, 0)
+                size = self._searched + len(buffer[self._searched :].rstrip(b"\r\n"))
+            self._check_size(size)
             return None
-        line, self._buffer = self._buffer[:idx], self._buffer[idx + 1 :]
-        return line
+        self._check_size(size)
+        record = bytes(buffer[:size])
+        del buffer[:end]  # moves the start, it does not copy the rest
+        self._searched = 0
+        return _sse_extract_data(record) if self._format == "sse" else record
+
+    def _check_size(self, size: int) -> None:
+        """One record may be as large as a body. The stream may be longer: a feed has no end."""
+        limit = getattr(self._request, "_max_body_size", None)
+        if limit is not None and size > limit:
+            self._done = True
+            self._buffer.clear()
+            self._searched = 0
+            raise RequestBodyTooLarge(
+                f"a record of the streaming body exceeds {limit} bytes", detail={"max_body_size": limit}
+            )
 
     def _decode_and_validate(self, line: bytes) -> Any:
         stripped = line.strip()

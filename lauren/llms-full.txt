@@ -6270,7 +6270,7 @@ item is validated by the app's compiled validator for `T`; a bad item raises
 `ExtractorError` whose issues are rooted at `["item", <index>]`. The last record
 needs no line end (in SSE: no blank line). A client that leaves between two records
 ends the iteration; one that leaves inside a record raises `ConnectionResetError`.
-One record may be as large as `max_body_size` (413 above it); the stream has no limit.
+One record may be as large as `max_body_size` (413 above it); the stream as a whole has no limit.
 
 ---
 
