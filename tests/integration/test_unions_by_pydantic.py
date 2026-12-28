@@ -85,9 +85,25 @@ def nested(depth: int, **leaf: Any) -> dict[str, Any]:
 BODIES = {"valid": {"b": 1}, "converted": {"b": "1"}, "invalid": {"a": "x", "b": "x"}}
 
 
+def _reads_names_of_other_modules() -> bool:
+    """Whether Pydantic resolves "A | B" in a dataclass when lauren builds the adapter, not this module."""
+    return getattr(plan(A | B).legacy_adapter, "by_pydantic", False) is True
+
+
 def plan(tp: Any, policy: str = "warn") -> Any:
     compiler = TypeCompiler(ValidationPolicy(stdlib_models=policy))
     return build_item_plan(tp, ValidationRuntime(compiler, include_input=False), route="test")
+
+
+#: Otherwise such dataclasses never get to Pydantic (2.5 and older), so there is no work to bound.
+by_pydantic = pytest.mark.skipif(
+    not _reads_names_of_other_modules(), reason="this Pydantic cannot read recursive dataclasses of the app"
+)
+
+
+def test_these_tests_run_with_a_current_pydantic() -> None:
+    version = tuple(int(part) for part in pydantic.VERSION.split(".")[:2])
+    assert version < (2, 8) or _reads_names_of_other_modules()
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +111,7 @@ def _no_reads() -> None:
     READS[0] = 0
 
 
+@by_pydantic
 @pytest.mark.parametrize("policy", ["legacy", "warn"])
 @pytest.mark.parametrize("body", BODIES)
 @pytest.mark.parametrize("tp", [A | B, TA | TB, Union[NA, NB], A, list[A | B]])
@@ -113,6 +130,7 @@ def test_the_work_does_not_double_with_each_level(tp: Any, body: str, policy: st
     assert READS[0] <= 20 * DEPTH**2  # 2 ** 14 without the limit
 
 
+@by_pydantic
 @pytest.mark.parametrize("policy", ["legacy", "warn"])
 def test_messages_and_stream_items(policy: str) -> None:
     @controller("/")
@@ -157,6 +175,7 @@ def _random(source: random.Random, depth: int) -> Any:
     return body
 
 
+@by_pydantic
 @pytest.mark.parametrize("tp", [A | B, B | A, TA | TB, Union[NA, NB], Union[NB, TA, A], A, list[TB | A]])
 def test_the_choices_are_those_of_pydantic(tp: Any) -> None:
     """Types, conversions, defaults, unknown keys and order: asked part by part, Pydantic answers the same."""
@@ -178,6 +197,7 @@ def test_the_choices_are_those_of_pydantic(tp: Any) -> None:
     assert accepted > 2
 
 
+@by_pydantic
 def test_small_values_keep_the_whole_error_list() -> None:
     value = nested(3, a="x", b="x")
     with pytest.raises(pydantic.ValidationError) as expected:
@@ -219,6 +239,7 @@ class _Message:
     tree: A | B
 
 
+@by_pydantic
 def test_a_pydantic_model_elsewhere_in_the_type_changes_nothing() -> None:
     body = {"author": {"a": "1"}, "tree": nested(DEPTH, b=1)}
     message = plan(_Message).validate(body)
@@ -242,6 +263,7 @@ class _Y:
     n: Leaf = 0
 
 
+@by_pydantic
 def test_a_discriminator_bounds_the_work_of_pydantic_itself(monkeypatch: pytest.MonkeyPatch) -> None:
     body: dict[str, Any] = {"kind": "x"}
     for _ in range(40):
@@ -261,12 +283,14 @@ def test_other_types_go_the_way_they_went(tp: Any) -> None:
     assert plan(tp).unions is None
 
 
+@by_pydantic
 def test_large_values_that_are_not_nested_stay_in_one_piece(monkeypatch: pytest.MonkeyPatch) -> None:
     checked = plan(list[A | B])
     monkeypatch.setattr(checked.unions, "validate", lambda value: pytest.fail("decided part by part"))
     assert len(checked.validate([nested(2, b=1) for _ in range(3000)])) == 3000
 
 
+@by_pydantic
 def test_a_long_chain_is_accepted_and_too_much_work_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     checked = plan(A | B)
     assert type(checked.validate(nested(100, b=1))) is A

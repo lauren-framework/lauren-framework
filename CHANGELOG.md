@@ -37,8 +37,8 @@ ones, raise it with `@post(..., max_body_size=)` or `LaurenFactory.create(..., m
       Pydantic part by part. `detail.errors` of a refused one then lists what lauren found, at most `max_issues`
       entries. Beyond about 20 levels a very large one is refused with "the value is nested too deeply".
     - This release covers dataclasses, `TypedDict`s and `NamedTuple`s. For recursive unions that contain a Pydantic
-      model or are part of one, put a discriminator on each of them (`Field(discriminator="kind")`) and limit how
-      deeply a body may be nested.
+      model or a dataclass from `pydantic.dataclasses`, or are part of one, put a discriminator on each of them
+      (`Field(discriminator="kind")`) and limit how deeply a body may be nested.
 - **One record of a `Stream[T]` body could fill the memory.** You are affected if a route takes `Stream[T]` and clients
   reach your app without a proxy that limits the size of a request body. `max_body_size` did not count for such routes: a
   client that never ended its record made the worker keep everything it sent. The work grew with the square of the size
