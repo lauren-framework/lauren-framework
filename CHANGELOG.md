@@ -7,9 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-**What to do when you upgrade.** A handler that returns a tuple it got with the request, such as `return body.pair`, now
-sends that tuple as a list, with the status any other list gets. Until now lauren read a tuple of two or three values
-with a number in second place as `(body, status)`. Look at three cases:
+## [1.16.6]
+
+**What to do when you upgrade.** Look at this if a handler returns a tuple, or if you use Socket.IO.
+
+A handler that returns a tuple it got with the request, such as `return body.pair`, now sends that tuple as a list, with
+the status any other list gets. Until now lauren read a tuple of two or three values with a number in second place as
+`(body, status)`. Look at three cases:
 
 - A dataclass or Struct with a field that is declared as a tuple and whose `default_factory` makes an answer, such as
   `({"error": "none"}, 404)`: returned by the handler, it is now data with status 200. A plain default and the factory
@@ -19,6 +23,13 @@ with a number in second place as `(body, status)`. Look at three cases:
   with status 200 as well. Raise an `HTTPError` there, or return a `Response`.
 - A status outside 100-999 in a returned tuple, such as `("a", 1000)` or `("a", True)`, is now an error (500).
   Earlier versions passed such a number on to the server.
+
+If you use Socket.IO's `conn.call()`: the call now also fails with `"too_many_events"` when more than 32 MB of the
+client's other events wait for the handler that called, not only when 64 events do. If your clients send that much,
+start a background task that calls, and let the handler end.
+
+If your Socket.IO clients send an `auth` payload of more than 64 KB of JSON: they are refused now. Raise the limit with
+`@socketio_controller(..., max_auth_bytes=)`.
 
 ### Security
 
@@ -32,10 +43,34 @@ with a number in second place as `(body, status)`. Look at three cases:
     - Without it, tuples in parameters and fields that are declared as tuples are sent as data. So are they as the body
       of another answer, as in `return body.pair, 201`, and when an exception handler or interceptor returns them.
     - **Other tuples with values of the client can still set the status.** Return a list for data. This concerns a tuple
-      that a pipe makes or picks from the body, one that a validator makes for a field that is not declared as a tuple,
-      and one that a codec such as MessagePack makes in a `dict` or `Any`. It also concerns tuples that your handler or
-      a library makes, such as `tuple(body.items)`, `body.model_dump()["pair"]`, `d.popitem()` and `cursor.fetchone()`.
-      "Tuples from the request" in `docs/guides/response-contracts.md` has the whole list.
+      that a pipe makes or picks from the body, or a validator makes, for a parameter or field that is not declared as a
+      tuple, and one that a codec such as MessagePack makes in a `dict` or `Any`. It also concerns tuples that your
+      handler or a library makes, such as `tuple(body.items)`, `body.model_dump()["pair"]`, `d.popitem()` and
+      `cursor.fetchone()`. "Tuples from the request" in `docs/guides/response-contracts.md` has the whole list.
+- **A Socket.IO client could fill the memory while a handler was busy.** You are affected if a Socket.IO handler
+  uses `conn.call()`, or if several namespaces share a path or use `recovery=`. While a handler ran, up to 64 events of
+  the client waited, 16 without a pending `call`, however large they were, and for every namespace of the connection. A
+  client could make the server keep up to 1 GB per namespace, with the 16 MB per message that uvicorn allows, and
+  several times that where namespaces share a path, because their events waited in decoded form. With `call()` on an
+  endpoint that serves only `/`, `WsLimits(max_message_bytes=...)` did not help either, because it was applied to an
+  event only once the handler was done. Affected: 1.16.0 to 1.16.5. Until you can upgrade, lower the message size of
+  the server, such as `uvicorn --ws-max-size 100000`; the limit is per message: choose it as low as your events allow.
+  uvicorn's `websockets` implementation keeps up to 32 unread messages of its own; `--ws-max-queue` lowers that.
+    - Once the waiting events of a connection take more than 32 MB of memory, attachments included, the server reads no
+      further until a handler is done. One event alone may be larger. If the handler itself waits for a `call`, that
+      call fails with `"too_many_events"`.
+    - When a handler's call fails for that reason, the calls of background tasks are still answered. But while another
+      handler is busy and that many events wait for it, the server reads nothing: a task's call can then time out, and
+      a client that leaves is noticed only when the handler is done.
+    - A message above `max_message_bytes` ends the reading. The events before it are handled, then the connection is
+      closed (1009). A pending `call` fails with `"disconnected"`.
+- **A Socket.IO client could keep a large `auth` payload in memory.** You are affected if you use
+  `@socketio_controller` or `SocketIOProtocol`. The `auth` a client connects with had no size limit of its own, and it
+  is kept in decoded form while the client is connected, once for each namespace: 8 MB sent over 8 namespaces held
+  174 MB. It may now have 64 KB of JSON, `max_auth_bytes=` changes that. A client that sends more gets a
+  `connect_error` with the message `auth is too large`; an endpoint that serves only `/` also closes the connection
+  (1009). Affected: 1.16.0 to 1.16.5. Until you can upgrade, lower the message size of the server, such as
+  `uvicorn --ws-max-size 100000`.
 
 ### Added
 
@@ -47,6 +82,19 @@ with a number in second place as `(body, status)`. Look at three cases:
   stops the app at startup, but without one `return {"error": "gone"}, 404` becomes a 200. A warning in the log, once
   for each route, names those that still return such a tuple. The
   [guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/response-contracts.md) shows how.
+
+### Fixed
+
+- **A client that reads slowly could lose its connection.** You are affected with 1.16.4 and 1.16.5 on uvicorn without
+  TLS if a client takes a large response, stream or WebSocket message slowly. `send_timeout`, 60 seconds by default, is
+  for clients that take nothing, but lauren saw progress only when the system took more data from the server. With a
+  full send buffer of 4 MB, the most Linux uses by default, that is once per megabyte or more: a client that read a
+  steady 20 KB/s was cut off, and with `send_timeout=1` so was one with 500 KB/s. Until you can upgrade, raise
+  `LaurenFactory.create(..., send_timeout=)`. On Linux everything the client receives counts now; on other systems
+  nothing changes.
+- **With Socket.IO namespaces, a background task's `conn.call()` could hold up the shutdown.** While a handler was busy
+  and the client's events waited for it, the call ended only with the grace period, as `"disconnected"`. It now fails at
+  once with `"shutdown"`, as it did on an endpoint that serves only `/`.
 
 ## [1.16.5] - 2026-12-28
 
