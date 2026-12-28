@@ -35,8 +35,6 @@ from lauren.logging import (
 from lauren.logging.middleware import request_logging
 
 
-
-
 class Teapot(HTTPError):
     status_code = 418
     code = "teapot"
