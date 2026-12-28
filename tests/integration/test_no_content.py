@@ -9,6 +9,7 @@ import time
 import pytest
 
 from lauren import LaurenFactory, Path, Response, controller, get, module
+from lauren.testing import TestClient
 
 uvicorn = pytest.importorskip("uvicorn")
 
@@ -23,9 +24,9 @@ class _Root:
     async def status(self, status: Path[int]) -> Response:
         return Response(b"", status=status)
 
-    @get("/body")
-    async def body(self) -> Response:
-        return Response(b"ignored", status=204)
+    @get("/body/{status}")
+    async def body(self, status: Path[int]) -> Response:
+        return Response(b"ignored", status=status).with_header("content-length", "7")
 
 
 @module(controllers=[_Root])
@@ -48,8 +49,10 @@ def test_no_content_under_uvicorn(http: str) -> None:
         requests = [
             ("GET", "/none", b"204"),
             ("HEAD", "/none", b"204"),
-            ("GET", "/body", b"204"),
+            ("GET", "/body/204", b"204"),
             ("GET", "/status/304", b"304"),
+            ("GET", "/body/304", b"304"),
+            ("HEAD", "/body/304", b"304"),
             ("GET", "/status/200", b"200"),
         ]
         with socket.create_connection(listener.getsockname(), timeout=10) as client:
@@ -68,3 +71,10 @@ def test_no_content_under_uvicorn(http: str) -> None:
         server.should_exit = True
         thread.join(10)
         listener.close()
+
+
+def test_an_informational_status_is_an_error_of_the_app(caplog: pytest.LogCaptureFixture) -> None:
+    client = TestClient(LaurenFactory.create(_App))
+    response = client.get("/status/103")
+    assert response.status_code == 500 and response.json()["error"]["code"] == "internal_error"
+    assert "103 is not a final status" in caplog.text

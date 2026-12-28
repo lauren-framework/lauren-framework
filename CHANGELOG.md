@@ -36,8 +36,10 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 ### Fixed
 
-- A `204` had `Content-Length: 0`, which RFC 9110 forbids for `204` and `1xx`. The header is gone. Such a response is
-  also sent without the body or stream that a handler gives it; the stream is closed without being read.
+- A `204` had `Content-Length: 0`, which RFC 9110 forbids. The header is gone. A `204` or `304` is also sent without the
+  body or stream that a handler gives it; the stream is closed without being read.
+- A handler or middleware that responds with a `1xx` status now gets a `ValueError`, and the client a `500`. Such a status
+  is never the final one, so the client went on waiting. `request.send_early_hints()` works as before.
 
 ## [1.16.3] - 2026-12-25
 
