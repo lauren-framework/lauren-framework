@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import tracemalloc
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -489,8 +490,8 @@ async def test_a_slow_namespace_does_not_hold_up_the_call_of_another() -> None:
     await asyncio.wait_for(task, 5)
 
 
-#: What may wait for a busy handler, however few messages it takes.
-QUEUE_LIMIT = 16 * 1024 * 1024
+#: The memory of what may wait on one connection, however few messages it takes.
+QUEUE_LIMIT = 32 * 1024 * 1024
 MEGABYTE = "x" * (1024 * 1024 - 100)
 
 
@@ -519,16 +520,16 @@ async def test_large_events_in_front_of_the_acknowledgement_fail_the_call(
     harness.scripts["run"] = script
     async with harness.connected(max_payload_bytes=2_000_000) as peer:
         peer.event("run")
-        for _ in range(40):
+        for _ in range(50):
             big_note(peer, binary)
         await settle()
         assert harness.log == ["too_many_events"]
         frames = 2 if binary else 1
-        assert peer.inbox.qsize() >= 22 * frames  # the rest stays with the client
+        assert peer.inbox.qsize() >= 15 * frames  # the rest stays with the client
         go.set()
         await settle()
         assert peer.inbox.qsize() == 0  # and is read once the handler is done
-        assert len(harness.log) == 42
+        assert len(harness.log) == 52
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
@@ -553,14 +554,14 @@ async def test_large_events_wait_without_a_call(harness: Harness, binary: bool) 
             else:
                 peer.event("note", value)
         await settle()
-        assert peer.inbox.qsize() >= 4
+        assert peer.inbox.qsize() >= 2
         go.set()
         await settle()
         assert peer.inbox.qsize() == 0
         assert len(harness.log) == 9
 
 
-@pytest.mark.parametrize("sizes", [[len(MEGABYTE)] * 15, [QUEUE_LIMIT - 100]], ids=["many", "one"])
+@pytest.mark.parametrize("sizes", [[len(MEGABYTE)] * 30, [QUEUE_LIMIT + 1000]], ids=["many", "one"])
 async def test_an_acknowledgement_behind_events_within_the_limit_arrives(
     harness: Harness, sizes: list[int]
 ) -> None:
@@ -582,7 +583,7 @@ async def test_an_acknowledgement_behind_events_within_the_limit_arrives(
     ['42["note","%s"]' % ("x" * 2000), '431["%s"]' % ("é" * 600), b"x" * 2000],
     ids=["event", "ack", "binary"],
 )
-async def test_a_message_above_the_limit_closes_the_connection_at_once(
+async def test_a_message_above_the_limit_closes_the_connection_after_the_events_before_it(
     message: str | bytes, busy: bool
 ) -> None:
     log: list[Any] = []
@@ -604,7 +605,7 @@ async def test_a_message_above_the_limit_closes_the_connection_at_once(
                 log.append(exc.reason)
 
         @on_socketio_event("note")
-        async def note(self, value: Any) -> None:
+        async def note(self, conn: SocketIOConnection, value: Any) -> None:
             log.append(value)
 
     gateway = socketio_controller("/sio/")(Gateway)
@@ -620,22 +621,165 @@ async def test_a_message_above_the_limit_closes_the_connection_at_once(
     if busy:
         peer.event("run")
         await settle()
-        peer.event("note", "x" * 900)
     else:
         asking = asyncio.create_task(Gateway().ask(conns[0]))
         await settle()
         peer.event("note", "first")  # from here on the messages are read past the frame loop
         await settle()
         log.clear()
+    peer.event("note", "one")
+    peer.event("note", "two")
     peer.send(message)
     peer.event("note", "late")
     try:
         await asyncio.wait({task}, timeout=3)
         assert task.done()
         assert peer.close_frames == [1009]
-        assert log == ["disconnected"]
+        assert sorted(log) == ["disconnected", "one", "two"]
     finally:
         peer.disconnect()
         await asyncio.wait({task}, timeout=3)
         if not busy:
             await asking
+
+
+@pytest.mark.parametrize("count", [40, 100], ids=["large", "many"])
+async def test_events_a_free_loop_can_handle_do_not_fail_the_call_of_a_task(
+    harness: Harness, count: int
+) -> None:
+    tasks = []
+
+    async def script(conn: SocketIOConnection) -> None:
+        tasks.append(asyncio.create_task(ask()(conn)))
+
+    harness.scripts["run"] = script
+    async with harness.connected(max_payload_bytes=2_000_000) as peer:
+        peer.event("run")
+        await settle()
+        for _ in range(count):  # they arrive at once, before the loop gets a turn
+            peer.event("note", MEGABYTE if count == 40 else "small")
+        peer.ack(1, "yes")
+        await settle()
+        assert await asyncio.wait_for(tasks[0], 5) == "yes"
+        assert len(harness.log) == count + 1  # and all of them were handled
+
+
+VALUES = {
+    "ascii": f'"{"x" * 1_000_000}"',
+    "one wide character": f'"\U0001f600{"x" * 1_000_000}"',
+    "lists": f"[{'[],' * 330_000}0]",
+}
+
+
+@pytest.mark.parametrize("namespaces", [1, 4])
+@pytest.mark.parametrize("value", VALUES.values(), ids=VALUES.keys())
+async def test_the_memory_of_what_waits_is_bounded_for_the_connection(
+    monkeypatch: pytest.MonkeyPatch, value: str, namespaces: int
+) -> None:
+    limit = 4 * 1024 * 1024
+    monkeypatch.setattr("lauren.socketio._MAX_QUEUED_BYTES", limit)
+    go = asyncio.Event()
+    handled = []
+
+    def gateway(namespace: str) -> Any:
+        class Gateway:
+            @on_socketio_event("block")
+            async def block(self, conn: SocketIOConnection) -> None:
+                if conn.namespace == "/":
+                    await conn.call("ask")
+                await go.wait()
+
+            @on_socketio_event("note")
+            async def note(self, conn: SocketIOConnection, value: Any) -> None:
+                handled.append(len(value))
+
+        return socketio_controller("/sio/", namespace=namespace, max_payload_bytes=2_000_000)(Gateway)
+
+    names = [f"/n{i}" for i in range(namespaces)] if namespaces > 1 else ["/"]
+
+    @module(controllers=[gateway(name) for name in names])
+    class AppModule: ...
+
+    app = LaurenFactory.create(AppModule)
+    await app.startup()
+    peer = Peer(app, "/sio/")
+    task = asyncio.create_task(peer.run())
+    prefixes = ["" if name == "/" else f"{name}," for name in names]
+    try:
+        for prefix in prefixes:
+            peer.send(f"40{prefix}")
+            await settle()
+            peer.send(f'42{prefix}["block"]')
+        await settle()
+        if namespaces == 1:
+            peer.ack(1)
+            await settle()
+        tracemalloc.start()
+        try:
+            sent = 0
+            while peer.inbox.empty() and sent < 12:
+                peer.send(f'42{prefixes[sent % namespaces]}["note",{value}]')
+                sent += 1
+                await settle()
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        assert held < limit + 25_000_000
+        assert 2 <= sent < 10
+        go.set()
+        async with asyncio.timeout(20):
+            while len(handled) < sent:
+                await settle()
+    finally:
+        go.set()
+        peer.disconnect()
+        await asyncio.wait({task}, timeout=5)
+
+
+async def test_what_a_closed_namespace_did_not_take_no_longer_counts() -> None:
+    go = asyncio.Event()
+    handled = []
+
+    class Leaving:
+        @on_socketio_event("block")
+        async def block(self, conn: SocketIOConnection) -> None:
+            await go.wait()
+            await conn.disconnect()
+
+    class Staying:
+        @on_socketio_event("note")
+        async def note(self, conn: SocketIOConnection, value: Any) -> None:
+            handled.append(value)
+
+    @module(
+        controllers=[
+            socketio_controller("/sio/", namespace="/a", max_payload_bytes=9_000_000)(Leaving),
+            socketio_controller("/sio/", namespace="/b", max_payload_bytes=9_000_000)(Staying),
+        ]
+    )
+    class AppModule: ...
+
+    app = LaurenFactory.create(AppModule)
+    await app.startup()
+    peer = Peer(app, "/sio/")
+    task = asyncio.create_task(peer.run())
+    try:
+        for text in ("40/a,", "40/b,", '42/a,["block"]'):
+            peer.send(text)
+            await settle()
+        for _ in range(5):
+            peer.send('42/a,["note","%s"]' % ("x" * 8_000_000))
+        for number in range(3):
+            peer.send(f'42/b,["note",{number}]')
+        await settle()
+        go.set()
+        await settle()
+        assert handled == [0, 1, 2]
+        for number in (3, 4):
+            peer.send(f'42/b,["note",{number}]')
+        await settle()
+        assert handled == [0, 1, 2, 3, 4]
+    finally:
+        go.set()
+        peer.disconnect()
+        await asyncio.wait({task}, timeout=5)

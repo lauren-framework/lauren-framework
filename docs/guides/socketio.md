@@ -197,7 +197,8 @@ A few things to know:
 * A client that is in no namespace for 45 seconds is disconnected (`1008`).
 * Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
   from the client until it catches up (up to 64 while a [`call`](#callevent-args-timeout100) is pending).
-  It also stops once more than 16 MB of events wait, attachments included.
+  It also stops once the waiting events of all namespaces together take more than 32 MB of memory, attachments
+  included. One event alone may be larger.
 * When the app [shuts down](websockets.md#when-the-app-shuts-down), the connection is told to end once. Events that
   were already read are handled, then the WebSocket closes with the code of `ws_shutdown=`, and every namespace's
   `"disconnect"` handler runs. No `disconnect` packet is sent, so official clients reconnect to all their namespaces.
@@ -446,8 +447,8 @@ client's other events are kept until the handler is done. This has two consequen
 * The client must be able to answer without the server handling another of its events first. A client
   that emits with an acknowledgement of its own, and waits for that before it calls back, waits for
   the handler that waits for it, until `timeout`. Call from a background task in such a case.
-* If 64 other events, or more than 16 MB of them, pile up in front of the acknowledgement, the call
-  fails at once with the reason `"too_many_events"`.
+* If 64 other events, or more than 32 MB of them, wait for the handler that called, the call fails at
+  once with the reason `"too_many_events"`. That does not happen to a call from a background task.
 
 | Raised | When |
 |---|---|
