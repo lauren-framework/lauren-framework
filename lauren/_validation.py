@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import functools
 import sys
 import types
 import typing
 from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from ._json_rules import from_json, is_strict_model, validate_decoded
+from ._typing import is_read_only
 from .serialization import dataclass_field_names
 
 __all__ = [
@@ -137,6 +137,8 @@ def _qualifier(annotation: Any, module: str) -> Any:
             node = ast.parse(text, mode="eval").body
         except SyntaxError:
             return None
+        if isinstance(node, ast.Constant):  # quoted once more: ``x: "NotRequired[str]"``
+            return _qualifier(node.value, module)
         head = node.value if isinstance(node, ast.Subscript) else node
         try:
             origin = eval(ast.unparse(head), vars(sys.modules[module]))  # noqa: S307
@@ -149,7 +151,7 @@ def _qualifier(annotation: Any, module: str) -> Any:
         origin = get_origin(annotation)
     if origin is typing.Required or origin is typing.NotRequired:
         return origin
-    if origin is not Annotated and origin is not getattr(typing, "ReadOnly", Annotated):
+    if origin is not Annotated and not is_read_only(origin):
         return None
     if not isinstance(node, ast.Subscript):
         return _qualifier(get_args(annotation)[0], module)
@@ -157,13 +159,15 @@ def _qualifier(annotation: Any, module: str) -> Any:
     return _qualifier(ast.unparse(inner), module)
 
 
-@functools.lru_cache(maxsize=1024)
 def typed_dict_required_keys(cls: type) -> frozenset[str]:
-    """The keys a ``TypedDict`` requires, looked up once per class.
+    """The keys a ``TypedDict`` requires, looked up once per class and kept on it.
 
     ``__required_keys__`` knows the ``total=`` of every base class, but not the ``Required`` /
     ``NotRequired`` of annotations that are strings (``from __future__ import annotations``).
     """
+    known: frozenset[str] | None = cls.__dict__.get("__lauren_required_keys__")
+    if known is not None:
+        return known
     required = set(getattr(cls, "__required_keys__", ()))
     try:
         annotations = getattr(cls, "__annotations__", {})
@@ -175,7 +179,9 @@ def typed_dict_required_keys(cls: type) -> frozenset[str]:
             required.add(name)
         elif qualifier is typing.NotRequired:
             required.discard(name)
-    return frozenset(required)
+    keys = frozenset(required)
+    setattr(cls, "__lauren_required_keys__", keys)
+    return keys
 
 
 def is_json_body_type(tp: Any) -> bool:

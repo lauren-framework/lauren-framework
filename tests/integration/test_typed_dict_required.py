@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import gc
 import sys
+import weakref
 from typing import Annotated, Any, NotRequired, Required, TypedDict
+from urllib.parse import urlencode
 
 import pytest
 
-from lauren import Json, LaurenFactory, MergePatch, controller, module, post
+from lauren import Form, Json, LaurenFactory, MergePatch, controller, module, post
+from lauren._validation import typed_dict_required_keys
 from lauren.testing import TestClient
 from lauren.validation import TypeCompiler, ValidationFailed, ValidationPolicy
 
@@ -37,41 +41,91 @@ class Mixed(TotalOverPartial, total=False):
     color: Required[str]
 
 
+class Quoted(TypedDict):
+    name: "str"
+    note: "NotRequired[str]"
+    color: Annotated["NotRequired[str]", "css"]
+
+
 REQUIRED: dict[Any, set[str]] = {
     Item: {"name"},
     Partial: {"name"},
     TotalOverPartial: {"name", "size"},
     PartialOverTotal: {"name"},
     Mixed: {"name", "size", "color"},
+    Quoted: {"name"},
 }
+try:
+    import typing_extensions
+except ImportError:  # it comes with pydantic
+    pass
+else:
+
+    class Frozen(typing_extensions.TypedDict):
+        name: typing_extensions.ReadOnly[str]
+        note: typing_extensions.ReadOnly[NotRequired[str]]
+        color: Annotated[typing_extensions.ReadOnly[Annotated[NotRequired[str], "css"]], "x"]
+
+    REQUIRED[Frozen] = {"name"}
 VALUES = {"name": "a", "note": "b", "size": 1, "tags": ["c"], "color": "red"}
 
 
-def _client(model: Any, policy: str | None) -> TestClient:
+def _client(model: Any, policy: str | None, body: Any = Json) -> TestClient:
     async def create(self: Any, body: Any) -> Any:
         return body
 
-    create.__annotations__["body"] = Json[model]
+    create.__annotations__["body"] = body[model]
     routes = controller("/")(type("Routes", (), {"create": post("/")(create)}))
 
     @module(controllers=[routes])
     class App: ...
 
     options = {} if policy is None else {"validation": ValidationPolicy(stdlib_models=policy)}  # type: ignore[arg-type]
-    return TestClient(LaurenFactory.create(App, **options))
+    return TestClient(LaurenFactory.create(App, openapi_url="/openapi.json", **options))
+
+
+def _documented(client: TestClient) -> set[str]:
+    """The required keys of the body in the OpenAPI document."""
+    document = client.get("/openapi.json").json()
+    (content, *_) = document["paths"]["/"]["post"]["requestBody"]["content"].values()
+    schema = content["schema"]
+    if "$ref" in schema:
+        schema = document["components"]["schemas"][schema["$ref"].rpartition("/")[2]]
+    return set(schema.get("required", ()))
 
 
 @pytest.mark.parametrize("policy", [None, "legacy", "warn", "enforce"])
+@pytest.mark.parametrize("kind", [Json, Form])
 @pytest.mark.parametrize("model", REQUIRED)
-def test_a_body_needs_the_required_keys_and_no_others(model: Any, policy: str | None) -> None:
-    client = _client(model, policy)
+def test_a_body_needs_the_required_keys_and_no_others(model: Any, kind: Any, policy: str | None) -> None:
+    client, root = _client(model, policy, kind), "body" if kind is Json else "form"
+    assert _documented(client) == REQUIRED[model]
+
+    def send(body: dict[str, Any]) -> Any:
+        if kind is Json:
+            return client.post("/", json=body)
+        media_type = {"content-type": "application/x-www-form-urlencoded"}
+        return client.post("/", content=urlencode(body).encode(), headers=media_type)
+
     body = {key: VALUES[key] for key in REQUIRED[model]}
-    response = client.post("/", json=body)
+    response = send(body)
     assert (response.status_code, response.json()) == (200, body)
     for key in body:
-        response = client.post("/", json={k: v for k, v in body.items() if k != key})
+        response = send({"other": "x", **{k: v for k, v in body.items() if k != key}})
         assert response.status_code == 422
-        assert [issue["loc"] for issue in response.json()["error"]["detail"]["issues"]] == [["body", key]]
+        assert [issue["loc"] for issue in response.json()["error"]["detail"]["issues"]] == [[root, key]]
+
+
+def test_looking_at_a_class_does_not_keep_it_alive() -> None:
+    def look() -> weakref.ref[Any]:
+        model = TypedDict("model", {"name": str})  # type: ignore[misc]
+        assert typed_dict_required_keys(model) == {"name"}
+        assert typed_dict_required_keys(model) is typed_dict_required_keys(model)
+        return weakref.ref(model)
+
+    seen = look()
+    gc.collect()
+    assert seen() is None
 
 
 needs_pydantic_support = pytest.mark.skipif(

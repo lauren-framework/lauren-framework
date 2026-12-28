@@ -34,6 +34,7 @@ import typing
 import uuid
 from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin
 
+from .._typing import is_read_only, is_typed_dict_qualifier
 from ._issues import MISSING, ValidationFailed, _Invalid
 from ._jsonschema import emit
 from ._markers import Alias, Strict, ValidationPolicy, check_pattern, own_validation_config, to_camel
@@ -94,15 +95,6 @@ _MAPPING_ORIGINS = (dict, collections.abc.Mapping, collections.abc.MutableMappin
 _NUMERIC_KINDS = frozenset({"int", "float", "decimal"})
 _LENGTH_KINDS = frozenset({"str", "bytes", "list", "tuple", "set", "frozenset", "dict"})
 _LEGACY_LENGTH_KINDS = frozenset({"str"})
-_TYPED_DICT_WRAPPERS: tuple[Any, ...] = tuple(
-    w
-    for w in (
-        getattr(typing, "Required", None),
-        getattr(typing, "NotRequired", None),
-        getattr(typing, "ReadOnly", None),
-    )
-    if w
-)
 
 
 def type_name(tp: Any) -> str:
@@ -809,7 +801,7 @@ def _typed_dict_required(ann: Any, default: bool) -> bool:
         origin = get_origin(ann)
         if origin is None:
             return default
-        if origin is Annotated or origin is getattr(typing, "ReadOnly", Annotated):
+        if origin is Annotated or is_read_only(origin):
             ann = get_args(ann)[0]
             continue
         if origin is typing.Required:
@@ -820,10 +812,10 @@ def _typed_dict_required(ann: Any, default: bool) -> bool:
 
 
 def _strip_typed_dict_wrappers(ann: Any) -> Any:
-    while get_origin(ann) in _TYPED_DICT_WRAPPERS:
+    while is_typed_dict_qualifier(get_origin(ann)):
         ann = get_args(ann)[0]
     base, metadata = split_annotated(ann)
-    if metadata and get_origin(base) in _TYPED_DICT_WRAPPERS:
+    if metadata and is_typed_dict_qualifier(get_origin(base)):
         return Annotated[(_strip_typed_dict_wrappers(base), *metadata)]  # type: ignore[valid-type]
     return ann
 

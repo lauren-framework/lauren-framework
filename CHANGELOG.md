@@ -32,9 +32,10 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 - **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
   a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
-  A class that inherits from another one gave its own `total=` to the inherited keys with
-  `ValidationPolicy(stdlib_models="enforce")` and in the OpenAPI document. All of them now follow the declaration, as
-  in Pydantic; a body that lacks such a `Required` key gets a 422.
+  A class that inherits from another one gave its own `total=` to the inherited keys in every `Form[...]`, in the
+  OpenAPI document, and in `Json[...]` with `ValidationPolicy(stdlib_models="enforce")`. All of them now follow the
+  declaration, as in Pydantic. So a form or body that lacks a key its base class requires gets a 422 where it was
+  accepted, and one that lacks only optional keys is accepted. `ReadOnly` of `typing_extensions` is known as well.
 
 ## [1.16.3] - 2026-12-25
 
