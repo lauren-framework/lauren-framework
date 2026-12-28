@@ -35,7 +35,7 @@ MAX_CALLS = {
     "plain": (50, 10),  # 47, 7
     "item": (75, 13),  # 72, 10
     "create": (66, 16),  # 63, 13
-    "guarded": (54, 12),  # 51, 9
+    "guarded": (58, 12),  # 55, 9; ``request.state`` is made for the middleware
     "stream": (126, None),  # 117; 123 on 3.11
 }
 
