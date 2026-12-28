@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from lauren import LaurenFactory, WebSocket, module, on_connect, on_message, ws_controller
+from lauren._channels import _presence
 from lauren.channels import (
     ChannelMessage,
     Channels,
@@ -325,3 +326,152 @@ async def test_a_user_who_leaves_while_the_store_hangs_is_gone_soon() -> None:
         await leaving
         await cluster.clock.advance(TTL / 3)
         assert await cluster.listed("t1") == {"ann"}
+
+
+# -- limits, and a connection that is tracked again -------------------------------------------
+
+
+async def test_visits_during_an_outage_are_kept_up_to_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Who was there before is never forgotten: the others show them."""
+    monkeypatch.setattr(_presence, "_MAX_UNSURE", 5)
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(0, "bob:t1"):
+            assert await screen.names() == ["ann", "bob"]
+            cluster.links[0].down = True
+        for n in range(30):
+            async with cluster.connect(0, f"visitor{n}:t{n % 3 + 1}"):
+                pass
+        presence = cluster.hubs[0].presence
+        assert sum(len(joins) + len(leaves) for joins, leaves in presence._unsent.values()) == 6
+
+        cluster.links[0].down = False
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+        assert not presence._unsent
+        assert not presence._unsure
+
+
+async def test_a_visitor_whose_join_arrived_although_it_failed_disappears() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        link = cluster.links[0]
+        publish = link.publish
+
+        async def lose_the_answer(message: ChannelMessage) -> str:
+            await publish(message)
+            if message.topic == "t1":
+                raise ConnectionError("the answer was lost")
+            return ""
+
+        link.publish = lose_the_answer
+        async with cluster.connect(0, "bob:t2"):
+            hub = cluster.hubs[0]
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            assert await screen.names() == ["ann", "bob"]
+            del link.publish
+            link.down = True
+        link.down = False
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+
+
+async def test_many_changes_are_announced_in_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A part that arrived is not sent again."""
+    monkeypatch.setattr(_presence, "_MAX_CHANGES", 2)
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        visitors = [cluster.connect(0, f"v{n}:t1") for n in range(5)]
+        for visitor in visitors:
+            await visitor.__aenter__()
+        await screen.names()
+        link = cluster.links[0]
+        link.down = True
+        for visitor in visitors:
+            await visitor.close()
+        link.down = False
+        sizes: list[int] = []
+        publish = link.publish
+
+        async def count(message: ChannelMessage) -> str:
+            sizes.append(message.data.count(b'"ref"'))
+            if len(sizes) == 2:
+                raise ConnectionError("down again")
+            return await publish(message)
+
+        link.publish = count
+        await cluster.clock.advance(TTL / 3)
+        await cluster.clock.advance(TTL / 3)
+
+        assert sizes == [2, 2, 2, 1]
+        assert await screen.names() == ["ann"]
+
+
+async def test_a_late_removal_does_not_take_away_a_new_entry() -> None:
+    """The store refused to remove the entry; when that is tried again, the user has come back."""
+    refused = False
+    reached, go_on = asyncio.Event(), asyncio.Event()
+
+    async def trouble(operation: str, *arguments: str) -> None:
+        nonlocal refused
+        if operation == "untrack" and arguments[1] == "t1":
+            if not refused:
+                refused = True
+                raise ConnectionError("down")
+            reached.set()
+            await go_on.wait()
+
+    async with running() as cluster, cluster.connect(0, "ann:t2"), cluster.connect(0, "bob:t1"):
+        presence = cluster.hubs[0].presence
+        (bob,) = cluster.hubs[0].local_members("t1")
+        cluster.store.trouble = trouble
+        await presence.untrack(bob, "t1")
+        await cluster.clock.advance(TTL / 3)
+        await asyncio.wait_for(reached.wait(), 5)
+        back = asyncio.ensure_future(presence.track(bob, "t1", key="bob"))
+        await asyncio.sleep(0)
+        go_on.set()
+        await back
+
+        assert await cluster.listed("t1") == {"bob"}
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"bob"}
+
+
+async def test_who_leaves_while_the_join_is_announced_again_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The announcement of the join arrives, that of the leave does not."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        hub, link = cluster.hubs[0], cluster.links[0]
+        async with cluster.connect(0, "bob:t2"):
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            link.down = True
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            link.down = False
+            publish, on_its_way, go_on = link.publish, asyncio.Event(), asyncio.Event()
+
+            async def slow(message: ChannelMessage) -> str:
+                on_its_way.set()
+                await go_on.wait()
+                return await publish(message)
+
+            link.publish = slow
+            await cluster.clock.advance(TTL / 3)
+            await asyncio.wait_for(on_its_way.wait(), 5)
+            del link.publish
+            link.down = True
+            await hub.leave(bob, "t1")
+            link.down = False
+            go_on.set()
+            assert await screen.names() == ["ann", "bob"]
+            monkeypatch.setattr(_presence, "_MAX_UNSURE", 0)
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann"]

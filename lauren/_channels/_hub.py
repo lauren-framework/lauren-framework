@@ -76,7 +76,8 @@ T = TypeVar("T")
 #: Seconds disconnect and shutdown wait for the backend before moving on.
 _CLEANUP_TIMEOUT = 5.0
 _BACKOFF_FIRST, _BACKOFF_MAX = 0.1, 30.0
-#: How long a broadcast waits for its own message to come back over the subscription.
+#: How long a broadcast on a topic with history waits for the backend to take the message, and then
+#: for the message to come back over the subscription.
 _ECHO_TIMEOUT = 5.0
 #: The header by which a node finds the broadcast that an own message belongs to.
 _ECHO = "lauren-echo"
@@ -106,6 +107,23 @@ class _Topic:
         self.streams: set[Any] = set()  # ``_Stream``, or a listener of the framework
         #: Members that lost their connection and may come back, by its id.
         self.away: dict[str, Connection] = {}
+
+
+class _Echo:
+    """An own message on a topic with history whose broadcast has not delivered it yet."""
+
+    __slots__ = ("topic", "over", "delivered")
+
+    def __init__(self, topic: str) -> None:
+        self.topic = topic
+        #: Resolved when it came back, or when there is no use in waiting for it.
+        self.over: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        #: How many subscribers got it when it came back.
+        self.delivered: int | None = None
+
+    def stop(self) -> None:
+        if not self.over.done():
+            self.over.set_result(None)
 
 
 class _Events:
@@ -282,9 +300,8 @@ class Channels:
         #: Topics the current backend subscription covers.
         self._interest: set[str] = set()
         self._subscription: Subscription | None = None
-        #: Own messages on topics with history that did not come back yet: the topic, and how many
-        #: subscribers got it (``None``: it will not come back).
-        self._echoes: dict[str, tuple[str, asyncio.Future[int | None]]] = {}
+        #: Own messages on topics with history that are being published.
+        self._echoes: dict[str, _Echo] = {}
         self._echo_ids = itertools.count(1)
         self._topic_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -374,7 +391,8 @@ class Channels:
         pass ``authorize=False`` for a message the server sends on its own
         account. Returns how many subscribers of *this* node the message was
         queued for. Raises when the payload cannot be encoded or the backend is
-        unreachable (this node's members may have it by then).
+        unreachable (this node's members may have it by then). On a topic with history,
+        a backend that does not answer within 5 seconds is a ``TimeoutError``.
         """
         check_topic(topic)
         if event is None:
@@ -736,44 +754,68 @@ class Channels:
     async def _publish_retained(self, message: ChannelMessage, history: HistoryConfig) -> int:
         """Publish on a topic with history and wait until the message came back in its place."""
         key = str(next(self._echo_ids))
-        echo: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
+        echo = self._echoes[key] = _Echo(message.topic)
         if self._closed or self._subscription is None or message.topic not in self._interest:
-            echo.set_result(None)
-        self._echoes[key] = message.topic, echo
+            echo.stop()
+        subscription = self._subscription
         try:
             message = replace(message, headers={**message.headers, _ECHO: key})
-            message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
             try:
-                delivered = await asyncio.wait_for(echo, _ECHO_TIMEOUT)
-            except TimeoutError:
-                delivered = None
+                async with asyncio.timeout(_ECHO_TIMEOUT) as limit:
+                    message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
+            except Exception as exc:
+                if echo.delivered is not None:  # published, and only the answer is missing
+                    return echo.delivered
+                if limit.expired():
+                    raise TimeoutError(
+                        f"the pub/sub backend did not take a message on {message.topic!r} "
+                        f"within {_ECHO_TIMEOUT:.1f}s"
+                    ) from exc
+                raise
+            await asyncio.wait({echo.over}, timeout=_ECHO_TIMEOUT)
+            if not echo.over.done():
                 logger.warning(
-                    "channels: a message on %r did not come back from the pub/sub backend within %.1fs",
+                    "channels: a message on %r did not come back from the pub/sub backend within %.1fs, "
+                    "subscribing again; subscriptions must return the node's own messages with their headers",
                     message.topic,
                     _ECHO_TIMEOUT,
                 )
+                self._give_up(subscription)
         finally:
             del self._echoes[key]
-        if delivered is not None:
-            return delivered
+        if echo.delivered is not None:
+            return echo.delivered
         if self._started:  # messages of other nodes may be missing before it
             message = replace(message, headers={**message.headers, _UNPLACED: "1"})
         return self._deliver(replace(message, id=message_id))
 
     def _receive(self, message: ChannelMessage) -> None:
-        """Deliver what came over the subscription, except own messages that were delivered at once."""
+        """Deliver what came over the subscription, except own messages that were delivered already."""
         if message.origin_node != self.node_id:
             self._deliver(message)
             return
-        _, echo = self._echoes.get(message.headers.get(_ECHO, ""), ("", None))
-        if echo is not None and not echo.done():
-            echo.set_result(self._deliver(message))
+        key = message.headers.get(_ECHO)
+        if key is None:
+            return
+        echo = self._echoes.get(key)
+        if echo is None:  # its broadcast has failed, but the message was published
+            self._tell_gap(message.topic)
+        elif echo.delivered is None:
+            echo.delivered = self._deliver(message)
+            echo.stop()
+
+    def _give_up(self, subscription: Subscription | None) -> None:
+        """Replace a subscription that is silent: :meth:`_dispatch` opens the next one."""
+        if subscription is not None and subscription is self._subscription:
+            self._subscription = None
+            self._stop_waiting()
+            self._spawn(subscription.aclose())
 
     def _stop_waiting(self, topic: str | None = None) -> None:
         """Own messages (on ``topic``) no longer come back: their broadcasts deliver them."""
-        for waiting, echo in self._echoes.values():
-            if not echo.done() and topic in (None, waiting):
-                echo.set_result(None)
+        for echo in self._echoes.values():
+            if topic in (None, echo.topic):
+                echo.stop()
 
     async def _publish_raw(
         self, topic: str, data: bytes, format: PayloadFormat, exclude: AnyWebSocket | None
@@ -1076,11 +1118,17 @@ class Channels:
 
     def _report_gaps(self) -> None:
         """Tell the streams that can be resumed that messages of other nodes may be missing."""
-        for topic, entry in self._topics.items():
-            if entry.streams and self._history.match(topic) and not topic.startswith(INTERNAL_PREFIX):
-                gap = ChannelMessage(topic=topic, event=EVENT_GAP, data=self._encode({"topic": topic}))
-                for stream in tuple(entry.streams):
-                    stream.offer(gap)
+        for topic in self._topics:
+            self._tell_gap(topic)
+
+    def _tell_gap(self, topic: str) -> None:
+        entry = self._topics.get(topic)
+        if entry is None or not entry.streams or topic.startswith(INTERNAL_PREFIX):
+            return
+        if self._history.match(topic):
+            gap = ChannelMessage(topic=topic, event=EVENT_GAP, data=self._encode({"topic": topic}))
+            for stream in tuple(entry.streams):
+                stream.offer(gap)
 
     def _end_streams(self, *, everything: bool = False) -> None:
         """Start of shutdown: end SSE responses so that draining does not wait for them.

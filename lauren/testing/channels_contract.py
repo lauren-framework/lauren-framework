@@ -332,12 +332,19 @@ async def _history_shape(make: MakeNodes, settle: float) -> None:
 
 
 async def _history_live(make: MakeNodes, settle: float) -> None:
-    async with _nodes(make, 2) as (a, b), b.subscribe("t") as subscription:
-        message_id = await a.publish_retained(_message("t", b"1"), _KEEP)
-        (message,) = await _take(subscription, 1, settle)
-        _expect(
-            message.id == message_id, "a retained message is delivered live, with the id publish returned"
-        )
+    async with _nodes(make, 2) as (a, b), a.subscribe("t") as own, b.subscribe("t") as other:
+        sent = _message("t", b"1", origin_node=a.node_id, headers={"h": "1"})
+        message_id = await a.publish_retained(sent, _KEEP)
+        for subscription, whose in ((other, "another node"), (own, "the node that published it")):
+            (message,) = await _take(subscription, 1, settle)
+            _expect(
+                message.id == message_id,
+                f"a retained message is delivered live to {whose}, with the id publish returned",
+            )
+            _expect(
+                message.origin_node == a.node_id and dict(message.headers) == {"h": "1"},
+                f"a retained message reaches {whose} with its headers and origin_node",
+            )
 
 
 async def _history_replay(make: MakeNodes, settle: float) -> None:

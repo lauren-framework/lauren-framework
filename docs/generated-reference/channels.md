@@ -120,7 +120,8 @@ WebSocket hook, the topic's policy must allow the client to publish;
 pass ``authorize=False`` for a message the server sends on its own
 account. Returns how many subscribers of *this* node the message was
 queued for. Raises when the payload cannot be encoded or the backend is
-unreachable (this node's members may have it by then).
+unreachable (this node's members may have it by then). On a topic with history,
+a backend that does not answer within 5 seconds is a ``TimeoutError``.
 
 #### `Channels.send_to_user`
 

@@ -28,6 +28,11 @@ T = TypeVar("T")
 
 logger = logging.getLogger("lauren")
 
+#: Most changes in one ``presence.diff`` of the upkeep.
+_MAX_CHANGES = 100
+#: Most kept leaves of connections whose join could not be announced either.
+_MAX_UNSURE = 1_000
+
 
 class PresenceMetas(TypedDict):
     """One key's connections: a meta object per tab or device, each with its ``ref``."""
@@ -226,6 +231,9 @@ class Presence:
         self._forgotten: dict[tuple[str, str], None] = {}
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
+        #: The leaves among them whose join was refused as well, as ``(topic, ref)``, oldest first. The
+        #: others have probably never heard of these; during a long outage only the newest are kept.
+        self._unsure: dict[tuple[str, str], None] = {}
 
     # -- public API -----------------------------------------------------------
 
@@ -336,14 +344,23 @@ class Presence:
         exclude: str | None = None,
     ) -> None:
         """Announce a change. When that fails, the next beat announces it too."""
-        payload: PresenceDiff = {"joins": _metas(joins), "leaves": _metas(leaves)}
         try:
-            await self._hub._announce(
-                topic, EVENT_PRESENCE_DIFF, payload, exclude=frozenset((exclude,)) if exclude else frozenset()
-            )
+            await self._send(topic, joins, leaves, exclude)
         except BaseException:
             self._keep(topic, joins=joins, leaves=leaves)
             raise
+
+    async def _send(
+        self,
+        topic: str,
+        joins: Sequence[PresenceEntry],
+        leaves: Sequence[PresenceEntry],
+        exclude: str | None = None,
+    ) -> None:
+        payload: PresenceDiff = {"joins": _metas(joins), "leaves": _metas(leaves)}
+        await self._hub._announce(
+            topic, EVENT_PRESENCE_DIFF, payload, exclude=frozenset((exclude,)) if exclude else frozenset()
+        )
 
     def _keep(
         self, topic: str, *, joins: Iterable[PresenceEntry] = (), leaves: Iterable[PresenceEntry] = ()
@@ -351,7 +368,25 @@ class Presence:
         """Announce this with the next beat; a client that knows it already applies it by ``ref``."""
         unsent_joins, unsent_leaves = self._unsent.setdefault(topic, ({}, {}))
         unsent_joins.update((entry.ref, entry) for entry in joins)
-        unsent_leaves.update((entry.ref, entry) for entry in leaves)
+        for entry in leaves:
+            unsent_leaves[entry.ref] = entry
+            if unsent_joins.pop(entry.ref, None) is not None:
+                self._unsure[topic, entry.ref] = None
+        while len(self._unsure) > _MAX_UNSURE:
+            oldest, ref = next(iter(self._unsure))
+            self._done(oldest, leaves=[ref])
+
+    def _done(self, topic: str, *, joins: Iterable[str] = (), leaves: Iterable[str] = ()) -> None:
+        """These changes, by ``ref``, need no announcement any more."""
+        unsent_joins, unsent_leaves = self._unsent.get(topic, ({}, {}))
+        for ref in joins:
+            unsent_joins.pop(ref, None)
+            self._unsure.pop((topic, ref), None)  # who left meanwhile is known to the others now
+        for ref in leaves:
+            unsent_leaves.pop(ref, None)
+            self._unsure.pop((topic, ref), None)
+        if not unsent_joins and not unsent_leaves:
+            self._unsent.pop(topic, None)
 
     async def _tell(
         self, topic: str, *, joins: Sequence[PresenceEntry] = (), leaves: Sequence[PresenceEntry] = ()
@@ -438,7 +473,16 @@ class Presence:
             todo.pop(item, None)
 
     async def _remove(self, topic: str, connection_id: str) -> None:
-        await self._limited(self._store.untrack(topic, self._hub.node_id, connection_id))
+        await self._limited(self._remove_entry(topic, connection_id))
+
+    async def _remove_entry(self, topic: str, connection_id: str) -> None:
+        connection = self._hub._connections.get(connection_id)
+        if connection is None:
+            await self._store.untrack(topic, self._hub.node_id, connection_id)
+            return
+        async with connection.lock:  # it may be tracked again: not between the check and the removal
+            if (topic, connection_id) in self._pending:
+                await self._store.untrack(topic, self._hub.node_id, connection_id)
 
     async def _restore(self, topic: str, connection_id: str) -> None:
         """The store forgot this node (it was unreachable for a ttl): register an entry again."""
@@ -465,12 +509,25 @@ class Presence:
 
     async def _announce_all(self) -> None:
         for topic in list(self._unsent):
-            joins, leaves = self._unsent.pop(topic, ({}, {}))
-            present = [entry for entry in joins.values() if self._is_current(entry)]
-            if (present or leaves) and not await self._tell(
-                topic, joins=present, leaves=list(leaves.values())
-            ):
-                return  # the others go first next time
+            try:
+                await self._announce_topic(topic)
+            except Exception as exc:
+                logger.warning("presence: could not announce changes on %r, will retry: %r", topic, exc)
+                if topic in self._unsent:  # the others go first next time
+                    self._unsent[topic] = self._unsent.pop(topic)
+                return
+
+    async def _announce_topic(self, topic: str) -> None:
+        """In parts, so that a part that arrived is done."""
+        joins, leaves = self._unsent.get(topic, ({}, {}))
+        refs = [*leaves, *joins]
+        for start in range(0, len(refs), _MAX_CHANGES):
+            joined = {ref: joins[ref] for ref in refs[start : start + _MAX_CHANGES] if ref in joins}
+            left = {ref: leaves[ref] for ref in refs[start : start + _MAX_CHANGES] if ref in leaves}
+            present = [entry for entry in joined.values() if self._is_current(entry)]
+            if left or present:
+                await self._limited(self._send(topic, present, list(left.values())))
+            self._done(topic, joins=joined, leaves=left)
 
     def _is_current(self, entry: PresenceEntry) -> bool:
         """Whether nothing replaced ``entry``: a join after its leave would stay for ever."""

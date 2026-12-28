@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -305,4 +306,167 @@ async def test_a_cancelled_broadcast_counts_as_on_its_way_until_it_is_delivered(
         assert await client.next() == "own"
         async with asyncio.timeout(5):
             await handover.sent
+        await client.leave()
+
+
+# -- a publish that hangs or whose answer is lost ------------------------------------------
+
+
+async def test_cancelled_broadcasts_do_not_pile_up_when_the_backend_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.05)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+
+        async def hang(message: Any, history: HistoryConfig) -> str:
+            await asyncio.Event().wait()
+            raise AssertionError
+
+        link.publish_retained = hang  # type: ignore[method-assign]
+        for _ in range(50):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(here.broadcast(TOPIC, "own"), 0.001)
+        with pytest.raises(TimeoutError, match="room:1"):
+            await asyncio.wait_for(here.broadcast(TOPIC, "own"), 5)
+        await asyncio.sleep(0)
+
+        assert not here._echoes
+        assert not here._tasks
+        await client.leave()
+
+
+async def test_a_broadcast_that_came_back_succeeded_although_the_answer_did_not_come(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.05)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.answers.open.clear()
+
+        assert await asyncio.wait_for(here.broadcast(TOPIC, "own"), 5) == 1
+        assert await client.next() == "own"
+        await client.leave()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_message_whose_broadcast_failed_is_a_gap_when_it_was_published(cancelled: bool) -> None:
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+
+        async def lose_the_answer(message: Any, history: HistoryConfig) -> str:
+            await asyncio.sleep(0)
+            await link.inner.publish_retained(message, history)
+            raise ConnectionError("the answer was lost")
+
+        link.publish_retained = lose_the_answer  # type: ignore[method-assign]
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        await asyncio.sleep(0)
+        if cancelled:
+            own.cancel()
+        with pytest.raises(asyncio.CancelledError if cancelled else ConnectionError):
+            await own
+        await there.broadcast(TOPIC, "other")
+
+        assert [await client.next(), await client.next()] == ["channels.gap", "other"]
+        await client.leave()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_who_joined_during_a_broadcast_gets_it_in_its_place(fails: bool) -> None:
+    """The broadcast does not wait for it to come back: nobody was here when it began."""
+    async with two_workers() as (link, here, there):
+        begun, joined, answer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def publish(message: Any, history: HistoryConfig) -> str:
+            begun.set()
+            await joined.wait()
+            message_id = await link.inner.publish_retained(message, history)
+            await answer.wait()
+            if fails:
+                raise ConnectionError("the answer was lost")
+            return message_id
+
+        link.publish_retained = publish  # type: ignore[method-assign]
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        await soon(begun)
+        client = await listening(here)
+        joined.set()
+        await asyncio.sleep(0)
+        await there.broadcast(TOPIC, "other")
+
+        assert [await client.next(), await client.next()] == ["own", "other"]
+        answer.set()
+        assert await own == 1
+        await there.broadcast(TOPIC, "last")
+        assert await client.next() == "last"
+        await client.leave()
+
+
+async def test_a_subscription_that_went_silent_is_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One broadcast waits for its message in vain, the next ones do not."""
+    monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.05)
+    monkeypatch.setattr(_hub, "_BACKOFF_FIRST", 0.001)
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        silent = here._subscription
+        link.loses_own = True
+        link.connecting.open.clear()
+        assert await here.broadcast(TOPIC, 1) == 1
+        monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 60)
+        assert await asyncio.wait_for(here.broadcast(TOPIC, 2), 5) == 1  # does not wait
+        assert [await client.next(), await client.next()] == [1, 2]
+
+        link.loses_own = False
+        link.connecting.open.set()
+        assert await client.next() == "channels.gap"
+        assert here._subscription is not silent
+        await there.broadcast(TOPIC, 3)
+        assert await client.next() == 3
+        assert await here.broadcast(TOPIC, 4) == 1
+        assert await client.next() == 4
+        await client.leave()
+
+
+async def test_failed_broadcasts_during_an_outage_give_one_gap_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_BACKOFF_FIRST", 0.001)
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        link.connecting.open.clear()
+        await here._subscription.aclose()  # type: ignore[union-attr]
+        await soon(link.connecting.waiting)
+
+        async def refuse(message: Any, history: HistoryConfig) -> str:
+            raise ConnectionError("down")
+
+        link.publish_retained = refuse  # type: ignore[method-assign]
+        for _ in range(3):
+            with pytest.raises(ConnectionError):
+                await here.broadcast(TOPIC, "own")
+        link.connecting.open.set()
+        assert await client.next() == "channels.gap"
+        await there.broadcast(TOPIC, "other")
+        assert await client.next() == "other"
+        await client.leave()
+
+
+async def test_a_message_that_comes_back_at_the_last_moment_is_delivered_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.05)
+    async with two_workers() as (link, here, there):
+        client = await listening(here)
+        subscription = here._subscription
+        link.incoming.open.clear()
+        own = asyncio.ensure_future(here.broadcast(TOPIC, "own"))
+        await soon(link.incoming.waiting)
+        link.incoming.open.set()
+        time.sleep(0.1)  # the message and the end of the wait are due in the same step of the loop
+
+        assert await own == 1
+        assert here._subscription is subscription
+        await there.broadcast(TOPIC, "other")
+        assert [await client.next(), await client.next()] == ["own", "other"]
         await client.leave()
