@@ -557,7 +557,13 @@ class TypeCompiler:
         else:
             nodes = [self.node(m, flavor) for m in members]
             strict_nodes = nodes if flavor != LAX else [self.node(m, STRICT) for m in members]
-            inner = UnionNode(nodes, strict_nodes, left_to_right=flavor == STRING, strict=flavor == STRICT)
+            inner = UnionNode(
+                nodes,
+                strict_nodes,
+                left_to_right=flavor == STRING,
+                strict=flavor == STRICT,
+                limit=self.max_issues,
+            )
         if not optional:
             return inner
         blank = flavor == STRING and not _accepts_blank(inner)
