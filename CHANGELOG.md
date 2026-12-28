@@ -93,6 +93,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+- `StaticFilesModule` sent `app.js.gz`, requested by that name, as `text/javascript`, although its content is gzip. Such
+  files are now downloads with the type of the compressed file: `application/gzip` for `.gz` and `.tgz`,
+  `application/x-brotli` for `.br`, and so on. `Response.file` without `media_type=` guesses the same types. `.svgz` stays
+  `image/svg+xml`; `StaticFilesModule` now adds the `Content-Encoding: gzip` without which browsers do not show it. If you link to `app.js.gz` and add the `Content-Encoding` in a middleware, link
+  to `app.js` and use `precompressed=("gzip",)` instead.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ## [1.16.4] - 2026-12-28
 
