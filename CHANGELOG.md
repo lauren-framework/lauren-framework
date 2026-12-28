@@ -22,9 +22,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Each member of a union now judges the same part of a value once. What apps notice:
     - `lauren.validation.validate()` and request errors are the same as before. Only the checks of `app.reflect`
       can list fewer issues for a union: at most `max_issues`.
-    - Unions take somewhat more time: 0.17 instead of 0.12 seconds for 100,000 small models in one body.
-    - If the same Python object stands in several places of a value you pass to `validate()`, the result can also share
-      one model. Decoded JSON has no such objects.
+    - Unions take somewhat more time, up to about 40 % more; twice as long if their models have a `__post_init__`.
+    - `__post_init__` runs less often: no longer again for every member that reads the same part. Code that counts its
+      calls sees fewer of them. What it changes in a model that is then refused still never shows in the result.
+    - A body is refused with 422 and "the value is nested too deeply" if several models of a union accept the same large
+      part, their own `__post_init__` refuses it, and this repeats over about five levels or more. For such a body
+      1.16.4 read that part hundreds of times. Small bodies are only refused when they are nested far deeper.
     - What Pydantic validates itself is not covered, because its own validator works in the same way: Pydantic models
       with such unions, and, unless you set `ValidationPolicy(stdlib_models="enforce")`, WebSocket messages and stream
       items where Pydantic is installed. Set `"enforce"` if those types are stdlib models, and use a discriminator in

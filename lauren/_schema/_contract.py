@@ -47,7 +47,10 @@ from ._nodes import (
     SequenceNode,
     TupleNode,
     UnionNode,
-    replay,
+    Verdicts,
+    TooMuchWork,
+    Verdict,
+    too_deep,
     verdicts_of,
 )
 
@@ -350,13 +353,15 @@ class _Builder:
 
         def project(value: Any) -> Any:
             # As in ``UnionNode.validate``: the work must not double with every level of a recursive type.
-            token = VERDICTS.set({}) if VERDICTS.get() is None else None
+            token = VERDICTS.set(Verdicts(value)) if VERDICTS.get() is None else None
             try:
-                verdicts = verdicts_of(project, value)
-                if verdicts is not None:
-                    verdict = verdicts.get(id(value))
-                    if verdict is not None:
-                        return replay(verdict)
+                verdicts = verdicts_of(value)
+                known = None if verdicts is None else verdicts.nodes.setdefault(project, {})
+                verdict = None if known is None else known.get(id(value))
+                if verdict is not None:
+                    if verdict.issues is not None:
+                        raise _Invalid(verdict.issues)
+                    return verdict.result
                 issues: list[ValidationIssue] = []
                 for member, proj in attempts(value):
                     try:
@@ -366,15 +371,21 @@ class _Builder:
                             issue.prefixed(member.label) for issue in exc.issues[: limit - len(issues)]
                         )
                     else:
-                        if verdicts is not None:
-                            verdicts[id(value)] = (value, result, None)
-                        return result
-                if passthrough:
-                    return value
-                issues = issues or [make_issue("union_no_match", value)]
-                if verdicts is not None:
-                    verdicts[id(value)] = (value, None, issues)
-                raise _Invalid(issues)
+                        break
+                else:
+                    if not passthrough:
+                        issues = issues or [make_issue("union_no_match", value)]
+                        if known is not None:
+                            known[id(value)] = Verdict(value, None, issues)
+                        raise _Invalid(issues)
+                    result = value
+                if known is not None:
+                    known[id(value)] = Verdict(value, result, None)
+                return result
+            except TooMuchWork:
+                if token is None:
+                    raise
+                raise too_deep() from None
             finally:
                 if token is not None:
                     VERDICTS.reset(token)
