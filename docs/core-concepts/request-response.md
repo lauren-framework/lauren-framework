@@ -73,6 +73,11 @@ form = await request.form()        # form-urlencoded / multipart
 async for chunk in request.stream(): ...   # streaming
 ```
 
+A body that `json()`, `text()` or `form()` cannot decode is a mistake of the client, answered like one that `Json[T]`
+cannot decode: `422` with `detail.reason == "malformed_body"`, or `400` with `ContentConfig(malformed_body_status=400)`.
+The error is also the one Python raises, so a handler may catch `json.JSONDecodeError`, `UnicodeDecodeError` or
+`ValueError` and read their attributes.
+
 ### Introspection
 
 Methods that tell you *what's about to handle me*:
@@ -150,8 +155,10 @@ resp = (
 A header name that is not valid, and a value that contains a control character
 (such as a line break) or a character outside latin-1, raise `ValueError`. This
 holds for every way to set a response header, cookies and redirects included, so
-user input cannot add headers of its own. Percent-encode it first:
-`Response.redirect(quote(target))`.
+user input cannot add headers of its own. Percent-encode it first.
+
+`Response.redirect` percent-encodes characters outside ASCII itself, as UTF-8: `/über` becomes `/%C3%BCber`. The rest
+is sent as written, so a value from the user that is one part of the URL still needs `quote`.
 
 `with_cookie` also raises `ValueError` for input that would add an attribute or
 name another cookie: a `;` in the value, path or domain, and a `=`, `;` or

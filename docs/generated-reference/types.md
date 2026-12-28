@@ -118,17 +118,28 @@ def body(self) -> bytes
 def text(self, encoding: str = 'utf-8') -> str
 ```
 
+The body as text. Bytes that are not ``encoding`` raise the error :meth:`json` describes.
+
 #### `Request.json`
 
 ```python
 def json(self) -> Any
 ```
 
+The body decoded from JSON, ``None`` when it is empty.
+
+A body that is not JSON raises the error the extractors raise: a 422
+:class:`~lauren.exceptions.ExtractorError`, or a :class:`~lauren.exceptions.BadRequestError`
+with ``ContentConfig(malformed_body_status=400)``. It is also the error of the
+decoder (``json.JSONDecodeError``, ``UnicodeDecodeError``), so either can be caught.
+
 #### `Request.form`
 
 ```python
 def form(self) -> dict[str, list[str]]
 ```
+
+The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes.
 
 #### `Request.multipart`
 
@@ -247,6 +258,9 @@ def accepted(cls, data: Any | None = None) -> 'Response'
 def redirect(cls, location: str, status: int = 307) -> 'Response'
 ```
 
+Redirect to ``location``. Characters outside ASCII are percent-encoded as UTF-8, all others
+are sent as written; a control character raises :class:`ValueError`.
+
 #### `Response.stream`
 
 ```python
@@ -285,7 +299,8 @@ a conditional ``GET`` is answered ``304`` and a ``Range`` request
 :param filename: Name sent in the ``Content-Disposition`` header.
     Defaults to the basename of ``path``. Any Unicode name works: a
     non-ASCII name gets an ASCII fallback plus an RFC 8187
-    ``filename*`` parameter.
+    ``filename*`` parameter. A control character (such as a line
+    break) and a lone surrogate become ``_``.
 :param inline: When ``True`` the browser displays the file inline
     (``Content-Disposition: inline``).  When ``False`` (the default)
     the browser opens a Save-As dialog
@@ -302,7 +317,6 @@ a conditional ``GET`` is answered ``304`` and a ``Range`` request
 :param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
 :raises FileNotFoundError: When ``path`` does not point to an
     existing file.
-:raises ValueError: When ``filename`` contains a control character.
 :return: A :class:`~lauren.http_caching.FileResponse` ready to be
     returned from a handler.
 

@@ -90,8 +90,9 @@ A plain ASCII name stays `filename="report.pdf"`. Anything else — quotes,
 backslashes, `%`, accents, CJK, emoji — also gets an ASCII fallback (accents
 folded, other characters `_`) for clients without `filename*` support. The
 header is always Latin-1 encodable: a non-Latin-1 name used to turn the
-download into a `500`. A control character (CR, LF, NUL…) in `filename` raises
-`ValueError` when the response is built.
+download into a `500`. A control character (CR, LF, NUL…) in `filename` becomes
+`_`. Only `content_disposition()`, for headers you build yourself, raises
+`ValueError` for one.
 
 ### Validators and conditional requests
 

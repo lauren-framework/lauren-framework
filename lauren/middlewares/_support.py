@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .._context import RequestContext, current_context
-from .._urls._url import DEFAULT_PORTS, parse_authority
+from .._urls._url import DEFAULT_PORTS, encode_non_ascii, parse_authority
 from ..exceptions import HTTPError, MiddlewareOptionError
 from ..types import Request, Response
 
@@ -84,4 +84,5 @@ def path_and_query(request: Request) -> str:
     """The public, percent-encoded path (with ``root_path``) and query of the request."""
     parts = urlsplit(request.full_url)
     path = parts.path if parts.path.startswith("/") else "/"
-    return f"{path}?{parts.query}" if parts.query else path
+    # The query holds the bytes of the request as latin-1.
+    return f"{path}?{encode_non_ascii(parts.query, 'latin-1')}" if parts.query else path

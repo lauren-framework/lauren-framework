@@ -51,6 +51,8 @@ def error_catalog(*, include_user: bool = True) -> tuple[ReflectedError, ...]:
         if cls in seen:
             return
         seen.add(cls)
+        if "__lauren_combined_error__" in cls.__dict__:
+            return  # what the body methods of ``Request`` raise: the class above, also catchable as ValueError
         if include_user or _is_framework(cls):
             status = getattr(cls, "status_code", None)
             entries.append(

@@ -559,9 +559,12 @@ URL model (proxy-aware with `ProxyConfig`): `scheme` (`"http"` / `"https"`), `ho
 
 Body methods (async): `await request.body() -> bytes`, `await request.text()`,
 `await request.json()`, `await request.form() -> dict[str, list[str]]`
-(URL-encoded, unchanged), `await request.multipart() -> FormData` (shared
+(URL-encoded), `await request.multipart() -> FormData` (shared
 multipart text/file cache), `request.stream()`. Parsed uploads remain open
 through response streaming and `BackgroundTasks`, then close automatically.
+A body `json()` / `text()` / `form()` cannot decode raises the malformed-body error of the extractors (422
+`ExtractorError`, or 400 `BadRequestError` with `ContentConfig(malformed_body_status=400)`), which is also a
+`json.JSONDecodeError` / `UnicodeDecodeError` / `ValueError`: catch either.
 
 Early hints (`103`, RFC 8297): `await request.send_early_hints(*links)` sends `Link` headers
 before the final response, from a handler, guard, interceptor or middleware.
@@ -612,11 +615,11 @@ Immutable value object. All `with_*` methods return new instances.
 - `Response.redirect(location, *, status=307)`
 - `Response.stream(async_iterable, *, status=200, media_type=..., headers=None)`
 - `Response.sse(async_iterable_of_events)`
-- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=262144, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
+- `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=262144, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` — async; one non-blocking `stat`, then a streamed `FileResponse` with `Content-Length`, stat-based `ETag` / `Last-Modified`, `Accept-Ranges`, `206` / `416` ranges, `304` revalidation and an RFC 6266 / 8187 `Content-Disposition` (any Unicode filename; a control character becomes `_`); auto-detects MIME; raises `FileNotFoundError` if path absent (see [HTTP Caching, Conditional Requests & File Delivery](#http-caching-conditional-requests--file-delivery))
 
 **Builders (return new instance, preserving subclass type):**
 - `with_status(status)`, `with_header(k, v)`, `with_headers({k: v, ...})`, `without_header(k)`, `with_media_type(mt)`, `with_body(bytes|str)`
-- Every way to set a response header (`Headers` given to a `Response`, builders, cookies, `redirect`, `response.headers.set`, `WebSocket.accept`) raises `ValueError` for a name that is not a token and for a value with a control character (CR, LF, NUL, ...) or a character outside latin-1. Nothing is stripped: percent-encode user input, e.g. `Response.redirect(quote(target))`
+- Every way to set a response header (`Headers` given to a `Response`, builders, cookies, `redirect`, `response.headers.set`, `WebSocket.accept`) raises `ValueError` for a name that is not a token and for a value with a control character (CR, LF, NUL, ...) or a character outside latin-1. Nothing is stripped: percent-encode user input. `redirect` percent-encodes characters outside ASCII itself, as UTF-8
 - `with_cookie(key, value, *, max_age=None, path="/", domain=None, secure=False, http_only=False, same_site=None)` — the value is sent as written; `ValueError` for `;` in value, path or domain, for `=`, `;` or whitespace in the name (or an empty one), for a `max_age` that is not a whole number and for an unknown `same_site`. Percent-encode values that can contain `;`
 - `delete_cookie(key, *, path="/")`
 - `with_etag(tag, *, weak=False)`, `with_last_modified(datetime | timestamp)`, `with_cache_control(**directives)`, `with_vary(*names)` — validators and caching headers; a `GET` / `HEAD` response carrying a validator is answered `304` automatically when the client's copy is current
@@ -7817,7 +7820,7 @@ A `304` keeps `ETag`, `Last-Modified`, `Cache-Control`, `Expires`, `Vary`, `Cont
 
 `await Response.file(path, *, media_type=None, filename=None, inline=False, chunk_size=262144, headers=None, etag=True, last_modified=True, accept_ranges=True, max_age=None)` returns a `FileResponse` (`path`, `size`) built from **one non-blocking `stat`**: `Content-Length`, a strong stat-based `ETag` (`etag="weak"`, `False`, or a callable `(path, stat) -> str` for a content hash), `Last-Modified`, `Accept-Ranges: bytes`, `Cache-Control: max-age=<max_age>`. A conditional request is a `304` before the file is opened; `HEAD` never opens it. A `GET` with one `Range` (`bytes=0-499`, `500-`, `-500`; overlapping ranges merge) is a `206` with `Content-Range`; an unsatisfiable one is a `416` with `Content-Range: bytes */size`; `If-Range` (strong tag or the exact date) that no longer matches, another unit or bad syntax get the full `200`. Several ranges (`bytes=0-99,200-299`) left after merging are a `206` with `Content-Type: multipart/byteranges; boundary=...`: one part per range in request order, each with `Content-Range` and the file's `Content-Type`, and no top-level `Content-Range`. They get the full `200` instead when the parts would be at least as large as the file, when the header lists more than 50 ranges, or when the file has a `Content-Encoding` (precompressed static files; a single range of those is still a `206`). When the server advertises the ASGI `http.response.pathsend` extension an untouched full-file `200` is handed to it by path. A file that changed between that `stat` and the read is sent whole as it is now, with its own length and validators (a custom `ETag` is dropped); one that is gone is an empty `404`, and one that cannot be opened or read (first chunk) a logged `500` that a global exception handler can replace. `chunk_size` is read per trip to a worker thread and is the memory one response holds; a file that fits takes one trip.
 
-`Content-Disposition` follows RFC 6266 / 8187: a plain ASCII name is `filename="a.txt"`; anything else (quotes, `%`, accents, CJK, emoji) adds an ASCII fallback plus `filename*=UTF-8''...`, so any Unicode name downloads with a `200` (it used to be a `500`). A control character in `filename` raises `ValueError`. A missing path or a directory still raises `FileNotFoundError`.
+`Content-Disposition` follows RFC 6266 / 8187: a plain ASCII name is `filename="a.txt"`; anything else (quotes, `%`, accents, CJK, emoji) adds an ASCII fallback plus `filename*=UTF-8''...`, so any Unicode name downloads with a `200` (it used to be a `500`). A control character in `filename` becomes `_` (`content_disposition()` raises `ValueError` for it). A missing path or a directory still raises `FileNotFoundError`.
 
 ```python run
 import tempfile

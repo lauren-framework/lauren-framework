@@ -10,6 +10,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 **What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.
 Clients that read slowly are not affected. If yours may pause for longer, such as phones that sleep during an event
 stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the waiting without a limit.
+Look at your exception handlers if you call `request.json()`, `text()` or `form()`: for a broken body, a handler for
+`ExtractorError` or `HTTPError` now runs too.
 
 ### Security
 
@@ -27,6 +29,18 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 ### Added
 
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
+
+### Changed
+
+- `Response.file(filename=)` replaces a control character by `_`; until now it raised `ValueError`.
+
+### Fixed
+
+- **A broken body was answered with 500 by routes that read it themselves.** `request.json()`, `text()` and `form()` now
+  raise the error the extractors raise: 422, or 400 with `ContentConfig(malformed_body_status=400)`. Code that catches
+  `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError` around them works as before.
+- `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
+  misread. Both are now percent-encoded as UTF-8.
 
 ## [1.16.3] - 2026-12-25
 
