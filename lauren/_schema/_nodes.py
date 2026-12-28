@@ -1640,7 +1640,8 @@ class NamedTupleNode(ModelNode):
         self.exact_types = (cls,)
         new = getattr(cls.__new__, "__code__", None)
         generated = new is not None and new.co_filename.startswith("<string>")
-        self.runs_code = not generated or getattr(cls, "__init__") is not object.__init__
+        initialises: Any = cls
+        self.runs_code = not generated or initialises.__init__ is not object.__init__
 
     def validate(self, value: Any) -> Any:
         if isinstance(value, self.cls):
