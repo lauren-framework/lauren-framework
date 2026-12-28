@@ -397,6 +397,9 @@ Things to know:
 * At shutdown a worker publishes an empty message, a *marker*, to the history of the topics. Clients, streams and
   `Last-Event-ID` never see it, but code that calls the `PubSub` backend directly does (header `lauren-marker`), and so do
   workers with an older version of Lauren, which pass it on. Update all workers first, then turn on `store=`.
+* Right after a deploy, a new worker can be so busy with returning clients that it does not get the answer of the store
+  within `ask_timeout` (1 second by default) and gives some of them a new connection: if you see that, raise
+  `ask_timeout`.
 
 ### Strict inheritance
 
