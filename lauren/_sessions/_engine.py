@@ -206,6 +206,10 @@ class _SessionEngine:
             is_new=is_new,
             new_id_factory=self.store.new_id,
         )
+        if not is_new:
+            session._origin = inbound.original_id or inbound.original_jti or cookie_val
+            session._user_key = self.user_id_key
+            session._had_user = self._user(data) is not None
         return session, inbound
 
     async def _load_plain(self, unsigned: str, inbound: _Inbound) -> tuple[dict[str, Any], bool]:

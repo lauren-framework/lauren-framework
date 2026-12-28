@@ -7407,7 +7407,7 @@ Retries of an unsafe request with the same key run the handler once
 | Same `K`, same payload, completed | stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first still runs | `409` `ConflictError` (`code="idempotency_key_in_use"`, `Retry-After: 1`) |
 | Same `K`, different payload | `422` (`code="idempotency_key_mismatch"`) |
-| Same `K`, same payload, not clearly the same caller, or another host | `422` (`code="idempotency_caller_mismatch"`) |
+| Same `K`, same payload, not clearly the same caller, another host, or a logout of another session | `422` (`code="idempotency_caller_mismatch"`) |
 | Same `K`, completed, but the response was streamed or the store rejected it | `409` (`code="idempotency_response_not_stored"`), the handler does not run |
 | Handler raised, answered 5xx or timed out | nothing stored — the retry runs again |
 
@@ -7425,7 +7425,12 @@ as it is, so include `ctx.request.host` when ids are only unique per tenant. The
 frees it within `lock_ttl` and a retry then runs the handler again. A store
 error before the handler fails the request; after it, the response is still
 sent, the error is logged and, if nothing could be stored, retries get `409`
-until the claim expires. Several workers need a shared store. OpenAPI lists
+until the claim expires. A replay carries no session cookie, so do not use it on
+a login. When the handler called `session.invalidate()`, or `session.clear()` and
+left no user (`user_id_key`) in the session, a retry ends its own session too and
+deletes the cookie (a session that had no user before counts as ended only if it
+stays empty); a retry with another valid
+session gets the `422` and keeps it. Several workers need a shared store. OpenAPI lists
 the header and the `400` / `409` / `422` answers. Needs a `Cache` (same startup
 check as `@cache_response`).
 

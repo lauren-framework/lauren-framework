@@ -355,6 +355,9 @@ async def logout(self, session: Session) -> dict:
     keeps working. Use `invalidate()` to log somebody out. With a `revocation_store`,
     `clear()` refuses the copy too.
 
+If the logout route is `@idempotent`, a retry deletes the cookie too, see
+[Sessions and retries](caching.md#sessions-and-retries).
+
 ### A logout while other requests are running
 
 A session that has ended stays ended, also when a slower request of the same browser loaded it before the logout and

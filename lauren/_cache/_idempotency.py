@@ -13,6 +13,9 @@ the cache's store; ``D = sha256(scope, K)``):
 
 A handler that raises stores nothing, so a retry runs again.
 
+A record holds no ``Set-Cookie``. When the handler ended the session (a logout), it says so with a
+digest of that session, and a replay ends it for the retry too: its first response may be lost.
+
 Without ``scope=``, or when it returns ``None`` or ``""``, the scope is the :class:`Caller` the request's credentials show.
 """
 
@@ -78,8 +81,8 @@ def caller_of(request: Request) -> Caller:
     headers = request.headers
     material: list[object] = [[name, headers.getall(name)] for name in CREDENTIAL_HEADERS if name in headers]
     personal = (headers.get("authorization") or "")[:7].lower() == "bearer "
-    session = request.state.get("session")
-    if isinstance(session, Session) and not session.is_new and session.id:
+    session = _session_of(request)
+    if session is not None and not session.is_new and session.id:
         material.append(["session", session.id])
         personal = True
     cookies = "" if personal else "; ".join(headers.getall("cookie"))
@@ -88,6 +91,24 @@ def caller_of(request: Request) -> Caller:
         _sha256(cookies) if cookies else "",
         request.host.lower() + request.root_path.rstrip("/"),
     )
+
+
+def _session_of(request: Request) -> Session | None:
+    session = request.state.get("session")
+    return session if isinstance(session, Session) else None
+
+
+def _ended_session(request: Request) -> str | None:
+    """Digest of the session this request logged out of, else ``None``.
+
+    ``""``: it came without one. ``"?"``: with one nobody can recognise, so that no other matches it.
+    """
+    session = _session_of(request)
+    if session is None or not session._logged_out():
+        return None
+    if session._origin is None:
+        return "?"
+    return _sha256(session._origin) if session._origin else ""
 
 
 class IdempotencyInterceptor:
@@ -143,7 +164,7 @@ class IdempotencyInterceptor:
             request, context.route_template or request.path, await request.body()
         )
 
-        replay = await self._replay(record_key, fingerprint, policy, caller)
+        replay = await self._replay(request, record_key, fingerprint, policy, caller)
         if replay is not None:
             return replay
         if caller is not None:
@@ -162,10 +183,13 @@ class IdempotencyInterceptor:
             extra["c"] = caller.cookies
             extra["o"] = caller.host
         try:
-            replay = await self._replay(record_key, fingerprint, policy, caller)
+            replay = await self._replay(request, record_key, fingerprint, policy, caller)
             if replay is not None:
                 return replay
             response = await call_handler.handle()
+            ended = _ended_session(request)
+            if ended is not None:
+                extra["e"] = ended
             return response
         finally:
             # A task of its own: a time budget that runs out now must neither lose the
@@ -231,7 +255,12 @@ class IdempotencyInterceptor:
             raise _caller_mismatch(policy)
 
     async def _replay(
-        self, record_key: str, fingerprint: str, policy: IdempotencyPolicy, caller: Caller | None
+        self,
+        request: Request,
+        record_key: str,
+        fingerprint: str,
+        policy: IdempotencyPolicy,
+        caller: Caller | None,
     ) -> Response | None:
         raw = await self._store.get(record_key)
         if raw is None:
@@ -250,6 +279,14 @@ class IdempotencyInterceptor:
             # lauren 1.16.1 did not store the host. The response may be another tenant's.
             if header.get("o") != caller.host:
                 raise _caller_mismatch(policy)
+        ended = header.get("e")
+        session = _session_of(request)
+        if ended is not None and session is not None:
+            # "You are logged out" must not reach somebody whose own session goes on. (It still does if
+            # the handler called ``clear()`` on a session without data: that is not noted as a logout.)
+            if session._origin is None or (session._origin and _sha256(session._origin) != ended):
+                raise _caller_mismatch(policy)
+            session.invalidate()
         if header.get("n"):
             raise ConflictError(
                 f"a request with this {policy.header} was already processed, and its response cannot be "

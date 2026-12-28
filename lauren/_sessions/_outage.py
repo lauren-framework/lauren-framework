@@ -80,6 +80,12 @@ class UnavailableSession(Session):
     _clear_called = property(_refuse, _refuse)  # type: ignore[assignment]
     _started_at = property(_refuse, _refuse)  # type: ignore[assignment]
     _new_id_factory = property(_refuse, _refuse)  # type: ignore[assignment]
+    _origin = property(_refuse, _refuse)  # type: ignore[assignment]
+    _user_key = property(_refuse, _refuse)  # type: ignore[assignment]
+    _had_user = property(_refuse, _refuse)  # type: ignore[assignment]
+
+    def _logged_out(self) -> bool:
+        return False  # ``invalidate()`` and ``clear()`` raise
 
     def __eq__(self, other: object) -> bool:
         return True if self is other else _refuse()

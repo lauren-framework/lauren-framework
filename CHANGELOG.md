@@ -195,6 +195,14 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
   raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
   stream.
+- **A retried logout did not delete the session cookie.** You are affected if a logout route has `@idempotent`. When the
+  browser did not get the first response, the replayed one said that the logout had worked, but the browser kept its
+  cookie. With the cookie store and no `revocation_store` the user was still logged in. Now a retry of a request that
+  called `session.invalidate()`, or `session.clear()` without putting a user back in, ends the session and deletes the
+  cookie. A retry that comes with another valid session gets a `422` (`idempotency_caller_mismatch`) and that session
+  stays; until now it was told that the logout had worked. Responses stored before the upgrade are replayed as before.
+  While workers with 1.16 and 1.17 share a store, a retry deletes the cookie only if both requests reach a worker with
+  1.17.
 
 ### Security
 

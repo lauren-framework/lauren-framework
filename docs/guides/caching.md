@@ -466,7 +466,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K`, same payload, finished | Stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
-| Same `K`, same payload, not clearly the same caller, or another host | `422`, `code="idempotency_caller_mismatch"` |
+| Same `K`, same payload, not clearly the same caller, another host, or a logout of another session | `422`, `code="idempotency_caller_mismatch"` |
 | Same `K`, finished, but the response was streamed or the store rejected it | `409`, `code="idempotency_response_not_stored"` |
 | Handler raised, answered 5xx or ran out of time | Nothing stored — the retry runs the handler again |
 
@@ -477,7 +477,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
   somebody else than user 7 of another, return both:
   `scope=lambda ctx: f"{ctx.request.host}:{ctx.request.state.get('user_id')}"`.
 - `Set-Cookie` is dropped from stored responses, so a retry gets the body but no
-  cookie.
+  cookie. A logout is the exception, see [Sessions and retries](#sessions-and-retries).
 - The OpenAPI document lists the header and the `400`, `409` and `422` answers.
 - After `ttl` (one day by default) the key is forgotten, and a request with it
   runs the handler.
@@ -527,6 +527,27 @@ Consequences:
   the same service. The port does not matter. With `scope`, the host does not matter.
 - lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
   routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
+
+### Sessions and retries
+
+A replay never contains the session cookie of the first response: whoever gets it would be in that session.
+
+- **Logout.** If the handler called `session.invalidate()` or `session.clear()`, a retry ends its session as well: the
+  answer deletes the cookie, and the session is removed from the store or revoked. So a browser that lost the first
+  answer is logged out after the retry.
+- **`clear()` and then new data** is a logout only if no user is left: lauren looks at `SessionConfig(user_id_key=)`,
+  by default `"user_id"`. If the session had no user under that key before either, it counts as ended only when it is
+  empty. If you keep the user under another key, set `user_id_key` or log out with `invalidate()`. `clear()` in a
+  request without a session, or with an empty one, is not recorded as a logout, so a retry is answered like any other.
+- **Another session.** If the retry comes with a session that is still valid and not the one that was ended, it gets
+  `422` (`idempotency_caller_mismatch`) and its session stays as it is. This happens when a `scope` covers several
+  users, and when somebody logged in again before the retry. With the cookie store and no `revocation_store`, lauren
+  knows a session only by its cookie, so a cookie that was renewed or changed in the meantime counts as another
+  session too. The client then sends the logout with a new key. A valid `Session` that your own middleware made
+  without an `id` gets the `422` always.
+- **A key taken out of the session** (`del session["user"]`) is not recognised as a logout. Use `invalidate()`.
+- **Login.** A retry gets the body but no session cookie, so the user is not logged in. Do not put `@idempotent` on a
+  login route.
 
 ---
 
