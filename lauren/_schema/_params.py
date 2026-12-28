@@ -45,10 +45,18 @@ from ._backends import (
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
 from ._fits import Fits, compile_fits
 from ._issues import ValidationIssue, _Invalid, make_issue
-from ._lenient import LenientNode
-from ._model_parts import ModelCheck, compile_model_check, holds_model, unhashable_items, whole_check
+from ._lenient import LenientNode, too_deep
+from ._model_parts import (
+    ModelCheck,
+    compile_model_check,
+    holds_model,
+    makes_tuples,
+    unhashable_items,
+    whole_check,
+)
 from ._nodes import SHADOW, AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode, UnionNode
 from ._nodes import OptionalNode as _OptionalNode
+from ._received import TUPLES, Received
 
 NATIVE, LEGACY, WARN, ENFORCE = "native", "legacy", "warn", "enforce"
 
@@ -396,6 +404,8 @@ class ParamPlan:
                 return self.native(nraw)
             except _Invalid as exc:
                 invalid = exc
+            except RecursionError:
+                invalid = too_deep()
             raise self._refused(invalid, raw, legacy)
         try:
             value = _legacy_call(lambda: legacy(raw), self.name, self.source)
@@ -512,7 +522,15 @@ def _reads_plain_json(codec: Any) -> bool:
 class JsonPlan(ParamPlan):
     """``Json[T]`` and implicit model bodies."""
 
-    __slots__ = ("inner", "single_decode", "typed_json", "has_strict_model", "decoding", "_validator")
+    __slots__ = (
+        "inner",
+        "single_decode",
+        "typed_json",
+        "has_strict_model",
+        "decoding",
+        "_validator",
+        "_makes_tuples",
+    )
 
     def __init__(self, *args: Any, inner: Any, judged: Node | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -537,6 +555,8 @@ class JsonPlan(ParamPlan):
         #: The route's body codecs (:class:`lauren._codecs._plan.BodyDecoding`), set
         #: by the factory; ``None`` for hand-built plans (stdlib JSON, 422).
         self.decoding: Any = None
+        #: Whether a converted value can have a tuple in it; asked with the first body, when all types are complete.
+        self._makes_tuples: bool | None = None
 
     def _malformed(self, ext: Any, exc: Exception, media_type: str = "application/json") -> HTTPError:
         """The error of a body its codec cannot decode (422, or 400 when configured)."""
@@ -582,6 +602,20 @@ class JsonPlan(ParamPlan):
                 return ext.default
             err = ExtractorFieldError("missing JSON body", detail={"field": ext.name})
             raise attach_issues(err, [make_issue("missing", loc=self.loc)], include_input=False)
+        if self._makes_tuples is None:
+            self._makes_tuples = isinstance(self.node, LenientNode) and makes_tuples(self.node.inner)
+        if not self._makes_tuples:
+            return self._read(body, ext, request)
+        received: Received = {}
+        token = TUPLES.set(received)
+        try:
+            value = self._read(body, ext, request)
+        finally:
+            TUPLES.reset(token)
+        request._received_tuples = {**(request._received_tuples or {}), **received}
+        return value
+
+    def _read(self, body: bytes, ext: Any, request: Any) -> Any:
         decoding = self.decoding
         if decoding is None:
             return self.validate_body(body, ext)
@@ -849,6 +883,8 @@ class ItemPlan:
                 return self.node.validate(data)
             except _Invalid as exc:
                 issues = exc.issues[: self.runtime.max_issues]
+            except RecursionError:
+                issues = too_deep().issues
             errors: list[Any] | None = None
             if strategy == NATIVE:
                 try:

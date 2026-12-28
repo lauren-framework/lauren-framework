@@ -99,6 +99,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A union gives the member that finds the most fields in the value (see below). `Json[Item | dict]` gives an `Item`
       when the value is one.
     - A handler that needs the dict calls `item.model_dump()`, `msgspec.to_builtins(item)` or `dataclasses.asdict(item)`.
+    - **A handler that returns or forwards the body sends something else.** It used to send what the client had sent. Now
+      it sends the models, as `Json[Item]` always did: with field names instead of aliases (`first` for `firstName`, also
+      with `rename=` of a Struct), with defaults filled in and without unknown keys. To keep the aliases, return
+      `[item.model_dump(mode="json", by_alias=True) for item in items]` or `msgspec.to_builtins(items)`. To leave the
+      defaults out, add `exclude_unset=True`, or set `omit_defaults=True` on the Struct and use `to_builtins`. To keep
+      unknown keys, give the model `extra="allow"`; a Struct cannot keep them, so take `Json[list[dict]]` there.
+    - `Json[tuple[Item, int]]` gives a tuple, not a list. A handler that returns it still sends a list.
     - Fields arrive in their declared type: a `date` field is a `datetime.date`, not a string.
     - Values that only Pydantic accepts are converted by its rules: a Unix timestamp becomes a `datetime`, `true` an `int`
       (table in `docs/guides/validation.md`). `stdlib_models="enforce"` still refuses them.
@@ -111,7 +118,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       with the warning "is not validated natively", such as `deque[Item]`: there, handlers still get dicts.
 - A union of models or dataclasses (`Small | Big`) gives the member that finds the most fields in the value, nested ones
   included, and the first of several equally good ones, as Pydantic does. This also applies to
-  `stdlib_models="enforce"`, which took the first member that accepted the value and dropped the other fields.
+  `stdlib_models="enforce"`, which took the first member that accepted the value and dropped the other fields. There,
+  `Json[Item | dict]` gave the dict, and now gives an `Item` when the value is one, without the keys that `Item` does not
+  declare. Use `Json[dict]` if you need them, or `extra="allow"` in the model.
+- `stdlib_models="enforce"` follows `__pydantic_config__ = {"extra": ...}` of a `TypedDict`, also when no model is in it:
+  `"forbid"` refuses undeclared keys with a `422`, `"allow"` keeps them. Both were dropped before. Remove the setting to
+  keep dropping them.
 
 ### Fixed
 
@@ -121,6 +133,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The Redis session store and the Redis scheduler lock in the guides and skills had the connection problem that 1.16.1
   fixed in `RedisRateLimitStore`. If you copied one, replace `redis.from_url(url)` with
   `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
+- A body, stream item or WebSocket payload nested too deeply for Python is a `422` for every type and policy. For some, such
+  as a recursive dataclass under `stdlib_models="enforce"`, it was a `500`.
+- `null` is accepted as a stream item or WebSocket payload of the type `Struct | None`. It was refused.
+- A `msgspec.Struct` with an `UNSET` field can be returned: the field is left out, as msgspec does. It was a `500`.
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.

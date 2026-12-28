@@ -42,7 +42,8 @@ from ._issues import (
     invalid,
     make_issue,
 )
-from ._scalars import format_iso_duration, parse_bool_token, parse_iso_duration
+from ._received import note
+from ._scalars import format_iso_duration, parse_bool_token, parse_iso_duration, struct_dict
 
 _NoneType = type(None)
 
@@ -111,7 +112,7 @@ def to_builtins(value: Any, _depth: int = 0) -> Any:
     if callable(dump):
         return dump(mode="json")
     if hasattr(value, "__struct_fields__"):
-        return {name: to_builtins(getattr(value, name), _depth + 1) for name in value.__struct_fields__}
+        return {name: to_builtins(item, _depth + 1) for name, item in struct_dict(value).items()}
     return str(value)
 
 
@@ -925,9 +926,10 @@ class SequenceNode(Node):
         if self.container is list:
             return out
         try:
-            return self.container(out)
+            made = self.container(out)
         except TypeError:
             raise invalid("set_item_not_hashable", value) from None
+        return note(made) if self.container is tuple else made
 
     def project(self, value: Any) -> Any:
         item = self.item
@@ -974,7 +976,7 @@ class TupleNode(Node):
             issues.append(make_issue("too_long", value, ctx))
         if issues:
             raise _Invalid(issues)
-        return tuple(out)
+        return note(tuple(out))
 
     def project(self, value: Any) -> Any:
         return [node.project(v) for node, v in zip(self.items, value)]

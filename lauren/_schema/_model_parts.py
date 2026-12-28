@@ -46,6 +46,7 @@ from ._nodes import (
     TupleNode,
     TypedDictNode,
     UnionNode,
+    _below,
 )
 
 Step = Callable[[Any], Iterable[tuple[Any, Any, Any]]]
@@ -264,6 +265,14 @@ class _Compiler:
         return step
 
 
+def makes_tuples(node: Node) -> bool:
+    """Whether a tuple can be ``node``'s value or a part of it (not inside a Pydantic model or Struct)."""
+    return any(
+        isinstance(item, TupleNode) or (isinstance(item, SequenceNode) and item.container is tuple)
+        for item in _below(node)
+    )
+
+
 def unhashable_items(node: Node) -> list[str]:
     """The names of the models that stand in a set although their instances have no hash."""
     seen: set[int] = set()
@@ -306,4 +315,11 @@ def _unhashable(node: Node) -> bool:
     return isinstance(cls, type) and cls.__hash__ is None
 
 
-__all__ = ["ModelCheck", "compile_model_check", "holds_model", "unhashable_items", "whole_check"]
+__all__ = [
+    "ModelCheck",
+    "compile_model_check",
+    "holds_model",
+    "makes_tuples",
+    "unhashable_items",
+    "whole_check",
+]

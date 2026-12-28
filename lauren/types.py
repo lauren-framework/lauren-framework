@@ -47,6 +47,7 @@ from ._http._validators import (
     to_utc_seconds,
 )
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
+from ._schema._scalars import struct_dict
 from ._sse_wire import event_line, id_line, json_line, value_lines
 from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
 from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
@@ -627,6 +628,8 @@ class Request(UrlAccess):
     _life: Any = None
     #: Sends early hints; set by the dispatcher when the server supports them.
     _early_hints: Any = None
+    #: The tuples in the converted body (:mod:`lauren._schema._received`); ``None`` for nearly every request.
+    _received_tuples: Any = None
 
     def __init__(
         self,
@@ -1879,7 +1882,7 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
     # orjson / stdlib encoders can handle the value. Asked first: a body can hold hundreds.
     cls = type(obj)
     if hasattr(cls, "__struct_config__") and hasattr(cls, "__struct_fields__"):
-        return {field: getattr(obj, field) for field in cls.__struct_fields__}
+        return struct_dict(obj)
     import datetime
     import decimal
     import pathlib
@@ -1912,7 +1915,7 @@ def _json_default(obj: Any, fallback: Any = None) -> Any:
         return dataclass_dict(obj)
     # Any other object that describes itself like a msgspec.Struct.
     if hasattr(obj, "__struct_fields__"):
-        return {field: getattr(obj, field) for field in obj.__struct_fields__}
+        return struct_dict(obj)
     if hasattr(obj, "__dict__"):
         # Last resort: the instance's public data attributes — subject to the
         # json_fallback policy ("dict" / "warn" / "error").

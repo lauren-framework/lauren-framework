@@ -152,6 +152,7 @@ from .._schema._params import (
     failure_weight as _failure_weight,
     merge_failures as _merge_failures,
 )
+from .._schema._received import as_value as _as_value
 from .._forms._plan import build_form_plan
 from .._openapi._runtime import (
     UNSET as _OPENAPI_UNSET,
@@ -3061,6 +3062,8 @@ class LaurenApp:
                                 raw = await compiled.lifetime.run_sync(req2, _bound, kwargs)
                             else:
                                 raw = await anyio.to_thread.run_sync(functools.partial(_bound, **kwargs))
+                            if req2._received_tuples is not None:
+                                raw = _as_value(raw, req2._received_tuples)
                             if compiled.streaming_item_type is not None and not isinstance(raw, Response):
                                 return await _coerce_streaming_response(
                                     raw,

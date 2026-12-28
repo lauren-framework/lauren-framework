@@ -42,7 +42,6 @@ from ._nodes import (
     TupleNode,
     UnionNode,
     UUIDNode,
-    weighs_models,
 )
 from ._scalars import parse_iso_duration
 
@@ -279,29 +278,26 @@ def too_deep() -> _Invalid:
 
 
 class LenientNode(Node):
-    """``inner``, and what :func:`lenient` adds to it."""
+    """``inner``, and what :func:`lenient` adds to it.
 
-    __slots__ = ("inner", "_lenient", "_native_first")
+    Every value is validated once: a validator of a model may change the value it gets, and would then see less of it
+    the second time.
+    """
+
+    __slots__ = ("inner", "_lenient")
 
     def __init__(self, inner: Node) -> None:
         super().__init__()
         self.inner = inner
-        self._lenient: Node | None = None  # made for the first value that needs it
-        # A union of models weighs its members against each other, so none may be missing.
-        self._native_first = not weighs_models(inner)
+        self._lenient: Node | None = None  # made for the first value, when recursive types are complete
 
     def validate(self, value: Any) -> Any:
-        try:
-            if self._native_first:
-                try:
-                    return self.inner.validate(value)
-                except _Invalid:
-                    pass
-            if self._lenient is None:
-                self._lenient = lenient(self.inner)
-            return self._lenient.validate(value)
-        except RecursionError:
-            raise too_deep() from None
+        if self._lenient is None:
+            self._lenient = lenient(self.inner)
+        return self._lenient.validate(value)
+
+    def schema(self, ctx: Any) -> dict[str, Any]:
+        return self.inner.schema(ctx)
 
 
 __all__ = ["LenientNode", "lenient", "too_deep"]

@@ -1199,6 +1199,7 @@ exit).
   `_fits.py` (warn mode's quick check that a value has no issues),
   `_model_parts.py` (does a type hold a Pydantic model or Struct, which warn mode converts),
   `_lenient.py` (warn mode: scalars that Pydantic accepts and the native validator does not),
+  `_received.py` (a tuple from the body handed back is a list, not `(body, status)`),
   `_tolerant.py` (warn mode: finds invalid models in types the compiler refuses),
   `_backends.py` (pydantic / msgspec + error translation), `_jsonschema.py`.
 - `llms-full.txt` — machine-readable reference, the source of truth

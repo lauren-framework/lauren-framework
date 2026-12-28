@@ -297,7 +297,7 @@ class StreamReader(Generic[T]):
             return self.__anext__().__await__().__next__()  # type: ignore[attr-defined]
         try:
             data = jsonlib.loads(stripped)
-        except jsonlib.JSONDecodeError as e:
+        except (jsonlib.JSONDecodeError, RecursionError) as e:  # RecursionError: absurdly deep nesting
             raise ExtractorError(
                 f"invalid JSON in streaming body: {e}",
                 detail={

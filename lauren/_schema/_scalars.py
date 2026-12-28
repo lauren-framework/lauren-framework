@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import datetime
 import re
+import sys
+from typing import Any
 
 #: Case-insensitive strings accepted as ``True`` by lax boolean coercion.
 BOOL_TRUE: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -76,6 +78,16 @@ def format_iso_duration(delta: datetime.timedelta) -> str:
     return out
 
 
+def struct_dict(obj: Any) -> dict[str, Any]:
+    """The fields of a ``msgspec.Struct``, without the ``UNSET`` ones, which msgspec leaves out as well."""
+    msgspec = sys.modules.get("msgspec")
+    values = {field: getattr(obj, field) for field in obj.__struct_fields__}
+    if msgspec is None:
+        return values
+    unset = msgspec.UNSET
+    return {field: value for field, value in values.items() if value is not unset}
+
+
 __all__ = [
     "BOOL_FALSE",
     "BOOL_TRUE",
@@ -83,4 +95,5 @@ __all__ = [
     "format_iso_duration",
     "parse_bool_token",
     "parse_iso_duration",
+    "struct_dict",
 ]

@@ -123,7 +123,9 @@ with those of nested models. Between equals, the one that converts nothing wins,
 the first. Pydantic does the same from 2.10 on, so a body, a WebSocket payload and a
 stream item become the same model, for pydantic models, Structs and dataclasses alike.
 A member that is no model counts by order: `Item | dict` gives an `Item` if the object
-is one. Use [`Discriminated`](#supported-types-and-coercion) when a field names the type.
+is one. To compare the members, a value can go through the validators of a model several
+times, so they should not have side effects or change the value they get. Use
+[`Discriminated`](#supported-types-and-coercion) when a field names the type.
 
 ### Other types
 
@@ -334,12 +336,15 @@ refused with a 422, a valid one is a model instance. The rest of such a body is
 validated and converted with it, under `"warn"` as under `"enforce"`. `"legacy"`
 checks only a body that is itself a model.
 
-Two things to check in code written for the dicts of earlier versions:
+Three things to check in code written for the dicts of earlier versions:
 
 * A `__post_init__` of a dataclass around the models gets instances. If it raises a
   `TypeError`, `AttributeError` or `KeyError`, the log says so once per class.
 * A `set[Model]` needs a model with a hash (`frozen=True`). For any other, a warning at
   startup says that every body with an item is refused: use `list[Model]`.
+* A handler that returns the body sends the models: field names instead of aliases,
+  with defaults and without unknown keys. `item.model_dump(mode="json", by_alias=True)` or
+  `msgspec.to_builtins(item)` keeps the aliases.
 
 A type that lauren cannot validate itself, such as `deque[Model]` or a generic
 dataclass `Page[Model]`, starts with the warning "is not validated natively" and is

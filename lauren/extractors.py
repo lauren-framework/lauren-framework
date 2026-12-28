@@ -1762,7 +1762,7 @@ async def _extract_raw(
                 raise ExtractorFieldError("missing JSON body", detail={"field": extraction.name})
             try:
                 data = jsonlib.loads(body)
-            except jsonlib.JSONDecodeError as e:
+            except (jsonlib.JSONDecodeError, RecursionError) as e:
                 raise ExtractorError(
                     f"invalid JSON: {e}", detail={"field": extraction.name, "reason": "malformed_body"}
                 ) from e
