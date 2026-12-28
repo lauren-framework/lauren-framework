@@ -196,13 +196,14 @@ A broadcast never waits for a client. Each has a bounded buffer:
 |---|---|---|
 | `outbox_size` | `256` | Messages waiting for one WebSocket |
 | `slow_consumer` | `"drop_oldest"` | Full outbox: drop the oldest, or `"close"` with code 1013 |
-| `send_timeout` | `10.0` | Seconds one frame may take before the connection is closed |
+| `send_timeout` | `10.0` | Seconds one frame may take before the connection is closed, also for an SSE client that fell behind |
 | `stream_buffer` | `256` | Messages waiting for one SSE stream |
 | `max_topics_per_connection` | `1000` | Topics one WebSocket may join |
 
 A client that lost messages gets a `channels.lagged` event, `{"dropped": n}`,
 before the ones that follow; treat it like a gap. An SSE client that lets a whole
-buffer go by unread is disconnected and can resume.
+buffer go by unread is disconnected and can resume: it gets what is already on its way, and if it takes nothing for
+`send_timeout` seconds, the response is cut off.
 
 ## What is guaranteed
 

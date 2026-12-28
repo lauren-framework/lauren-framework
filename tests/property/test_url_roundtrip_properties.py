@@ -94,7 +94,16 @@ def test_with_query_round_trips_through_a_query_parser(pairs: list[tuple[str, st
     assert parsed == expected
 
 
-PROXY = compile_proxy(ProxyConfig(trusted=["10.0.0.0/8"], headers="both", max_hops=3, trust_prefix=True))
+PROXY = compile_proxy(
+    ProxyConfig(
+        trusted=["10.0.0.0/8"],
+        headers="both",
+        max_hops=3,
+        trust_host=True,
+        trust_port=True,
+        trust_prefix=True,
+    )
+)
 _HEADER_NAMES = st.sampled_from(
     [
         "x-forwarded-for",
@@ -127,7 +136,7 @@ def test_resolver_never_raises_and_only_reports_forwarded_values(
         return
     sent = " ".join(value for _, value in headers)
     if result.client is not None:
-        assert result.client[0].strip("[]") in sent
+        assert result.client[0] == "unknown" or result.client[0].strip("[]") in sent
     if result.scheme is not None:
         assert result.scheme in ({"ws", "wss"} if websocket else {"http", "https"})
     if result.prefix is not None:

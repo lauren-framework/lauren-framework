@@ -206,8 +206,10 @@ from .._urls._module import (
     prepare_urls as _prepare_urls,
 )
 from .._urls._registry import UrlBuilder
-from .._urls._url import URL, parse_authority as _parse_authority
+from .._urls._url import PATH_SAFE, URL, parse_authority as _parse_authority, same_site_location
 from ._problem import instance_reference as _instance_reference, problem_payload as _problem_payload
+from .._sse_wire import data_lines, event_line, json_line
+from .._stalled import LimitedSend
 from .._stream_shutdown import NO_ITEM, OpenStreams, StreamShutdown, finishing
 from .._ws_shutdown import OpenConnections, WsShutdown
 from ._mounts import MountLifecycle as _MountLifecycle
@@ -251,8 +253,6 @@ logger = logging.getLogger("lauren")
 #: Request attribute holding the raw routing path under
 #: ``RoutingConfig(match_raw_path=True)``; ``Request.reset`` clears it.
 _RAW_PATH_ATTR = "_lauren_raw_path"
-#: Characters kept verbatim in a redirect ``Location`` path.
-_LOCATION_PATH_SAFE = "/:@!$&'()*+,;="
 
 #: Last-resort 500 body when no encoder can render the error envelope.
 _STATIC_INTERNAL_ERROR_BODY = (
@@ -1281,6 +1281,8 @@ class LaurenApp:
         self._in_flight: set[asyncio.Task[Any]] = set()
         #: The open WebSocket connections and how they end at shutdown (``ws_shutdown=``).
         self._ws_open = OpenConnections()
+        #: Seconds a client may take nothing of what is sent to it (``send_timeout=``).
+        self._send_timeout: float | None = 60.0
         #: The event streams being sent and how they end at shutdown (``stream_shutdown=``).
         self._streams_open = OpenStreams()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
@@ -2578,12 +2580,11 @@ class LaurenApp:
     def _slash_redirect(self, request: Request, path: str) -> Response:
         """``308`` to the canonical spelling of the request path (query and root path kept)."""
         root: str = request.root_path
-        location = path if self._match_raw_path else quote(path, safe=_LOCATION_PATH_SAFE)
-        if root:
-            location = quote(root.rstrip("/"), safe=_LOCATION_PATH_SAFE) + location
-        query = request._raw_query_string
-        if query:
-            location += "?" + query.decode("latin-1")
+        # A raw path is encoded already, except for characters a client must not send, like a backslash.
+        encoded = quote(path, safe=PATH_SAFE + "%" if self._match_raw_path else PATH_SAFE)
+        location = same_site_location(
+            quote(root.rstrip("/"), safe=PATH_SAFE) + encoded, request._raw_query_string
+        )
         return Response(b"", status=308, headers=Headers([("location", location)]))
 
     async def _render_outer_error(
@@ -3373,6 +3374,8 @@ class LaurenApp:
                         _observe.exit_mount(_mount_token)
                     return
                 end = raw.rfind("/", 0, end)
+        if self._send_timeout is not None:
+            send = LimitedSend(send, self._send_timeout)
         if scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
             return
@@ -3418,6 +3421,8 @@ class LaurenApp:
             urls=self._urls,
         )
         request.__dict__["__lauren_content__"] = self._content
+        if self._send_timeout is not None:
+            send.on_stall = request._note_disconnect  # type: ignore[attr-defined]
         if self._match_raw_path:
             # ``RoutingConfig(match_raw_path=True)``: route on the raw path,
             # percent-decoding each segment (``Request.reset`` clears it).
@@ -4051,11 +4056,13 @@ async def _coerce_streaming_response(
     def _frame(item: Any) -> list[bytes]:
         body = _dump(item)
         if fmt == "sse":
-            event = b"data: " + body + b"\n\n"
+            event = data_lines(body) + b"\n\n"
             kind = getattr(item, "kind", None)
             if isinstance(kind, str) and kind:
-                event = f"event: {kind}\n".encode("utf-8") + event
+                event = f"{event_line(kind)}\n".encode("utf-8") + event
             return [event]  # whole events only: the app may end the stream between two chunks
+        if b"\xe2\x80" in body or b"\xc2\x85" in body:  # few items: spare the others a call
+            body = json_line(body)
         return [body + b"\n"]
 
     iterator = iterable.__aiter__()
@@ -4092,9 +4099,9 @@ async def _coerce_streaming_response(
             payload = json_encoder.encode_compact(exc.to_payload())
             if fmt == "sse":
                 yield b"event: error\n"
-                yield b"data: " + payload + b"\n\n"
+                yield data_lines(payload) + b"\n\n"
             else:
-                yield payload + b"\n"
+                yield json_line(payload) + b"\n"
         except ResponseContractViolation as violation:
             # Same shape as a post-header HTTPError: log, one error frame, end.
             if on_violation is not None:
@@ -4104,9 +4111,9 @@ async def _coerce_streaming_response(
             payload = json_encoder.encode_compact(envelope)
             if fmt == "sse":
                 yield b"event: error\n"
-                yield b"data: " + payload + b"\n\n"
+                yield data_lines(payload) + b"\n\n"
             else:
-                yield payload + b"\n"
+                yield json_line(payload) + b"\n"
         finally:
             await _close_iterator(iterator)
 
@@ -4325,13 +4332,17 @@ async def _send_response(
         )
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
-        )
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": response.status,
+                    "headers": raw_headers,
+                }
+            )
+        except BaseException:  # its producer may have begun already (``StreamingResponse[T]``)
+            await _close_unread_stream(stream)
+            raise
         if head:
             await _close_unread_stream(stream)
             await send({"type": "http.response.body", "body": b"", "more_body": False})
@@ -4365,6 +4376,7 @@ async def _send_response(
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8")
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await asyncio.sleep(0)  # see ``send_stream``
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         except asyncio.CancelledError:
             raise
@@ -4430,6 +4442,7 @@ class LaurenFactory:
         url_signing: UrlSigningConfig | None = None,
         on_disconnect: str = "continue",
         default_timeout: float | None = None,
+        send_timeout: float | None = 60.0,
         trust_deadline_header: bool = False,
         default_cache_control: Mapping[str, Any] | str | None = None,
         auto_etag: bool = False,
@@ -4545,8 +4558,9 @@ class LaurenFactory:
         exception handlers before the built-in envelope is rendered.
         ``proxy`` (a :class:`~lauren.urls.ProxyConfig`) names the trusted
         reverse proxies whose ``Forwarded`` / ``X-Forwarded-*`` headers set
-        ``request.client`` / ``scheme`` / ``host`` / ``root_path``; headers from
-        any other peer are ignored. ``public_base_url`` (``"https://api.example.com"``)
+        ``request.client`` / ``scheme`` and, with ``trust_host`` / ``trust_port`` /
+        ``trust_prefix``, the host, port and ``root_path``; headers from any other peer
+        are ignored. ``public_base_url`` (``"https://api.example.com"``)
         is the app's public URL, used by the injectable
         :class:`~lauren.urls.UrlBuilder` for absolute links outside a request
         and as the origin of pagination ``Link`` URLs. ``url_signing`` (a
@@ -4565,6 +4579,9 @@ class LaurenFactory:
         cancelled when the client leaves. ``default_timeout`` (seconds) is the
         time budget of every route without its own ``timeout=`` (``None``: no
         budget); an exhausted budget answers 504 ``request_timeout``.
+        ``send_timeout`` (seconds) ends the connection of a client that takes nothing of a
+        response, a stream or a WebSocket message for that long; slow clients are not affected
+        (``None``: no limit).
         ``trust_deadline_header=True`` lets a caller shorten a route's budget
         with ``X-Request-Deadline-Ms`` — only enable it on an internal service.
 
@@ -4629,7 +4646,9 @@ class LaurenFactory:
             json_encoder = plugin_run.json_encoder or json_encoder
             error_format = plugin_run.error_format or error_format
         _log: Logger = logger or NullLogger()
-        app_lifetime: AppLifetime = check_app_lifetime(on_disconnect, default_timeout, trust_deadline_header)
+        app_lifetime: AppLifetime = check_app_lifetime(
+            on_disconnect, default_timeout, trust_deadline_header, send_timeout
+        )
         observability_config = check_observability_config(observability)
         if ws_shutdown is not None and not isinstance(ws_shutdown, WsShutdown):
             raise StartupError(
@@ -5634,6 +5653,7 @@ class LaurenFactory:
             app._ws_open.policy = ws_shutdown
         if stream_shutdown is not None:
             app._streams_open.policy = stream_shutdown
+        app._send_timeout = app_lifetime.send_timeout
         app._observability = ObservabilityRuntime(
             observability_config, app._signals, debug=debug_config is not None
         )

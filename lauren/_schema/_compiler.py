@@ -590,20 +590,27 @@ class TypeCompiler:
     # Models
     # ------------------------------------------------------------------
 
-    def _build_model(self, cls: type, flavor: int, kind: str) -> Node:
-        key = (cls, flavor)
+    #: The node of a stdlib dataclass.
+    _dataclass_node: type[DataclassNode] = DataclassNode
+
+    def _hints(self, cls: type, tp: Any) -> dict[str, Any]:
+        """The annotations of ``cls``. ``tp`` is the type being compiled: ``cls``, or ``cls[...]``."""
+        from .._di import _safe_class_hints
+
+        return _safe_class_hints(cls, include_extras=True)
+
+    def _build_model(self, cls: type, flavor: int, kind: str, tp: Any = None) -> Node:
+        key = (tp or cls, flavor)
         ref = RefNode(cls.__name__)
         self._building[key] = ref
         try:
-            node = self._build_model_inner(cls, flavor, kind)
+            node = self._build_model_inner(cls, flavor, kind, tp or cls)
         finally:
             self._building.pop(key, None)
         ref.target = node
         return node
 
-    def _build_model_inner(self, cls: type, flavor: int, kind: str) -> Node:
-        from .._di import _safe_class_hints
-
+    def _build_model_inner(self, cls: type, flavor: int, kind: str, tp: Any) -> Node:
         config = own_validation_config(cls)
         extra = (config.extra if config and config.extra else None) or self._policy.extra
         forbid = extra == "forbid"
@@ -611,7 +618,7 @@ class TypeCompiler:
         field_flavor = flavor
         if config is not None and config.strict is not None and flavor != STRING:
             field_flavor = STRICT if config.strict else LAX
-        hints = _safe_class_hints(cls, include_extras=True)
+        hints = self._hints(cls, tp)
         explicit = config is not None
         fields: list[Field] = []
         output: list[Field] = []
@@ -656,7 +663,9 @@ class TypeCompiler:
                     fields.append(built)
                 if not is_initvar:
                     output.append(built)
-            node: Node = DataclassNode(cls, fields, forbid=forbid, limit=self.max_issues, output=output)
+            node: Node = self._dataclass_node(
+                cls, fields, forbid=forbid, limit=self.max_issues, output=output
+            )
         elif kind == "typeddict":
             total = bool(getattr(cls, "__total__", True))
             for name, ann in hints.items():

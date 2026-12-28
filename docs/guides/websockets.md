@@ -332,6 +332,26 @@ from then on, but it cannot receive anything yet: a `broadcast` or `emit` sent b
 it and does not remove it. Accept first when the client must not miss anything. With `ChannelsModule`, such messages wait
 and go out after `accept()`.
 
+**A client that does not read.** All members are sent to at the same time, and the call returns when each has taken the
+message. A client can keep its connection open without reading; when its buffers are full, it takes nothing any more.
+After `send_timeout` seconds (20 by default) such a client is disconnected with code `1013`, and the call returns.
+A Socket.IO client with [recovery](socketio.md) can come back and gets what it missed. The limit applies to one
+message, with those that wait in front of it: raise it if your clients need longer, for large messages or on slow
+networks. With `None` one client can hold up everybody who writes to the room, until the app's
+[`send_timeout`](#clients-that-take-nothing) ends it.
+
+```python
+from lauren import BroadcastGroup, injectable
+
+
+@injectable(provides=[BroadcastGroup])
+class Rooms(BroadcastGroup):
+    send_timeout = 60.0
+```
+
+List the class in the `providers` of a module. With `ChannelsModule` a broadcast never waits for clients; its own
+[`send_timeout`](channels.md#slow-clients) applies.
+
 ### Multi-worker production
 
 The default `BroadcastGroup` connects the clients of **one process**. Import `ChannelsModule` with a networked backend and the injected `BroadcastGroup` reaches every worker, with no change to the gateway:
@@ -994,6 +1014,30 @@ gateway's own `limits=` wins. `on_message_denied="close"` closes the connection
 (`1008`) when a per-message guard denies a frame instead of answering with an
 error. A sequential handler that is still running cannot read frames, so a
 missed heartbeat acknowledgement is not held against the client meanwhile.
+
+A client that takes nothing is disconnected as well: the close frame gets one second to go out, and a heartbeat with an
+acknowledgement has to be taken within its timeout. With uvicorn the TCP connection ends at once. Other servers keep the
+socket until the client reads or leaves, but the handler, the groups and the request-scoped providers are released.
+
+### Clients that take nothing
+
+A client can keep its connection open without reading. Once the buffers are full, whatever is sent to it waits. After
+`send_timeout` seconds (60 by default) lauren gives such a client up, on WebSockets as well as for event streams,
+downloads and all other responses:
+
+<!-- docs-contract: fragment -->
+```python
+app = LaurenFactory.create(AppModule, send_timeout=120.0)  # None: no limit
+```
+
+- A `send` that waits in a WebSocket handler raises `ConnectionAbortedError`, `@on_disconnect` runs with code `1013`, and
+  the producer of a stream is closed as it is when a client leaves.
+- A client that reads slowly is left alone. On uvicorn without TLS, any progress counts. Elsewhere lauren cannot see it,
+  so a message gets one more second for every 8 KB.
+- A client that takes a little every minute keeps its connection. Limit the number of connections per client in your
+  proxy if that matters to you.
+- A phone that sleeps for longer than that with a full buffer has to reconnect. For event streams, support
+  `Last-Event-ID`.
 
 These are *application* limits. Transport-level pings stay the ASGI server's
 job: `uvicorn --ws-ping-interval --ws-ping-timeout`, hypercorn's

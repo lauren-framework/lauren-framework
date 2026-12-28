@@ -436,11 +436,13 @@ def extract_streaming_item_type(annotation: Any) -> Any | None:
 class _ValidationAdapter:
     """Uniform interface over pydantic TypeAdapter, msgspec, or dataclass validation."""
 
-    __slots__ = ("_validate_fn", "_dump_fn")
+    __slots__ = ("_validate_fn", "_dump_fn", "by_pydantic")
 
-    def __init__(self, validate_fn: Any, dump_fn: Any) -> None:
+    def __init__(self, validate_fn: Any, dump_fn: Any, *, by_pydantic: bool = False) -> None:
         self._validate_fn = validate_fn
         self._dump_fn = dump_fn
+        #: Whether Pydantic validates, which checks a type completely; the other adapters are shallow.
+        self.by_pydantic = by_pydantic
 
     def validate_python(self, data: Any) -> Any:
         return self._validate_fn(data)
@@ -497,6 +499,7 @@ def _build_adapter(target: Any) -> "_ValidationAdapter | None":
             adapter = _ValidationAdapter(
                 validate_fn=validate,
                 dump_fn=lambda v, mode="json": ta.dump_python(v, mode=mode),
+                by_pydantic=True,
             )
             return adapter
         except Exception:
@@ -528,8 +531,9 @@ def _build_adapter(target: Any) -> "_ValidationAdapter | None":
         def _dc_dump(v: Any, mode: str = "json") -> Any:
             return _dc_mod.asdict(v) if (_dc_mod.is_dataclass(v) and not isinstance(v, type)) else v
 
+        optional = _allows_none(target)
         adapter = _ValidationAdapter(
-            validate_fn=lambda d, _t=_inner: validate_as(_t, d),
+            validate_fn=lambda d, _t=_inner: None if d is None and optional else validate_as(_t, d),
             dump_fn=_dc_dump,
         )
         return adapter
@@ -549,6 +553,17 @@ def _unwrap_annotated_union(target: Any) -> Any:
         non_none = [a for a in get_args(target) if a is not type(None)]
         return non_none[0] if len(non_none) == 1 else target
     return target
+
+
+def _allows_none(target: Any) -> bool:
+    """Whether ``None`` is a member of *target* (``T | None``, also inside ``Annotated``)."""
+    import types  # noqa: PLC0415
+    import typing  # noqa: PLC0415
+
+    origin = get_origin(target)
+    if origin is typing.Annotated:
+        return _allows_none(get_args(target)[0])
+    return origin in (typing.Union, types.UnionType) and type(None) in get_args(target)
 
 
 def _is_native_discriminated_union(target: Any) -> bool:

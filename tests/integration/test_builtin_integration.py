@@ -170,7 +170,7 @@ def test_trusted_hosts_checks_the_forwarded_host_even_when_the_proxys_own_is_odd
     client, _ = _client(
         trusted_hosts(allowed_hosts=["example.com"]),
         client=("10.0.0.1", 1),
-        proxy=ProxyConfig(trusted=["10.0.0.0/8"]),
+        proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True),
     )
     good = {"host": "back_end..local", "x-forwarded-host": "example.com"}
     assert client.get("/ids", headers=good).status_code == 200
@@ -182,7 +182,7 @@ def test_a_forwarded_host_from_a_stranger_is_ignored():
     client, _ = _client(
         trusted_hosts(allowed_hosts=["example.com"]),
         client=("192.0.2.1", 1),
-        proxy=ProxyConfig(trusted=["10.0.0.0/8"]),
+        proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True),
     )
     headers = {"host": "evil.example", "x-forwarded-host": "example.com"}
     assert client.get("/ids", headers=headers).status_code == 400

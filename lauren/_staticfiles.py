@@ -80,6 +80,7 @@ from ._http._encoding import accepted_codings
 from ._http._file import FileResponse
 from ._modules.configurable import ConfigurableModule, ModuleParts
 from ._static_cache import FileStore, Identity, StaticFileCache, StoredFile, identity, read_small_file
+from ._urls._url import PATH_SAFE, same_site_location
 from .decorators import controller, get, module
 from .exceptions import StartupError
 from .extractors import Path as PathParam
@@ -101,8 +102,6 @@ _CHARSET_TYPES: frozenset[str] = frozenset(
 
 #: ``Cache-Control`` lifetime of a fingerprinted (``immutable=``) asset: one year.
 _IMMUTABLE_MAX_AGE = 31_536_000
-
-_LOCATION_SAFE = "/:@!$&'()*+,;="
 
 
 def _is_hidden(relative: str, *, allow_well_known: bool) -> bool:
@@ -287,10 +286,8 @@ def _cache_control(opts: _Options, relative: str) -> str | None:
 
 
 def _redirect_to_directory(request: Request) -> Response:
-    location = quote(request.root_path.rstrip("/") + request.path + "/", safe=_LOCATION_SAFE)
-    query = request._raw_query_string
-    if query:
-        location += "?" + query.decode("latin-1")
+    path = quote(request.root_path.rstrip("/") + request.path + "/", safe=PATH_SAFE)
+    location = same_site_location(path, request._raw_query_string)
     return Response(b"", status=308, headers=Headers([("location", location)]))
 
 

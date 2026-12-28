@@ -15,6 +15,7 @@ from lauren import LaurenFactory, StartupError, module
 from lauren.static_files import StaticFilesModule
 from lauren.testing import TestClient
 from tests.byteranges import parse_byteranges
+from tests.rawasgi import raw_get
 
 JS = b"console.log('app');"
 
@@ -200,6 +201,25 @@ def test_a_directory_without_a_trailing_slash_redirects(tmp_path: Path) -> None:
     response = client.get("/static/docs?x=1")
     assert response.status_code == 308
     assert response.header("location") == "/static/docs/?x=1"
+
+
+@pytest.mark.parametrize(
+    ("path", "location"),
+    [
+        ("//docs", "/docs/"),
+        ("//evil.example/../docs", "/evil.example/../docs/"),
+        ("///evil.example/%2e%2e/docs", "/evil.example/../docs/"),
+        pytest.param(
+            "/%5Cevil.example/../docs",
+            "/%5Cevil.example/../docs/",
+            marks=pytest.mark.skipif(os.name == "nt", reason="a backslash separates directories"),
+        ),
+    ],
+)
+def test_the_redirect_to_a_directory_stays_on_the_site(tmp_path: Path, path: str, location: str) -> None:
+    app = LaurenFactory.create(StaticFilesModule.for_root("/", directory=_tree(tmp_path)))
+    status, headers = raw_get(app, path)
+    assert (status, headers["location"]) == (308, location)
 
 
 def test_a_directory_without_an_index_is_a_404(tmp_path: Path) -> None:

@@ -191,8 +191,8 @@ route.
 | Property | Example | Source |
 |---|---|---|
 | `request.scheme` | `"https"` | ASGI `scope["scheme"]`, or a trusted proxy |
-| `request.host` | `"api.example.com"` | trusted forwarded host, else the `Host` header, else `scope["server"]` |
-| `request.port` | `443` | the host's port, a trusted `X-Forwarded-Port`, else the scheme's default |
+| `request.host` | `"api.example.com"` | the `Host` header (with `trust_host`, the forwarded host first), else `scope["server"]` |
+| `request.port` | `443` | the host's port, with `trust_port` `X-Forwarded-Port`, else the scheme's default |
 | `request.root_path` | `"/backend"` | mounts, `root_path=` / ASGI `root_path`, a trusted `X-Forwarded-Prefix` |
 | `request.base_url` | `URL("https://api.example.com/backend/")` | composed |
 | `request.full_url` | `URL("https://api.example.com/backend/users/7?x=1")` | composed |
@@ -239,7 +239,8 @@ class AppModule:
 
 app = LaurenFactory.create(
     AppModule,
-    proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_prefix=True),
+    # This proxy always overwrites X-Forwarded-Host and X-Forwarded-Prefix.
+    proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True, trust_prefix=True),
 )
 headers = {
     "x-forwarded-for": "198.51.100.66, 203.0.113.9",   # leftmost entry: client-supplied
@@ -257,30 +258,51 @@ with TestClient(LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["10.0
     assert direct.get("/whoami/", headers=headers).json()["client"] == "198.51.100.1"
 ```
 
-`ProxyConfig(*, trusted, headers="x-forwarded", max_hops=1, trust_prefix=False, server_applied=False)`:
+`ProxyConfig(*, trusted, headers="x-forwarded", max_hops=1, trust_prefix=False, server_applied=False, trust_host=False, trust_port=False)`:
 
 - `trusted` — addresses and CIDR networks, `"unix"` for Unix-socket peers,
   or `"*"` (every peer; logged as a warning — the headers are then
   client-controlled).
 - `headers` — `"x-forwarded"` (`X-Forwarded-For` / `-Proto` / `-Host` /
-  `-Port` / `-Prefix`), `"forwarded"` (RFC 7239) or `"both"` (`Forwarded`
-  when present).
+  `-Port` / `-Prefix`) or `"forwarded"` (RFC 7239): the one your proxy sets.
+  `"both"` prefers `Forwarded` when present. If your proxy sets only one of
+  them, a client can write the other and choose its own address, so `"both"`
+  logs a warning at startup.
 - `max_hops` — how many forwarded-for entries may be walked: one per proxy
   in front of the app (CDN → load balancer → app is `max_hops=2`).
+- `trust_host` — take the host from `X-Forwarded-Host`, or from `host=` in
+  `Forwarded`, including its port. Off: from the `Host` header.
+- `trust_port` — take the port from `X-Forwarded-Port`.
 - `trust_prefix` — honour `X-Forwarded-Prefix` as the public path prefix.
 - `server_applied` — the ASGI server already rewrote `client` and `scheme`;
-  Lauren derives only host and prefix.
+  Lauren derives only what the three `trust_` options allow.
+
+!!! warning "Turn on `trust_host`, `trust_port` and `trust_prefix` only for headers your proxy overwrites"
+    Most proxies pass on headers they do not know. If yours does not set
+    `X-Forwarded-Host`, the one that arrives was written by the client, and
+    nothing in the request shows that. With `trust_host=True`, the client would
+    then choose the host in links, redirects and host routing. The proxy must
+    replace the header on every request, not add to it.
+
+    You need `trust_host` if your proxy sends its own name for the app as `Host`,
+    and the public name only in `X-Forwarded-Host`. When Lauren ignores a forwarded
+    host that differs from `Host`, it logs one warning.
 
 **How a request is resolved.** Forwarding headers are read **only** when the
 immediate peer is trusted. The forwarded-for list is walked right to left —
 each proxy appends the address it received the request from — skipping
 trusted addresses for at most `max_hops` entries; the first untrusted entry
 is the client (`unknown` and obfuscated `_ids` count as untrusted). Scheme,
-host, port and prefix come from the same hop, so a value the client wrote
-into the header itself is never used. Invalid values (a scheme other than
+host, port and prefix come from the same hop. What a client wrote in front of
+the proxy's own entry is not used. A header that the proxy does not touch at
+all is the client's. `trust_host`, `trust_port` and `trust_prefix` are off for
+that reason, but the scheme has no such option: **make sure your proxy sets
+`X-Forwarded-Proto`** (or `proto=`), or a client can claim `https` and avoid
+`https_redirect`. Invalid values (a scheme other than
 `http`/`https`, a malformed host, a prefix that does not start with a single
 `/`) are ignored and logged at debug level; a request never fails because of
-them. A bad `trusted` entry fails `create()` (`StartupError`,
+them. If an element of `Forwarded` cannot be read, `request.client.host` is
+`"unknown"`, never the address of the proxy. A bad `trusted` entry fails `create()` (`StartupError`,
 `reason="invalid_proxy_config"`).
 
 The answer is computed once per request, before any middleware, so guards,
@@ -289,6 +311,11 @@ client, scheme and host. Mounted sub-applications receive it in their scope
 (`client`, `scheme`, `root_path`, `Host`), so a mounted Starlette or Lauren
 app agrees too. WebSocket connections are resolved the same way (`wss` behind
 a TLS-terminating proxy).
+
+**Unknown clients.** `"unknown"` and obfuscated names like `_hidden` are not IP
+addresses. `ipaddress.ip_address()` raises `ValueError` for them, so a guard
+that allows addresses must refuse then, and a list of *blocked* addresses does not
+stop them. All clients called `"unknown"` share one rate limit.
 
 ### nginx
 
@@ -299,8 +326,17 @@ location /backend/ {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Prefix /backend;
+    # nginx passes on what the client sent, unless it is set here.
+    proxy_set_header X-Forwarded-Host "";
+    proxy_set_header X-Forwarded-Port "";
+    proxy_set_header Forwarded "";
 }
 ```
+
+`""` removes a header. `$host` is the public name without the port; use
+`$http_host` if clients use a port other than 80 or 443. nginx accepts any host
+name in its default `server` block, so check it with
+[`trusted_hosts`](middlewares.md#trusted-hosts) or a `server_name`.
 
 ```python fragment
 app = LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["172.16.0.0/12"], trust_prefix=True))
@@ -311,7 +347,7 @@ app = LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["172.16.0.0/12"
 | Setup | Lauren config |
 |---|---|
 | uvicorn without `--proxy-headers` (or granian / hypercorn / `TestClient`) | `ProxyConfig(trusted=[...])` — identical behaviour under every server and in tests |
-| uvicorn `--proxy-headers --forwarded-allow-ips=...` already rewrites client and scheme | `ProxyConfig(trusted=[...], server_applied=True)` for host / prefix only — or no `ProxyConfig` |
+| uvicorn `--proxy-headers --forwarded-allow-ips=...` already rewrites client and scheme | no `ProxyConfig` — or `ProxyConfig(trusted=[...], server_applied=True, trust_prefix=True)` for the prefix, likewise `trust_host` and `trust_port` |
 | Directly exposed app (no proxy) | no `ProxyConfig` |
 
 Applying both layers fully would treat the real client as a peer. With

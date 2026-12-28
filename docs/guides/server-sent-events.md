@@ -121,7 +121,7 @@ Per the SSE spec, only `data` is meaningful to clients on its own; the other fie
 
 | Field | Purpose |
 |---|---|
-| `data` | The payload. Multiline strings are split into multiple `data:` lines per spec; non-string values are JSON-encoded. |
+| `data` | The payload. Multiline strings are split into multiple `data:` lines per spec, and the client gets `\n` for every `\n`, `\r\n` or `\r`; non-string values are JSON-encoded. |
 | `event` | Becomes `event.type` on the browser side. Lets `EventSource.addEventListener("foo", …)` route the message. |
 | `id` | Sent back as the `Last-Event-ID` header on automatic reconnect — the canonical hook for resumable streams. |
 | `retry` | Advises the client's reconnect backoff (milliseconds). Sets the browser's internal retry timer. |
@@ -202,6 +202,12 @@ async def producer():
         # Runs on normal completion AND on client disconnect.
         await handle.release()
 ```
+
+A producer that always has the next item and never waits does not block the worker: the stream lets other work run every
+20 ms.
+
+A client that stays connected but takes nothing for `send_timeout` seconds (60, an option of `LaurenFactory.create`) is
+treated like one that left; see [Clients that take nothing](websockets.md#clients-that-take-nothing).
 
 For an explicit "end of stream" signal that the browser will respect (no automatic reconnect), the conventional pattern is to send a sentinel event the client knows to handle:
 

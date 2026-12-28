@@ -50,6 +50,20 @@ class TestUserCutoff:
         cutoff = await store.user_cutoff("u1")
         assert cutoff is not None and cutoff >= before
 
+    async def test_a_cutoff_never_gets_lower_nor_ends_sooner(self):
+        now = [0.0]
+        store = InMemoryRevocationStore(clock=lambda: now[0])
+        await store.revoke_user("u1", cutoff=1000.0, ttl=10)
+        await store.revoke_user("u1", cutoff=5.0, ttl=1)
+        assert await store.user_cutoff("u1") == 1000.0
+        now[0] = 9.0
+        assert await store.user_cutoff("u1") == 1000.0
+        await store.revoke_user("u1", cutoff=2000.0, ttl=5)
+        now[0] = 13.0
+        assert await store.user_cutoff("u1") == 2000.0
+        now[0] = 14.0
+        assert await store.user_cutoff("u1") is None
+
     async def test_user_cutoff_ttl_prunes(self):
         now = [0.0]
         store = InMemoryRevocationStore(clock=lambda: now[0])

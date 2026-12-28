@@ -51,7 +51,7 @@ class TestTrustedHostsIntegration:
         app = LaurenFactory.create(
             App,
             global_middlewares=[trusted_hosts(allowed_hosts=["example.com"])],
-            proxy=ProxyConfig(trusted=["10.0.0.1"]),
+            proxy=ProxyConfig(trusted=["10.0.0.1"], trust_host=True),
         )
         client = TestClient(app, client=("10.0.0.1", 1))
         for forwarded, status in (("example.com", 200), ("evil.com", 400)):

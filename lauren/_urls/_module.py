@@ -45,11 +45,28 @@ def prepare_urls(
 ) -> UrlSetup:
     """Validate the URL-related factory options (``StartupError`` with a ``reason``)."""
     compiled = compile_proxy(proxy) if proxy is not None else None
+    messages: list[str] = []
     if compiled is not None and compiled.trust_all:
         message = (
             'ProxyConfig(trusted=["*"]): every peer is trusted, so forwarding headers are '
             "client-controlled; list your proxies' addresses instead"
         )
+        messages.append(message)
+    if compiled is not None and compiled.mode == "both":
+        messages.append(
+            'ProxyConfig(headers="both"): a client can choose its own address with whichever header your '
+            'proxy does not set; name that one with headers="x-forwarded" or headers="forwarded"'
+        )
+    if (
+        compiled is not None
+        and compiled.server_applied
+        and not (compiled.trust_host or compiled.trust_port or compiled.trust_prefix)
+    ):
+        messages.append(
+            "ProxyConfig(server_applied=True) reads nothing without trust_host=True, trust_port=True or "
+            "trust_prefix=True; turn on what your proxy always overwrites, or leave ProxyConfig out"
+        )
+    for message in messages:
         logging.getLogger("lauren").warning(message)
         logger.warn(message, context="LaurenFactory")
     if public_base_url is not None:

@@ -17,7 +17,8 @@ import json
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from ..types import CallHandler, ExecutionContext, Headers, MutableHeaders, Response
+from .._urls._url import compose_origin
+from ..types import CallHandler, ExecutionContext, Headers, MutableHeaders, Request, Response
 from ._entry import Entry
 from ._policy import CachePolicy
 from ._service import Cache, check_tags
@@ -55,8 +56,15 @@ def _vary_names(headers: Headers) -> list[str]:
     ]
 
 
+def public_origin(request: Request) -> str:
+    """``scheme://host[:port]`` and root path the client addressed: one spelling per base URL."""
+    scheme, host, port, root_path, _ = request._url_parts()
+    return compose_origin(scheme, host.lower(), port) + root_path.rstrip("/")
+
+
 def response_cache_key(
     *,
+    origin: str,
     method: str,
     route_template: str,
     path_params: Mapping[str, str],
@@ -70,7 +78,8 @@ def response_cache_key(
 ) -> str:
     """Return the store key of a response: ``resp:<route>:<sha256>``.
 
-    ``HEAD`` shares the ``GET`` entry. The query is order-insensitive across
+    ``origin`` (:func:`public_origin`) keeps tenants and the links of a response
+    apart. ``HEAD`` shares the ``GET`` entry. The query is order-insensitive across
     parameter names while repeated values keep their order (``query_names``
     keeps only those parameters); every ``vary`` header contributes its
     values (absent and empty differ). ``media_type`` is the representation
@@ -89,6 +98,7 @@ def response_cache_key(
         key=lambda kv: kv[0],
     )
     material = [
+        origin,
         canonical_method,
         route_template,
         sorted(path_params.items()),
@@ -179,6 +189,7 @@ class ResponseCacheInterceptor:
             if custom is None:
                 return await call_handler.handle()
         key = response_cache_key(
+            origin=public_origin(request),
             method=request.method,
             route_template=context.route_template or request.path,
             path_params=request.path_params,
@@ -254,5 +265,6 @@ __all__ = [
     "decode_response",
     "encode_response",
     "is_storable",
+    "public_origin",
     "response_cache_key",
 ]

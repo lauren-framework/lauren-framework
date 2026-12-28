@@ -155,6 +155,7 @@ _params = st.dictionaries(
 
 def _key(query: dict[str, list[str]], language: str = "en") -> str:
     return response_cache_key(
+        origin="http://shop.example",
         method="GET",
         route_template="/items",
         path_params={},

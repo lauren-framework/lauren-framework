@@ -182,7 +182,7 @@ def test_host_bound_signed_url_uses_the_target_origin() -> None:
 def test_host_routing_uses_forwarded_host_only_from_trusted_peers(trusted: bool, expected: int) -> None:
     from lauren import ProxyConfig
 
-    app = _app(Admin, Public, proxy=ProxyConfig(trusted=["10.0.0.0/8"]))
+    app = _app(Admin, Public, proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True))
     peer = "10.0.0.5" if trusted else "198.51.100.1"
     with TestClient(app, client=(peer, 4000)) as client:
         response = client.get(
@@ -202,7 +202,7 @@ def test_websocket_host_routing_uses_the_same_trusted_forwarding_as_urls() -> No
             await ws.accept()
             await ws.send_json({"link": ws.url_for("admin.home")})
 
-    app = _app(Admin, Socket, proxy=ProxyConfig(trusted=["10.0.0.0/8"]))
+    app = _app(Admin, Socket, proxy=ProxyConfig(trusted=["10.0.0.0/8"], trust_host=True))
     with TestClient(app, client=("10.0.0.5", 4000)) as client:
         with client.websocket_connect(
             "/proxied-socket",

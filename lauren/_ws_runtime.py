@@ -43,6 +43,7 @@ import anyio
 
 from ._context import _CURRENT, RequestContext, ScopeRef
 from ._eager import start_task
+from ._stalled import LimitedSend
 from ._di import DIContainer, INJECTABLE_META, InjectableMeta
 from ._di._scope import finalize_scope
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, merge_metadata_levels, own_metadata, read_metadata
@@ -1386,6 +1387,8 @@ async def handle_websocket(
     )
     if member is None:  # else the transport is the one connection to end at shutdown
         app._ws_open.add(ws)
+        if isinstance(send, LimitedSend):
+            send.on_stall = ws._stalled
     if host_params:
         ws.host_params = dict(host_params)
     if gateway.version is not None:
@@ -1406,16 +1409,6 @@ async def handle_websocket(
         ws_ctx._lease = ScopeRef(request_cache, {WebSocket: ws, type(ws): ws})
     container = app._container
     owning_module = gateway.owning_module
-
-    # Resolve the gateway instance. REQUEST scope means the container
-    # caches the instance inside ``request_cache`` so every hook on
-    # this connection shares the same gateway object.
-    controller = await container.resolve(
-        gateway.controller_cls,
-        request_cache=request_cache,
-        framework_values={WebSocket: ws, type(ws): ws},
-        owning_module=owning_module,
-    )
 
     logger = app._logger
 
@@ -1615,7 +1608,20 @@ async def handle_websocket(
     # Resolve the framework_values map for DI lookups within guards/interceptors.
     _fv: dict[type, Any] = {WebSocket: ws, type(ws): ws}
 
+    # The connection reached the message loop, whose own cleanup takes over from ``_abandon``.
+    established = False
+
     try:
+        # Resolve the gateway instance. REQUEST scope means the container
+        # caches the instance inside ``request_cache`` so every hook on
+        # this connection shares the same gateway object.
+        controller = await container.resolve(
+            gateway.controller_cls,
+            request_cache=request_cache,
+            framework_values=_fv,
+            owning_module=owning_module,
+        )
+
         # --- Guard check (before accepting the connection) ---
         if _effective_guards:
             _denied_by: list[type] = []
@@ -1638,21 +1644,19 @@ async def handle_websocket(
                     close_frame: dict[str, Any] = {"type": "websocket.close", "code": 1008}
                     if _denied_by:
                         close_frame["reason"] = _denial_reason(app, _denied_by[0])
-                    await send(close_frame)
-                await _release_connection(ws, container, request_cache)
+                    await _refuse(send(close_frame))
                 return
 
         # --- Subprotocol negotiation: the client must offer one the protocol speaks ---
         acceptable, selected = negotiate_subprotocol(protocol, ws.client_subprotocols)
         if not acceptable:
-            await send({"type": "websocket.close", "code": 1002, "reason": "subprotocol_mismatch"})
+            await _refuse(send({"type": "websocket.close", "code": 1002, "reason": "subprotocol_mismatch"}))
             logger.warn(
                 f"WebSocket handshake rejected: none of {list(ws.client_subprotocols)} is a "
                 f"subprotocol of {protocol.name} ({list(protocol.subprotocols)})",
                 context="WebSocket",
                 path=path,
             )
-            await _release_connection(ws, container, request_cache)
             return
         ws._negotiated_subprotocol = selected
 
@@ -1679,45 +1683,38 @@ async def handle_websocket(
             )
         else:
             await _run_connect()
+        established = True
 
     except WebSocketError as exc:
         # Only send a close frame if the gateway hook didn't already close the
         # connection itself (e.g. ``await ws.close(...)`` followed by raising
-        # ``WebSocketDisconnect``).  Sending a second ``websocket.close`` to an
-        # already-rejected connection causes the underlying ASGI transport to
-        # raise, which would propagate as an unhandled exception and corrupt
-        # concurrent HTTP responses.
+        # ``WebSocketDisconnect``).
         if ws.connection_state != ws.STATE_CLOSED:
-            try:
-                await send({"type": "websocket.close", "code": exc.close_code})
-            except Exception:
-                pass  # transport already gone — nothing to do
+            await _refuse(send({"type": "websocket.close", "code": exc.close_code}))
         logger.warn(
             f"WebSocket handshake rejected: {exc.message}",
             context="WebSocket",
             path=path,
             error=type(exc).__name__,
         )
-        await _abandon()
         return
-    except asyncio.CancelledError:
-        await _abandon()
-        raise
-    except ForbiddenError as exc:
-        # A topic policy (``lauren.channels``) refused a join in ``@on_connect``.
-        if not getattr(exc, "_lauren_ws_denial", False):
-            await _reject_failed_connect(ws, send)
+    except Exception as exc:
+        if isinstance(exc, ForbiddenError) and getattr(exc, "_lauren_ws_denial", False):
+            # A topic policy (``lauren.channels``) refused a join in ``@on_connect``.
+            await _refuse(ws.close(code=1008, reason=exc.code))
         else:
-            await ws.close(code=1008, reason=exc.code)
-        await _abandon()
+            # Any unexpected error during @on_connect → internal error
+            # close. The hook machinery itself shouldn't leak exceptions to
+            # the wire, so we log with traceback but send only the code.
+            _stdlib_logging.getLogger("lauren").exception("Error in @on_connect")
+            if ws.connection_state != ws.STATE_CLOSED:
+                await _refuse(send({"type": "websocket.close", "code": 1011}))
         return
-    except Exception:
-        # Any unexpected error during @on_connect → internal error
-        # close. The hook machinery itself shouldn't leak exceptions to
-        # the wire, so we log with traceback but send only the code.
-        await _reject_failed_connect(ws, send)
-        await _abandon()
-        return
+    finally:
+        # However the connection ends before its message loop: refused, failed, cancelled, or
+        # with a client that was gone when it should be told.
+        if not established:
+            await _abandon()
 
     # The connection is up (not closed by ``@on_connect`` itself): tell listeners.
     accepted = ws_ctx is not None and ws.connected
@@ -1805,6 +1802,8 @@ async def handle_websocket(
     # from outside it (an idle timeout, a missed heartbeat ack); otherwise the
     # plain ``await ws.receive()`` fast path stays.
     managed = idle_timeout is not None or heartbeat_timeout is not None
+    if managed and ws._send_lock is None:
+        ws._send_lock = asyncio.Lock()  # tells whether a handler is stuck, see ``ws._stuck``
     stop: asyncio.Event | None = asyncio.Event() if managed else None
     reader = _Reader(ws, stop, idle_timeout) if stop is not None else None
     heartbeat_task: asyncio.Task[None] | None = None
@@ -1831,7 +1830,7 @@ async def handle_websocket(
                         if received is None:
                             break
                         if received is _IDLE:
-                            await ws.close(code=1001, reason="idle_timeout")
+                            await ws._hang_up(1001, "idle_timeout")
                             break
                         msg = received
                     else:
@@ -1873,7 +1872,7 @@ async def handle_websocket(
             if runner is not None:
                 await runner.finish()
             try:
-                await ws.close(*ws._ending)
+                await ws._hang_up(*ws._ending)
             except Exception:
                 pass  # the transport is gone; the connection counts as closed
     except asyncio.CancelledError:
@@ -1897,7 +1896,7 @@ async def handle_websocket(
                 # a close frame so the client doesn't hang.
                 if ws.connected:
                     try:
-                        await ws.close(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
+                        await ws._hang_up(*(ws._ending or (_CANCELLED_CLOSE_CODE if cancelled else 1000,)))
                     except Exception:
                         pass
             finally:
@@ -1998,6 +1997,8 @@ async def _serve_shared(
         connection=connection,
     )
     app._ws_open.add(ws)
+    if isinstance(send, LimitedSend):
+        send.on_stall = ws._stalled
     if shared.endpoint.forget is not None:
         app._ws_open.forget_at_shutdown(shared.endpoint.forget)
     stop = asyncio.Event()
@@ -2027,7 +2028,7 @@ async def _serve_shared(
                 if msg is None:
                     break
                 if msg is _IDLE:
-                    await ws.close(code=1001, reason="idle_timeout")
+                    await ws._hang_up(1001, "idle_timeout")
                     break
                 if msg.get("type") != "websocket.receive":
                     continue
@@ -2080,8 +2081,7 @@ async def _serve_shared(
             if ws.connected:
                 closing = ws._ending or ((_CANCELLED_CLOSE_CODE, "") if cancelled else session.closing)
                 try:
-                    async with asyncio.timeout(1.0):  # ``stop`` may mean that the peer does not read
-                        await ws.close(*closing)
+                    await ws._hang_up(*closing)  # ``stop`` may mean that the peer does not read
                 except Exception:
                     _stdlib_logging.getLogger("lauren").debug(
                         "WebSocket transport already gone", exc_info=True
@@ -2201,7 +2201,15 @@ async def _heartbeat_loop(
             if frame is None or not ws.connected:
                 return
             ack.clear()
-            await ws.send_frame(frame)
+            try:
+                async with asyncio.timeout(timeout):
+                    await ws.send_frame(frame)
+            except TimeoutError:  # it takes nothing, whatever a handler is doing
+                ws._lost = True
+                await ws._abort(1001, "heartbeat_timeout")
+                if stop is not None:
+                    stop.set()
+                return
             if timeout is None:
                 continue
             try:
@@ -2209,7 +2217,7 @@ async def _heartbeat_loop(
             except asyncio.TimeoutError:
                 if not ws._busy:
                     ws._lost = True
-                    await ws.close(code=1001, reason="heartbeat_timeout")
+                    await ws._hang_up(1001, "heartbeat_timeout")
                     if stop is not None:
                         stop.set()
                     return
@@ -2425,12 +2433,12 @@ async def _check_limits(
         else:
             size = 0
         if size > cap:
-            await ws.close(code=1009, reason="message_too_big")
+            await ws._hang_up(1009, "message_too_big")
             return _FRAME_CLOSED
     if limiter is not None:
         verdict = limiter.consume()
         if verdict == RateLimiter.ABUSE:
-            await ws.close(code=1008, reason="rate_limited")
+            await ws._hang_up(1008, "rate_limited")
             return _FRAME_CLOSED
         if verdict == RateLimiter.REJECT:
             error = _coded_error(
@@ -2531,7 +2539,7 @@ async def _handle_control(ws: WebSocket, frame: ControlFrame) -> None:
         if ws._heartbeat_ack is not None:
             ws._heartbeat_ack.set()
     elif kind == "close":
-        await ws.close(code=1000)
+        await ws._hang_up(1000)
     # ``cancel`` frames only matter to a gateway that processes frames concurrently.
 
 
@@ -2645,7 +2653,7 @@ async def _dispatch_frame_core(
             await _send_reply(ws, gateway.protocol, frame, result)
     except _Denied as denied:
         if gateway.on_message_denied == "close":
-            await ws.close(code=1008, reason=str(denied.error.code))
+            await ws._hang_up(1008, str(denied.error.code))
         elif ref is not None and (compiled is None or compiled.reply_mode != "never"):
             await _send_error_reply(ws, gateway.protocol, frame, denied.error)
         else:
@@ -2749,10 +2757,12 @@ async def _emit_error_frame(ws: WebSocket, exc: LaurenError) -> None:
         pass
 
 
-async def _reject_failed_connect(ws: WebSocket, send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
-    """``@on_connect`` raised something unexpected (the current exception): log it, close with 1011."""
-    _stdlib_logging.getLogger("lauren").exception("Error in @on_connect")
-    await send({"type": "websocket.close", "code": 1011})
+async def _refuse(closing: Awaitable[None]) -> None:
+    """Tell a client that its connection is not taken. It may have left: servers raise then."""
+    try:
+        await closing
+    except Exception:
+        _stdlib_logging.getLogger("lauren").debug("WebSocket already gone when refusing it", exc_info=True)
 
 
 async def _release_connection(ws: WebSocket, container: DIContainer, request_cache: dict[type, Any]) -> None:

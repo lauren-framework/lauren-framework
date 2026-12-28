@@ -150,8 +150,8 @@ def cache_response(
 ) -> Callable[[F], F]:
     """Cache the route's responses server-side for ``ttl`` seconds.
 
-    The key covers the method (``HEAD`` reads, never writes, the ``GET``
-    entry), the route template, the path parameters, the query string
+    The key covers the base URL (scheme, host, port, root path), the method
+    (``HEAD`` reads, never writes, the ``GET`` entry), the route template, the path parameters, the query string
     (order-insensitive; ``query=`` limits it to the named parameters), the
     request headers named in ``vary`` and the result of ``key(ctx)``. ``key``
     must be given for per-user data; returning ``None`` from it bypasses the
@@ -249,10 +249,11 @@ def idempotent(
     (``ConflictError``, ``Retry-After: 1``); with a different payload,
     ``422`` (``code="idempotency_key_mismatch"``). A missing header answers
     ``400`` when ``required``. A handler that raises stores nothing, so the
-    retry runs again. ``scope(ctx)`` partitions keys (per user / tenant).
+    retry runs again. ``scope(ctx)`` partitions keys (per user / tenant)
+    and is used as it is; the host is not added to it.
     Without it, or when it returns ``None`` or ``""``, the ``Authorization``
     header, an API-key header and the session tell callers apart; a retry whose cookies
-    changed is refused with ``422`` (``code="idempotency_caller_mismatch"``).
+    or host changed is refused with ``422`` (``code="idempotency_caller_mismatch"``).
     The key stays held while the handler runs; after a crash it is free again
     within ``lock_ttl`` seconds. Needs
     ``CacheModule`` (or a ``Cache`` provider) — checked at startup.

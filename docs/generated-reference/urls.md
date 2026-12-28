@@ -48,11 +48,16 @@ WebSocket equivalents) for every middleware, guard and handler.
   ``Forwarded``) or ``"both"`` (``Forwarded`` when present).
 * ``max_hops`` — how many forwarded-for entries may be walked (one per
   proxy in front of the app).
-* ``trust_prefix`` — honour ``X-Forwarded-Prefix`` as the public path
+* ``trust_host`` — honour ``X-Forwarded-Host`` and ``host=`` of
+  ``Forwarded``, both with their port. Lauren cannot see whether the proxy
+  or the client wrote them, so turn it on only if your proxy always
+  overwrites them. Otherwise the host comes from the ``Host`` header.
+* ``trust_port`` — honour ``X-Forwarded-Port``, on the same condition.
+* ``trust_prefix`` — on the same condition, honour ``X-Forwarded-Prefix`` as the public path
   prefix (it is prepended to ``request.root_path``).
 * ``server_applied`` — the ASGI server already rewrote ``client`` and
-  ``scheme`` (``uvicorn --proxy-headers``); Lauren then derives only the
-  host and prefix.
+  ``scheme`` (``uvicorn --proxy-headers``); Lauren then derives only what
+  ``trust_host``, ``trust_port`` and ``trust_prefix`` allow.
 
 ### `UrlSigningConfig`
 

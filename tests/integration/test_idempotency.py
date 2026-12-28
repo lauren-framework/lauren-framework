@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from typing import Any
 
 import pytest
@@ -324,6 +325,52 @@ def test_a_response_stored_by_lauren_1_16_is_neither_replayed_nor_repeated(
     assert runs(client) == 1
     # Another payload is another request, maybe of another caller.
     assert _send(client, path, tenant | headers, amount=6).json() == {"run": 2}
+
+
+@pytest.mark.parametrize("headers", CREDENTIALS)
+@pytest.mark.parametrize(("path", "tenant"), UNSCOPED)
+def test_a_key_used_at_another_host_is_neither_replayed_nor_run(
+    client: TestClient, path: str, tenant: dict[str, str], headers: dict[str, str]
+) -> None:
+    """The host may name a tenant, or be a second name of one service."""
+    sent = tenant | headers
+    assert _send(client, path, sent | {"Host": "acme.example.com"}).json() == {"run": 1}
+    refused = _send(client, path, sent | {"Host": "globex.example.com"})
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "idempotency_caller_mismatch"
+    assert runs(client) == 1
+    # Workers of one service may listen on different ports.
+    for spelling in ("acme.example.com", "ACME.example.com", "acme.example.com:8001"):
+        assert _send(client, path, sent | {"Host": spelling}).json() == {"run": 1}
+
+
+def test_a_scope_decides_alone_who_shares_a_key(client: TestClient) -> None:
+    for host in ("a.example.com", "b.example.com"):
+        assert _send(client, "/pay/tenant", {"X-Tenant": "7", "Host": host}).json() == {"run": 1}
+
+
+@pytest.mark.parametrize("headers", CREDENTIALS)
+def test_a_response_stored_by_lauren_1_16_1_is_neither_replayed_nor_repeated(
+    client: TestClient, headers: dict[str, str]
+) -> None:
+    """Its record names the caller but not the host."""
+    from lauren._cache._response import decode_response, encode_response
+
+    assert _send(client, "/pay/optional", headers).json() == {"run": 1}
+    ((key, record),) = _stored(client).items()
+    # 1.16.1 has to find it as well: a retry that reaches such a worker must not run again.
+    identity = (
+        json.dumps([["authorization", [headers["Authorization"]]]]) if "Authorization" in headers else ""
+    )
+    digest = hashlib.sha256(identity.encode()).hexdigest() if identity else ""
+    assert key == "rec:" + hashlib.sha256(f"\0caller\0{digest}\0same".encode()).hexdigest()
+    response, header = decode_response(record)
+    old = {name: header[name] for name in ("f", "c")}
+    asyncio.run(client.resolve(Cache).store.namespace("idem").set(key, encode_response(response, extra=old)))
+    refused = _send(client, "/pay/optional", headers)
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "idempotency_caller_mismatch"
+    assert runs(client) == 1
 
 
 def test_a_guarded_route_without_a_visible_caller_warns_once(caplog: pytest.LogCaptureFixture) -> None:

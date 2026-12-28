@@ -36,7 +36,7 @@ MAX_CALLS = {
     "item": (96, 30),  # 86, 19
     "create": (92, 27),  # 79, 16 on 3.11 and 3.13; 3 more in lauren are allowed for the other versions
     "guarded": (73, 22),  # 65, 11
-    "stream": (130, None),  # 113
+    "stream": (140, None),  # 137; one per message is the ``send_timeout``
 }
 
 #: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,

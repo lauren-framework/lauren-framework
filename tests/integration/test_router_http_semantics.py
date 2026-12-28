@@ -37,6 +37,7 @@ from lauren.pagination import OffsetPagination, Page, paginate_sequence
 from lauren.sse import EventStream
 from lauren.testing import TestClient
 from lauren.websockets import WebSocket, on_connect, ws_controller
+from tests.rawasgi import raw_get
 
 # ---------------------------------------------------------------------------
 # Implicit HEAD
@@ -557,6 +558,39 @@ def test_redirect_policy_sends_308_to_the_declared_spelling(path: str, location:
 
     assert response.status_code == 308
     assert response.header("location") == location
+
+
+@controller("/")
+class AnyName:
+    @get("/{name}")
+    async def show(self, name: str) -> dict:
+        return {"name": name}
+
+
+@pytest.mark.parametrize("match_raw_path", [False, True])
+@pytest.mark.parametrize("merge_slashes", [False, True])
+@pytest.mark.parametrize("root_path", ["", "/", "//evil.example", "/api"])
+@pytest.mark.parametrize(
+    "path",
+    ["//evil.example/", "/\\evil.example/", "/%5Cevil.example/", "/%2Fevil.example/", "/caf%C3%A9/"],
+)
+def test_redirects_stay_on_the_site(
+    path: str, root_path: str, merge_slashes: bool, match_raw_path: bool
+) -> None:
+    @module(controllers=[AnyName])
+    class NamesModule:
+        pass
+
+    routing = RoutingConfig(
+        trailing_slash="redirect", merge_slashes=merge_slashes, match_raw_path=match_raw_path
+    )
+    app = LaurenFactory.create(NamesModule, routing=routing)
+    status, headers = raw_get(app, path, root_path=root_path)
+    if status == 308:
+        location = headers["location"]
+        assert location[0] == "/" and location[1] not in "/\\", location
+    else:
+        assert status == 404 and path.startswith(("//", "/%2F"))
 
 
 def test_redirect_location_includes_the_root_path() -> None:
