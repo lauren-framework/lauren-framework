@@ -100,10 +100,15 @@ def _session_of(request: Request) -> Session | None:
 
 
 def _ended_session(request: Request) -> str | None:
-    """Digest of the session this request logged out of (``""``: it came without one), else ``None``."""
+    """Digest of the session this request logged out of, else ``None``.
+
+    ``""``: it came without one. ``"?"``: with one nobody can recognise, so that no other matches it.
+    """
     session = _session_of(request)
-    if session is None or not (session._invalidated or session._cleared):
+    if session is None or not session._logged_out():
         return None
+    if session._origin is None:
+        return "?"
     return _sha256(session._origin) if session._origin else ""
 
 
@@ -320,8 +325,9 @@ class IdempotencyInterceptor:
         ended = header.get("e")
         session = _session_of(request)
         if ended is not None and session is not None:
-            # "You are logged out" must not reach somebody whose own session goes on.
-            if session._origin and _sha256(session._origin) != ended:
+            # "You are logged out" must not reach somebody whose own session goes on. (It still does if
+            # the handler called ``clear()`` on a session without data: that is not noted as a logout.)
+            if session._origin is None or (session._origin and _sha256(session._origin) != ended):
                 raise _caller_mismatch(policy)
             session.invalidate()
         if header.get("n"):

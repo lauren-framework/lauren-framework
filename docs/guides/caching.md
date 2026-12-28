@@ -447,11 +447,16 @@ A replay never contains the session cookie of the first response: whoever gets i
 - **Logout.** If the handler called `session.invalidate()` or `session.clear()`, a retry ends its session as well: the
   answer deletes the cookie, and the session is removed from the store or revoked. So a browser that lost the first
   answer is logged out after the retry.
+- **`clear()` and then new data** is a logout only if no user is left: lauren looks at `SessionConfig(user_id_key=)`,
+  by default `"user_id"`. If the session had no user under that key before either, it counts as ended only when it is
+  empty. If you keep the user under another key, set `user_id_key` or log out with `invalidate()`. `clear()` in a
+  request without a session, or with an empty one, is not recorded as a logout, so a retry is answered like any other.
 - **Another session.** If the retry comes with a session that is still valid and not the one that was ended, it gets
   `422` (`idempotency_caller_mismatch`) and its session stays as it is. This happens when a `scope` covers several
   users, and when somebody logged in again before the retry. With the cookie store and no `revocation_store`, lauren
   knows a session only by its cookie, so a cookie that was renewed or changed in the meantime counts as another
-  session too. The client then sends the logout with a new key.
+  session too. The client then sends the logout with a new key. A valid `Session` that your own middleware made
+  without an `id` gets the `422` always.
 - **A key taken out of the session** (`del session["user"]`) is not recognised as a logout. Use `invalidate()`.
 - **Login.** A retry gets the body but no session cookie, so the user is not logged in. Do not put `@idempotent` on a
   login route.

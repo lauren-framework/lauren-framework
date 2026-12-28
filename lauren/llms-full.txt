@@ -7302,8 +7302,10 @@ frees it within `lock_ttl` and a retry then runs the handler again. A store
 error before the handler fails the request; after it, the response is still
 sent, the error is logged and, if nothing could be stored, retries get `409`
 until the claim expires. A replay carries no session cookie, so do not use it on
-a login. When the handler called `session.invalidate()` or `session.clear()`, a
-retry ends its own session too and deletes the cookie; a retry with another valid
+a login. When the handler called `session.invalidate()`, or `session.clear()` and
+left no user (`user_id_key`) in the session, a retry ends its own session too and
+deletes the cookie (a session that had no user before counts as ended only if it
+stays empty); a retry with another valid
 session gets the `422` and keeps it. Several workers need a shared store. OpenAPI lists
 the header and the `400` / `409` / `422` answers. Needs a `Cache` (same startup
 check as `@cache_response`).

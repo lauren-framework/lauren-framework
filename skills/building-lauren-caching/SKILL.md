@@ -125,7 +125,7 @@ with TestClient(LaurenFactory.create(SkillShopModule)) as client:
 | Retry, same payload | replay + `Idempotent-Replayed: true` |
 | Retry while first runs | `409 idempotency_key_in_use`, `Retry-After: 1` |
 | Same key, other payload | `422 idempotency_key_mismatch` |
-| Retry of a logout (`invalidate()` / `clear()`) | replay that also ends the session and deletes its cookie; with another valid session `422 idempotency_caller_mismatch` |
+| Retry of a logout (`invalidate()`, or `clear()` that leaves no user in the session) | replay that also ends the session and deletes its cookie; with another valid session `422 idempotency_caller_mismatch` |
 | Handler raised | nothing stored; retry runs again |
 
 A replay never carries a session cookie, so do not put `@idempotent` on a login.

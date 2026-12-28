@@ -11,12 +11,14 @@ from lauren import (
     InMemoryRevocationStore,
     InMemorySessionStore,
     LaurenFactory,
+    Request,
     Response,
     Session,
     SessionConfig,
     SignedCookieSessionStore,
     controller,
     get,
+    middleware,
     module,
     post,
 )
@@ -36,12 +38,12 @@ class AuthController:
     @post("/login/{user}")
     async def login(self, user: str, session: Session) -> dict:
         session.regenerate_id()
-        session["user"] = user
+        session["user_id"] = user
         return {"ok": True}
 
     @get("/me")
     async def me(self, session: Session) -> dict:
-        return {"user": session.get("user")}
+        return {"user": session.get("user_id")}
 
     @post("/logout/invalidate")
     @idempotent(scope=_tenant)
@@ -61,6 +63,26 @@ class AuthController:
         session.clear()
         session["flash"] = "bye"
         return {"bye": True}
+
+    @post("/switch")
+    @idempotent(scope=_tenant)
+    async def switch(self, session: Session) -> dict:
+        session.clear()
+        session.regenerate_id()
+        session["user_id"] = "eve"
+        return {"now": "eve"}
+
+    @post("/reset")
+    @idempotent(scope=_tenant)
+    async def reset(self, session: Session) -> dict:
+        session.clear()
+        session["cart"] = [1]
+        return {"cart": 1}
+
+    @post("/visit")
+    async def visit(self, session: Session) -> dict:
+        session["cart"] = [1, 2]
+        return {}
 
     @post("/logout/streamed")
     @idempotent(scope=_tenant)
@@ -199,3 +221,64 @@ def test_the_record_does_not_contain_the_session_cookie() -> None:
         entries = client.resolve(Store)._map._data  # type: ignore[attr-defined]
         assert entries
         assert not any(cookie.encode() in repr(entry).encode() for entry in entries.values())
+
+
+@pytest.mark.parametrize("kind", ["cookie", *STORES])
+def test_a_session_that_is_cleared_for_another_user_goes_on(kind: str) -> None:
+    with _client(**STORES.get(kind, dict)()) as client:
+        old = _login(client, "ada")
+        new = _send(client, "POST", "/switch", old, **SCOPED).cookies[COOKIE]
+        for cookie in (new, old):  # the first response arrived, or it was lost
+            retry = _send(client, "POST", "/switch", cookie, **SCOPED)
+            assert (retry.status_code, retry.json()) == (200, {"now": "eve"})
+            assert not retry.headers.getall("set-cookie")
+        assert _user(client, new) == "eve"
+
+
+def test_without_a_user_a_cleared_session_that_holds_new_data_goes_on() -> None:
+    with _client() as client:
+        old = _send(client, "POST", "/visit", None).cookies[COOKIE]
+        new = _send(client, "POST", "/reset", old, **SCOPED).cookies[COOKIE]
+        for cookie in (new, old):
+            retry = _send(client, "POST", "/reset", cookie, **SCOPED)
+            assert (retry.status_code, retry.json()) == (200, {"cart": 1})
+            assert not retry.headers.getall("set-cookie")
+
+
+@pytest.mark.parametrize("path", LOGOUTS)
+@pytest.mark.parametrize("with_id", [True, False])
+def test_a_session_the_app_made_itself_is_not_ended_for_somebody_else(path: str, with_id: bool) -> None:
+    rows = {"a": {"user_id": "ada"}, "b": {"user_id": "bob"}}
+
+    @middleware()
+    class OwnSessions:
+        async def dispatch(self, request: Request, call_next: Any) -> Response:
+            key = request.cookies.get("sid", "")
+            session = Session(data=rows.get(key), id=key if with_id else "", is_new=key not in rows)
+            request.state.session = session
+            response = await call_next(request)
+            if session.is_modified:
+                rows.pop(key, None)
+            return response
+
+    @controller("/logout")
+    class Logout:
+        @post("/{how}")
+        @idempotent(scope=_tenant)
+        async def logout(self, how: str, request: Request) -> dict:
+            session = request.state.session
+            session.invalidate() if how == "invalidate" else session.clear()
+            return {"bye": True}
+
+    @module(imports=[CacheModule.for_root()], controllers=[Logout])
+    class AppModule:
+        pass
+
+    with TestClient(LaurenFactory.create(AppModule, global_middlewares=[OwnSessions])) as client:
+        first = client.post(path, headers={**SCOPED, "cookie": "sid=a"})
+        assert first.status_code == 200 and list(rows) == ["b"]
+        other = client.post(path, headers={**SCOPED, "cookie": "sid=b"})
+        assert other.status_code == 422
+        assert other.json()["error"]["code"] == "idempotency_caller_mismatch"
+        assert list(rows) == ["b"]
+        assert client.post(path, headers={**SCOPED, "cookie": "sid=a"}).json() == {"bye": True}
