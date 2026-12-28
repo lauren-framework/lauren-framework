@@ -40,7 +40,7 @@ from typing import (
     get_origin,
 )
 
-from .exceptions import ExtractorError
+from .exceptions import ExtractorError, RequestBodyTooLarge
 from ._json_rules import from_json, has_strict_part, validate_decoded
 from .extractors import ExtractionMarker
 from ._validation import pydantic_installed
@@ -188,6 +188,7 @@ class StreamReader(Generic[T]):
         "_format",
         "_field_name",
         "_buffer",
+        "_searched",
         "_done",
         "_adapter",
         "_plan",
@@ -208,7 +209,9 @@ class StreamReader(Generic[T]):
         self._inner_type = inner_type
         self._format = format
         self._field_name = field_name
-        self._buffer = b""
+        self._buffer = bytearray()
+        #: Where the search for the end of the record goes on: there is none before.
+        self._searched = 0
         self._done = False
         self._plan = plan
         self._index = 0
@@ -234,6 +237,8 @@ class StreamReader(Generic[T]):
         while True:
             line = self._pop_line()
             if line is not None:
+                if not line.strip():
+                    continue  # a blank line, or an SSE event without data
                 return self._item(line)
             if self._done:
                 raise StopAsyncIteration
@@ -249,8 +254,8 @@ class StreamReader(Generic[T]):
                     note()
                 # Flush any trailing fragment as a final record.
                 if self._buffer.strip():
-                    line = self._buffer
-                    self._buffer = b""
+                    line = bytes(self._buffer)
+                    self._buffer.clear()
                     return self._item(line)
                 raise StopAsyncIteration
             if mtype == "http.request":
@@ -276,21 +281,34 @@ class StreamReader(Generic[T]):
         SSE frames end with a blank line (``\\n\\n``); NDJSON and JSON Lines
         both frame on a single ``\\n``. The SSE parser consumes the whole
         block and extracts the ``data:`` payload to preserve back-compat
-        with existing SSE clients.
+        with existing SSE clients. An SSE event counts for the size limit as it
+        was sent: all of its lines, with field names and comments.
         """
-        if self._format == "sse":
-            sep = b"\n\n"
-            idx = self._buffer.find(sep)
-            if idx < 0:
-                return None
-            block, self._buffer = self._buffer[:idx], self._buffer[idx + len(sep) :]
-            return _sse_extract_data(block)
-        # NDJSON / JSON Lines — frame on newline.
-        idx = self._buffer.find(b"\n")
-        if idx < 0:
+        end = b"\n\n" if self._format == "sse" else b"\n"
+        buffer = self._buffer
+        size = buffer.find(end, self._searched)
+        if size < 0:
+            # The buffer may end in the first byte of an end.
+            cut = len(end) - 1 if buffer.endswith(end[:-1]) else 0
+            self._check_size(len(buffer) - cut)
+            self._searched = max(len(buffer) - len(end) + 1, 0)
             return None
-        line, self._buffer = self._buffer[:idx], self._buffer[idx + 1 :]
-        return line
+        self._check_size(size)
+        record = bytes(buffer[:size])
+        del buffer[: size + len(end)]  # moves the start, it does not copy the rest
+        self._searched = 0
+        return _sse_extract_data(record) if self._format == "sse" else record
+
+    def _check_size(self, size: int) -> None:
+        """One record may be as large as a body. The stream may be longer: a feed has no end."""
+        limit = getattr(self._request, "_max_body_size", None)
+        if limit is not None and size > limit:
+            self._done = True
+            self._buffer.clear()
+            self._searched = 0
+            raise RequestBodyTooLarge(
+                f"a record of the streaming body exceeds {limit} bytes", detail={"max_body_size": limit}
+            )
 
     def _item(self, line: bytes) -> Any:
         item = self._decode_and_validate(line)
@@ -300,10 +318,6 @@ class StreamReader(Generic[T]):
 
     def _decode_and_validate(self, line: bytes) -> Any:
         stripped = line.strip()
-        if not stripped:
-            # Blank line between records is legal in all three formats —
-            # just recurse on the next record.
-            return self.__anext__().__await__().__next__()  # type: ignore[attr-defined]
         try:
             data = jsonlib.loads(stripped)
         except jsonlib.JSONDecodeError as e:

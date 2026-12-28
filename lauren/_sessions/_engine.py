@@ -24,6 +24,7 @@ Without a revocation store the cookie format and behaviour are unchanged
 from __future__ import annotations
 
 import base64
+import math
 import secrets
 import time
 from dataclasses import dataclass
@@ -449,7 +450,7 @@ class _SessionEngine:
         # renewed the cookie, so its own expiry is not the last one if cookies are renewed.
         if loaded_expiry is None or self.rolling or self.idle_timeout:
             return self.idle_timeout or self.max_age
-        return max(1, int(loaded_expiry - _now()))
+        return max(1, math.ceil(loaded_expiry - _now()))  # not sooner than the cookie
 
     def _encode_and_sign(self, envelope: dict[str, Any], *, enforce_size: bool) -> str:
         signed = self.signer.sign(_b64encode(self.serializer.dumps(envelope)))
