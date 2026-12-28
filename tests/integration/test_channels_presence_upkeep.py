@@ -18,6 +18,7 @@ from lauren.channels import (
     InMemoryPresenceStore,
     InMemoryPubSub,
     PresenceConfig,
+    PresenceEntry,
 )
 from lauren.scheduling import ManualClock
 from lauren.testing import WsTestClient
@@ -331,25 +332,29 @@ async def test_a_user_who_leaves_while_the_store_hangs_is_gone_soon() -> None:
 # -- limits, and a connection that is tracked again -------------------------------------------
 
 
-async def test_visits_during_an_outage_are_kept_up_to_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Who was there before is never forgotten: the others show them."""
-    monkeypatch.setattr(_presence, "_MAX_UNSURE", 5)
+async def test_all_visitors_whose_join_may_have_arrived_disappear() -> None:
+    """The joins arrived, only the answers were lost. Then the backend is down while everybody leaves."""
     async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
-        screen = Screen(cluster, ann)
-        async with cluster.connect(0, "bob:t1"):
-            assert await screen.names() == ["ann", "bob"]
-            cluster.links[0].down = True
-        for n in range(30):
-            async with cluster.connect(0, f"visitor{n}:t{n % 3 + 1}"):
-                pass
-        presence = cluster.hubs[0].presence
-        assert sum(len(joins) + len(leaves) for joins, leaves in presence._unsent.values()) == 6
+        screen, link = Screen(cluster, ann), cluster.links[0]
+        hub, publish = cluster.hubs[0], link.publish
 
-        cluster.links[0].down = False
+        async def lose_the_answer(message: ChannelMessage) -> str:
+            await publish(message)
+            raise ConnectionError("the answer was lost")
+
+        left = [PresenceEntry("t1", f"visitor{n}", {}, f"ref{n}", hub.node_id, f"c{n}") for n in range(1_100)]
+        link.publish = lose_the_answer
+        assert not await hub.presence._tell("t1", joins=left)
+        assert len(await screen.names()) == 1_101
+        del link.publish
+        link.down = True
+        for entry in left:
+            hub.presence._keep("t1", leaves=[entry])
+        link.down = False
         await cluster.clock.advance(TTL / 3)
+
         assert await screen.names() == ["ann"]
-        assert not presence._unsent
-        assert not presence._unsure
+        assert not hub.presence._unsent
 
 
 async def test_a_visitor_whose_join_arrived_although_it_failed_disappears() -> None:
@@ -442,9 +447,7 @@ async def test_a_late_removal_does_not_take_away_a_new_entry() -> None:
         assert await cluster.listed("t1") == {"bob"}
 
 
-async def test_who_leaves_while_the_join_is_announced_again_disappears(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_who_leaves_while_the_join_is_announced_again_disappears() -> None:
     """The announcement of the join arrives, that of the leave does not."""
     async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
         screen = Screen(cluster, ann)
@@ -472,6 +475,5 @@ async def test_who_leaves_while_the_join_is_announced_again_disappears(
             link.down = False
             go_on.set()
             assert await screen.names() == ["ann", "bob"]
-            monkeypatch.setattr(_presence, "_MAX_UNSURE", 0)
             await cluster.clock.advance(TTL / 3)
             assert await screen.names() == ["ann"]

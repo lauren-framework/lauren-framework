@@ -44,7 +44,8 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
 - `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
   subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
   that appends and publishes. `history_live` now also checks that a node gets its own retained messages back, with their
-  `headers`. `broadcast()` waits for them, so without them every broadcast on a topic with history takes 5 seconds.
+  `headers`. `broadcast()` waits for them, because they tell it the place of the message among the others. Without them
+  the first broadcast on a topic with history takes 5 seconds, and clients that reconnect may get messages twice.
 - The contract suite for a `Store` has four new checks: `counter_range`, `counter_format`, `long_ttl` and `value_types`.
   If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
   what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
@@ -131,10 +132,12 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   the messages of such a topic in the order of the history. What apps notice:
     - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
       when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
-      in the history, and the worker subscribes again, because its subscription is probably dead.
-    - On such a topic, `broadcast()` raises `TimeoutError` when the backend does not take the message within 5 seconds.
-      A message whose broadcast failed, but which was published all the same, is a `channels.gap` for the streams of
-      this worker. It was skipped silently.
+      in the history. When a subscription that used to work delivers nothing at all for 30 seconds after that, the
+      worker subscribes again.
+    - A message whose `broadcast()` raised or was cancelled, but which was published all the same, now reaches the
+      clients of this worker too. Only those of the other workers got it.
+    - When the caller of `broadcast()` is cancelled, the backend has 5 more seconds to take the message. At most 1000
+      such messages are waited for at a time.
     - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
       may be missing. A client that reconnects before that gets everything since the last message whose place was known,
       so some messages may arrive twice.
@@ -144,8 +147,7 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
   works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
   after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
-  During a long outage, a worker keeps the news about everybody the others may show, and about the last 1000 users who
-  came and left meanwhile. It sends them in parts of 100.
+  The news is sent in parts of 100 users.
 - **A user who came back could be missing from the list of a room.** You are affected if your presence store fails at
   times. When it had refused to remove a user, and the user was tracked again on the same connection just when the
   removal was tried again, the new entry could be removed.

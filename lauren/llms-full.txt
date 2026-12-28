@@ -7036,9 +7036,9 @@ Startup errors (`StartupError`, `detail["reason"]`): `channels_config`,
   topic's messages in the order of the history; elsewhere there is no order across publishers.
 - Topics with `history=` give SSE events an `id`; `last_event_id` replays what was
   missed or yields one `channels.gap` event (`{"topic"}`). A live stream gets it too after the
-  backend subscription was lost, and for an own message whose `broadcast` failed although it was published.
-- `broadcast` raises when the backend is unreachable; local members may have the message. With `history=`
-  it raises `TimeoutError` when the backend does not take the message within 5 seconds.
+  backend subscription was lost.
+- `broadcast` raises when the backend is unreachable; local members may have the message. There is
+  no time limit for the backend: set one on its client.
 
 ### Presence
 

@@ -30,8 +30,6 @@ logger = logging.getLogger("lauren")
 
 #: Most changes in one ``presence.diff`` of the upkeep.
 _MAX_CHANGES = 100
-#: Most kept leaves of connections whose join could not be announced either.
-_MAX_UNSURE = 1_000
 
 
 class PresenceMetas(TypedDict):
@@ -231,9 +229,6 @@ class Presence:
         self._forgotten: dict[tuple[str, str], None] = {}
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
-        #: The leaves among them whose join was refused as well, as ``(topic, ref)``, oldest first. The
-        #: others have probably never heard of these; during a long outage only the newest are kept.
-        self._unsure: dict[tuple[str, str], None] = {}
 
     # -- public API -----------------------------------------------------------
 
@@ -370,21 +365,16 @@ class Presence:
         unsent_joins.update((entry.ref, entry) for entry in joins)
         for entry in leaves:
             unsent_leaves[entry.ref] = entry
-            if unsent_joins.pop(entry.ref, None) is not None:
-                self._unsure[topic, entry.ref] = None
-        while len(self._unsure) > _MAX_UNSURE:
-            oldest, ref = next(iter(self._unsure))
-            self._done(oldest, leaves=[ref])
+            # The leave stays: a join that failed may have arrived all the same.
+            unsent_joins.pop(entry.ref, None)
 
     def _done(self, topic: str, *, joins: Iterable[str] = (), leaves: Iterable[str] = ()) -> None:
         """These changes, by ``ref``, need no announcement any more."""
         unsent_joins, unsent_leaves = self._unsent.get(topic, ({}, {}))
         for ref in joins:
             unsent_joins.pop(ref, None)
-            self._unsure.pop((topic, ref), None)  # who left meanwhile is known to the others now
         for ref in leaves:
             unsent_leaves.pop(ref, None)
-            self._unsure.pop((topic, ref), None)
         if not unsent_joins and not unsent_leaves:
             self._unsent.pop(topic, None)
 
