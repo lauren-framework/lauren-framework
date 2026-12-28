@@ -234,6 +234,8 @@ class StreamReader(Generic[T]):
         while True:
             line = self._pop_line()
             if line is not None:
+                if not line.strip():
+                    continue  # a blank line, or an SSE event without data
                 return self._decode_and_validate(line)
             if self._done:
                 raise StopAsyncIteration
@@ -307,10 +309,6 @@ class StreamReader(Generic[T]):
 
     def _decode_and_validate(self, line: bytes) -> Any:
         stripped = line.strip()
-        if not stripped:
-            # Blank line between records is legal in all three formats —
-            # just recurse on the next record.
-            return self.__anext__().__await__().__next__()  # type: ignore[attr-defined]
         try:
             data = jsonlib.loads(stripped)
         except jsonlib.JSONDecodeError as e:

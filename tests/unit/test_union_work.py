@@ -1,0 +1,265 @@
+"""The work and the issues of a union must not double with every level of nesting (counted, not timed)."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from typing import Any, Literal, NamedTuple, Optional, TypedDict, Union
+
+import pytest
+
+from lauren import (
+    Json,
+    LaurenFactory,
+    Stream,
+    ValidationPolicy,
+    WebSocket,
+    controller,
+    module,
+    on_message,
+    post,
+    ws_controller,
+)
+from lauren._schema._contract import build_projector
+from lauren._schema._issues import _Invalid
+from lauren._schema._nodes import ModelNode
+from lauren.testing import TestClient
+from lauren.types import Discriminated
+from lauren.validation import TypeCompiler, ValidationFailed
+
+DEPTH = 12  # without a memory the work is far above every limit here, and still ends
+
+
+@dataclasses.dataclass
+class A:
+    child: A | B | None = None
+    items: list[A | B] = dataclasses.field(default_factory=list)
+    a: int = 0
+
+
+@dataclasses.dataclass
+class B:
+    child: A | B | None = None
+    items: list[A | B] = dataclasses.field(default_factory=list)
+    b: int = 0
+
+
+class TA(TypedDict):
+    child: TA | TB | None
+    a: int
+
+
+class TB(TypedDict):
+    child: TA | TB | None
+    b: int
+
+
+class NA(NamedTuple):
+    child: NA | NB | None = None
+    a: int = 0
+
+
+class NB(NamedTuple):
+    child: NA | NB | None = None
+    b: int = 0
+
+
+@dataclasses.dataclass
+class X:
+    kind: Literal["x"]
+    child: Any = None
+    leaf: int = 0
+
+
+@dataclasses.dataclass
+class Y:
+    kind: Literal["y"]
+    child: Any = None
+    leaf: int = 0
+
+
+Tagged = Discriminated[Union[X, Y], "kind"]
+X.__annotations__["child"] = Y.__annotations__["child"] = Optional[Union[Tagged, A]]
+
+
+def nested(leaf: dict[str, Any], depth: int, **extra: Any) -> dict[str, Any]:
+    for _ in range(depth):
+        leaf = {"child": leaf, **extra}
+    return leaf
+
+
+def listed(depth: int) -> dict[str, Any]:
+    leaf: dict[str, Any] = {"a": "x", "b": "x"}
+    for _ in range(depth):
+        leaf = {"items": [leaf]}
+    return leaf
+
+
+CASES = {
+    "dataclasses": (A | B, lambda d: nested({"a": "x", "b": "x"}, d)),
+    "lists": (A | B, listed),
+    "typed dicts": (TA | TB, lambda d: nested({"a": "x"}, d)),
+    "valid typed dicts": (TA | TB, lambda d: nested({"child": None, "b": 1}, d, b=1)),
+    "valid typed dicts, lax": (TA | TB, lambda d: nested({"child": None, "b": "1"}, d, b=1)),
+    "named tuples": (NA | NB, lambda d: nested({"a": "x", "b": "x"}, d)),
+    "tagged": (
+        Union[Tagged, A],
+        lambda d: nested({"kind": "x", "leaf": "x", "a": "x", "b": "x"}, d, kind="y"),
+    ),
+}
+
+
+@pytest.fixture
+def work(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The number of times a model was read, as its only item."""
+    count = [0]
+    collect = ModelNode._collect
+
+    def counted(self: ModelNode, value: Any) -> dict[str, Any]:
+        count[0] += 1
+        return collect(self, value)
+
+    monkeypatch.setattr(ModelNode, "_collect", counted)
+    return count
+
+
+@pytest.mark.parametrize("mode", ["lax", "strict"])
+@pytest.mark.parametrize("case", CASES)
+def test_each_level_costs_the_same(case: str, mode: str, work: list[int]) -> None:
+    tp, body = CASES[case]
+    compiled = TypeCompiler().compile(tp, mode=mode)
+
+    def cost(depth: int) -> int:
+        work[0] = 0
+        try:
+            compiled.validate(body(depth))
+        except ValidationFailed as exc:
+            assert 1 <= len(exc.issues) <= 50
+        return work[0]
+
+    first, second, third = (cost(depth) for depth in (3, 6, 9))
+    assert third - second == second - first
+    assert cost(DEPTH) <= 32 * DEPTH
+
+
+def test_a_chain_beside_the_union_is_walked_once(work: list[int]) -> None:
+    @dataclasses.dataclass
+    class Link:
+        child: Link | None = None
+
+    @dataclasses.dataclass
+    class Left:
+        child: Link | None = None
+
+    @dataclasses.dataclass
+    class Right:
+        child: Left | Right | None = None
+
+    Link.__annotations__["child"] = Left.__annotations__["child"] = Optional[Link]
+    Right.__annotations__["child"] = Optional[Union[Left, Right]]
+    TypeCompiler().compile(Left | Right).validate(nested({}, 40))
+    assert work[0] <= 8 * 40
+
+
+class _Counted(dict):  # type: ignore[type-arg]
+    reads = 0
+
+    def get(self, *args: Any) -> Any:
+        type(self).reads += 1
+        return super().get(*args)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("case", ["dataclasses", "typed dicts", "valid typed dicts", "named tuples"])
+def test_response_contracts(case: str, strict: bool) -> None:
+    tp, body = CASES[case]
+    project = build_projector(TypeCompiler().compile(tp).node, strict=strict, limit=50)
+
+    def counted(value: Any) -> Any:
+        return _Counted((k, counted(v)) for k, v in value.items()) if isinstance(value, dict) else value
+
+    _Counted.reads = 0
+    try:
+        project(counted(body(DEPTH)))
+    except _Invalid as exc:
+        assert len(exc.issues) <= 50
+    assert _Counted.reads <= 16 * DEPTH
+
+
+def test_issues_keep_their_order_and_stop_at_the_limit() -> None:
+    body = nested({"a": "x", "b": "x"}, 1)
+    with pytest.raises(ValidationFailed) as all_of_them:
+        TypeCompiler().compile(A | B).validate(body)
+    issues = [(issue.loc, issue.type) for issue in all_of_them.value.issues]
+    assert issues == [
+        (("A", "child", "A", "a"), "int_parsing"),
+        (("A", "child", "B", "b"), "int_parsing"),
+        (("B", "child", "A", "a"), "int_parsing"),
+        (("B", "child", "B", "b"), "int_parsing"),
+    ]
+    with pytest.raises(ValidationFailed) as few:
+        TypeCompiler(ValidationPolicy(max_issues=3)).compile(A | B).validate(body)
+    assert [(issue.loc, issue.type) for issue in few.value.issues] == issues[:3]
+
+
+def test_nothing_is_remembered_between_validations() -> None:
+    compiled = TypeCompiler().compile(A | B)
+    body = {"child": {"a": 1}}
+    first, second = compiled.validate(body), compiled.validate(body)
+    assert first == second and first.child is not second.child
+    body["child"].update(a="x", b="x")
+    with pytest.raises(ValidationFailed):
+        compiled.validate(body)
+
+
+def _bad() -> dict[str, Any]:
+    return nested({"a": "x", "b": "x"}, DEPTH)
+
+
+@pytest.mark.parametrize("policy", ["legacy", "warn", "enforce"])
+def test_bodies(policy: str, work: list[int]) -> None:
+    @controller("/")
+    class Root:
+        @post("/union")
+        async def union(self, body: Json[A | B]) -> dict[str, bool]:
+            return {"ok": True}
+
+        @post("/model")
+        async def model(self, body: Json[A]) -> dict[str, bool]:
+            return {"ok": True}
+
+    @module(controllers=[Root])
+    class App: ...
+
+    client = TestClient(LaurenFactory.create(App, validation=ValidationPolicy(stdlib_models=policy)))
+    for path in ("/union", "/model"):
+        response = client.post(path, json=_bad())
+        assert response.status_code == (422 if policy == "enforce" else 200)
+    assert work[0] <= 64 * DEPTH
+
+
+def test_stream_items_and_messages(work: list[int]) -> None:
+    @controller("/")
+    class Root:
+        @post("/")
+        async def read(self, body: Stream[A | B]) -> dict[str, int]:
+            return {"items": len([item async for item in body])}
+
+    @ws_controller("/ws")
+    class Gateway:
+        @on_message("add")
+        async def add(self, ws: WebSocket, data: Json[A | B]) -> None:
+            await ws.send_json({"ok": True})
+
+    @module(controllers=[Root, Gateway])
+    class App: ...
+
+    client = TestClient(LaurenFactory.create(App, validation=ValidationPolicy(stdlib_models="enforce")))
+    assert client.post("/", content=json.dumps(_bad()) + "\n").status_code == 422
+    streamed = work[0]
+    assert 0 < streamed <= 16 * DEPTH
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"event": "add", "data": _bad()})
+        answer = ws.receive_json()
+    assert "ok" not in answer
+    assert 0 < work[0] - streamed <= 16 * DEPTH
