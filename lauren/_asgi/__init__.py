@@ -4334,14 +4334,15 @@ async def _send_response(
     """
     raw_headers: list[tuple[bytes, bytes]]
     stream = response.stream_body
-    if response.status < 200:
+    status = response.status
+    if status < 200:
         if stream is not None:
             await _close_unread_stream(stream)
         raise ValueError(
-            f"{response.status} is not a final status, so a handler or middleware cannot respond with it. "
+            f"{status} is not a final status, so a handler or middleware cannot respond with it. "
             "For 103 Early Hints use request.send_early_hints()."
         )
-    no_content = response.status in (204, 304)
+    no_content = status in (204, 304)
     head = head or no_content
     if stream is None:
         raw_headers = [
@@ -4352,7 +4353,7 @@ async def _send_response(
         body = response.body
         if not no_content:
             raw_headers.append((b"content-length", b"%d" % len(body)))
-        await send({"type": "http.response.start", "status": response.status, "headers": raw_headers})
+        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
         raw_headers = [
@@ -4364,7 +4365,7 @@ async def _send_response(
             await send(
                 {
                     "type": "http.response.start",
-                    "status": response.status,
+                    "status": status,
                     "headers": raw_headers,
                 }
             )
