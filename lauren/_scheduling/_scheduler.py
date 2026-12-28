@@ -756,10 +756,14 @@ class Scheduler:
             return None, running
         # Shutdown began, or the job still runs on another worker, which has queued this fire
         # and claims it when it gets there: hand it back, unless the claim has run out.
-        if (self._stopping or job.meta.overlap == "queue") and self._clock.monotonic() - asked < claim_ttl:
-            await self._release(job, functools.partial(self._lock.release, key))
-        if running is not None:
-            await self._release(job, running.release)
+        try:
+            if (
+                self._stopping or job.meta.overlap == "queue"
+            ) and self._clock.monotonic() - asked < claim_ttl:
+                await self._release(job, functools.partial(self._lock.release, key))
+        finally:  # also when shutdown gives up on a store that hangs: else the lock is renewed forever
+            if running is not None:
+                await self._release(job, running.release)
         return ("stopping" if self._stopping else "overlap"), None
 
     async def _release(self, job: Job, release: Callable[[], Any]) -> None:
