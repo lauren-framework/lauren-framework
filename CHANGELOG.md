@@ -41,6 +41,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   deletion, ids and parallel use.
 - `session.mark_modified()` saves the session after a change the session cannot notice, such as
   `session["cart"].append(x)`.
+- `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
+  subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
+  that appends and publishes.
 
 ### Changed
 
@@ -93,6 +96,27 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
   `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
   `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+- **An event stream could lose a message without a `channels.gap`.** You are affected if you use `history=` with several
+  workers. When two workers published on a topic at the same moment, a client could get the second message first. If it
+  lost its connection right then, it resumed after the second one and never got the first. Clients of all workers now get
+  the messages of such a topic in the order of the history. What apps notice:
+    - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
+      when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
+      in the history.
+    - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
+      may be missing. A client that reconnects before that gets everything since the last message whose place was known,
+      so some messages may arrive twice.
+- **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
+  pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
+  clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
+  to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
+  works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
+  after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
+- **A presence store that did not answer stopped the heartbeat.** You are affected if a call to your `PresenceStore`
+  can hang, for example on a connection without a timeout. One such call was enough: the worker did not renew its
+  entries any more, and after a `ttl` all of its users were gone for everybody although they were connected. The
+  heartbeat now gives up on a call after `ttl / 6` seconds and does not wait for the rest of the upkeep. When a client
+  leaves, the store also has `ttl / 6` seconds, then the others are told and the removal is tried again later.
 
 ## [1.16.4] - 2026-12-28
 

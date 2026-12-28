@@ -7009,9 +7009,11 @@ Startup errors (`StartupError`, `detail["reason"]`): `channels_config`,
 - `user:` and `conn:` topics other than the connection's own are refused without a
   policy. Topics starting with `$` are reserved.
 - Delivery is **at most once** and never waits for a client. One task's successive
-  broadcasts to a topic stay in order; there is no order across publishers.
+  broadcasts to a topic stay in order. With `history=`, all subscribers on all nodes get a
+  topic's messages in the order of the history; elsewhere there is no order across publishers.
 - Topics with `history=` give SSE events an `id`; `last_event_id` replays what was
-  missed or yields one `channels.gap` event (`{"topic"}`).
+  missed or yields one `channels.gap` event (`{"topic"}`). A live stream gets it too after the
+  backend subscription was lost.
 - `broadcast` raises when the backend is unreachable; local members may have the message.
 
 ### Presence
@@ -7021,14 +7023,16 @@ client `presence.state` and everyone `presence.diff` (`{"joins", "leaves"}`), bo
 `{key: {"metas": [{..., "ref"}]}}` with one meta per connection. `update(ws, topic,
 meta=...)` merges, `untrack(ws, topic)` removes, `await list(topic)` returns
 `{key: [meta, ...]}` over all nodes. Users of a crashed node disappear after `ttl`
-(plus up to a third of it). Document the events with
+(plus up to a third of it). A diff the backend refused is sent again every `ttl / 3`
+seconds. Document the events with
 `@emits(PresenceDiff, event="presence.diff")` (`lauren.channels.PresenceDiff`).
 
 ### Backends
 
 `PubSub` is a protocol: `node_id`, `start()`, `close()`, `publish(message) -> id`,
 `subscribe(*topics, patterns=()) -> Subscription`. `HistoryPubSub` adds
-`publish_retained(message, history)` and `replay(topic, after) -> HistoryReplay`.
+`publish_retained(message, history)` and `replay(topic, after) -> HistoryReplay`; it must
+append and publish atomically, so that subscriptions get the order of the history.
 `ChannelMessage.to_wire()` / `from_wire(raw)` is the shared wire format. A presence
 store implements `PresenceStore` (`track`, `untrack`, `list`, `touch_node`, `expire`).
 `InMemoryPubSub.cluster(n)` returns `n` linked nodes, to test several workers in one

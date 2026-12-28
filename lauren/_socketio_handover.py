@@ -269,7 +269,7 @@ class Handover:
                     if kept.number > position
                 ],
                 # What the client has may still arrive at the other worker: a worker delivers its own
-                # broadcasts before the backend has them, or when the backend has confirmed them.
+                # broadcasts before the backend has them, or when they came back from it.
                 "seen": [
                     key
                     for key in (
