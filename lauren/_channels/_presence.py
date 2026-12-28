@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import logging
@@ -193,6 +194,7 @@ class _Hub(Protocol):
     def _member(self, ws: Any, topic: str) -> Connection: ...
     def _encode(self, data: Any) -> bytes: ...
     def _send_to(self, connection: Connection, event: str, data: Any) -> None: ...
+    def _spawn(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]: ...
     async def _atomic(self, coro: Coroutine[Any, Any, T]) -> T: ...
     async def _announce(
         self, topic: str, event: str, payload: Any, *, exclude: frozenset[str] = ...
@@ -319,7 +321,7 @@ class Presence:
         if entry is None:
             return
         try:
-            await self._store.untrack(topic, entry.node_id, entry.connection_id)
+            await self._limited(self._store.untrack(topic, entry.node_id, entry.connection_id))
         except Exception as exc:
             self._pending[topic, entry.connection_id] = None
             logger.warning("presence: could not remove %s from %r, will retry: %r", entry.key, topic, exc)
@@ -356,7 +358,7 @@ class Presence:
     ) -> bool:
         """:meth:`_diff` for changes nobody waits for: a failure is logged."""
         try:
-            await self._diff(topic, joins=joins, leaves=leaves)
+            await self._limited(self._diff(topic, joins=joins, leaves=leaves))
         except Exception as exc:
             logger.warning("presence: could not announce a change on %r, will retry: %r", topic, exc)
             return False
@@ -364,20 +366,49 @@ class Presence:
 
     # -- node upkeep ------------------------------------------------------------
 
-    async def _run(self) -> None:
-        """Heartbeat and janitor: every ``ttl / 3`` seconds, until cancelled."""
-        while True:
-            await self._clock.sleep(self._ttl / 3)
-            try:
-                await self._beat()
-            except Exception as exc:
-                logger.warning("presence: heartbeat failed, retrying in %.1fs: %r", self._ttl / 3, exc)
+    async def _limited(self, call: Coroutine[Any, Any, T], limit: float | None = None) -> T:
+        """The result of ``call``, or ``TimeoutError`` after ``limit`` (default: ``ttl / 6``) seconds.
 
-    async def _beat(self) -> None:
-        """Keep this node alive in the store, then the rest: no step may stop another one."""
-        if not await self._store.touch_node(self._hub.node_id, self._ttl):
+        A beat may lose that much and the next one still comes before the ``ttl`` is over.
+        """
+        limit = self._ttl / 6 if limit is None else limit
+        work, timer = self._hub._spawn(call), self._hub._spawn(self._clock.sleep(limit))
+        try:
+            await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                raise TimeoutError(f"no answer within {limit:.1f}s")
+            return work.result()
+        finally:
+            work.cancel()
+            timer.cancel()
+
+    async def _run(self) -> None:
+        """Heartbeat and janitor: every ``ttl / 3`` seconds, until cancelled.
+
+        The rest of the upkeep has its own task: however long it takes, the heartbeat goes on.
+        """
+        upkeep: asyncio.Task[None] | None = None
+        try:
+            while True:
+                await self._clock.sleep(self._ttl / 3)
+                try:
+                    await self._touch()
+                except Exception as exc:
+                    logger.warning("presence: heartbeat failed, retrying in %.1fs: %r", self._ttl / 3, exc)
+                if upkeep is None or upkeep.done():
+                    upkeep = self._hub._spawn(self._upkeep())
+        finally:
+            if upkeep is not None:
+                upkeep.cancel()
+
+    async def _touch(self) -> None:
+        """Keep this node alive in the store."""
+        if not await self._limited(self._store.touch_node(self._hub.node_id, self._ttl)):
             for connection in self._hub._connections.values():
                 self._forgotten.update(((topic, connection.id), None) for topic in connection.presence)
+
+    async def _upkeep(self) -> None:
+        """Everything but the heartbeat: no step may stop another one."""
         for step in (self._restore_all, self._remove_all, self._expire, self._announce_all):
             try:
                 await step()
@@ -407,24 +438,29 @@ class Presence:
             todo.pop(item, None)
 
     async def _remove(self, topic: str, connection_id: str) -> None:
-        await self._store.untrack(topic, self._hub.node_id, connection_id)
+        await self._limited(self._store.untrack(topic, self._hub.node_id, connection_id))
 
     async def _restore(self, topic: str, connection_id: str) -> None:
         """The store forgot this node (it was unreachable for a ttl): register an entry again."""
         connection = self._hub._connections.get(connection_id)
-        if connection is None:
-            return
+        changed = await self._limited(self._renew(connection, topic)) if connection is not None else None
+        if changed is not None:
+            await self._tell(topic, joins=[changed[0]], leaves=[changed[1]])
+
+    async def _renew(self, connection: Connection, topic: str) -> tuple[PresenceEntry, PresenceEntry] | None:
+        """Register under a new ``ref``: the other nodes may have announced that the old one left."""
         async with connection.lock:
             previous = connection.presence.get(topic)
             if previous is None:
-                return
+                return None
             entry = replace(previous, ref=uuid.uuid4().hex[:16])
             await self._store.track(entry, self._ttl)
             connection.presence[topic] = entry
-        await self._tell(topic, joins=[entry], leaves=[previous])
+        return entry, previous
 
     async def _expire(self) -> None:
-        for entry in await self._store.expire():  # they are named once, so nothing may get lost here
+        # The store names them once, so a late answer is waited for much longer.
+        for entry in await self._limited(self._store.expire(), self._ttl):
             self._keep(entry.topic, leaves=[entry])
 
     async def _announce_all(self) -> None:

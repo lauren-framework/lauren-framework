@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+import pytest
+
 from lauren import LaurenFactory, WebSocket, module, on_connect, on_message, ws_controller
 from lauren.channels import (
     ChannelMessage,
@@ -241,3 +243,85 @@ async def test_a_forgotten_worker_registers_all_its_users_again_although_one_fai
 
         assert await cluster.listed("t1") == {"ann", "bob", "eve"}
         assert await screen.names() == ["ann", "bob", "eve"]
+
+
+# -- a store that hangs --------------------------------------------------------------------
+
+
+def hanging(operation: str, *, times: int = 1_000) -> Any:
+    """Calls of ``operation`` do not return, the first ``times`` of them."""
+    calls = 0
+
+    async def trouble(name: str, *arguments: str) -> None:
+        nonlocal calls
+        calls += name == operation
+        if name == operation and calls <= times:
+            await asyncio.Event().wait()
+
+    return trouble
+
+
+@pytest.mark.parametrize(("operation", "times"), [("touch_node", 1), ("expire", 1_000)])
+async def test_a_call_that_hangs_does_not_stop_the_heartbeat(operation: str, times: int) -> None:
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        await cluster.kill(1)
+        cluster.store.trouble = hanging(operation, times=times)
+        for _ in range(12):
+            await cluster.clock.advance(TTL / 6)
+            assert await cluster.listed("t1") == {"ann"}
+        assert await screen.names() == ["ann"]
+
+
+async def test_the_janitor_works_again_after_a_call_that_hung() -> None:
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(1, "bob:t1"):
+            await cluster.kill(1)
+            cluster.store.trouble = hanging("expire", times=1)
+            for _ in range(8):
+                await cluster.clock.advance(TTL / 3)
+
+            assert await screen.names() == ["ann"]
+
+
+async def test_an_answer_that_comes_late_still_names_the_users_who_are_gone() -> None:
+    """``expire()`` has removed them by then: nobody else will hear of them."""
+    late = asyncio.Event()
+
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        expire = cluster.store.expire
+
+        async def slow() -> Any:
+            gone = await expire()
+            if gone:
+                await late.wait()
+            return gone
+
+        cluster.store.expire = slow  # type: ignore[method-assign]
+        async with cluster.connect(1, "bob:t1"):
+            await cluster.kill(1)
+            for _ in range(5):
+                await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann", "bob"]
+            late.set()
+            await cluster.clock.advance(TTL / 3)
+
+            assert await screen.names() == ["ann"]
+
+
+async def test_a_user_who_leaves_while_the_store_hangs_is_gone_soon() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        bob = cluster.connect(0, "bob:t1")
+        await bob.__aenter__()
+        assert await screen.names() == ["ann", "bob"]
+        cluster.store.trouble = hanging("untrack", times=1)
+        leaving = asyncio.ensure_future(bob.close())
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+        await leaving
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"ann"}

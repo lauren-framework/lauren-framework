@@ -31,6 +31,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
   works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
   after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
+- **A presence store that did not answer stopped the heartbeat.** You are affected if a call to your `PresenceStore`
+  can hang, for example on a connection without a timeout. One such call was enough: the worker did not renew its
+  entries any more, and after a `ttl` all of its users were gone for everybody although they were connected. The
+  heartbeat now gives up on a call after `ttl / 6` seconds and does not wait for the rest of the upkeep. When a client
+  leaves, the store also has `ttl / 6` seconds, then the others are told and the removal is tried again later.
 
 ## [1.16.4] - 2026-12-28
 

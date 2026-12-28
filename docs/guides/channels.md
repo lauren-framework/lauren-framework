@@ -153,6 +153,8 @@ Leaving the topic or disconnecting untracks. When a whole worker dies, the other
 announce its users as gone within about `PresenceConfig(ttl=30)` seconds plus a
 third of it. A change that could not be announced, because the backend was down, is
 announced again every third of `ttl` until it works; clients may then see it twice.
+A store that does not answer a renewal within a sixth of `ttl` is asked again with the
+next one.
 
 !!! note "Presence data is visible to the whole topic"
     Every member sees every `key` and `meta`. Do not put e-mail addresses or
