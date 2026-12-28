@@ -4318,6 +4318,10 @@ async def _send_response(
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
+    A 204 or 304 response has no content (RFC 9110 §15.3.5, §15.4.5): it is sent like
+    a HEAD response, and without a ``content-length``. §8.6 forbids it for a 204; for a
+    304 it may be that of the 200, but uvicorn with httptools then waits for the body.
+    A 1xx is not a final response: it raises ``ValueError`` before anything is sent.
 
     With ``request`` a streaming body is cancelled as soon as the client
     disconnects (:func:`~lauren._asgi._lifetime.send_stream`), whatever the
@@ -4330,6 +4334,15 @@ async def _send_response(
     """
     raw_headers: list[tuple[bytes, bytes]]
     stream = response.stream_body
+    if response.status < 200:
+        if stream is not None:
+            await _close_unread_stream(stream)
+        raise ValueError(
+            f"{response.status} is not a final status, so a handler or middleware cannot respond with it. "
+            "For 103 Early Hints use request.send_early_hints()."
+        )
+    no_content = response.status in (204, 304)
+    head = head or no_content
     if stream is None:
         raw_headers = [
             (k.encode("latin-1"), v.encode("latin-1"))
@@ -4337,13 +4350,16 @@ async def _send_response(
             if k != "content-length"
         ]
         body = response.body
-        status = response.status
-        if status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+        if not no_content:
             raw_headers.append((b"content-length", b"%d" % len(body)))
-        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
+        await send({"type": "http.response.start", "status": response.status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
-        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()]
+        raw_headers = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in response.headers.raw()
+            if not (no_content and k == "content-length")
+        ]
         try:
             await send(
                 {

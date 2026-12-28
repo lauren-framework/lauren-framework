@@ -1063,7 +1063,8 @@ beyond the request. Manually constructed uploads should be closed explicitly
 
 Use application-generated storage names, never client filenames as paths.
 `safe_filename` is a convenience, not authorization. RFC 5987/2231 `filename*`
-is decoded and preferred over `filename`. Cookie-authenticated form routes
+is decoded and preferred over `filename`; a charset other than UTF-8 or ISO-8859-1
+is a malformed body. Cookie-authenticated form routes
 still need CSRF protection; form content types are browser-simple requests.
 
 Budgets and per-file byte limits answer 413; missing/wrong-kind fields,
