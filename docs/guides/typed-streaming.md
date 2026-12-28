@@ -294,7 +294,7 @@ The default (when `Content-Type` / `Accept` is absent or `*/*`) is **JSON Lines*
 | When | Behaviour |
 |---|---|
 | First record invalid | 422 `ExtractorError` with `detail.field`, `detail.format`, `detail.errors` |
-| First record has malformed JSON | 422 `ExtractorError` with `detail.fragment` |
+| First record has malformed JSON | 422 `ExtractorError` with `detail.fragment` (400 with `ContentConfig(malformed_body_status=400)`) |
 | Mid-stream record invalid | Trailing error frame appended; response status stays 200 |
 
 ### `try/finally` in the producer

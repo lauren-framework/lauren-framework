@@ -229,7 +229,8 @@ error) is a 422 `extractor_error` with `detail.reason == "malformed_body"` and
 a structured issue (`json_invalid` for JSON). Malformed multipart framing
 follows the same policy. `ContentConfig(malformed_body_status=400)` opts into
 400 `bad_request`, with `detail.line` / `detail.col` when the parser reports
-them. Schema errors stay 422; the default remains 422.
+them. Schema errors stay 422; the default remains 422. The body methods of
+`Request` (`json()`, `text()`, `form()`) raise the same errors.
 
 ---
 

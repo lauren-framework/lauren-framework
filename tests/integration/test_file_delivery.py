@@ -225,14 +225,11 @@ def test_inline_disposition_uses_the_same_serializer(tmp_path: Path) -> None:
     assert (response.header("content-disposition") or "").startswith('inline; filename="u.txt"; filename*=')
 
 
-def test_a_control_character_in_the_filename_is_rejected_when_building(tmp_path: Path) -> None:
-    (tmp_path / "x.txt").write_bytes(b"abc")
-
-    async def build() -> None:
-        await Response.file(tmp_path / "x.txt", filename="a\r\nSet-Cookie: x=1")
-
-    with pytest.raises(ValueError, match="control"):
-        asyncio.run(build())
+def test_a_line_break_in_the_filename_adds_no_header(tmp_path: Path) -> None:
+    response = _client(tmp_path).get("/f/name", params={"n": "a\r\nSet-Cookie: x=1"})
+    assert response.status_code == 200
+    assert response.header("content-disposition") == 'attachment; filename="a__Set-Cookie: x=1"'
+    assert response.header("set-cookie") is None
 
 
 # ---------------------------------------------------------------------------

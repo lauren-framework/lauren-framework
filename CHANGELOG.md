@@ -93,6 +93,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `punycode`, take many times the CPU time.
 - `MemoryStore.incr` follows the rules of Redis: a counter that would leave the range of 64 bits and a stored value like
   `b"007"` raise `ValueError`. It used to count on, and the same code then failed on Redis.
+- `Response.file(filename=)` replaces a control character by `_`; until now it raised `ValueError`.
 
 ### Fixed
 
@@ -141,6 +142,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - A very long `ttl` raised an error of Redis. With `incr`, the key was then left without any expiry.
     - A counter beyond 64 bits raises `ValueError` instead of an error of Redis.
     - `str`, `int` and `float` values raise `TypeError` as in `MemoryStore`. They used to be stored as text.
+- **A broken body was answered with 500 by routes that read it themselves.** `request.json()`, `text()` and `form()` now
+  raise the error the extractors raise: 422, or 400 with `ContentConfig(malformed_body_status=400)`. So does `Stream[T]`
+  for a record that is not UTF-8 or has a number of more than 4300 digits; its other JSON errors were always 422 and now
+  follow `malformed_body_status` too. Code that catches `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError`
+  around them works as before.
+- `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
+  misread. Both are now percent-encoded as UTF-8.
+- `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
+  were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
+- A blank line between two records of a `Stream[T]` body gave a 500. It is skipped now.
 
 ### Security
 

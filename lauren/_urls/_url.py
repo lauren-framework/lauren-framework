@@ -33,6 +33,7 @@ _FRAGMENT_SAFE = "/?:@!$&'()*+,;="
 HTTP_TO_WS: dict[str, str] = {"http": "ws", "https": "wss"}
 WS_TO_HTTP: dict[str, str] = {"ws": "http", "wss": "https"}
 
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]+")
 _PORT_RE = re.compile(r"[0-9]{1,5}")
 # A DNS name or IPv4 address. Stricter than the RFC 3986 ``reg-name`` on
 # purpose: a Host value with sub-delimiters or percent-escapes is never a
@@ -78,6 +79,19 @@ def parse_authority(value: str) -> tuple[str, int | None] | None:
     return host, port
 
 
+def encode_non_ascii(url: str, encoding: str = "utf-8") -> str:
+    """Percent-encode the characters of ``url`` outside ASCII; everything else, ``%`` included, stays."""
+    if url.isascii():
+        return url
+    # "replace" is for lone surrogates, which have no encoding.
+    return _NON_ASCII_RE.sub(lambda found: quote(found[0], encoding=encoding, errors="replace"), url)
+
+
+def query_text(query: bytes) -> str:
+    """The query string of a request as text, with the bytes outside ASCII percent-encoded."""
+    return encode_non_ascii(query.decode("latin-1"), "latin-1")
+
+
 def compose_origin(scheme: str, host: str, port: int | None) -> str:
     """``scheme://host[:port]``, leaving out the scheme's default port."""
     if port is None or port == DEFAULT_PORTS.get(scheme):
@@ -100,7 +114,7 @@ def same_site_location(path: str, query: bytes) -> str:
     reach them: leading slashes become one, and ``path`` has to have ``\\`` encoded.
     """
     location = "/" + path.lstrip("/")
-    return f"{location}?{query.decode('latin-1')}" if query else location
+    return f"{location}?{query_text(query)}" if query else location
 
 
 def format_value(value: Any) -> str:

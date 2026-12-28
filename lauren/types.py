@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import functools
 import json as jsonlib
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,7 +35,7 @@ from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_di
 from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
-from ._http._disposition import content_disposition
+from ._http._disposition import clean_filename, content_disposition
 from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_cookie, check_field
 from ._http._early_hints import Link, check_links
 from ._http._validators import (
@@ -48,8 +49,25 @@ from ._http._validators import (
 )
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
 from ._sse_wire import event_line, id_line, json_line, value_lines
-from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
-from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
+from ._urls._url import (
+    DEFAULT_PORTS,
+    PATH_SAFE,
+    URL,
+    UrlAccess,
+    compose_origin,
+    encode_non_ascii,
+    join_root,
+    parse_authority,
+    query_text,
+)
+from .exceptions import (
+    BadRequestError,
+    ExtractorError,
+    HTTPError,
+    MissingStateError,
+    RequestBodyTooLarge,
+    StateTypeError,
+)
 
 T = TypeVar("T")
 
@@ -757,8 +775,11 @@ class Request(UrlAccess):
 
     @property
     def url(self) -> str:
-        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL."""
-        qs = self._raw_query_string.decode("latin-1")
+        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL.
+
+        Bytes outside ASCII in the query are percent-encoded; the path is decoded, like ``path``.
+        """
+        qs = query_text(self._raw_query_string)
         if qs:
             return f"{self._path}?{qs}"
         return self._path
@@ -821,7 +842,7 @@ class Request(UrlAccess):
         """The absolute request URL: ``scheme://host[:port]{root_path}{path}[?query]``."""
         scheme, host, port, root, _ = self._url_parts()
         url = compose_origin(scheme, host, port) + join_root(root, quote(self._path, safe=PATH_SAFE))
-        qs = self._raw_query_string.decode("latin-1")
+        qs = query_text(self._raw_query_string)
         return URL(f"{url}?{qs}" if qs else url)
 
     @property
@@ -1081,19 +1102,38 @@ class Request(UrlAccess):
         return self._body
 
     async def text(self, encoding: str = "utf-8") -> str:
+        """The body as text. Bytes that are not ``encoding`` raise the error :meth:`json` describes."""
         data = await self.body()
-        return data.decode(encoding)
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise _malformed_body(self, exc, "body_invalid", f"the body is not valid {encoding}") from exc
 
     async def json(self) -> Any:
+        """The body decoded from JSON, ``None`` when it is empty.
+
+        A body that is not JSON raises the error the extractors raise: a 422
+        :class:`~lauren.exceptions.ExtractorError`, or a :class:`~lauren.exceptions.BadRequestError`
+        with ``ContentConfig(malformed_body_status=400)``. It is also the error of the
+        decoder (``json.JSONDecodeError``, ``UnicodeDecodeError``), so either can be caught.
+        """
         data = await self.body()
         if not data:
             return None
-        return jsonlib.loads(data)
+        try:
+            return jsonlib.loads(data)
+        except (ValueError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
+            raise _malformed_body(self, exc, "json_invalid", f"invalid JSON: {exc}") from exc
 
     async def form(self) -> dict[str, list[str]]:
+        """The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes."""
         data = await self.body()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _malformed_body(self, exc, "body_invalid", "the form body is not UTF-8") from exc
         parsed: dict[str, list[str]] = {}
-        for k, v in parse_qsl(data.decode("utf-8"), keep_blank_values=True):
+        for k, v in parse_qsl(text, keep_blank_values=True):
             parsed.setdefault(k, []).append(v)
         return parsed
 
@@ -1170,6 +1210,57 @@ class Request(UrlAccess):
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
 #: Methods whose request carries no body unless a length header says otherwise.
 _METHODS_WITHOUT_BODY = frozenset({"GET", "HEAD", "OPTIONS", "DELETE", "TRACE"})
+
+
+@functools.cache
+def _also(base: type[HTTPError], cause: type[Exception]) -> type[HTTPError]:
+    """``base``, caught by ``except cause`` as well. Named like ``base``; the error catalog leaves it out."""
+    members = {
+        "__module__": base.__module__,
+        "__doc__": base.__doc__,
+        "__lauren_combined_error__": True,
+        "__reduce__": lambda self: (_combine, (base, cause, self.args, self.__dict__)),
+    }
+    return type(base.__name__, (base, cause), members)
+
+
+def _combine(
+    base: type[HTTPError], cause: type[Exception], args: tuple[Any, ...], state: dict[str, Any]
+) -> HTTPError:
+    """An error of the class :func:`_also` makes. ``copy`` and ``pickle`` call it as well."""
+    both = _also(base, cause)  # type: ignore[arg-type]
+    error = both.__new__(both, *args)
+    if isinstance(error, UnicodeDecodeError):
+        UnicodeDecodeError.__init__(error, *args)  # keeps them outside of ``__dict__``
+    error.__dict__.update(state)
+    return error
+
+
+def _malformed_body(
+    request: Any, cause: Exception, issue: str, message: str, loc: tuple[str | int, ...] = ("body",)
+) -> HTTPError:
+    """The 4xx for a body that cannot be decoded; it is an error of the type of ``cause`` too.
+
+    The ``Request`` methods and ``StreamReader`` used to raise ``cause`` itself, so handlers catch that type and
+    read its attributes.
+    """
+    error: HTTPError = ExtractorError.from_issues(
+        [{"loc": loc, "type": issue, "msg": message, "ctx": {"error": str(cause)}}],
+        field="body",
+        message=message,
+        detail={"reason": "malformed_body"},
+    )
+    content = getattr(request, "__dict__", {}).get("__lauren_content__")
+    if content is not None and content.malformed_status == 400:
+        if isinstance(cause, jsonlib.JSONDecodeError):
+            error.detail.update(line=cause.lineno, col=cause.colno)
+        error = BadRequestError(message, detail=error.detail)
+    kind = next(
+        t
+        for t in (jsonlib.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError)
+        if isinstance(cause, t)
+    )
+    return _combine(type(error), kind, cause.args, {**cause.__dict__, **error.__dict__})  # type: ignore[arg-type]
 
 
 async def _empty_receive() -> dict[str, Any]:
@@ -1529,7 +1620,10 @@ class Response:
 
     @classmethod
     def redirect(cls, location: str, *, status: int = 307) -> "Response":
-        return cls(b"", status=status, headers=Headers([("location", location)]))
+        """Redirect to ``location``. Characters outside ASCII are percent-encoded as UTF-8, all others
+        are sent as written; a control character raises :class:`ValueError`.
+        """
+        return cls(b"", status=status, headers=Headers([("location", encode_non_ascii(location))]))
 
     @classmethod
     def stream(
@@ -1597,7 +1691,8 @@ class Response:
         :param filename: Name sent in the ``Content-Disposition`` header.
             Defaults to the basename of ``path``. Any Unicode name works: a
             non-ASCII name gets an ASCII fallback plus an RFC 8187
-            ``filename*`` parameter.
+            ``filename*`` parameter. A control character (such as a line
+            break) and a lone surrogate become ``_``.
         :param inline: When ``True`` the browser displays the file inline
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
@@ -1614,7 +1709,6 @@ class Response:
         :param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
         :raises FileNotFoundError: When ``path`` does not point to an
             existing file.
-        :raises ValueError: When ``filename`` contains a control character.
         :return: A :class:`~lauren.http_caching.FileResponse` ready to be
             returned from a handler.
 
@@ -1652,9 +1746,8 @@ class Response:
             raise FileNotFoundError(f"Response.file: no such file: {file_path!s}")
 
         hdr = MutableHeaders(list((headers or Headers()).raw()))
-        hdr.set(
-            "content-disposition", content_disposition(filename or os.path.basename(file_path), inline=inline)
-        )
+        name = clean_filename(filename or os.path.basename(file_path))
+        hdr.set("content-disposition", content_disposition(name, inline=inline))
         return FileResponse.from_stat(
             file_path,
             info,
