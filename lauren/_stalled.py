@@ -9,10 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import types
 from collections.abc import Awaitable, Callable, Generator
 from contextvars import Context, ContextVar
 from typing import Any
+
+#: The ``ioctl`` for what a socket has not delivered yet (``SIOCOUTQ``).
+_OUTQ: int | None = None
+if sys.platform == "linux":
+    import fcntl
+    import termios
+
+    _OUTQ = termios.TIOCOUTQ
 
 #: Where the server does not tell whether a client reads, a message gets the time that a client
 #: needs at this speed, in bytes per second, in addition to the limit.
@@ -54,6 +63,21 @@ def _transport(send: Any) -> Any:
         send = send._send
     server = getattr(send, "__self__", None)
     return getattr(server, "transport", None) if type(server).__module__.startswith("uvicorn.") else None
+
+
+def _in_kernel(transport: Any) -> int:
+    """The bytes that the system still has to deliver; 0 where it does not tell.
+
+    It takes more from the transport only once about a third of its own buffer is free. That can be more
+    than a megabyte, so a slow client would seem to take nothing for a long time.
+    """
+    if _OUTQ is None:
+        return 0
+    try:
+        answer = fcntl.ioctl(transport.get_extra_info("socket").fileno(), _OUTQ, bytes(4))
+    except (OSError, AttributeError, ValueError):
+        return 0
+    return int.from_bytes(answer, sys.byteorder)
 
 
 class LimitedSend:
@@ -137,15 +161,16 @@ class _Watch:
 
     def _unsent(self) -> int:
         size = getattr(self.transport, "get_write_buffer_size", None)
-        return 0 if size is None else size()
+        return 0 if size is None else size() + _in_kernel(self.transport)
 
     def check(self) -> None:
         loop = asyncio.get_running_loop()
+        now = loop.time()  # taken first: what the client reads from here on counts for it
         unsent = self._unsent()
         if unsent < self.unsent:  # the client reads
-            self.since = loop.time()
+            self.since = now
         self.unsent = unsent
-        if loop.time() - self.since < self.limit:
+        if now - self.since < self.limit:
             self.timer = loop.call_later(self.send.limit / 4, self.check)
             return
         logging.getLogger("lauren").info(

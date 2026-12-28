@@ -7,6 +7,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.6]
+
+### Fixed
+
+- **A client that reads slowly could lose its connection.** You are affected with 1.16.4 and 1.16.5 on uvicorn without
+  TLS if a client takes a large response, stream or WebSocket message slowly. `send_timeout`, 60 seconds by default, is
+  for clients that take nothing, but lauren saw progress only when the system took more data from the server. With a
+  full send buffer of 4 MB, the most Linux uses by default, that is once per megabyte or more: a client that read a
+  steady 20 KB/s was cut off, and with `send_timeout=1` so was one with 500 KB/s. Until you can upgrade, raise
+  `LaurenFactory.create(..., send_timeout=)`. On Linux everything the client receives counts now; on other systems
+  nothing changes.
+
 ## [1.16.5] - 2026-12-28
 
 **What to do when you upgrade.** Look at this if a route takes `Stream[T]`: one record larger than `max_body_size`, 1 MB
