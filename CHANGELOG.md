@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.16.4] - 2026-12-28
+
 **What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.
 Clients that read slowly are not affected. If yours may pause for longer, such as phones that sleep during an event
 stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the waiting without a limit.
@@ -2179,7 +2181,8 @@ Seven framework source files migrated from direct pydantic calls to
   complete reference) shipped inside the wheel.
 - **`TestClient` / `WsTestClient`** — in-process ASGI test clients.
 
-[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.3...HEAD
+[Unreleased]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.4...HEAD
+[1.16.4]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.3...v1.16.4
 [1.16.3]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.2...v1.16.3
 [1.16.2]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/lauren-framework/lauren-framework/compare/v1.16.0...v1.16.1
