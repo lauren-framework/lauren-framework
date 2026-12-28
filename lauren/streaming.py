@@ -192,6 +192,7 @@ class StreamReader(Generic[T]):
         "_adapter",
         "_plan",
         "_index",
+        "_received",
     )
 
     def __init__(
@@ -211,6 +212,8 @@ class StreamReader(Generic[T]):
         self._done = False
         self._plan = plan
         self._index = 0
+        #: Told each item and its size; set by the dispatcher when an item can have a tuple in it.
+        self._received: Any = None
         # Without a compiled plan (a hand-built extraction) fall back to the
         # pre-engine adapter, built once per reader.
         self._adapter = _build_adapter(inner_type) if plan is None else None
@@ -231,7 +234,7 @@ class StreamReader(Generic[T]):
         while True:
             line = self._pop_line()
             if line is not None:
-                return self._decode_and_validate(line)
+                return self._item(line)
             if self._done:
                 raise StopAsyncIteration
             msg = await self._request._receive()
@@ -248,7 +251,7 @@ class StreamReader(Generic[T]):
                 if self._buffer.strip():
                     line = self._buffer
                     self._buffer = b""
-                    return self._decode_and_validate(line)
+                    return self._item(line)
                 raise StopAsyncIteration
             if mtype == "http.request":
                 chunk = msg.get("body", b"") or b""
@@ -288,6 +291,12 @@ class StreamReader(Generic[T]):
             return None
         line, self._buffer = self._buffer[:idx], self._buffer[idx + 1 :]
         return line
+
+    def _item(self, line: bytes) -> Any:
+        item = self._decode_and_validate(line)
+        if self._received is not None:
+            self._received(item, len(line))
+        return item
 
     def _decode_and_validate(self, line: bytes) -> Any:
         stripped = line.strip()

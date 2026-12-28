@@ -583,6 +583,10 @@ class Request(UrlAccess):
     _life: Any = None
     #: Sends early hints; set by the dispatcher when the server supports them.
     _early_hints: Any = None
+    #: The tuples that came with the request (:class:`lauren._schema._received.Received`), if there can be any.
+    _received: Any = None
+    #: How many bytes a ``ByteStream`` has read.
+    _streamed: int = 0
 
     def __init__(
         self,
@@ -1307,6 +1311,7 @@ class ByteStream:
             if mtype == "http.request":
                 chunk: bytes = msg.get("body", b"") or b""
                 self._total += len(chunk)
+                req._streamed = self._total
                 if self._total > req._max_body_size:
                     # Mark as consumed so the error is not masked by a
                     # follow-up StopAsyncIteration from the same iterator.

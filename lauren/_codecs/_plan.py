@@ -380,11 +380,11 @@ def _labelled_json(encoder: Any, media_type: str) -> CodecEncoder:
     return CodecEncoder(encoder.encode_compact, media_type, getattr(encoder, "name", "json"))
 
 
-def produces_structured(value: Any) -> bool:
+def produces_structured(value: Any, tuple_status: bool = True) -> bool:
     """Whether a handler result is serialized by a codec (not text, bytes, a ``Response`` or empty)."""
     from ..responses import RESULT_TYPES
 
-    if type(value) is tuple and len(value) in (2, 3) and isinstance(value[1], int):
+    if type(value) is tuple and tuple_status and len(value) in (2, 3) and isinstance(value[1], int):
         value = value[0]
     if isinstance(value, RESULT_TYPES):
         value = getattr(value, "value", None)

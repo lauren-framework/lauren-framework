@@ -90,6 +90,35 @@ async def remove(self, id: int) -> None: ...
 | a typed result (`Created(...)`) | the result's status | the result's status (must agree, checked at startup) |
 | a `Response` | its own status | its own status |
 
+### Tuples from the request
+
+A tuple that came with the request is data, not a status: `return body.pair` sends a list, also when its second value is
+a number (since 1.16.6). lauren finds the tuples in the handler's arguments and recognises one that is returned, also as
+the body in `return body.pair, 201`. A default that you declared, such as `Field(default=NOT_FOUND)`, keeps its meaning.
+
+If a pipe or validator returns a tuple, alone or in plain lists, tuples and dicts, that tuple is data too. Only a
+constant that the module, class or code of the pipe already had when the app started keeps its meaning.
+
+lauren does not recognise every tuple whose values come from the client. It never looks into objects it does not know,
+as that could load data or run your code. These are still read as `(body, status)` if they have two or three values with
+an `int` as the second:
+
+| Returned | Why lauren does not know the tuple |
+|---|---|
+| `tuple(body.items)`, `ids[:2]` of a longer tuple | your handler made it |
+| `body.model_dump()["pair"]`, `dataclasses.asdict(body)["pair"]` | the copy has its own tuples |
+| `next(iter(d.items()))`, `d.popitem()`, `max(d.items())` | Python makes the pair |
+| `cursor.fetchone()`, a tuple a dependency or your own extractor made | a library or your code made it |
+| a tuple that an earlier request stored | it did not come with this request |
+| a tuple in an object, iterator or generator that a pipe returned | lauren does not open these |
+| `body._pair`, `body.made`: private attributes, and others that are not declared fields | only declared fields are read |
+| a tuple in a class with its own `__get_pydantic_core_schema__`, or an item of a Pydantic `Iterable[...]` field | lauren does not know the class, or the item is made later |
+| a tuple behind more than 10,000 values, plus one for each byte of the request, that pipes and validators made | the search ends there |
+
+**Return a list when you mean data:** `return list(row)`. To be sure for the whole app, set
+[`response_tuples="data"`](#returned-tuples-as-data-response_tuples), which turns the tuple form off. A status outside
+100-999 is an error (500).
+
 `status_code=` is documented in OpenAPI; the tuple form is not (a status chosen
 at runtime cannot be seen at startup), so prefer `status_code=` or typed results.
 A 204 or 304 route may not declare a body type — anything but `None`,
@@ -278,6 +307,77 @@ handler raises — documentation drift caught in development.
 `response_headers={"X-RateLimit-Remaining": "Requests left"}` documents headers
 on the success response (a string description or an OpenAPI Header Object).
 
+## Returned tuples as data: `response_tuples=`
+
+By default `return body, 404` sends `body` with status 404. That is short, but a tuple you
+meant as data can look the same: a database row `("ann", 404)`, or an item of a dict. Then the
+data chooses the status, and with three values also the headers. In a new app, turn it off:
+
+<!-- docs-contract: run -->
+```python
+from typing import Any
+
+from lauren import LaurenFactory, Ok, Response, controller, get, module
+from lauren.testing import TestClient
+
+
+@controller("/scores")
+class ScoreController:
+    @get("/best")
+    async def best(self) -> Any:
+        return "ann", 404  # a name and a score
+
+    @get("/typed")
+    async def typed(self) -> Ok[tuple[str, int]]:
+        return Ok(("ann", 404))
+
+    @get("/none")
+    async def none(self) -> Response:
+        return Response.json({"error": "nobody played"}, status=404)
+
+
+@module(controllers=[ScoreController])
+class ScoreModule: ...
+
+
+client = TestClient(LaurenFactory.create(ScoreModule, response_tuples="data"))
+for path in ("/scores/best", "/scores/typed"):
+    response = client.get(path)
+    assert (response.status_code, response.json()) == (200, ["ann", 404])
+assert client.get("/scores/none").status_code == 404
+```
+
+With `"data"`, every returned tuple is a JSON array, whoever returns it: a route, an exception
+handler or an interceptor. Only a `Response`, a typed result and `status_code=` set a status or
+headers. It is a setting of the whole app; a mounted lauren app has its own.
+
+**To change an existing app**, first replace the tuples. Both ways work with either setting:
+
+| Before | After |
+|---|---|
+| `return user, 201` | `return Created(user)`, or `status_code=201` on the route |
+| `return user, 201, {"location": url}` | `return Created(user, location=url)` |
+| `return job, 202, {"x-queue": "a"}` | `return Accepted(job, headers={"x-queue": "a"})` |
+| `return {"error": "gone"}, 404` | `raise NotFoundError("gone")`, or `return Response.json({"error": "gone"}, status=404)` |
+| `return page, 200, headers` | `return Ok(page, headers=headers)` |
+| `-> tuple[User, int]` | `-> Created[User]`, `-> Ok[User] \| Created[User]` |
+
+An annotation that says status, such as `-> tuple[User, int]`, stops the app at startup with
+`DecoratorUsageError` (`detail["reason"] == "status_tuple"`). It is checked on routes, exception
+handlers and interceptors. If such a tuple is data, return `Ok(value)` and annotate
+`-> Ok[tuple[str, int]]`.
+
+lauren cannot see a tuple that no annotation shows, or one whose annotation names a type it cannot
+resolve. **`return {"error": "gone"}, 404` would then be a 200 with an array.** Search for these before you switch,
+and look at your exception handlers first:
+
+```bash
+grep -rnE "return .*, *([2-5][0-9]{2}|HTTPStatus\.[A-Z_]+|status[a-z_.]*)( *, *.*)?\)?( *#.*)?$" --include="*.py" .
+```
+
+It does not find tuples over several lines or a status in a variable with another name. Tests that check the status of
+your error responses find the rest.
+
 ## The `__dict__` fallback: `json_fallback=`
 
 An object that no encoder rule covers (not a dict, list, model, dataclass,
@@ -309,7 +409,7 @@ types. lauren 2.0 makes `"error"` the default.
 
 ## Non-goals
 
-* The tuple form `return body, 201` keeps working; it is just undocumented.
+* The tuple form `return body, 201` keeps working by default; it is just not in the OpenAPI document.
 * Returning a `Response` (`EventStream`, `Response.file(...)`, a subclass) is
   passed through untouched — the escape hatch.
 * No serialization groups or DTO factories: declare a separate output type.
