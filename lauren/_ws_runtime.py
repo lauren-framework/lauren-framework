@@ -1395,6 +1395,7 @@ async def handle_websocket(
         ws.api_version = gateway.version
     protocol = gateway.protocol
     ws._protocol = protocol
+    ws._limits = gateway.limits
     if member is not None:
         protocol.bind(ws)
     # Outbound events are validated under ``debug=`` and in ``WsTestClient`` sessions.
@@ -2422,19 +2423,9 @@ async def _check_limits(
     """
     text = msg.get("text")
     data = msg.get("bytes")
-    cap = limits.max_message_bytes
-    if cap is not None:
-        if data is not None:
-            size = len(data)
-        elif text is not None:
-            chars = len(text)
-            # A character is at most 4 UTF-8 bytes: only borderline text is encoded to be measured.
-            size = chars if chars > cap or chars * 4 <= cap else len(text.encode("utf-8"))
-        else:
-            size = 0
-        if size > cap:
-            await ws._hang_up(1009, "message_too_big")
-            return _FRAME_CLOSED
+    if limits.exceeded_by(text if data is None else data):
+        await ws._hang_up(1009, "message_too_big")
+        return _FRAME_CLOSED
     if limiter is not None:
         verdict = limiter.consume()
         if verdict == RateLimiter.ABUSE:

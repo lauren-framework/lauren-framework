@@ -391,7 +391,7 @@ def member_count(self, group: str) -> int
 ### `socketio_controller`
 
 ```python
-def socketio_controller(path: str, namespace: str = _proto.DEFAULT_NAMESPACE, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10, recovery: SocketIORecovery | None = None) -> Callable[[type], type]
+def socketio_controller(path: str, namespace: str = _proto.DEFAULT_NAMESPACE, ping_interval_ms: int = 25000, ping_timeout_ms: int = 20000, max_payload_bytes: int = 1000000, max_attachments: int = 10, recovery: SocketIORecovery | None = None, max_auth_bytes: int = _MAX_AUTH_BYTES) -> Callable[[type], type]
 ```
 
 Mount a class as a Socket.IO endpoint at ``path``.
@@ -408,6 +408,8 @@ This is :func:`@ws_controller <lauren.ws_controller>` with
 
 An inbound binary packet may carry up to ``max_attachments`` attachments and
 ``max_payload_bytes`` of them in total; a connection that sends more is closed.
+``max_auth_bytes`` limits the ``auth`` payload a client connects with (64 KB of JSON): it is
+kept while the client is connected. A client that sends more gets a ``connect_error``.
 
 ``namespace`` is the Socket.IO namespace the class serves. Controllers with the
 same ``path`` form one endpoint: a client joins any of their namespaces over one

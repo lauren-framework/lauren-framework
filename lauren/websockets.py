@@ -633,6 +633,8 @@ class WebSocket(UrlAccess):
         self._emits: EmitRegistry = EMPTY_EMITS
         #: Event name -> its validated arguments, for a gateway that dispatches events itself.
         self._event_arguments: dict[str, Any] | None = None
+        #: The gateway's ``WsLimits``, for a protocol that reads messages past the frame loop.
+        self._limits: Any = None
         #: Set by the runtime when the protocol's heartbeat is on; a peer ack sets it.
         self._heartbeat_ack: asyncio.Event | None = None
         #: ``True`` while the frame loop is inside a handler (it cannot read frames then).
