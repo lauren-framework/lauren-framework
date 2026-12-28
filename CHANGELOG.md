@@ -152,6 +152,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
   were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
 - A blank line between two records of a `Stream[T]` body gave a 500. It is skipped now.
+- **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
+  does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
+  `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are
+  invalid. SSE bodies with `\r\n` line ends lost all of their events in the same way and work now.
+- A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
+  raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
+  stream.
 - **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
   a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
   A class that inherits from another one gave its own `total=` to the inherited keys in every `Form[...]`, in the
