@@ -141,6 +141,8 @@ def form(self) -> dict[str, list[str]]
 
 The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes.
 
+More than ``MultipartConfig.max_fields`` raise ``RequestBodyTooLarge`` (413).
+
 #### `Request.multipart`
 
 ```python
