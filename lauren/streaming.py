@@ -42,7 +42,7 @@ from typing import (
 )
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE
-from .exceptions import ExtractorError
+from .exceptions import ExtractorError, RequestBodyTooLarge
 from ._json_rules import from_json, has_strict_part, validate_decoded
 from .extractors import ExtractionMarker
 from ._validation import pydantic_installed
@@ -236,6 +236,7 @@ class StreamReader(Generic[T]):
             line = self._pop_line()
             if line is None and self._done:
                 line = self._pop_rest()
+            self._check_size(self._buffer if line is None else line)
             if line is not None:
                 if not line.strip():
                     continue  # a blank line, or an SSE event without data
@@ -270,6 +271,15 @@ class StreamReader(Generic[T]):
                 continue
             # Unknown message type — keep waiting; ASGI servers generally
             # only emit http.request / http.disconnect on the request side.
+
+    def _check_size(self, record: bytes) -> None:
+        """One record, complete or not, may be as large as a body. The stream itself may have no end."""
+        limit = getattr(self._request, "_max_body_size", None)
+        if limit is not None and len(record) > limit:
+            self._buffer, self._done = b"", True
+            raise RequestBodyTooLarge(
+                f"a record of the streaming body exceeds {limit} bytes", detail={"max_body_size": limit}
+            )
 
     def _pop_rest(self) -> bytes | None:
         """The last record of a complete body, which needs no line end (SSE: no blank line)."""

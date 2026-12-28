@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from lauren import LaurenFactory, Request, Stream, controller, module, post
+from lauren.exceptions import RequestBodyTooLarge
 
 RECORDS = [{"n": 1}, {"n": 2, "s": "é"}]
 ONE, TWO = '{"n": 1}', '{"n": 2, "s": "é"}'
@@ -36,7 +37,7 @@ class Upload:
             self._messages[-1]["more_body"] = False
         self._messages.append({"type": "http.disconnect"})
 
-    async def run(self, item: Any = dict) -> Upload:
+    async def run(self, item: Any = dict, limit: int = 1000) -> Upload:
         upload = self
 
         async def read(self: Any, request: Request, items: Any) -> dict[str, Any]:
@@ -68,7 +69,7 @@ class Upload:
             "query_string": b"",
             "headers": [(b"content-type", self._type.encode())],
         }
-        app = LaurenFactory.create(App, lazy_startup=True)
+        app = LaurenFactory.create(App, lazy_startup=True, max_body_size=limit)
         await app(scope, receive, send)
         return self
 
@@ -134,3 +135,16 @@ async def test_a_client_that_leaves_between_two_records_ends_the_stream() -> Non
     """That is how an endless feed ends."""
     upload = await Upload("application/x-ndjson", [f"{ONE}\n".encode()], complete=False).run()
     assert (upload.seen, upload.error) == ([{"n": 1}], None)
+
+
+@pytest.mark.parametrize("name", BODIES)
+@pytest.mark.parametrize("size", [1, 64])
+async def test_one_record_may_not_exceed_the_body_limit(name: str, size: int) -> None:
+    """Whether its end arrives or not. The stream as a whole may be longer: a feed has no end."""
+    content_type, first, _ = BODIES[name]
+    prefix = "data: " if name.startswith("sse") else ""
+    body = (first * 5 + f'{prefix}{{"s": "{"x" * 60}"}}').encode()
+    chunks = [body[at : at + size] for at in range(0, len(body), size)]
+    upload = await Upload(content_type, chunks).run(limit=60)
+    assert (upload.seen, upload.status) == ([{"n": 1}] * 5, 413)
+    assert isinstance(upload.error, RequestBodyTooLarge)
