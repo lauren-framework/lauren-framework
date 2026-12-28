@@ -886,3 +886,18 @@ async def test_the_auth_of_a_client_is_limited(shared: bool, options: dict[str, 
             assert peer.close_frames == ([] if shared else [1009])
         peer.disconnect()
         await asyncio.wait({task}, timeout=5)
+
+
+async def test_a_handler_that_calls_again_after_too_many_events_does_not_hang(harness: Harness) -> None:
+    async def twice(conn: SocketIOConnection) -> Any:
+        return [await outcome(conn.call("ask", timeout=60)) for _ in range(3)]
+
+    harness.scripts["run"] = twice
+    async with harness.connected() as peer:
+        peer.event("run")
+        await settle()
+        for number in range(80):
+            peer.event("note", number)
+        await settle()
+        assert harness.log[0] == ["too_many_events"] * 3
+        assert harness.log[-1] == 79

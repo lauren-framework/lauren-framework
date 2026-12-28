@@ -410,6 +410,9 @@ def is_event_frame(frame: str) -> bool:
     return isinstance(data, list) and bool(data) and isinstance(data[0], str)
 
 
+#: A binary packet with more JSON than this waits for its attachments as text: decoded it takes many times the memory.
+_MAX_PENDING_DECODED = 16 * 1024
+
 #: Nesting allowed around a placeholder (``socket.io-parser``'s ``maxBinaryDepth``).
 _MAX_BINARY_DEPTH = 100
 
@@ -424,18 +427,21 @@ class PacketDecoder:
     drops what is pending and raises :class:`SocketIOBinaryError`.
     """
 
-    __slots__ = ("_max_attachments", "_max_bytes", "_pending", "_buffers", "_size")
+    __slots__ = ("_max_attachments", "_max_bytes", "_pending", "_text", "_buffers", "_size")
 
     def __init__(self, *, max_attachments: int, max_bytes: int) -> None:
         self._max_attachments = max_attachments
         self._max_bytes = max_bytes
         self._pending: SocketIOPacket | None = None
+        #: The pending packet, when it is large and not kept decoded.
+        self._text: str | None = None
         self._buffers: list[bytes] = []
         self._size = 0
 
     def reset(self) -> None:
         """Forget the pending packet and its attachments."""
         self._pending = None
+        self._text = None
         self._buffers = []
         self._size = 0
 
@@ -457,6 +463,9 @@ class PacketDecoder:
             raise SocketIOBinaryError("too many attachments")
         if not isinstance(packet.data, list):
             raise SocketIOBinaryError("malformed binary packet")
+        if len(payload) > _MAX_PENDING_DECODED:
+            self._text = payload
+            packet = replace(packet, data=None)
         self._pending = packet
         return None
 
@@ -472,8 +481,10 @@ class PacketDecoder:
         self._buffers.append(bytes(data))
         if len(self._buffers) < packet.attachments:
             return None
-        buffers = self._buffers
+        buffers, text = self._buffers, self._text
         self.reset()
+        if text is not None:
+            packet = decode_socketio(text)
         return replace(
             packet,
             type=SIO_EVENT if packet.type == SIO_BINARY_EVENT else SIO_ACK,
