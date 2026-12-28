@@ -7,7 +7,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-## [1.16.6]
+## [1.16.6] - 2026-12-28
 
 **What to do when you upgrade.** Look at this if a handler returns a tuple, or if you use Socket.IO.
 
