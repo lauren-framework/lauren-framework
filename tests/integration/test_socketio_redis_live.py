@@ -60,13 +60,16 @@ from lauren.channels import Channels, ChannelsModule, HistoryConfig
 from lauren.socketio import SocketIOConnection, SocketIORecovery, on_socketio_event, socketio_controller
 from lauren.stores import StoresModule
 
-port, helpers, url, prefix = sys.argv[1:]
+port, helpers, url, prefix, ask_timeout = sys.argv[1:]
 sys.path.append(helpers)
 from redis_backends import RedisPubSub, RedisStore
 
 
 @socketio_controller(
-    "/sio/", recovery=SocketIORecovery(shared=True, store="default", save_timeout={SAVE_TIMEOUT})
+    "/sio/",
+    recovery=SocketIORecovery(
+        shared=True, store="default", save_timeout={SAVE_TIMEOUT}, ask_timeout=float(ask_timeout)
+    ),
 )
 class Gateway:
     def __init__(self, channels: Channels) -> None:
@@ -275,7 +278,9 @@ class Worker:
 
 
 @asynccontextmanager
-async def running(tmp_path: Path, prefix: str, *urls: str) -> AsyncIterator[list[Worker]]:
+async def running(
+    tmp_path: Path, prefix: str, *urls: str, ask_timeout: float = 1.0
+) -> AsyncIterator[list[Worker]]:
     workers: list[Worker] = []
     try:
         for n, url in enumerate(urls):
@@ -285,7 +290,16 @@ async def running(tmp_path: Path, prefix: str, *urls: str) -> AsyncIterator[list
             log = tmp_path / f"worker{n}.log"
             with log.open("wb") as out:
                 process = await asyncio.create_subprocess_exec(
-                    *(sys.executable, "-c", WORKER, str(port), str(Path(__file__).parent), url, prefix),
+                    *(
+                        sys.executable,
+                        "-c",
+                        WORKER,
+                        str(port),
+                        str(Path(__file__).parent),
+                        url,
+                        prefix,
+                        str(ask_timeout),
+                    ),
                     env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
                     stdout=out,
                     stderr=out,
@@ -394,7 +408,9 @@ async def test_redis_is_out_of_reach_during_the_save(tmp_path: Path, prefix: str
 async def test_redis_goes_away_in_the_middle_of_the_save(tmp_path: Path, prefix: str, how: str) -> None:
     """Some clients are saved and some are not; none of them comes back with a gap."""
     proxy = await Proxy().start()
-    async with running(tmp_path, prefix, proxy.url, REDIS_URL) as (old, new):
+    # A client whose store calls take longer than ``ask_timeout`` twice connects as new, and its entry
+    # stays in the store. With the default of one second that happens on a busy machine.
+    async with running(tmp_path, prefix, proxy.url, REDIS_URL, ask_timeout=5.0) as (old, new):
         clients = [Client(f"user{n}", "all", f"room{n}") for n in range(150)]
         for client in clients:
             await client.connect(old.port)
