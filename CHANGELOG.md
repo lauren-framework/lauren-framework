@@ -28,6 +28,15 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
 
+### Fixed
+
+- **A retried logout did not delete the session cookie.** You are affected if a logout route has `@idempotent`. When the
+  browser did not get the first response, the replayed one said that the logout had worked, but the browser kept its
+  cookie. With the cookie store and no `revocation_store` the user was still logged in. Now a retry of a request that
+  called `session.invalidate()` or `session.clear()` ends the session and deletes the cookie. A retry that comes with
+  another valid session gets a `422` (`idempotency_caller_mismatch`) and that session stays; until now it was told that
+  the logout had worked. Responses stored before the upgrade are replayed as before.
+
 ## [1.16.3] - 2026-12-25
 
 **What to do when you upgrade.** Look at this if you use `BroadcastGroup` without `ChannelsModule`: a client that does not

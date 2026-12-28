@@ -33,6 +33,7 @@ class Session(MutableMapping[str, Any]):
     __slots__ = (
         "_data",
         "_id",
+        "_origin",
         "_is_new",
         "_modified",
         "_invalidated",
@@ -52,6 +53,9 @@ class Session(MutableMapping[str, Any]):
     ) -> None:
         self._data: dict[str, Any] = dict(data or {})
         self._id = id
+        #: What the engine recognised the loaded session by; ``""`` for a new one. It does not change
+        #: during the request. ``@idempotent`` compares it.
+        self._origin = ""
         self._is_new = is_new
         self._modified = False
         self._invalidated = False
