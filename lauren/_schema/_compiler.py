@@ -674,7 +674,15 @@ class TypeCompiler:
                     name, _strip_typed_dict_wrappers(ann), required=required, default=MISSING, init=True
                 )
                 fields.append(td_field)
-            node = TypedDictNode(cls, fields, forbid=forbid, limit=self.max_issues)
+            # Pydantic reads the same setting, and drops undeclared keys without it.
+            surplus = getattr(cls, "__pydantic_config__", {}).get("extra") if config is None else None
+            node = TypedDictNode(
+                cls,
+                fields,
+                forbid=surplus == "forbid" or (forbid and surplus is None),
+                limit=self.max_issues,
+                keep=surplus == "allow",
+            )
         else:
             defaults = getattr(cls, "_field_defaults", {})
             for name in cls._fields:  # type: ignore[attr-defined]

@@ -2,8 +2,8 @@
 
 Pydantic reads some JSON values more generously than lauren: a Unix timestamp is a ``datetime``, ``true`` is an ``int``,
 ``"10:00"`` is a ``timedelta``. Under ``ValidationPolicy(stdlib_models="warn")`` such values have always reached the
-handler, so the checks of :mod:`lauren._schema._model_parts` must not refuse them. :func:`lenient` copies a validator
-and lets its scalars take these values too. Everything else, models of Pydantic and msgspec included, stays as it is.
+handler, so where that policy converts, it converts them too (:class:`LenientNode`). :func:`lenient` copies a validator
+and lets its scalars take these values. Everything else, models of Pydantic and msgspec included, stays as it is.
 
 Pydantic converts the scalars where it is installed; without it, :data:`_CONVERTERS` follows its rules.
 """
@@ -16,7 +16,7 @@ from collections.abc import Callable
 from copy import copy
 from typing import Any, Literal
 
-from ._issues import _Invalid
+from ._issues import _Invalid, make_issue
 from ._nodes import (
     BoolNode,
     BytesNode,
@@ -42,6 +42,7 @@ from ._nodes import (
     TupleNode,
     UnionNode,
     UUIDNode,
+    weighs_models,
 )
 from ._scalars import parse_iso_duration
 
@@ -232,13 +233,6 @@ def _scalar(node: Node) -> Node:
     return node if converter is None else _LenientScalar(node, lambda value: converter(node, value))
 
 
-def accepts_more(node: Node) -> bool:
-    """Whether :func:`lenient` changes anything in ``node``."""
-    copies: dict[int, Node] = {}
-    lenient(node, copies)
-    return any(isinstance(made, _LenientScalar) for made in copies.values())
-
-
 def lenient(node: Node, _known: dict[int, Node] | None = None) -> Node:
     """A copy of ``node`` that accepts what Pydantic accepts for stdlib types."""
     known: dict[int, Node] = {} if _known is None else _known
@@ -262,6 +256,8 @@ def lenient(node: Node, _known: dict[int, Node] | None = None) -> Node:
         made.key, made.value = part(node.key), part(node.value)
     elif isinstance(node, UnionNode):
         made.members = tuple(map(part, node.members))
+        # What the native validator takes means the same as in a value it takes as a whole.
+        made.native = tuple(member for member in node.members if type(member) in _TYPES)
     elif isinstance(node, DiscriminatedNode):
         made.variants = {tag: part(variant) for tag, variant in node.variants.items()}
     elif isinstance(node, ModelNode):
@@ -277,4 +273,35 @@ def lenient(node: Node, _known: dict[int, Node] | None = None) -> Node:
     return made  # type: ignore[no-any-return]
 
 
-__all__ = ["accepts_more", "lenient"]
+def too_deep() -> _Invalid:
+    error = "the value is nested too deeply"
+    return _Invalid([make_issue("value_error", ctx={"error": error})])
+
+
+class LenientNode(Node):
+    """``inner``, and what :func:`lenient` adds to it."""
+
+    __slots__ = ("inner", "_lenient", "_native_first")
+
+    def __init__(self, inner: Node) -> None:
+        super().__init__()
+        self.inner = inner
+        self._lenient: Node | None = None  # made for the first value that needs it
+        # A union of models weighs its members against each other, so none may be missing.
+        self._native_first = not weighs_models(inner)
+
+    def validate(self, value: Any) -> Any:
+        try:
+            if self._native_first:
+                try:
+                    return self.inner.validate(value)
+                except _Invalid:
+                    pass
+            if self._lenient is None:
+                self._lenient = lenient(self.inner)
+            return self._lenient.validate(value)
+        except RecursionError:
+            raise too_deep() from None
+
+
+__all__ = ["LenientNode", "lenient", "too_deep"]

@@ -17,6 +17,7 @@ from typing import Any
 
 from ._issues import MISSING, _Invalid
 from ._nodes import (
+    SHADOW,
     AnyNode,
     BoolNode,
     DataclassNode,
@@ -58,10 +59,13 @@ def _ask(node: Node) -> Fits:
     validate = node.validate
 
     def fits(value: Any) -> bool:
+        token = SHADOW.set(True)
         try:
             validate(value)
         except _Invalid:
             return False
+        finally:
+            SHADOW.reset(token)
         return True
 
     return fits

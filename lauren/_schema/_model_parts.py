@@ -1,19 +1,19 @@
-"""Warn mode: does a value hold a Pydantic model or ``msgspec.Struct`` that its library refuses? (private)
+"""Pydantic models and ``msgspec.Struct`` types inside other types. (private)
 
-``ValidationPolicy(stdlib_models="warn")`` only logs what the native validator would refuse. That is for stdlib types;
-models of Pydantic and msgspec are validated by their library in every mode, also as ``list[Model]``, ``Model | None``
-or a field of a dataclass. :func:`compile_model_check` makes a function that looks at these parts alone. It runs only
-after the validator has refused the whole value, so a valid body costs nothing extra.
+``ValidationPolicy(stdlib_models="warn")`` is for stdlib types. A body with a model anywhere in its type
+(``list[Model]``, ``Model | None``, a field of a dataclass) is validated and converted, like a body that is the model
+itself; :func:`holds_model` finds these. Unlike ``"enforce"``, that also takes the scalars Pydantic accepts
+(:mod:`lauren._schema._lenient`).
 
-What counts as a refusal:
+A type that lauren cannot compile, such as ``deque[Model]``, is not converted. :func:`compile_model_check` makes a
+function that finds the models in it that their library refuses. What counts as a refusal:
 
 * the library refuses the value of a model;
 * a list, tuple, dict or tagged union that holds models has something of another shape in its place;
 * no member of a union with a model accepts the value.
 
 A wrong scalar beside a model, a missing or surplus field of a dataclass around it and an unconvertible dict key do not
-count: they belong to stdlib types. Nor does a value that Pydantic accepts for a stdlib type and the native validator
-does not, such as a Unix timestamp for ``Model | datetime`` (:mod:`lauren._schema._lenient`).
+count: they belong to stdlib types.
 
 A WebSocket payload or stream item is different: Pydantic refuses invalid stdlib values there in warn mode too, and
 there is nothing left to check. Where it is not installed or does not handle the type, :func:`whole_check` refuses the
@@ -31,8 +31,8 @@ from operator import attrgetter
 from typing import Any
 
 from ._backends import MsgspecStructNode, PydanticAdapterNode, PydanticModelNode
-from ._issues import ValidationIssue, _Invalid, make_issue
-from ._lenient import accepts_more, lenient
+from ._issues import ValidationIssue, _Invalid
+from ._lenient import lenient, too_deep
 from ._nodes import (
     ConstrainedNode,
     DictNode,
@@ -44,11 +44,10 @@ from ._nodes import (
     RefNode,
     SequenceNode,
     TupleNode,
+    TypedDictNode,
     UnionNode,
 )
 
-#: What a validator found wrong further down, by the parts of the location. ``None``: not known.
-Places = dict[str, Any]
 Step = Callable[[Any], Iterable[tuple[Any, Any, Any]]]
 
 _MODELS = (PydanticModelNode, PydanticAdapterNode, MsgspecStructNode)
@@ -67,7 +66,7 @@ _CONTAINERS = (
 
 def compile_model_check(node: Node) -> ModelCheck | None:
     """The check of the models in ``node``'s type; ``None`` when it has none."""
-    return ModelCheck(_Compiler().step(node)) if _holds_model(node) else None
+    return ModelCheck(_Compiler().step(node)) if holds_model(node) else None
 
 
 def whole_check(node: Node) -> ModelCheck:
@@ -75,7 +74,8 @@ def whole_check(node: Node) -> ModelCheck:
     return ModelCheck(_Whole(node))
 
 
-def _holds_model(node: Node) -> bool:
+def holds_model(node: Node) -> bool:
+    """Whether a Pydantic model or ``msgspec.Struct`` is ``node``'s type or a part of it."""
     # Runs for every body type at startup: one function, no calls for scalars.
     seen: set[int] = set()
     todo: list[Any] = [node]
@@ -113,57 +113,26 @@ class ModelCheck:
     def __init__(self, step: Step) -> None:
         self._step = step
 
-    def __call__(
-        self, value: Any, known: list[ValidationIssue] | None = None, *, skip: int = 0, complete: bool = False
-    ) -> list[ValidationIssue]:
-        """The issues of the first refused part; ``[]`` when none is refused.
-
-        ``known`` are the issues of the native validator for the same value, ``skip`` the parts of their location that
-        lead to it. It accepts less than this check, so only the places it names can be refused, provided that the
-        list is ``complete``. ``known`` itself comes back when it decides the matter.
-        """
-        if known:
-            places: Places = {}
-            for issue in known:
-                below = places
-                for part in issue.loc[skip:]:
-                    below = below.setdefault(str(part), {})
-            found = self._walk(value, places)
-            if found is None:
-                return known
-            if found or complete:
-                return found
-        return self._walk(value, None) or []
-
-    def _walk(self, value: Any, places: Places | None) -> list[ValidationIssue] | None:
-        """``None``: refused, for the reasons known already."""
+    def __call__(self, value: Any) -> list[ValidationIssue]:
+        """The issues of the first refused part; ``[]`` when none is refused."""
         parts: Iterator[tuple[Any, Any, Any]] = iter(((None, self._step, value),))
         loc: list[Any] = []  # begins with the ``None`` of the value itself
-        above: list[tuple[Iterator[tuple[Any, Any, Any]], Places | None]] = []
+        above: list[Iterator[tuple[Any, Any, Any]]] = []
         while True:
             for key, step, element in parts:
-                below = places
-                if places is not None and above:
-                    below = places.get(str(key))
-                    if below is None:
-                        continue
-                if below is not None and isinstance(step, _Whole) and not step.accepts_more():
-                    # ``[key]`` can stand for the key of a dict, which says nothing about the model there.
-                    if "[key]" not in below:
-                        return None
                 try:
                     inner = step(element)
                 except _Invalid as exc:
                     return [issue.prefixed(*[*loc, key][1:]) for issue in exc.issues]
                 if inner:
-                    above.append((parts, places))
+                    above.append(parts)
                     loc.append(key)
-                    parts, places = iter(inner), below
+                    parts = iter(inner)
                     break
             else:
                 if not above:
                     return []
-                parts, places = above.pop()
+                parts = above.pop()
                 loc.pop()
 
 
@@ -174,24 +143,15 @@ class _Whole:
 
     def __init__(self, node: Node) -> None:
         self._node = node
-        self._lenient: tuple[Node, bool] | None = None
-
-    def _made(self) -> tuple[Node, bool]:
-        made = self._lenient
-        if made is None:  # few apps ever get here
-            made = self._lenient = (lenient(self._node), accepts_more(self._node))
-        return made
-
-    def accepts_more(self) -> bool:
-        """Whether Pydantic accepts values here that the native validator refuses."""
-        return self._made()[1]
+        self._lenient: Node | None = None
 
     def __call__(self, value: Any) -> Iterable[tuple[Any, Any, Any]]:
+        if self._lenient is None:  # few apps ever get here
+            self._lenient = lenient(self._node)
         try:
-            self._made()[0].validate(value)
+            self._lenient.validate(value)
         except RecursionError:
-            error = "the value is nested too deeply"
-            raise _Invalid([make_issue("value_error", ctx={"error": error})]) from None
+            raise too_deep() from None
         return ()
 
 
@@ -247,7 +207,7 @@ class _Compiler:
         return step
 
     def _tuple(self, node: TupleNode) -> Step:
-        items = [(i, self.step(item)) for i, item in enumerate(node.items) if _holds_model(item)]
+        items = [(i, self.step(item)) for i, item in enumerate(node.items) if holds_model(item)]
         whole = _Whole(node)
 
         def step(value: Any) -> Iterable[tuple[Any, Any, Any]]:
@@ -269,7 +229,7 @@ class _Compiler:
 
     def _tagged(self, node: DiscriminatedNode) -> Step:
         variants = {
-            tag: self.step(variant) if _holds_model(variant) else None
+            tag: self.step(variant) if holds_model(variant) else None
             for tag, variant in node.variants.items()
         }
         whole = _Whole(node)
@@ -290,7 +250,7 @@ class _Compiler:
         fields = [
             (i, field.wire, self.step(field.node))
             for i, field in enumerate(node.fields)
-            if _holds_model(field.node)
+            if holds_model(field.node)
         ]
         positional = isinstance(node, NamedTupleNode)
 
@@ -304,4 +264,46 @@ class _Compiler:
         return step
 
 
-__all__ = ["ModelCheck", "compile_model_check", "whole_check"]
+def unhashable_items(node: Node) -> list[str]:
+    """The names of the models that stand in a set although their instances have no hash."""
+    seen: set[int] = set()
+    found: dict[str, None] = {}
+    todo: list[tuple[Any, bool]] = [(node, False)]
+    while todo:
+        item, in_set = todo.pop()
+        if isinstance(item, RefNode):
+            todo.append((item._node(), in_set))
+        elif isinstance(item, (OptionalNode, ConstrainedNode)):
+            todo.append((item.inner, in_set))
+        elif isinstance(item, UnionNode):
+            todo.extend((member, in_set) for member in item.members)
+        elif in_set:
+            if _unhashable(item):
+                found[item.label] = None
+            todo.append((item, False))
+        elif id(item) not in seen:
+            seen.add(id(item))
+            if isinstance(item, SequenceNode):
+                todo.append((item.item, item.container in (set, frozenset)))
+            elif isinstance(item, ModelNode):
+                todo.extend((field.node, False) for field in item.fields)
+            elif isinstance(item, DictNode):
+                todo.append((item.value, False))
+            elif isinstance(item, TupleNode):
+                todo.extend((part, False) for part in item.items)
+            elif isinstance(item, DiscriminatedNode):
+                todo.extend((variant, False) for variant in item.variants.values())
+    return list(found)
+
+
+def _unhashable(node: Node) -> bool:
+    if isinstance(node, TypedDictNode):
+        return True
+    if isinstance(node, MsgspecStructNode):  # its ``__hash__`` exists, and raises
+        config = getattr(node._cls, "__struct_config__", None)
+        return config is not None and config.eq and not config.frozen
+    cls: Any = getattr(node, "model", None) or getattr(node, "cls", None)
+    return isinstance(cls, type) and cls.__hash__ is None
+
+
+__all__ = ["ModelCheck", "compile_model_check", "holds_model", "unhashable_items", "whole_check"]

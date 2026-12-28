@@ -122,7 +122,8 @@ Every validation 422 lists **all** failing parameters in
 `header` / `cookie` / `body` / `form`. Clients should read `issues`, not the
 1.x `detail.errors` strings. In 1.x the default `stdlib_models="warn"` only
 logs dataclass/TypedDict JSON/query failures; typed forms, a model that uses
-markers, and `@validation_config` are always enforced. Full guide:
+markers, `@validation_config`, and a body with a pydantic model or Struct in it
+(`Json[list[Item]]` gives `Item` instances) are always enforced. Full guide:
 `docs/guides/validation.md`.
 
 ## Auto-serialization return types

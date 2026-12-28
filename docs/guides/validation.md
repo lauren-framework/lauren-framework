@@ -112,9 +112,20 @@ policy's `json_mode`: `"lax"` (the default, like pydantic) or `"strict"`.
 | `dict[K, V]` | JSON object | — | `dict_type` |
 | dataclass / `TypedDict` / `NamedTuple` | JSON object (`NamedTuple` also an array) | query or form: one key per field | `model_type`, `missing`, `extra_forbidden` |
 | `X \| None` | `null` or `X` | an empty query value is `None` when `X` is not `str`; typed forms treat blank non-string fields as omitted (explicit defaults control the result) | as for `X` |
-| `A \| B` | exact type match first, then each member strictly, then laxly | query values: each member laxly, left to right (`int \| str` reads `"5"` as `5`) | every member's issues, under the member name |
+| `A \| B` | exact type match first, then each member strictly, then laxly; [models](#unions-of-models) by the fields they find | query values: each member laxly, left to right (`int \| str` reads `"5"` as `5`) | every member's issues, under the member name |
 | `Discriminated[A \| B, "key"]` | the tag picks the variant | — | `union_tag_not_found`, `union_tag_invalid`, then the variant's issues under the tag |
 | `Any` / `object` | anything | anything | — |
+
+### Unions of models
+
+An object for `Small | Big` goes to the member that finds the most fields in it,
+with those of nested models. Between equals, the one that converts nothing wins, then
+the first. Pydantic does the same from 2.10 on, so a body, a WebSocket payload and a
+stream item become the same model, for pydantic models, Structs and dataclasses alike.
+A member that is no model counts by order: `Item | dict` gives an `Item` if the object
+is one. Use [`Discriminated`](#supported-types-and-coercion) when a field names the type.
+
+### Other types
 
 `complex`, `pathlib` paths and `UploadFile` (in form models) are accepted too.
 Path, header and cookie values have no repeated keys, so `Path[list[int]]` and
@@ -190,6 +201,8 @@ assert profile.first_name == "Ada"
 
 * `extra="ignore"` (default) drops unknown keys, `"forbid"` reports each one
   as `extra_forbidden`. The app-wide default is `ValidationPolicy(extra=...)`.
+  A `TypedDict` without this decorator also follows pydantic's
+  `__pydantic_config__ = {"extra": ...}`, where `"allow"` keeps unknown keys.
 * `strict=True` validates every field strictly.
 * `rename="camel"` maps `snake_case` fields to `camelCase` on the wire; an
   `Alias` on a field wins.
@@ -317,17 +330,40 @@ Typed `Form[T]` scalar/list/optional/model bindings always validate under
 their compatibility contract. Pydantic models and `msgspec.Struct` types are
 validated by their own library in every mode, also inside another type
 (`Json[list[Model]]`, `Json[Model | None]`, a dataclass field): an invalid one is
-refused with the same 422 as under `"enforce"`. Under `"warn"` a valid one inside
-another type reaches the handler as sent, a `dict`; `"enforce"` makes it a model
-instance. `"legacy"` checks only a body that is itself a model.
+refused with a 422, a valid one is a model instance. The rest of such a body is
+validated and converted with it, under `"warn"` as under `"enforce"`. `"legacy"`
+checks only a body that is itself a model.
+
+Two things to check in code written for the dicts of earlier versions:
+
+* A `__post_init__` of a dataclass around the models gets instances. If it raises a
+  `TypeError`, `AttributeError` or `KeyError`, the log says so once per class.
+* A `set[Model]` needs a model with a hash (`frozen=True`). For any other, a warning at
+  startup says that every body with an item is refused: use `list[Model]`.
 
 A type that lauren cannot validate itself, such as `deque[Model]` or a generic
-dataclass `Page[Model]`, starts with the warning "is not validated natively".
-Models in it are still checked under `"warn"`, unless they are only in a
-container class lauren does not know (`MyBox[Model]`) or in a union with such a
-class (`Model | MyClass`).
+dataclass `Page[Model]`, starts with the warning "is not validated natively" and is
+not converted: the handler gets dicts. Models in it are still checked under `"warn"`,
+unless they are only in a container class lauren does not know (`MyBox[Model]`) or in
+a union with such a class (`Model | MyClass`).
 
-Structured `issues`, collect-all
+Where the default policy converts, it is as generous as pydantic with stdlib
+types, whether pydantic is installed or not. `"enforce"` keeps to the
+[native rules](#supported-types-and-coercion):
+
+| JSON value | Default policy | `"enforce"` |
+|---|---|---|
+| `1700000000` or `"1700000000"` for a `datetime`, `0` for a `date` | converted (UTC; above 2e10: milliseconds) | 422 |
+| `"2024-01-02T00:00:00"` for a `date` | converted, only at midnight | 422 |
+| `36000` for a `time` | seconds since midnight, UTC | 422 |
+| `"10:00"` for a `timedelta` | 10 hours | 422 |
+| `true` or `"1.0"` for an `int`, `true` for a `float` | `1`, `1.0` | 422 |
+| `1.0`, `"t"`, `"f"`, `"y"` or `"n"` for a `bool` | converted | 422 |
+| `true` or `"1.0"` for an `IntEnum` | the member with value 1 | 422 |
+
+This is about bodies with a pydantic model or `msgspec.Struct` in their type, and
+about WebSocket payloads and stream items. In JSON bodies of stdlib types only, the
+default policy converts nothing inside. Structured `issues`, collect-all
 and WebSocket/HTTP parity also
 apply in every mode, because they only change requests that already fail.
 Under `"warn"`, `__post_init__` of a dataclass body may run twice per request
@@ -348,11 +384,8 @@ Typed [state keys](typed-metadata-and-state.md#state-keys) behave like
 A `@on_message` handler with `body: Json[T]` and a `Stream[T]` parameter use
 the same compiled validator as an HTTP body of type `T`, so one payload gives
 the same issues on every transport, with or without pydantic installed. Under
-`"warn"`, pydantic converts or refuses these payloads. Without it, and for
-`Discriminated[A | B, "key"]`, the native
-validator refuses the invalid ones, and valid ones arrive as sent: nested objects
-are dicts, dates are strings. `"enforce"` converts them in both cases. Under
-`"legacy"` without pydantic, hardly anything is checked. A bad
+`"warn"`, pydantic converts or refuses these payloads; without it, and for
+`Discriminated[A | B, "key"]`, the native validator does. Under `"legacy"` without pydantic, hardly anything is checked. A bad
 frame answers with an error frame whose `detail` is
 `{"event", "issues", "errors"}` (locations rooted at `["frame", "data"]`);
 a bad stream item raises a 422 before the first byte is sent, or a trailing

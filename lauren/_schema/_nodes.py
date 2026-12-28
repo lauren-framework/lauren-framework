@@ -26,7 +26,10 @@ import math
 import pathlib
 import re
 import uuid
-from collections.abc import Mapping
+import logging
+import weakref
+from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
@@ -1076,16 +1079,111 @@ class OptionalNode(Node):
         return f"{self.inner.label} | None"
 
 
+class Weight:
+    """What speaks for one member of a union: how many fields it found in the value, and how exactly it took them.
+
+    Models of a library validate themselves. They are only noted here, as asking costs time and is needed for equal
+    candidates only.
+    """
+
+    __slots__ = ("level", "fields", "uncounted", "unjudged")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        #: 3: the type of the value itself, 2: taken without conversion, 1: converted.
+        self.level = 2
+        #: ``None``: nothing with fields was met, which is not the same as none of them being set.
+        self.fields: int | None = None
+        #: Library models: node, value and, where the fields are still to be counted, result.
+        self.uncounted: list[tuple[Any, Any, Any]] = []
+        self.unjudged: list[tuple[Any, Any]] = []
+
+    def note(self, node: Any, value: Any, result: Any) -> None:
+        self.uncounted.append((node, value, result))
+        self.unjudged.append((node, value))
+
+    def add(self, fields: int | None) -> None:
+        if fields is not None:
+            self.fields = (self.fields or 0) + fields
+
+    def count(self) -> int | None:
+        parts, self.uncounted = self.uncounted, []
+        for node, value, result in parts:
+            self.add(node.fields_set(value, result))
+        return self.fields
+
+    def exactness(self) -> int:
+        parts, self.unjudged = self.unjudged, []
+        if self.level > 1 and not all(node.exact(value) for node, value in parts):
+            self.level = 1
+        return self.level
+
+    def beats(self, other: Weight) -> bool:
+        mine, theirs = self.count(), other.count()
+        if mine != theirs and mine is not None and theirs is not None:
+            return mine > theirs
+        return self.exactness() > other.exactness()
+
+
+#: Set while a union weighs a member; every model in it reports here.
+WEIGHT: ContextVar[Weight | None] = ContextVar("lauren_union_weight", default=None)
+#: Set while a value is only checked and the result is thrown away.
+SHADOW: ContextVar[bool] = ContextVar("lauren_shadow_validation", default=False)
+
+
+def _parts(node: Any) -> Iterable[Any]:
+    """The nodes right below ``node``."""
+    if isinstance(node, RefNode):
+        return (node._node(),)
+    if isinstance(node, (OptionalNode, ConstrainedNode)):
+        return (node.inner,)
+    if isinstance(node, SequenceNode):
+        return (node.item,)
+    if isinstance(node, TupleNode):
+        return node.items
+    if isinstance(node, DictNode):
+        return (node.value,)
+    if isinstance(node, UnionNode):
+        return node.members
+    if isinstance(node, DiscriminatedNode):
+        return node.variants.values()
+    if isinstance(node, ModelNode):
+        return [field.node for field in node.fields]
+    return ()
+
+
+def _below(node: Node) -> Iterable[Node]:
+    """``node`` and every node in it, each once."""
+    seen: set[int] = set()
+    todo = [node]
+    while todo:
+        item = todo.pop()
+        if id(item) not in seen:
+            seen.add(id(item))
+            yield item
+            todo.extend(_parts(item))
+
+
+def weighs_models(node: Node) -> bool:
+    """Whether a union in ``node`` has a member with fields."""
+    return any(isinstance(item, UnionNode) and item.has_fields() for item in _below(node))
+
+
 class UnionNode(Node):
     """``A | B``.
 
     JSON values use *smart* matching: an exact type match first, then the
     members strictly left to right, then (lax mode) laxly left to right.
+    An object or array for a union with a model in it goes to the member that
+    finds the most fields in it, as in Pydantic; exactness and then the order
+    decide between equals.
     String sources (path, query, header, cookie, form) try the members laxly
     left to right, so ``int | str`` reads ``"5"`` as ``5``.
     """
 
-    __slots__ = ("members", "strict_members", "left_to_right", "strict")
+    __slots__ = ("members", "strict_members", "left_to_right", "strict", "native", "_has_fields")
     KIND = "union"
 
     def __init__(
@@ -1096,16 +1194,28 @@ class UnionNode(Node):
         self.strict_members = tuple(strict_members)
         self.left_to_right = left_to_right
         self.strict = strict
+        #: The scalar members before :func:`lauren._schema._lenient.lenient` made them accept more.
+        self.native: tuple[Node, ...] = ()
+        self._has_fields: bool | None = None  # members can be incomplete until startup has finished
         self.explicit = any(m.explicit for m in members)
         exact: tuple[type, ...] = ()
         for m in members:
             exact += m.exact_types
         self.exact_types = exact
 
+    def has_fields(self) -> bool:
+        if self._has_fields is None:
+            self._has_fields = any(
+                item.KIND in ("model", "pydantic") for m in self.members for item in _below(m)
+            )
+        return self._has_fields
+
     def validate(self, value: Any) -> Any:
         if self.left_to_right:
             return self._first_success(self.members, value)
         vtype = type(value)
+        if (vtype is dict or vtype is list) and self.has_fields():
+            return self._heaviest(value)
         for member, strict_member in zip(self.members, self.strict_members):
             if vtype in member.exact_types:
                 try:
@@ -1114,12 +1224,52 @@ class UnionNode(Node):
                     break
         if self.strict:
             return self._first_success(self.strict_members, value)
-        for strict_member in self.strict_members:
+        for candidate in (*self.strict_members, *self.native):
             try:
-                return strict_member.validate(value)
+                return candidate.validate(value)
             except _Invalid:
                 continue
         return self._first_success(self.members, value)
+
+    def _heaviest(self, value: Any) -> Any:
+        best: tuple[Weight, Any] | None = None
+        issues: list[ValidationIssue] = []
+        for member, strict_member in zip(self.members, self.strict_members):
+            weight = Weight()
+            token = WEIGHT.set(weight)
+            try:
+                result = self._weigh(member, strict_member, value, weight)
+            except _Invalid as exc:
+                label = member.label
+                issues.extend(issue.prefixed(label) for issue in exc.issues)
+                continue
+            finally:
+                WEIGHT.reset(token)
+            if best is None or weight.beats(best[0]):
+                best = weight, result
+        if best is None:
+            raise _Invalid(issues)
+        outer = WEIGHT.get()
+        if outer is not None:
+            outer.add(best[0].fields)
+            outer.uncounted += best[0].uncounted
+            outer.unjudged += best[0].unjudged
+            if best[0].level < 2:
+                outer.level = 1
+        return best[1]
+
+    def _weigh(self, member: Node, strict_member: Node, value: Any, weight: Weight) -> Any:
+        # An object is as exact for a model as for a ``dict``.
+        if type(value) is list and list in member.exact_types:
+            weight.level = 3
+        try:
+            return strict_member.validate(value)
+        except _Invalid:
+            if self.strict:
+                raise
+        weight.reset()
+        weight.level = 1
+        return member.validate(value)
 
     def _first_success(self, members: tuple[Node, ...], value: Any) -> Any:
         issues: list[ValidationIssue] = []
@@ -1280,6 +1430,9 @@ class ModelNode(Node):
                 issues.extend(issue.prefixed(wire) for issue in exc.issues)
                 if len(issues) >= self.limit:
                     raise _Invalid(issues) from None
+        weight = WEIGHT.get()
+        if weight is not None:
+            weight.add(len(kwargs))
         if self.forbid:
             for key in value:
                 if key not in self._known:
@@ -1345,6 +1498,34 @@ def _constructor_error(exc: BaseException) -> _Invalid:
     return invalid("value_error", MISSING, {"error": str(exc) or type(exc).__name__})
 
 
+#: Dataclasses whose ``__post_init__`` was reported.
+_REPORTED: weakref.WeakSet[type] = weakref.WeakSet()
+
+
+def _report_post_init(cls: type, exc: BaseException) -> None:
+    """Log once per class that its ``__post_init__`` failed as code written for other values does.
+
+    Without the message of ``exc``, which can contain what the client sent.
+    """
+    if not isinstance(exc, (TypeError, AttributeError, KeyError)) or cls in _REPORTED or SHADOW.get():
+        return
+    trace = exc.__traceback__
+    inside, line = False, 0
+    while trace is not None:
+        if trace.tb_frame.f_code.co_name == "__post_init__":
+            inside, line = True, trace.tb_lineno
+        trace = trace.tb_next
+    if inside:
+        _REPORTED.add(cls)
+        logging.getLogger("lauren").error(
+            "%s.__post_init__ raised %s in line %d. Its fields hold what their annotations say: a list[Item] has "
+            "instances of Item, not dicts. This is logged once per class",
+            cls.__qualname__,
+            type(exc).__name__,
+            line,
+        )
+
+
 def _is_json_literal(value: Any) -> bool:
     return value is None or isinstance(value, (str, bool, int, float))
 
@@ -1366,14 +1547,26 @@ class DataclassNode(ModelNode):
         except ValidationFailed as exc:
             raise _Invalid(list(exc.issues)) from None
         except (ValueError, TypeError, AssertionError) as exc:
+            _report_post_init(cls, exc)
             raise _constructor_error(exc) from None
+        except (AttributeError, KeyError) as exc:
+            _report_post_init(cls, exc)
+            raise
 
 
 class TypedDictNode(ModelNode):
-    __slots__ = ()
+    __slots__ = ("keep",)
+
+    def __init__(self, cls: type, fields: list[Field], *, forbid: bool, limit: int, keep: bool = False):
+        super().__init__(cls, fields, forbid=forbid, limit=limit)
+        #: Undeclared keys stay in the result.
+        self.keep = keep
 
     def validate(self, value: Any) -> Any:
-        return self._collect(value)
+        known = self._collect(value)
+        if self.keep:
+            known.update((key, item) for key, item in value.items() if key not in self._known)
+        return known
 
     def is_instance(self, value: Any) -> bool:
         return isinstance(value, Mapping)
@@ -1419,6 +1612,7 @@ __all__ = [
     "LengthCheck",
     "LiteralNode",
     "ModelNode",
+    "SHADOW",
     "MultipleOfCheck",
     "NamedTupleNode",
     "Node",
@@ -1435,5 +1629,7 @@ __all__ = [
     "TypedDictNode",
     "UUIDNode",
     "UnionNode",
+    "WEIGHT",
     "to_builtins",
+    "weighs_models",
 ]

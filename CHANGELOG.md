@@ -81,6 +81,37 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `session["cart"].append(x)`. Call the new `session.mark_modified()` afterwards to save it. Other stores
   never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
   even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- **Handlers get model instances where they got dicts.** Under the default `ValidationPolicy(stdlib_models="warn")`, a
+  JSON body with a Pydantic model or `msgspec.Struct` inside another type (`Json[list[Item]]`, `Json[Item | None]`,
+  `dict[str, Item]`, a union, a tuple, a field of a dataclass or `TypedDict`) is now converted to what the annotation
+  says, like `Json[Item]`. WebSocket payloads and `Stream[T]` items are converted too when Pydantic is not installed, and
+  always for `Discriminated[A | B, "key"]`; other types already were with Pydantic. How to adapt:
+    - `item["text"]` becomes `item.text`, `item.get("n")` becomes `item.n` (defaults are filled in), and
+      `Item(**item)` becomes `item`.
+    - A dataclass around the models gets instances too, so a `__post_init__` that builds them from dicts now fails, with
+      a `422` or `500` for every request. An error in the log names the class. Before:
+      `self.items = [Item(**i) for i in self.items]`. After: remove the line. For code that must run with both versions:
+      `self.items = [i if isinstance(i, Item) else Item(**i) for i in self.items]`.
+    - A `TypedDict` is still a dict, with converted values. Keys it does not declare are dropped, as Pydantic does; give
+      the class `__pydantic_config__ = {"extra": "allow"}` to keep them (`"forbid"` refuses them).
+    - `Json[set[Item]]` gave the handler a list. Now it needs an `Item` with a hash (`frozen=True`): others cannot be in a
+      set, so every body with an item is a `422`, and a warning at startup says so. Use `list[Item]`.
+    - A union gives the member that finds the most fields in the value (see below). `Json[Item | dict]` gives an `Item`
+      when the value is one.
+    - A handler that needs the dict calls `item.model_dump()`, `msgspec.to_builtins(item)` or `dataclasses.asdict(item)`.
+    - Fields arrive in their declared type: a `date` field is a `datetime.date`, not a string.
+    - Values that only Pydantic accepts are converted by its rules: a Unix timestamp becomes a `datetime`, `true` an `int`
+      (table in `docs/guides/validation.md`). `stdlib_models="enforce"` still refuses them.
+    - The whole body is validated: a wrong value beside the model (`{"item": {...}, "count": "x"}` with `count: int`)
+      is a `422`. Before, it was logged.
+    - Until a handler is adapted, `body: Json[list[dict]]` gives it unvalidated dicts. `stdlib_models="legacy"` turns the
+      conversion off for the whole app, and with it all validation of such types.
+    - A body nested so deeply that Python cannot convert it (from about 200 levels on) is a `422`.
+    - JSON bodies without any Pydantic model or Struct in their type stay as they are until 2.0. So do types that start
+      with the warning "is not validated natively", such as `deque[Item]`: there, handlers still get dicts.
+- A union of models or dataclasses (`Small | Big`) gives the member that finds the most fields in the value, nested ones
+  included, and the first of several equally good ones, as Pydantic does. This also applies to
+  `stdlib_models="enforce"`, which took the first member that accepted the value and dropped the other fields.
 
 ### Fixed
 

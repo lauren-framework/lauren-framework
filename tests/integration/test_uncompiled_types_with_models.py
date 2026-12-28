@@ -188,9 +188,12 @@ def test_a_very_deep_body_is_judged_as_a_flat_one(model: Any, monkeypatch: pytes
     monkeypatch.setitem(globals(), "_Item", model)
     good, bad = json.dumps({"item": GOOD}), json.dumps({"item": BAD})
     for levels in (10, 200, 260, 330, 400):
-        assert _status(Tree, _deep(levels, good)) == 200, levels
-        assert _status(Tree, _deep(levels, bad)) == 422, levels
+        # Nothing is converted here, so the depth does not matter.
+        assert _status(collections.deque[Tree], f"[{_deep(levels, good)}]") == 200, levels
         assert _status(collections.deque[Tree], f"[{_deep(levels, bad)}]") == 422, levels
+        assert _status(Tree, _deep(levels, bad)) == 422, levels
+    assert _status(Tree, _deep(200, good)) == 200
+    assert _status(Tree, _deep(400, good)) == 422  # too deep to convert, but no server error
 
 
 def test_a_body_too_deep_for_a_union_is_refused(model: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
@@ -214,7 +217,7 @@ def test_more_values_that_pydantic_accepts(transport: Any, monkeypatch: pytest.M
         (dt.timedelta, "-P1Y2M3DT4H"),
         (dt.timedelta, "P1MT"),
     ):
-        assert transport(tp, sent)[0] == sent
+        assert type(transport(tp, sent)[0]) is tp
     for tp, wrong in ((dt.timedelta, float("nan")), (dt.timedelta, "P"), (dt.time, "z"), (dt.date, "t")):
         assert transport(tp, wrong)[0] == REFUSED, (tp, wrong)
 
@@ -243,15 +246,16 @@ def test_a_dataclass_beside_an_unknown_type_is_not_constructed(
 
 
 def test_a_wrong_key_does_not_condemn_the_model_beside_it(model: Any) -> None:  # noqa: F811
-    assert _body(dict[int, model], {"x": GOOD, "1": GOOD})[0] == {"x": GOOD, "1": GOOD}
-    assert _body(dict[int, model], {"x": BAD})[0] == REFUSED
+    tp = collections.OrderedDict[int, model]
+    assert _body(tp, {"x": GOOD, "1": GOOD})[0] == {"x": GOOD, "1": GOOD}
+    assert _body(tp, {"x": BAD})[0] == REFUSED
 
 
 def test_a_late_invalid_model_is_found_among_many_wrong_values(model: Any) -> None:  # noqa: F811
     pair = tuple[int, model]
     wrong = [["x", GOOD]] * 300
-    assert _body(list[pair], wrong)[0] != REFUSED
-    assert _body(list[pair], [*wrong, [1, BAD]])[0] == REFUSED
+    assert _body(collections.deque[pair], wrong)[0] != REFUSED
+    assert _body(collections.deque[pair], [*wrong, [1, BAD]])[0] == REFUSED
 
 
 def test_type_variables_of_base_classes_are_kept_apart(model: Any) -> None:  # noqa: F811

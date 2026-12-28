@@ -1246,7 +1246,11 @@ values raise `StartupError(reason="invalid_validation_policy")`.
 | `"enforce"` (2.0 default) | native results (real nested instances, `UUID` path params, `?on=maybe` → 422, `?n=` → `None` for `int \| None`) and 422s |
 
 Pydantic and msgspec types, typed `Form[T]` bindings, and any type using
-validation markers / `@validation_config` are validated in every mode. Under
+validation markers / `@validation_config` are validated in every mode. Under `"warn"` a JSON
+body with a pydantic model or Struct anywhere in its type (`Json[list[Item]]`, a dataclass
+field) is converted as a whole: handlers and `__post_init__` get instances, not dicts, and
+`set[Item]` needs a frozen model. An object for `A | B` becomes the member that finds the
+most fields in it, then the first. Undeclared `TypedDict` keys are dropped. Under
 `"warn"` a dataclass JSON body's `__post_init__` may run twice per request.
 
 `missing_state` covers the legacy name-based `State` extractor

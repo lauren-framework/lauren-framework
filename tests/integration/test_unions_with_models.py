@@ -76,10 +76,36 @@ def test_a_value_of_another_member_is_accepted(transport: Any, member: Any, sent
         assert transport(tp, value)[0] != REFUSED, (tp, value)
 
 
-@pytest.mark.parametrize(("member", "sent"), LENIENT, ids=str)
-def test_a_body_with_such_a_value_is_not_converted(member: Any, sent: Any, model: Any) -> None:
-    result = _body(Union[model, member], sent)[0]
-    assert result == sent and type(result) is type(sent)
+UTC = dt.timezone.utc
+CONVERTED = [
+    dt.datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC),
+    dt.datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC),
+    dt.date(1970, 1, 1),
+    dt.date(2024, 1, 2),
+    dt.time(10, tzinfo=UTC),
+    dt.timedelta(hours=10),
+    1,
+    1,
+    1.0,
+    True,
+    True,
+    Level.LOW,
+    Level.LOW,
+]
+
+
+@TRANSPORTS
+@pytest.mark.parametrize(("case", "expected"), zip(LENIENT, CONVERTED, strict=True), ids=str)
+def test_such_a_value_is_converted(transport: Any, case: Any, expected: Any, model: Any) -> None:
+    member, sent = case
+    result = transport(list[Union[model, member]], [sent, GOOD])[0]
+    assert result[0] == expected and type(result[0]) is type(expected)
+    assert type(result[1]) is model
+
+
+def test_enforce_keeps_the_native_rules(model: Any) -> None:
+    assert _body(Union[model, dt.datetime], 1700000000, "enforce")[0] == REFUSED
+    assert _body(list[Union[model, bool]], ["t"], "enforce")[0] == REFUSED
 
 
 @TRANSPORTS
@@ -176,9 +202,9 @@ def test_without_pydantic_items_are_refused_by_the_same_rules(
 ) -> None:
     monkeypatch.setitem(sys.modules, "pydantic", None)
     monkeypatch.setattr(lauren.streaming, "_PYDANTIC_AVAILABLE", False)
-    for member, sent in LENIENT:
-        assert transport(member, sent)[0] == sent
-        assert transport(list[member], [sent])[0] == [sent]
+    for (member, sent), expected in zip(LENIENT, CONVERTED, strict=True):
+        assert transport(member, sent)[0] == expected
+        assert transport(list[member], [sent])[0] == [expected]
     assert transport(list[dt.date], ["x"])[0] == REFUSED
     assert transport(dt.date, 1)[0] == REFUSED  # not midnight
     assert transport(int, "1.5")[0] == REFUSED

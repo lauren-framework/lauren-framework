@@ -16,11 +16,12 @@ Unrecognised msgspec messages become ``value_error`` issues that keep the origin
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from itertools import zip_longest
+from typing import Any, Union
 
 from .._json_rules import JsonRulesError, from_json, has_strict_part, is_strict_model, validate_decoded
 from ._issues import MISSING, ValidationIssue, _Invalid, jsonable
-from ._nodes import Field, Node
+from ._nodes import WEIGHT, Field, Node
 
 # ---------------------------------------------------------------------------
 # pydantic
@@ -50,10 +51,64 @@ def translate_pydantic(exc: Any) -> list[ValidationIssue]:
     return issues
 
 
+def _exact(node: Any, tp: Any, value: Any) -> bool:
+    """Whether Pydantic takes ``value`` as ``tp`` without converting a part of it.
+
+    There is no direct way to ask. In a union it prefers a ``dict`` or ``list`` to a model it had to convert for.
+    """
+    token = WEIGHT.set(None)
+    try:
+        if node._exactly is None:
+            node._exactly = PydanticAdapterNode(Union[tp, dict, list])
+        return type(node._exactly.validate(value)) not in (dict, list)
+    except Exception:  # noqa: BLE001 - ``tp`` itself has accepted the value
+        return True
+    finally:
+        WEIGHT.reset(token)
+
+
+def _fields_set(value: Any, result: Any) -> int | None:
+    """How many fields of the models in ``result`` were in ``value``; ``None`` when there is no model."""
+    kind = type(result)
+    given: Any = value if isinstance(value, Mapping) else {}
+    parts: list[tuple[Any, Any]]
+    own: int | None
+    if hasattr(kind, "__pydantic_fields_set__"):
+        names = result.model_fields_set
+        if getattr(kind, "__pydantic_root_model__", False):
+            own, parts = None, [(value, result.root)]
+        else:
+            declared = [(name, kind.model_fields[name]) for name in names if name in kind.model_fields]
+            own, parts = len(declared), []  # like Pydantic, without the surplus keys of ``extra="allow"``
+            for name, field in declared:
+                parts.append((given.get(field.alias or name, given.get(name)), getattr(result, name, None)))
+    elif hasattr(kind, "__struct_fields__"):
+        names = list(zip(kind.__struct_encode_fields__, kind.__struct_fields__))
+        if isinstance(value, (list, tuple)):  # ``array_like=True``
+            given = dict(zip(kind.__struct_encode_fields__, value))
+        parts = [(given[wire], getattr(result, name)) for wire, name in names if wire in given]
+        own = len(parts)
+    elif hasattr(kind, "__dataclass_fields__"):
+        parts = [(given[n], getattr(result, n, None)) for n in kind.__dataclass_fields__ if n in given]
+        own = len(parts)
+    elif isinstance(result, dict):
+        own, parts = None, [(given.get(key), item) for key, item in result.items()]
+    elif isinstance(result, (list, tuple)):
+        rest = value if isinstance(value, (list, tuple)) else ()
+        own, parts = None, list(zip_longest(rest, result))
+    else:
+        return None
+    for given_part, part in parts:
+        count = _fields_set(given_part, part)
+        if count is not None:
+            own = (own or 0) + count
+    return own
+
+
 class PydanticModelNode(Node):
     """A pydantic ``BaseModel``: ``model_validate`` / ``model_dump(mode="json")``."""
 
-    __slots__ = ("model", "strict", "_error")
+    __slots__ = ("model", "strict", "_error", "_exactly")
     KIND = "model"
 
     def __init__(self, model: type) -> None:
@@ -64,6 +119,7 @@ class PydanticModelNode(Node):
         #: Has a strict part, so JSON values need the JSON rules (:mod:`lauren._json_rules`).
         self.strict = is_strict_model(model)
         self._error = pydantic.ValidationError
+        self._exactly: PydanticAdapterNode | None = None  # made when two members of a union are equally good
         self.exact_types = (model,)
 
     def validate(self, value: Any) -> Any:
@@ -71,14 +127,25 @@ class PydanticModelNode(Node):
             return value
         try:
             if self.strict and from_json.get():
-                return validate_decoded(
+                result = validate_decoded(
                     value,
                     self.model.model_validate,  # type: ignore[attr-defined]
                     self.model.model_validate_json,  # type: ignore[attr-defined]
                 )
-            return self.model.model_validate(value)  # type: ignore[attr-defined]
+            else:
+                result = self.model.model_validate(value)  # type: ignore[attr-defined]
         except (self._error, JsonRulesError) as exc:
             raise _Invalid(translate_pydantic(exc)) from None
+        weight = WEIGHT.get()
+        if weight is not None:
+            weight.note(self, value, result)
+        return result
+
+    def fields_set(self, value: Any, result: Any) -> int | None:
+        return _fields_set(value, result)
+
+    def exact(self, value: Any) -> bool:
+        return _exact(self, self.model, value)
 
     def validate_json(self, body: bytes) -> Any:
         """Parse and validate a JSON body in one pass (``model_validate_json``)."""
@@ -118,7 +185,7 @@ class PydanticModelNode(Node):
 class PydanticAdapterNode(Node):
     """Anything pydantic owns that is not a model (tagged unions, pydantic dataclasses)."""
 
-    __slots__ = ("annotation", "strict", "_adapter", "_error", "_cls")
+    __slots__ = ("annotation", "strict", "_adapter", "_error", "_cls", "_exactly")
     KIND = "pydantic"
 
     def __init__(self, annotation: Any) -> None:
@@ -129,6 +196,7 @@ class PydanticAdapterNode(Node):
         self._adapter: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(annotation)
         self.strict = has_strict_part(self._adapter.core_schema)
         self._error = pydantic.ValidationError
+        self._exactly: PydanticAdapterNode | None = None  # made when two members of a union are equally good
         self._cls = annotation if isinstance(annotation, type) else None
         if self._cls is not None:
             self.exact_types = (self._cls,)
@@ -136,10 +204,21 @@ class PydanticAdapterNode(Node):
     def validate(self, value: Any) -> Any:
         try:
             if self.strict and from_json.get():
-                return validate_decoded(value, self._adapter.validate_python, self._adapter.validate_json)
-            return self._adapter.validate_python(value)
+                result = validate_decoded(value, self._adapter.validate_python, self._adapter.validate_json)
+            else:
+                result = self._adapter.validate_python(value)
         except (self._error, JsonRulesError) as exc:
             raise _Invalid(translate_pydantic(exc)) from None
+        weight = WEIGHT.get()
+        if weight is not None:
+            weight.note(self, value, result)
+        return result
+
+    def fields_set(self, value: Any, result: Any) -> int | None:
+        return _fields_set(value, result)
+
+    def exact(self, value: Any) -> bool:
+        return _exact(self, self.annotation, value)
 
     def validate_json(self, body: bytes) -> Any:
         """Parse and validate a JSON body in one pass (``TypeAdapter.validate_json``)."""
@@ -344,9 +423,19 @@ class MsgspecStructNode(Node):
             return value
         msgspec = self._msgspec
         try:
-            return msgspec.convert(value, type=self.struct, strict=self.strict, dec_hook=_upload_dec_hook)
+            result = msgspec.convert(value, type=self.struct, strict=self.strict, dec_hook=_upload_dec_hook)
         except msgspec.ValidationError as exc:
             raise _Invalid(self._translate(str(exc)), str(exc)) from None
+        weight = WEIGHT.get()
+        if weight is not None:
+            weight.note(self, value, result)
+        return result
+
+    def fields_set(self, value: Any, result: Any) -> int | None:
+        return _fields_set(value, result)
+
+    def exact(self, value: Any) -> bool:
+        return self.strict
 
     def decode_json(self, body: bytes) -> Any:
         """Decode and validate a JSON body in one pass (``msgspec.json.decode``)."""
