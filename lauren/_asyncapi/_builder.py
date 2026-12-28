@@ -381,8 +381,6 @@ class _AsyncAPIBuilder:
                 }
                 if marked.summary:
                     message["summary"] = operation["summary"] = marked.summary
-                if meta.tags:
-                    operation["tags"] = _tags(meta.tags)
                 security = self._security(connection_guards)
                 if security:
                     operation["security"] = security

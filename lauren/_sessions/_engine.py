@@ -555,9 +555,8 @@ class _SessionEngine:
         cookie: str | None = None
         if not emptied and (session.is_modified or (self.rolling and not session.is_new)):
             # Before the token ends: data that does not fit must not cost the old session.
-            if session or self.rolling:
-                iat = await self._start_time(session, inbound)
-                cookie = self._revocable_cookie({"d": session.as_dict(), "t": iat, "j": jti}, inbound)
+            iat = await self._start_time(session, inbound)
+            cookie = self._revocable_cookie({"d": session.as_dict(), "t": iat, "j": jti}, inbound)
         if rotate:
             if original is not None:
                 separate = left or self._signed_in(session, inbound)

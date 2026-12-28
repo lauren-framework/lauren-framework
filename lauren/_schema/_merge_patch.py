@@ -565,8 +565,6 @@ def _pydantic_alias(annotation: Any) -> str | None:
     base, metadata = split_annotated(annotation)
     if is_typed_dict_qualifier(get_origin(base)):
         return _pydantic_alias(get_args(base)[0])
-    if is_typed_dict_qualifier(get_origin(annotation)):
-        return _pydantic_alias(get_args(annotation)[0])
     for item in metadata:
         alias = getattr(item, "validation_alias", None) or getattr(item, "alias", None)
         if isinstance(alias, str):

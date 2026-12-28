@@ -30,12 +30,6 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 retried `@idempotent` logout always deletes the cookie, and a session whose logout met a failing store is refused
 everywhere. Turn on `SocketIORecovery(store=...)` only after that.
 
-### Security
-
-- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
-  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
-  `dotfiles="allow"`. You are affected only if your directory contains such a link.
-
 ### Added
 
 - Signed webhooks (`lauren.webhooks`): `@use_guards(webhook_guard(secret=...))` checks the signature of a request
@@ -254,6 +248,16 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   reported as an internal `TypeError`. It is now a `response_validation_error` with the place in the log, like for other
   models. In a union, a member that takes the value is used, such as the list in `A | B | list[int]`. Responses with
   `Discriminated` unions of `TypedDict`s always failed with a 500; they now work.
+- **A client that reads slowly could lose its connection.** `send_timeout` (1.16.4) is for clients that take nothing, but
+  lauren saw progress only when the system took more data from the server, and with large buffers that is once per
+  megabyte or more. A client on a very slow connection, or any slow client if you set a short `send_timeout`, was then
+  cut off while it was reading. With uvicorn on Linux every byte that arrives counts now.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ## [1.16.5] - 2026-12-28
 
