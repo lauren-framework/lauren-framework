@@ -384,9 +384,14 @@ class _Resolver:
     def _walk_generic(self, ann: Any, depth: int) -> Any:
         origin = get_origin(ann)
         args = get_args(ann)
-        if not args:
+        if not args or origin is typing.Literal:
+            # The strings of a ``Literal`` are values, not names.
             return ann
-        new_args = tuple(self.resolve(a, depth) for a in args)
+        if _is_annotated(ann):
+            # Metadata is kept as it is: a string there is no name either.
+            new_args = (self.resolve(args[0], depth), *args[1:])
+        else:
+            new_args = tuple(self.resolve(a, depth) for a in args)
         if new_args == args:
             return ann
         return _rebuild_generic(ann, origin, new_args)
@@ -530,9 +535,69 @@ def resolve_type_hints(
     return resolved
 
 
+def _source_annotations(cls: type) -> dict[str, Any]:
+    """The annotations in ``cls`` itself. As text if reading them would evaluate them."""
+    if sys.version_info >= (3, 14) and getattr(cls, "__annotate__", None) is not None:
+        # One name that does not exist yet would make reading ``__annotations__`` fail.
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.STRING)
+    return getattr(cls, "__annotations__", None) or {}
+
+
+def _definition_names(cls: type) -> dict[str, Any]:
+    """The names an annotation in ``cls`` can use besides the globals of its module."""
+    names: dict[str, Any] = {}
+    # Since Python 3.14 a class in a function keeps the local names that its annotations use.
+    annotate = getattr(cls, "__annotate__", None)
+    code = getattr(annotate, "__code__", None)
+    for name, cell in zip(getattr(code, "co_freevars", ()), getattr(annotate, "__closure__", None) or ()):
+        try:
+            names[name] = cell.cell_contents
+        except ValueError:  # the name gets its value later
+            pass
+    names.update(vars(cls))
+    return names
+
+
+def resolve_class_annotation(cls: type, name: str) -> Any:
+    """The type of the field ``name`` of ``cls``, or ``None`` if the class does not annotate it.
+
+    Unlike :func:`resolve_type_hints`, it evaluates no other annotation of the class. So it
+    works while a type that the other fields refer to is still being built.
+    ``Annotated`` and the qualifiers of a ``TypedDict`` are removed.
+    """
+    for base in cls.__mro__:
+        ann = _source_annotations(base).get(name)
+        if ann is not None:
+            break
+    else:
+        return None
+    if isinstance(ann, str):
+        # A TypedDict repeats the fields of its bases, which can be in another module.
+        for parent in getattr(base, "__orig_bases__", ()):
+            parent = get_origin(parent) or parent
+            if hasattr(parent, "__total__") and _source_annotations(parent).get(name) == ann:
+                return resolve_class_annotation(parent, name)
+    ns = _build_namespace(base, extra_globals=None, extra_localns=_definition_names(base))
+    module = sys.modules.get(getattr(ann, "__forward_module__", None) or "")
+    if module is not None:
+        ns.update(vars(module))
+    resolved = _Resolver(ns, ResolutionStrategy.LENIENT, max_depth=16).resolve(ann)
+    if isinstance(resolved, ForwardRef) and getattr(base, "__annotate__", None) is not None:
+        # The source text was not enough, as for a class made by a function.
+        resolved = resolve_type_hints(cls).get(name)
+    from . import is_typed_dict_qualifier
+
+    while _is_annotated(resolved) or is_typed_dict_qualifier(get_origin(resolved)):
+        resolved = get_args(resolved)[0]
+    return resolved
+
+
 __all__ = [
     "ForwardRefError",
     "ResolutionStrategy",
+    "resolve_class_annotation",
     "resolve_forwardref",
     "resolve_type_hints",
 ]

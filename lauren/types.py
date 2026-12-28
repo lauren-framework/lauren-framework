@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import functools
 import json as jsonlib
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
@@ -2147,9 +2148,18 @@ class _DiscriminatedMeta(type):
         return _build_discriminated_annotation(union_type, key)
 
 
+#: ``active`` while this thread looks up the tag of a class.
+_tag_lookup = threading.local()
+
+
 def _build_discriminated_annotation(union_type: Any, key: str) -> Any:
     """Construct Annotated[union_type, _DiscriminatorMarker(key, mapping)]."""
     from ._discriminated import _DiscriminatorMarker  # noqa: PLC0415
+
+    if getattr(_tag_lookup, "active", False):
+        # Python 3.14 evaluates all annotations of a class to read one, even as text. If a field spells out the
+        # union of its own class, that would never end. The lookup does not use what this returns.
+        raise TypeError("A Discriminated union cannot be built while the tag of a class is looked up.")
 
     variants: list[type] = []
     origin = get_origin(union_type)
@@ -2174,6 +2184,9 @@ def _build_discriminated_annotation(union_type: Any, key: str) -> Any:
 
     mapping: dict[str, type] = {}
     for variant in variants:
+        if not isinstance(variant, type) and get_origin(variant) is None:
+            # Such as the placeholder of Python 3.14 for a class that is not defined yet.
+            raise TypeError(f"Discriminated[..., '{key}']: variant {variant!r} is not a class.")
         tag = _extract_discriminator_tag(variant, key)
         if tag is None:
             raise TypeError(
@@ -2207,13 +2220,16 @@ def _extract_discriminator_tag(variant: type, key: str) -> str | None:
         if tag_field == key and tag is not None:
             return str(tag)
 
-    from ._typing import resolve_type_hints  # noqa: PLC0415
+    from ._typing import resolve_class_annotation  # noqa: PLC0415
 
+    _tag_lookup.active = True
     try:
-        hints = resolve_type_hints(variant, include_extras=False)
+        # Only this annotation: in a recursive union the others name the union, which does not exist yet.
+        ann = resolve_class_annotation(variant, key)
     except Exception:
-        hints = {}
-    ann = hints.get(key)
+        ann = None
+    finally:
+        _tag_lookup.active = False
     if ann is not None and get_origin(ann) is _typing.Literal:
         args = get_args(ann)
         if args:

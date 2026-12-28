@@ -252,6 +252,12 @@ everywhere. Turn on `SocketIORecovery(store=...)` only after that.
   lauren saw progress only when the system took more data from the server, and with large buffers that is once per
   megabyte or more. A client on a very slow connection, or any slow client if you set a short `send_timeout`, was then
   cut off while it was reading. With uvicorn on Linux every byte that arrives counts now.
+- A `Discriminated` union whose classes refer to the union itself, such as a tree with `child: Tree | None` and
+  `Tree = Discriminated[Leaf | Branch, "kind"]`, refused every valid value with a 422: "Expected one of:
+  ["ForwardRef('leaf')", ...]". You are affected if the tag is declared as `kind: Literal["leaf"]` and the reference is a
+  string, as with `from __future__ import annotations`. Bodies, streams, WebSocket messages and checked responses
+  failed, and the OpenAPI document showed the wrong tags. If the classes spelled the union out instead of using a name
+  for it, the import of the module never ended. Both now work.
 
 ### Security
 
