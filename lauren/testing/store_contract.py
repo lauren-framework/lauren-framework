@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
@@ -63,7 +64,20 @@ async def _raises(exc_type: type[BaseException], call: Callable[[], Awaitable[An
         await call()
     except exc_type:
         return
+    except Exception as exc:
+        raise AssertionError(
+            f"Store contract violated: {what} must raise {exc_type.__name__}, not {type(exc).__name__}: {exc}"
+        ) from exc
     raise AssertionError(f"Store contract violated: {what} must raise {exc_type.__name__}")
+
+
+async def _accepts(call: Awaitable[Any], what: str) -> Any:
+    try:
+        return await call
+    except Exception as exc:
+        raise AssertionError(
+            f"Store contract violated: {what}, but it raised {type(exc).__name__}: {exc}"
+        ) from exc
 
 
 async def _advance(advance: Advance, seconds: float) -> None:
@@ -153,6 +167,92 @@ async def _incr_atomic(make: MakeStore, advance: Advance | None, n: int) -> None
     _expect(await store.get("hits") == str(n).encode("ascii"), f"{n} concurrent incr() calls add up")
 
 
+async def _counter_range(make: MakeStore, advance: Advance | None, n: int) -> None:
+    rule = "(counters are signed 64-bit integers)"
+    store = make()
+    top, bottom = 2**63 - 1, -(2**63)
+    for start, amount in ((2**53, 1), (top - 1, 1), (bottom + 1, -1)):
+        await store.set("n", str(start).encode("ascii"))
+        result = await _accepts(store.incr("n", amount), f"incr() must add {amount} to {start} {rule}")
+        _expect(
+            result == start + amount,
+            f"incr() returns the exact sum {start + amount}, not {result}; a number that went through a "
+            "float, as in Lua, is only exact up to 2**53",
+        )
+        _expect(
+            await store.get("n") == str(start + amount).encode("ascii"),
+            f"incr() stores the exact sum {start + amount}",
+        )
+    for start, amount in ((top, 1), (bottom, -1), (-5, top + 1), (top + 1, -1)):
+        value = str(start).encode("ascii")
+        await store.set("n", value)
+        await _raises(ValueError, lambda: store.incr("n", amount), f"incr() of {start} by {amount} {rule}")
+        _expect(await store.get("n") == value, "an incr() out of range leaves the value unchanged")
+
+
+async def _counter_format(make: MakeStore, advance: Advance | None, n: int) -> None:
+    store = make()
+    for value, result in ((b"0", 1), (b"-5", -4)):
+        await store.set("n", value)
+        _expect(await store.incr("n") == result, f"incr() reads {value!r} as an integer")
+    for value in (b"007", b"-0", b"+1", b" 1", b"1\n", b"1_0", b"1.0", b"-", b""):
+        await store.set("n", value)
+        await _raises(
+            ValueError,
+            lambda: store.incr("n"),
+            f"incr() of {value!r} (a counter is written as incr() writes it: no leading zero, plus sign or space)",
+        )
+        _expect(await store.get("n") == value, "a refused incr() leaves the value unchanged")
+
+
+async def _long_ttl(make: MakeStore, advance: Advance | None, n: int) -> None:
+    century = 100 * 365 * 86_400.0
+    store = make()
+    for ttl in (century, 1e18, sys.float_info.max):
+        rule = f"must accept ttl={ttl:g}; a store that cannot count so far uses its own maximum of 100 years or more"
+        await _accepts(store.set("set", b"v", ttl=ttl), f"set() {rule}")
+        await store.set("expire", b"v", ttl=30)
+        await _accepts(store.expire("expire", ttl), f"expire() {rule}")
+        await store.delete("absent", "incr")
+        await _accepts(store.set_if_absent("absent", b"v", ttl=ttl), f"set_if_absent() {rule}")
+        await _accepts(store.incr("incr", ttl=ttl), f"incr() {rule}")
+        for key in ("set", "expire", "absent", "incr"):
+            left = await store.ttl(key)
+            _expect(
+                left is not None and left > century - 3600,
+                f"{key.replace('absent', 'set_if_absent')}() {rule}; ttl() says {left!r}",
+            )
+    for bad in (float("inf"), float("nan")):
+        await _raises(
+            ValueError, lambda: store.set("k", b"v", ttl=bad), f"set(ttl={bad}); None means no expiry"
+        )
+
+
+async def _value_types(make: MakeStore, advance: Advance | None, n: int) -> None:
+    store = make()
+    for name, value in (("bytearray", bytearray(b"\x00v")), ("memoryview", memoryview(b"\x00v"))):
+        await _accepts(store.set("k", value), f"set() must accept a {name}")  # type: ignore[arg-type]
+        _expect(await store.get("k") == b"\x00v", f"set() stores a {name} as bytes")
+        _expect(isinstance(await store.get("k"), bytes), "get() returns bytes")
+    await store.set("k", b"5")
+    calls: dict[str, Callable[[Any], Awaitable[Any]]] = {
+        "set": lambda value: store.set("k", value),
+        "set_if_absent": lambda value: store.set_if_absent("new", value),
+        "delete_if_equal": lambda value: store.delete_if_equal("k", value),
+    }
+    for bad in ("5", 5, 5.0, None):
+        for method, call in calls.items():
+            await _raises(
+                TypeError,
+                lambda: call(bad),
+                f"{method}() with a {type(bad).__name__} (values are bytes; a client that converts them "
+                "hides that get() returns something else)",
+            )
+    _expect(
+        await store.get("k") == b"5" and await store.get("new") is None, "a refused value changes nothing"
+    )
+
+
 async def _set_if_absent(make: MakeStore, advance: Advance | None, n: int) -> None:
     store = make()
     _expect(await store.set_if_absent("k", b"first"), "set_if_absent() stores into an absent key")
@@ -217,6 +317,10 @@ _CHECKS: dict[str, _Check] = {
     "ttl_semantics": _ttl_semantics,
     "incr": _incr,
     "incr_atomic": _incr_atomic,
+    "counter_range": _counter_range,
+    "counter_format": _counter_format,
+    "long_ttl": _long_ttl,
+    "value_types": _value_types,
     "set_if_absent": _set_if_absent,
     "delete_if_equal": _delete_if_equal,
     "namespaces": _namespaces,

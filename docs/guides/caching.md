@@ -103,9 +103,11 @@ class Store(Protocol):
 | Operation | Semantics |
 |---|---|
 | `get` / `set` / `delete` / `exists` | Bytes values, string keys; `delete` returns how many keys existed. |
-| `ttl=` | Seconds as a float. `None` means no expiry; `<= 0` raises `ValueError`. |
+| Values | `bytes`; a `bytearray` or `memoryview` is copied. `str`, `int` and everything else raise `TypeError`. |
+| `ttl=` | Seconds as a float. `None` means no expiry; `<= 0`, infinity and NaN raise `ValueError`. Any other number is accepted; a backend may cut it to its own maximum, of 100 years or more. |
 | `expire` / `ttl` | Set / read the remaining lifetime (`ttl()` is `None` when absent or without expiry). |
 | `incr` | Atomic; creates the key at `0`; applies `ttl` **only when it creates the key** — the rate-limit and quota idiom. |
+| Counters | Signed 64-bit integers, stored as `str()` writes them. Going past the range, or `incr` of a value like `b"007"` or `b"+1"`, raises `ValueError` and changes nothing. |
 | `set_if_absent` | Atomic `SET NX` — locks, idempotency keys, single-flight across processes. |
 | `delete_if_equal` | Atomic compare-and-delete — safe lock release. |
 | `namespace("cache")` | A cheap view writing `cache:<key>`; views nest and share the parent's capacity and connection. |
@@ -577,6 +579,9 @@ async def test_my_store_contract(check: str) -> None:
 
 `advance(seconds)` may be async — a networked backend can pass `asyncio.sleep`
 with short TTLs. Without it the expiry checks are skipped.
+
+Later lauren versions can add checks. A failure says which rule is broken and what
+the store did instead. To postpone one, leave its name out of `checks=`.
 
 ---
 

@@ -25,9 +25,11 @@ from ._protocol import check_key, check_ttl, check_value
 
 V = TypeVar("V")
 
-#: What ``incr`` accepts as a stored integer (the Redis ``INCR`` rule: no
-#: whitespace, sign other than ``-``, or digit separators).
-_INTEGER = re.compile(rb"-?[0-9]+")
+#: What ``incr`` accepts as a stored integer (the Redis ``INCR`` rule: as ``incr``
+#: writes it, without whitespace, ``+``, leading zeros or digit separators).
+_INTEGER = re.compile(rb"0|-?[1-9][0-9]{0,18}")
+#: Counters are signed 64-bit integers, as in Redis.
+_MIN_COUNTER, _MAX_COUNTER = -(2**63), 2**63 - 1
 
 #: Capacity used when the framework creates a store implicitly
 #: (``StoresModule.for_root()``, ``CacheModule`` without a store, the
@@ -242,6 +244,7 @@ class MemoryStore:
             now = self._map.clock()
             self._map.maybe_sweep(now)
             entry = self._map.get(key, now)
+            current = 0
             if entry is None:
                 value, expires_at = amount, self._expiry(now, seconds)
             else:
@@ -249,6 +252,8 @@ class MemoryStore:
                     raise ValueError(f"the value at {key!r} is not an integer")
                 current = int(entry[0])
                 value, expires_at = current + amount, entry[1]
+            if not all(_MIN_COUNTER <= number <= _MAX_COUNTER for number in (amount, current, value)):
+                raise ValueError(f"incr of {key!r} by {amount} leaves the range of a 64-bit counter")
             self._map.put(key, str(value).encode("ascii"), expires_at, now)
             return value
 

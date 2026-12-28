@@ -7057,10 +7057,14 @@ class Store(Protocol):
     def namespace(self, prefix: str) -> Store: ...                     # keys become "prefix:key"
 ```
 
-- Values are `bytes`, keys `str`; `ttl` is seconds (`float`), `None` = no
-  expiry, `<= 0` raises `ValueError`.
+- Values are `bytes` (`bytearray` / `memoryview` are copied; `str`, `int`, … raise
+  `TypeError`), keys `str`; `ttl` is seconds (`float`), `None` = no expiry; `<= 0`,
+  infinity and NaN raise `ValueError`. Any other `ttl` is accepted; a backend may cut it
+  to its own maximum of 100 years or more.
 - `incr` is atomic, creates the key at `0` and applies `ttl` **only when it
-  creates the key** (the quota idiom); a non-integer value raises `ValueError`.
+  creates the key** (the quota idiom). Counters are signed 64-bit integers: leaving the
+  range, or a stored value that is no integer as `str()` writes it (`b"007"`), raises
+  `ValueError` and changes nothing.
 - `set_if_absent` is atomic `SET NX` (locks, idempotency, single-flight);
   `delete_if_equal` is atomic compare-and-delete (safe lock release).
 - `namespace("cache")` is a cheap view writing `"cache:<key>"`; views nest and
@@ -7309,7 +7313,8 @@ check as `@cache_response`).
 
 `lauren.testing.store_contract.run_store_contract(make_store, *, advance=None,
 checks=None, concurrency=1000)` runs the normative contract (round-trip, TTL
-semantics and validation, `incr` atomicity under concurrency, `set_if_absent`
+semantics and validation, very long TTLs, `incr` atomicity under concurrency, the range
+and format of counters, value types, `set_if_absent`
 exclusivity, `delete_if_equal`, namespaces, expiry) against fresh stores and
 raises `AssertionError` on the first violation. `advance(seconds)` moves the
 store's clock (sync or async; a networked backend may pass `asyncio.sleep`

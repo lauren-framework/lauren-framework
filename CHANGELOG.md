@@ -7,6 +7,26 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- The contract suite for a `Store` has four new checks: `counter_range`, `counter_format`, `long_ttl` and `value_types`.
+  If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
+  what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
+  [caching guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/caching.md).
+
+### Changed
+
+- `MemoryStore.incr` follows the rules of Redis: a counter that would leave the range of 64 bits and a stored value like
+  `b"007"` raise `ValueError`. It used to count on, and the same code then failed on Redis.
+
+### Fixed
+
+- The `RedisStore` in the `redis-caching` skill. If you copied it, copy it again:
+    - `incr` returned a wrong number above 2^53 (the stored one was right), and near 2^63 a negative one.
+    - A very long `ttl` raised an error of Redis. With `incr`, the key was then left without any expiry.
+    - A counter beyond 64 bits raises `ValueError` instead of an error of Redis.
+    - `str`, `int` and `float` values raise `TypeError` as in `MemoryStore`. They used to be stored as text.
+
 ## [1.16.4] - 2026-12-28
 
 **What to do when you upgrade.** A client that takes nothing of what is sent to it for 60 seconds now loses its connection.

@@ -34,20 +34,31 @@ return 0
 # The TTL applies only when the key is new, in one step with the addition.
 _INCR = """
 local new = redis.call('EXISTS', KEYS[1]) == 0
-local value = redis.call('INCRBY', KEYS[1], ARGV[1])
+redis.call('INCRBY', KEYS[1], ARGV[1])
 if new and ARGV[2] ~= '' then
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
-return value
+-- As text: Lua has the sum as a float, which is only exact up to 2^53.
+return redis.call('GET', KEYS[1])
 """
+
+# Redis refuses times near 2^63 ms. This is 285,000 years.
+_MAX_MS = 2**53
 
 
 def _ms(ttl: float | None) -> int | None:
     if ttl is None:
         return None
-    if ttl <= 0:
-        raise ValueError("ttl must be > 0")
-    return max(1, int(ttl * 1000))
+    if not 0 < ttl < float("inf"):
+        raise ValueError("ttl must be a finite number > 0")
+    return max(1, int(min(ttl * 1000, _MAX_MS)))
+
+
+def _bytes(value: bytes) -> bytes:
+    # redis-py would turn str and int into bytes, and a caller would get back something else.
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        raise TypeError(f"store values must be bytes; got {type(value).__name__}")
+    return bytes(value)
 
 
 class RedisStore:
@@ -72,7 +83,7 @@ class RedisStore:
         return await self._r.get(key)
 
     async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        await self._r.set(key, value, px=_ms(ttl))
+        await self._r.set(key, _bytes(value), px=_ms(ttl))
 
     async def delete(self, *keys: str) -> int:
         return await self._r.delete(*keys) if keys else 0
@@ -92,15 +103,15 @@ class RedisStore:
         try:
             return int(await self._r.eval(_INCR, 1, key, amount, "" if ms is None else ms))
         except redis.ResponseError as exc:
-            if "not an integer" in str(exc):
-                raise ValueError(f"the value of {key!r} is not an integer") from exc
+            if "not an integer" in str(exc) or "overflow" in str(exc):
+                raise ValueError(f"incr of {key!r}: not an integer, or beyond 64 bits") from exc
             raise
 
     async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        return bool(await self._r.set(key, value, nx=True, px=_ms(ttl)))
+        return bool(await self._r.set(key, _bytes(value), nx=True, px=_ms(ttl)))
 
     async def delete_if_equal(self, key: str, expected: bytes) -> bool:
-        return bool(await self._r.eval(_DELETE_IF_EQUAL, 1, key, expected))
+        return bool(await self._r.eval(_DELETE_IF_EQUAL, 1, key, _bytes(expected)))
 
     def namespace(self, prefix: str) -> PrefixedStore:
         return PrefixedStore(self, prefix)
