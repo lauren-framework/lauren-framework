@@ -517,6 +517,8 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
 - **Channels** (`lauren.channels`): topics shared by WebSocket and SSE clients,
   presence, policies, history. Delivery is at most once and `broadcast` never
   waits for a client (bounded `Outbox` per socket, bounded buffer per stream).
+  On a topic with `history=` a node delivers its own messages when they come back over
+  its subscription, never earlier: every subscriber gets the order of the history.
   A networked backend comes from an extension package or your own implementation
   of `PubSub` / `PresenceStore`, and passes `lauren.testing.channels_contract`.
 - **SSE = `EventStream`.** A handler returns
