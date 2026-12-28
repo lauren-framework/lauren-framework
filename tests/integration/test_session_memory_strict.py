@@ -143,6 +143,7 @@ async def test_data_that_does_not_fit_leaves_the_stored_session() -> None:
     ("data", "message"),
     [
         ({"born": DAY}, r"session\['born'\] is a date, which JSON cannot store"),
+        ({"cart": [1, 2], "owner": {"id": 7}, "tags": {3}}, r"session\['tags'\] is a set"),
         ({"user": {"tags": [1, {2}]}}, r"session\['user'\]\['tags'\]\[1\] is a set"),
         ({"n": ("a", b"x")}, r"session\['n'\]\[1\] is a bytes"),
         ({"n": {1: 1, "a": 2}}, r"session\['n'\] has keys of different types \(int, str\)"),

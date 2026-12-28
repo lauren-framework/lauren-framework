@@ -387,6 +387,18 @@ async def test_a_request_at_the_same_time_does_not_undo_a_login(other: str, owne
             assert await app.logged_in(cookies["owner"]), order
 
 
+@pytest.mark.parametrize("store", ["memory", "memory-rolling", "memory-revocation", "store"])
+async def test_a_login_works_although_its_anonymous_session_ends_meanwhile(store: str) -> None:
+    """Another login calls ``regenerate_id()``, this one does not: it gets a new session all the same."""
+    app, last = STORES[store](), 0
+    async for order, cookies in share(app, "login", "login-again"):
+        assert await app.logged_in(cookies["thief"]), order
+        if order[-1] == "owner":  # else its session was complete, and was replaced as any other
+            last += 1
+            assert await app.logged_in(cookies["owner"]), order
+    assert last
+
+
 @pytest.mark.parametrize("logout", LOGOUTS)
 @pytest.mark.parametrize("slow", ["read", "write", "regenerate"])
 async def test_a_store_of_the_application_keeps_the_logout_too(slow: str, logout: str) -> None:

@@ -23,18 +23,21 @@ from lauren import (
     LaurenFactory,
     Request,
     Secret,
+    WebSocket,
     controller,
     get,
     module,
+    on_connect,
     post,
     use_guards,
     use_value,
+    ws_controller,
 )
 from lauren.cache import CacheModule, idempotent
 from lauren.exceptions import GuardConfigError
 from lauren.middlewares import body_size_limit, decompression
 from lauren.stores import MemoryStore
-from lauren.testing import TestClient
+from lauren.testing import TestClient, WsTestClient
 from lauren.types import Headers
 from lauren.webhooks import _Rejected, HmacScheme, StandardWebhooks, WebhookGuard, webhook_guard
 
@@ -507,3 +510,40 @@ def test_openapi_names_the_signature_header_of_guarded_routes_only() -> None:
     own = {"type": "apiKey", "in": "header", "name": "webhook-signature", "description": "Ours"}
     changed = document(openapi_security_schemes={"webhook-signature": own})
     assert changed["components"]["securitySchemes"]["webhook-signature"] == own
+
+
+@pytest.mark.parametrize("message_id", ["", "msg\n1", "msg_\xe9", "a\x7f"])
+def test_an_id_that_is_no_header_value_is_not_signed(message_id: str) -> None:
+    with pytest.raises(ValueError, match="printable ASCII"):
+        STANDARD.sign(BODY, secret=SECRET, id=message_id)
+
+
+def test_a_signature_of_another_version_is_refused() -> None:
+    client, calls = client_for(webhook_guard(secret=SECRET))
+    headers = reference_headers()
+    headers["webhook-signature"] = headers["webhook-signature"].replace("v1,", "v2,")
+    assert send(client, headers).status_code == 401
+    assert calls == []
+
+
+async def test_a_websocket_does_not_pass_the_guard() -> None:
+    """It has no body to sign, so valid headers prove nothing about its messages."""
+    connected = []
+
+    @use_guards(webhook_guard(secret=SECRET))
+    @ws_controller("/ws")
+    class Gateway:
+        @on_connect
+        async def hello(self, ws: WebSocket) -> None:
+            connected.append(ws)
+
+    app = LaurenFactory.create(module(controllers=[Gateway])(type("Root", (), {})))
+    async with WsTestClient(app).connect("/ws", headers=reference_headers(b"")) as ws:
+        assert ws._closed is True
+        assert ws.close_code == 1008  # refused, not failed
+    assert connected == []
+
+
+def test_the_scheme_must_be_a_scheme() -> None:
+    with pytest.raises(GuardConfigError, match="HmacScheme"):
+        webhook_guard(secret=SECRET, scheme=StandardWebhooks)  # type: ignore[arg-type]

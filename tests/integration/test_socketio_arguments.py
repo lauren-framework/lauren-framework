@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal, Optional, TypedDict, Union
 
 import pytest
 
-from lauren import Discriminated, Json, LaurenFactory, Path, module
+from lauren import Discriminated, Json, LaurenFactory, Path, module, openapi_security, use_guards
 from lauren.asyncapi import AsyncAPIConfig
 from lauren.exceptions import StartupError, UnresolvableParameterError
 from lauren.extractors import FieldDescriptor
@@ -374,6 +374,37 @@ def test_asyncapi_shows_the_types() -> None:
         operation["action"] == "receive" and operation["messages"][0]["$ref"].endswith("/messages/e")
         for operation in document["operations"].values()
     )
+
+
+@openapi_security({"token": []})
+class TokenGuard:
+    async def can_activate(self, context: Any) -> bool:
+        return True
+
+
+def test_asyncapi_says_who_may_send_a_validated_event_and_what_it_is_for() -> None:
+    @use_guards(TokenGuard)
+    @socketio_controller("/socket.io/")
+    class Gateway:
+        @on_socketio_event("say", summary="Say something")
+        async def say(self, conn: SocketIOConnection, a: Json[Say]) -> None: ...
+
+    app = LaurenFactory.create(
+        module(controllers=[Gateway])(type("App", (), {})),
+        asyncapi=AsyncAPIConfig(url="/asyncapi.json"),
+        openapi_security_schemes={"token": {"type": "http", "scheme": "bearer"}},
+    )
+    document = app.asyncapi()
+    assert asyncapi_errors(document) == []
+    (channel,) = document["channels"].values()
+    assert channel["messages"]["say"]["summary"] == "Say something"
+    (operation,) = [
+        operation
+        for operation in document["operations"].values()
+        if operation["messages"][0]["$ref"].endswith("/messages/say")
+    ]
+    assert operation["summary"] == "Say something"
+    assert operation["security"] == [{"$ref": "#/components/securitySchemes/token"}]
 
 
 def test_asyncapi_is_unchanged_without_the_marker() -> None:

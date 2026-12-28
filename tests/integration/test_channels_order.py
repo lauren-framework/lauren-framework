@@ -344,6 +344,63 @@ async def test_cancelled_broadcasts_do_not_pile_up_when_the_backend_hangs(
         await client.leave()
 
 
+async def test_cancelled_broadcasts_do_not_pile_up_while_their_messages_are_on_the_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The backend has them all and only the way back is slow: nobody waits, and nothing is lost or doubled."""
+    monkeypatch.setattr(_hub, "_MAX_CANCELLED", 2)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.incoming.open.clear()
+        for n in range(6):
+            before = set(here._echoes)
+            own = asyncio.ensure_future(here.broadcast(TOPIC, n))
+            async with asyncio.timeout(5):
+                while all(echo.sending for key, echo in here._echoes.items() if key not in before):
+                    await asyncio.sleep(0)
+            own.cancel()
+            await asyncio.wait({own})
+        async with asyncio.timeout(5):
+            while len(here._echoes) > 2:
+                await asyncio.sleep(0)
+        assert len(here._cancelled) == 2
+        link.incoming.open.set()
+        await here.broadcast(TOPIC, "last")
+        assert [await client.next() for _ in range(7)] == [0, 1, 2, 3, 4, 5, "last"]
+        await client.leave()
+
+
+async def test_only_so_many_early_deliveries_are_remembered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backend that never returns own messages must not fill the memory with what it still owes."""
+    monkeypatch.setattr(_hub, "_MAX_AHEAD", 3)
+    async with two_workers() as (link, here, _):
+        client = await listening(here)
+        link.loses_own = True
+        monkeypatch.setattr(_hub, "_ECHO_TIMEOUT", 0.01)
+        for n in range(8):
+            await here.broadcast(TOPIC, n)
+        assert [await client.next() for _ in range(8)] == list(range(8))
+        assert len(here._ahead) == 3
+        await client.leave()
+
+
+async def test_a_subscription_that_was_replaced_meanwhile_is_left_alone() -> None:
+    """The check for silence comes late, when the connection has been renewed for another reason."""
+    async with two_workers() as (_, here, there):
+        client = await listening(here)
+        old = here._subscription
+        await old.aclose()
+        async with asyncio.timeout(5):
+            while here._subscription in (None, old) or TOPIC not in here._interest:
+                await asyncio.sleep(0.01)
+        renewed = here._subscription
+        here._replace(old, here._received)
+        assert here._subscription is renewed
+        await there.broadcast(TOPIC, "still here")
+        assert [await client.next() for _ in range(2)] == ["channels.gap", "still here"]
+        await client.leave()
+
+
 async def test_a_burst_that_waits_for_connections_is_published_completely(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

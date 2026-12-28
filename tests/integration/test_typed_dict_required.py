@@ -118,6 +118,22 @@ def test_a_body_needs_the_required_keys_and_no_others(model: Any, kind: Any, pol
         assert [issue["loc"] for issue in response.json()["error"]["detail"]["issues"]] == [[root, key]]
 
 
+def test_qualifiers_that_were_imported_in_a_function_are_known() -> None:
+    """The module does not have the names that the annotation strings use."""
+    import typing as t
+
+    class Local(t.TypedDict):
+        name: str
+        note: t.NotRequired[Unknown]  # type: ignore[name-defined]  # noqa: F821
+
+    class LocalPartial(t.TypedDict, total=False):
+        name: t.Required[str]
+        note: str
+
+    assert typed_dict_required_keys(Local) == {"name"}
+    assert typed_dict_required_keys(LocalPartial) == {"name"}
+
+
 def test_looking_at_a_class_does_not_keep_it_alive() -> None:
     def look() -> weakref.ref[Any]:
         model = TypedDict("model", {"name": str})  # type: ignore[misc]
