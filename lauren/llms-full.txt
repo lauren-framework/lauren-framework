@@ -6561,9 +6561,10 @@ to the event's callback: `None` for nothing, the value for one argument, a `tupl
 several. It works in any handler (the ack is read past the running handler; the
 client's other events wait) and in background tasks. `SocketIOCallTimeout` after
 `timeout`; `SocketIOCallError` at once with `reason` `"disconnected"`, `"shutdown"`,
-`"too_many_calls"` (100 pending) or `"too_many_events"` (64 events in front of the
-ack). Late and unknown acks are ignored. A client that needs an answer to another of
-its events before it acknowledges waits for the handler, so call from a task then.
+`"too_many_calls"` (100 pending) or `"too_many_events"` (64 events, or more than
+32 MB of them, wait for the handler that called). Late and unknown acks are ignored. A client that needs an answer to another of
+its events before it acknowledges waits for the handler, so call from a task then. While
+another handler is busy and its queue is full, nothing is read: a task's call times out.
 
 Binary data works both ways: client buffers arrive as `bytes`, and `bytes` /
 `bytearray` / `memoryview` at any depth of an `emit` or an ack go out as
@@ -6571,6 +6572,7 @@ attachments (`ws.emit` and `Channels` stay JSON only).
 `@socketio_controller(max_attachments=10, max_payload_bytes=1_000_000)` bounds
 the attachments of one inbound packet; a packet over the size closes the
 connection with 1009, one with too many attachments or broken framing with 1003.
+`max_auth_bytes=65_536` bounds the client's `auth` (JSON); a larger one gets a `connect_error`.
 
 The adapter implements the **WebSocket transport** subset (no
 long-polling, no dynamic namespaces). It layers
