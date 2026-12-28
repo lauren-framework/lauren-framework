@@ -186,11 +186,15 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
     - Each request with a valid session makes one more request to the store.
     - The note (`ended:<id>`) is kept for a day longer than a session lasts, 15 days by default, instead of for one day.
       Without `max_age` and `idle_timeout` it never expires, as the sessions themselves.
-    - While workers with an older version share the store, those do not look for the note.
+    - Workers with an older version do not look for the note when they load a session. If a logout on a new worker could
+      write the note but not delete the session, the client is told that it worked, and the old cookie is still valid on
+      the old workers, also after a downgrade.
 - With the cookie store and a revocation store, `regenerate_id()` no longer revokes the old cookie when the new one would
   be too large to send.
 - A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
-  `500` until the stored session expired.
+  `500` until the stored session expired. A `SessionStore` of your own has to return `None` for such data: an error from
+  `load` counts as a store that fails, a `503`. The Redis store in the guide did not do that; if you copied it, see
+  `load` there.
 - **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
   does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
   `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are

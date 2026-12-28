@@ -149,13 +149,17 @@ class _SessionEngine:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        loaded = None
         try:
-            session, inbound = await self._load(request)
+            loaded = await self._load(request)
         except Exception as exc:
-            # Not "no session": that would log the user out, or skip a revocation check.
             self._failures.error(_LOAD_FAILED, exc)
+        if loaded is None:
+            # Not "no session": that would log the user out, or skip a revocation check. Outside of
+            # ``except``: else the store's error would be the context of every error of the request.
             request.state.session = UnavailableSession.create()
             return await call_next(request)
+        session, inbound = loaded
         request.state.session = session
         if not self.rolling and not session.is_new:
             session._handed_out = {}
