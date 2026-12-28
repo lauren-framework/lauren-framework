@@ -16,12 +16,15 @@ can only exist once its library is loaded. The validators import them in their b
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import sys
 import types
-from typing import Annotated, Any, Union, get_args, get_origin
+import typing
+from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from ._json_rules import from_json, is_strict_model, validate_decoded
+from ._typing import is_read_only
 from .serialization import dataclass_field_names
 
 __all__ = [
@@ -118,6 +121,69 @@ def is_typeddict(tp: Any) -> bool:
     )
 
 
+def _qualifier(annotation: Any, module: str) -> Any:
+    """``Required`` or ``NotRequired`` if ``annotation`` has it, inside ``Annotated`` / ``ReadOnly`` too, else ``None``.
+
+    Of an annotation that is a string only the part in front of the bracket is evaluated: the
+    type in it may be local to a function or imported for type checkers only.
+    """
+    node: ast.expr | None = None
+    if isinstance(annotation, (str, ForwardRef)):
+        text = annotation
+        if isinstance(text, ForwardRef):
+            module = getattr(text, "__forward_module__", None) or module
+            text = text.__forward_arg__
+        try:
+            node = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            return None
+        if isinstance(node, ast.Constant):  # quoted once more: ``x: "NotRequired[str]"``
+            return _qualifier(node.value, module)
+        head = node.value if isinstance(node, ast.Subscript) else node
+        try:
+            origin = eval(ast.unparse(head), vars(sys.modules[module]))  # noqa: S307
+        except Exception:  # imported in a function, or for type checkers only
+            name = head.attr if isinstance(head, ast.Attribute) else getattr(head, "id", "")
+            origin = getattr(typing, name, None)
+        if not isinstance(node, ast.Subscript):  # an alias: ``Note = NotRequired[str]``
+            return None if isinstance(origin, (str, ForwardRef)) else _qualifier(origin, module)
+    else:
+        origin = get_origin(annotation)
+    if origin is typing.Required or origin is typing.NotRequired:
+        return origin
+    if origin is not Annotated and not is_read_only(origin):
+        return None
+    if not isinstance(node, ast.Subscript):
+        return _qualifier(get_args(annotation)[0], module)
+    inner = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) and node.slice.elts else node.slice
+    return _qualifier(ast.unparse(inner), module)
+
+
+def typed_dict_required_keys(cls: type) -> frozenset[str]:
+    """The keys a ``TypedDict`` requires, looked up once per class and kept on it.
+
+    ``__required_keys__`` knows the ``total=`` of every base class, but not the ``Required`` /
+    ``NotRequired`` of annotations that are strings (``from __future__ import annotations``).
+    """
+    known: frozenset[str] | None = cls.__dict__.get("__lauren_required_keys__")
+    if known is not None:
+        return known
+    required = set(getattr(cls, "__required_keys__", ()))
+    try:
+        annotations = getattr(cls, "__annotations__", {})
+    except NameError:  # Python 3.14 evaluates them here; none is a string then
+        annotations = {}
+    for name, annotation in annotations.items():
+        qualifier = _qualifier(annotation, cls.__module__)
+        if qualifier is typing.Required:
+            required.add(name)
+        elif qualifier is typing.NotRequired:
+            required.discard(name)
+    keys = frozenset(required)
+    setattr(cls, "__lauren_required_keys__", keys)
+    return keys
+
+
 def is_json_body_type(tp: Any) -> bool:
     """Return True if *tp* is any supported structured-body type."""
     return is_pydantic_model(tp) or is_msgspec_struct(tp) or is_dataclass(tp) or is_typeddict(tp)
@@ -174,8 +240,7 @@ def _validate_dataclass(tp: Any, data: dict[str, Any], field: str) -> Any:
 
 
 def _validate_typeddict(tp: Any, data: dict[str, Any], field: str) -> Any:
-    required: frozenset[str] = getattr(tp, "__required_keys__", frozenset())
-    missing = required - data.keys()
+    missing = typed_dict_required_keys(tp) - data.keys()
     if missing:
         _raise_extractor_error(field, [f"Missing required keys: {sorted(missing)}"])
     return data
@@ -190,6 +255,7 @@ def validator_for(tp: Any) -> Any:
     if is_dataclass(tp):
         return _validate_dataclass
     if is_typeddict(tp):
+        typed_dict_required_keys(tp)  # found out now, not for the first request
         return _validate_typeddict
     return None
 

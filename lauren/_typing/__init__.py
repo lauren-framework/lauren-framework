@@ -21,6 +21,10 @@ See :mod:`lauren._typing.forwardref` for the heavy lifting.
 
 from __future__ import annotations
 
+import sys
+import typing
+from typing import Any
+
 from .forwardref import (
     ForwardRefError,
     ResolutionStrategy,
@@ -28,9 +32,26 @@ from .forwardref import (
     resolve_type_hints,
 )
 
+
+def is_read_only(origin: Any) -> bool:
+    """Whether ``origin`` is ``ReadOnly``: that of ``typing`` (Python 3.13) or of ``typing_extensions``."""
+    if origin is None:
+        return False
+    # Nobody can have used typing_extensions without importing it.
+    modules = (typing, sys.modules.get("typing_extensions"))
+    return any(origin is getattr(module, "ReadOnly", None) for module in modules)
+
+
+def is_typed_dict_qualifier(origin: Any) -> bool:
+    """Whether ``origin`` is ``Required``, ``NotRequired`` or ``ReadOnly``."""
+    return origin is typing.Required or origin is typing.NotRequired or is_read_only(origin)
+
+
 __all__ = [
     "ForwardRefError",
     "ResolutionStrategy",
+    "is_read_only",
+    "is_typed_dict_qualifier",
     "resolve_forwardref",
     "resolve_type_hints",
 ]

@@ -28,6 +28,7 @@ from .._schema._nodes import Node
 from .._schema._params import ENFORCE, ParamPlan, ValidationRuntime, _model_kind
 from ..exceptions import ExtractorError, UnresolvableParameterError
 from ..extractors import FieldDescriptor, UploadField
+from .._validation import typed_dict_required_keys
 from ..types import Request, UploadFile
 from ._config import _PartSpec, _UploadSpec
 
@@ -124,9 +125,14 @@ def _fields(model: type, kind: str) -> tuple[tuple[str, str, Any, bool], ...]:
             if f.init
         )
     if kind == "typeddict":
-        total = bool(getattr(model, "__total__", True))
+        required = typed_dict_required_keys(model)
         return tuple(
-            (name, wire(name, ann), _strip_typed_dict_wrappers(ann), _typed_dict_required(ann, total))
+            (
+                name,
+                wire(name, ann),
+                _strip_typed_dict_wrappers(ann),
+                _typed_dict_required(ann, name in required),
+            )
             for name, ann in hints.items()
         )
     defaults = getattr(model, "_field_defaults", {})

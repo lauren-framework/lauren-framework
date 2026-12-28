@@ -152,6 +152,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
   were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
 - A blank line between two records of a `Stream[T]` body gave a 500. It is skipped now.
+- **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
+  a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
+  A class that inherits from another one gave its own `total=` to the inherited keys in every `Form[...]`, in the
+  OpenAPI document, and in `Json[...]` with `ValidationPolicy(stdlib_models="enforce")`. All of them now follow the
+  declaration, as in Pydantic. So a form or body that lacks a key its base class requires gets a 422 where it was
+  accepted, and one that lacks only optional keys is accepted. `ReadOnly` of `typing_extensions` is known as well.
 
 ### Security
 
