@@ -6268,7 +6268,9 @@ Negotiation rules:
 The `Stream` extractor and `StreamReader[T]` consumer give the same
 typed-iteration story for *receiving* a stream from the client. Each inbound
 item is validated by the app's compiled validator for `T`; a bad item raises
-`ExtractorError` whose issues are rooted at `["item", <index>]`.
+`ExtractorError` whose issues are rooted at `["item", <index>]`. The last record
+needs no line end (in SSE: no blank line). A client that leaves between two records
+ends the iteration; one that leaves inside a record raises `ConnectionResetError`.
 
 ---
 
@@ -6344,7 +6346,7 @@ with TestClient(LaurenFactory.create(AiModule)) as client:
 
 ### Truncated bodies
 
-`Request.body()`, `Request.stream()` and `ByteStream` raise `ConnectionResetError("client disconnected before the request body was complete")` and set `request.disconnected` when `http.disconnect` arrives before the last chunk. The dispatcher maps any `ConnectionError` raised while the client is known to be gone to the client-gone outcome above (no response, status 499 in telemetry); no error class is added. `StreamReader[T]` still ends its iteration on a disconnect (an endless client stream ends that way) but sets the flag.
+`Request.body()`, `Request.stream()` and `ByteStream` raise `ConnectionResetError("client disconnected before the request body was complete")` and set `request.disconnected` when `http.disconnect` arrives before the last chunk. The dispatcher maps any `ConnectionError` raised while the client is known to be gone to the client-gone outcome above (no response, status 499 in telemetry); no error class is added. `StreamReader[T]` still ends its iteration on a disconnect between two records (an endless client stream ends that way) but sets the flag; inside a record it raises the same error.
 
 ### `timeout=` and `Deadline`
 

@@ -181,6 +181,13 @@ broken body, a handler for `ExtractorError` or `HTTPError` now matches as well. 
   be too large to send.
 - A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
   `500` until the stored session expired.
+- **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
+  does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
+  `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are
+  invalid. SSE bodies with `\r\n` line ends lost all of their events in the same way and work now.
+- A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
+  raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
+  stream.
 
 ### Security
 
