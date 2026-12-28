@@ -67,10 +67,16 @@ If your Socket.IO clients send an `auth` payload of more than 64 KB of JSON: the
 - **A Socket.IO client could keep a large `auth` payload in memory.** You are affected if you use
   `@socketio_controller` or `SocketIOProtocol`. The `auth` a client connects with had no size limit of its own, and it
   is kept in decoded form while the client is connected, once for each namespace: 8 MB sent over 8 namespaces held
-  174 MB. It may now have 64 KB of JSON, `max_auth_bytes=` changes that. A client that sends more gets a
+  174 MB. With `recovery=` it is kept for up to `max_disconnection` seconds longer; lower `max_sessions` if that is too
+  much. It may now have 64 KB of JSON, `max_auth_bytes=` changes that. A client that sends more gets a
   `connect_error` with the message `auth is too large`; an endpoint that serves only `/` also closes the connection
   (1009). Affected: 1.16.0 to 1.16.5. Until you can upgrade, lower the message size of the server, such as
   `uvicorn --ws-max-size 100000`.
+- **A Socket.IO client could leave a binary event unfinished.** You are affected if you use `@socketio_controller` or
+  `SocketIOProtocol`. A client could announce an event with an attachment and never send the attachment. The JSON of the
+  event stayed in memory in decoded form, about 20 times its size, while the client was connected: 4.2 MB sent held
+  95 MB. A large one now waits as text. Affected: 1.16.0 to 1.16.5. Until you can upgrade, lower the message size of the
+  server, such as `uvicorn --ws-max-size 100000`.
 
 ### Added
 

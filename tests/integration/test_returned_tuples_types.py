@@ -563,6 +563,14 @@ def test_a_generic_model_that_contains_itself() -> None:
     assert _send(Annotated[Chain[P], Json], sent, lambda v: v.after.after.pair) == (200, PAIR)
 
 
+def test_a_generic_model_in_another_generic_type() -> None:
+    @dataclasses.dataclass
+    class Page(Generic[T]):
+        first: Chain[T]
+
+    assert _found(Page[P], Page(first=Chain[P](pair=("a", 404)))) == [("a", 404)]
+
+
 def test_a_declared_key_of_a_typed_dict_is_no_extra_item() -> None:
     class Known(typing_extensions.TypedDict, extra_items=P):  # type: ignore[call-arg]
         a: Any

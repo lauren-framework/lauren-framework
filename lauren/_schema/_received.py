@@ -444,6 +444,8 @@ class Types:
             return _NO_TUPLE
         if origin in (typing.Union, types.UnionType) or getattr(origin, "_name", "") in _QUALIFIERS:
             return self._any_of([self._node(arg, env) for arg in args])
+        if origin is None and env:
+            tp = _given(tp, env)
         base = tp if origin is None else origin
         if id(base) in _SEQUENCE_TYPE_IDS:
             tuples = base in (tuple, collections.abc.Sequence, collections.abc.Collection)
@@ -612,6 +614,11 @@ def _bound(cls: Any, env: dict[Any, Any]) -> dict[Any, Any]:
 def _given(tp: Any, env: dict[Any, Any]) -> Any:
     """``tp`` with the type variables replaced."""
     if not env:
+        return tp
+    if isinstance(tp, type) and is_pydantic_model(tp):  # ``Model[T]`` is a class
+        parameters = getattr(tp, "__pydantic_generic_metadata__", {}).get("parameters", ())
+        if any(env.get(parameter, parameter) is not parameter for parameter in parameters):
+            return typing.cast(Any, tp)[tuple(env.get(parameter, parameter) for parameter in parameters)]
         return tp
     try:
         if tp in env:
