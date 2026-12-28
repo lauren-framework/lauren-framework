@@ -160,7 +160,8 @@ should be closed explicitly (they support `async with`).
 Never use a client filename as a destination path. Prefer generated storage
 names. `save()` does not create directories or overwrite existing files unless
 explicitly asked. `safe_filename` is a convenience, not an authorization policy.
-RFC 5987/2231 `filename*` values are decoded and preferred over `filename`.
+RFC 5987/2231 `filename*` values are decoded and preferred over `filename`. Their
+charset must be `UTF-8` or `ISO-8859-1`; any other is a malformed body.
 
 ## Raw forms and errors
 

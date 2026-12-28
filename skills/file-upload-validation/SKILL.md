@@ -125,7 +125,7 @@ directories, and refuses overwrite unless explicitly enabled. Never use a
 client filename as a destination path. `safe_filename` is an NFC sanitized
 basename, not authorization; use generated storage names. Client filenames
 and content types are untrusted. `filename*` is decoded and preferred over
-`filename`.
+`filename`; its charset must be UTF-8 or ISO-8859-1.
 
 Files stay open through response streaming and `BackgroundTasks`, then close
 automatically before request-pool reuse. Partial files close on parse errors

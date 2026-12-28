@@ -28,6 +28,17 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
 
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
 
+### Changed
+
+- A `filename*` in an upload must be in UTF-8 or ISO-8859-1, the charsets of RFC 5987; browsers send UTF-8. Any other is
+  answered like other malformed forms. Until now the client could name any codec of Python, and some, such as
+  `punycode`, take many times the CPU time.
+
+### Fixed
+
+- A `204` had `Content-Length: 0`, which RFC 9110 forbids for `204` and `1xx`. The header is gone. Such a response is
+  also sent without the body or stream that a handler gives it; the stream is closed without being read.
+
 ## [1.16.3] - 2026-12-25
 
 **What to do when you upgrade.** Look at this if you use `BroadcastGroup` without `ChannelsModule`: a client that does not

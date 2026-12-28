@@ -4262,6 +4262,8 @@ async def _send_response(
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
+    A 204 or 1xx response has no content (RFC 9110 §15.2, §15.3.5): it is sent like
+    a HEAD response, and without a ``content-length`` (§8.6).
 
     With ``request`` a streaming body is cancelled as soon as the client
     disconnects (:func:`~lauren._asgi._lifetime.send_stream`), whatever the
@@ -4276,10 +4278,14 @@ async def _send_response(
         (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
     ]
     stream = response.stream_body
+    no_content = response.status == 204 or response.status < 200
+    head = head or no_content
+    if stream is None or no_content:
+        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
     if stream is None:
         body = response.body
-        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+        # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
+        if response.status != 304 and not no_content:
             raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
         await send(
             {
