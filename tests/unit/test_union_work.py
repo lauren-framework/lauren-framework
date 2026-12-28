@@ -186,6 +186,47 @@ def test_response_contracts(case: str, strict: bool) -> None:
     assert _Counted.reads <= 16 * DEPTH
 
 
+class DX(TypedDict):
+    kind: Literal["x"]
+    child: Any
+
+
+class DY(TypedDict):
+    kind: Literal["y"]
+    child: Any
+
+
+class Untagged(TypedDict):
+    child: Any
+
+
+TaggedDicts = Discriminated[Union[DX, DY], "kind"]
+Anything = Union[TaggedDicts, Untagged, list[int], None]
+for _part in (DX, DY, Untagged):
+    _part.__annotations__["child"] = Anything
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["filter", "strict"])
+@pytest.mark.parametrize("wrong", ["text", ["text"], {"kind": "z"}], ids=str)
+@pytest.mark.parametrize("tp", [TaggedDicts, Anything], ids=["tagged", "in a union"])
+def test_responses_with_typed_dicts_picked_by_their_tag(tp: Any, wrong: Any, strict: bool) -> None:
+    project = build_projector(TypeCompiler().compile(tp).node, strict=strict, limit=50)
+    good = nested({"kind": "x", "child": [1]}, DEPTH, kind="y")
+    assert project(good) == good
+
+    value: Any = _Counted(kind="x", child=wrong)
+    for _ in range(DEPTH):
+        value = _Counted(kind="y", child=value)
+    _Counted.reads = 0
+    try:
+        project(value)
+    except _Invalid as exc:
+        assert 1 <= len(exc.issues) <= 50
+    else:
+        assert wrong == ["text"] and not strict  # only "strict" looks at the items
+    assert _Counted.reads <= 16 * DEPTH
+
+
 def test_issues_keep_their_order_and_stop_at_the_limit() -> None:
     body = nested({"a": "x", "b": "x"}, 1)
     with pytest.raises(ValidationFailed) as all_of_them:
