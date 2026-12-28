@@ -112,6 +112,10 @@ class TTLMap(Generic[V]):
                     evicted += 1
         return evicted
 
+    def set_value(self, key: str, value: V) -> None:
+        """Replace the value of an existing entry, which keeps its expiry and its turn to be evicted."""
+        self._data[key] = (value, self._data[key][1])
+
     def set_expiry(self, key: str, expires_at: float | None) -> None:
         """Replace the expiry of an existing (unexpired) entry."""
         value = self._data[key][0]

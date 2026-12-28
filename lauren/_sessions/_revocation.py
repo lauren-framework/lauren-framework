@@ -161,6 +161,12 @@ class InMemoryRevocationStore:
             self._put(self._tokens, token_id, successor, ttl)
             return None
 
+    async def _forget_successor(self, token_id: str, ttl: int | None) -> None:
+        """See ``InMemorySessionStore._forget_successor``."""
+        with self._lock:
+            if self._tokens.get(token_id, self._tokens.clock()) is not None:
+                self._tokens.set_value(token_id, "")
+
     async def is_token_revoked(self, token_id: str) -> bool:
         with self._lock:
             return self._tokens.get(token_id, self._tokens.clock()) is not None

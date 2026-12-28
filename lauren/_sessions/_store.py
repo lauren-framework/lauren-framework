@@ -127,6 +127,12 @@ class InMemorySessionStore:
             self._ended.put(session_id, successor, None if ttl is None else now + ttl, now)
             return None
 
+    async def _forget_successor(self, session_id: str, ttl: float | None) -> None:
+        """Keep the note that the session has ended, without its successor: that has ended too."""
+        with self._lock:
+            if self._ended.get(session_id, self._ended.clock()) is not None:
+                self._ended.set_value(session_id, "")
+
     async def _has_ended(self, session_id: str) -> bool:
         with self._lock:
             return self._ended.get(session_id, self._ended.clock()) is not None

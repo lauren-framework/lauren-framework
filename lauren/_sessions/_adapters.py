@@ -99,6 +99,10 @@ class StoreSessionStore:
         """See ``InMemorySessionStore._end``."""
         return await _end_once(self._store, f"ended:{session_id}", successor, ttl)
 
+    async def _forget_successor(self, session_id: str, ttl: float | None) -> None:
+        """See ``InMemorySessionStore._forget_successor``."""
+        await self._store.set(f"ended:{session_id}", b"1", ttl=ttl)
+
     async def _has_ended(self, session_id: str) -> bool:
         return await self._store.exists(f"ended:{session_id}")
 
@@ -139,6 +143,10 @@ class StoreRevocationStore:
         """Like ``revoke_token``; the result is that of ``InMemorySessionStore._end``."""
         write, seconds = _entry_ttl(ttl)
         return await _end_once(self._store, f"token:{token_id}", successor, seconds) if write else None
+
+    async def _forget_successor(self, token_id: str, ttl: int | None) -> None:
+        """See ``InMemorySessionStore._forget_successor``."""
+        await self.revoke_token(token_id, ttl=ttl)
 
     async def is_token_revoked(self, token_id: str) -> bool:
         return await self._store.exists(f"token:{token_id}")

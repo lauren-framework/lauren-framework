@@ -60,6 +60,7 @@ _SAVE_FAILED = "could not save a session"
 _DELETE_FAILED = "could not delete a session"
 _END_FAILED = "could not end a session"
 _CHECK_FAILED = "could not check whether a session has ended"
+_FORGET_FAILED = "could not shorten the way from an old session to the current one"
 
 
 def _now() -> float:
@@ -366,11 +367,29 @@ class _SessionEngine:
         if end is None:
             await self._reach(self.store.delete(sid), _DELETE_FAILED)
             return
-        following: str | None = sid
-        while following:
-            sid = following
-            following = await self._reach(end(sid, "", self._note_ttl()), _END_FAILED)
+        passed: list[str] = []
+        while following := await self._reach(end(sid, "", self._note_ttl()), _END_FAILED):
             await self._discard(sid)
+            passed.append(sid)
+            sid = following
+        await self._discard(sid)
+        await self._shorten(self.store, passed, self._note_ttl())
+
+    async def _shorten(self, store: Any, passed: list[str], ttl: float | None) -> None:
+        """Let the next logout with one of these cookies stop there: all that followed has ended.
+
+        Otherwise each one would go all the way again, and with an old cookie that can be long. Only
+        after the last session has ended: until then a repeated logout needs the way to it. The
+        logout is complete without this, so a failure is no error of the request.
+        """
+        forget = getattr(store, "_forget_successor", None)
+        if forget is None:
+            return
+        try:
+            for ended in passed:
+                await forget(ended, ttl)
+        except Exception as exc:
+            self._failures.error(_FORGET_FAILED, exc)
 
     def _note_ttl(self) -> float | None:
         window = self.idle_timeout or self.max_age
@@ -489,8 +508,11 @@ class _SessionEngine:
         return "" if before else None
 
     async def _end_lineage(self, token: str | None, inbound: _Inbound) -> None:
-        while token:
-            token = await self._end_token(token, "", inbound)
+        passed: list[str] = []
+        while token and (following := await self._end_token(token, "", inbound)):
+            passed.append(token)
+            token = following
+        await self._shorten(self.revocation, passed, self._revoke_ttl(inbound.loaded_expiry))
 
     def _persist_cookie_store(
         self, response: Response, session: Session, loaded_expiry: float | None
