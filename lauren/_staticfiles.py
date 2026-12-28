@@ -36,7 +36,9 @@ SVG files are sent with ``charset=utf-8``.  A directory request serves its
 ``index`` file (``/docs`` redirects to ``/docs/`` first); ``spa_fallback`` serves
 one file for unknown paths a browser asks for as ``text/html``; ``precompressed``
 serves ``app.js.br`` / ``app.js.gz`` siblings by ``Accept-Encoding``;
-``immutable`` marks fingerprinted names as cacheable for a year.
+``immutable`` marks fingerprinted names as cacheable for a year.  A compressed file
+requested by its own name (``app.js.gz``) is a download of type ``application/gzip``;
+``.svgz`` is an SVG image sent with ``Content-Encoding: gzip``.
 
 Security
 --------
@@ -50,7 +52,8 @@ Dotfiles are not served by default: a request whose path has *any* segment
 starting with ``.`` (``/.env``, ``/.git/config``, ``/a/.hidden/b.txt``) gets
 the same empty 404 as a missing file, so existence is not revealed. The
 policy is checked on the request path and again on the resolved path, so
-``..`` detours and symlinks into dot-directories are covered.  The
+``..`` detours and symlinks into dot-directories are covered, also for the
+``precompressed`` variant of a file.  The
 ``dotfiles=`` option of :meth:`StaticFilesModule.for_root` selects the policy:
 ``"allow_well_known"`` (default) still serves ``/.well-known/**`` (RFC 8615),
 ``"deny"`` blocks it too, and ``"allow"`` serves every dotfile.
@@ -100,6 +103,15 @@ _CHARSET_TYPES: frozenset[str] = frozenset(
     {"application/javascript", "application/json", "application/xml", "image/svg+xml"}
 )
 
+#: What a compressed file is when it is asked for by its own name. The keys are the codings of ``mimetypes``.
+_COMPRESSED_TYPES: dict[str, str] = {
+    "br": "application/x-brotli",
+    "bzip2": "application/x-bzip2",
+    "compress": "application/x-compress",
+    "gzip": "application/gzip",
+    "xz": "application/x-xz",
+}
+
 #: ``Cache-Control`` lifetime of a fingerprinted (``immutable=``) asset: one year.
 _IMMUTABLE_MAX_AGE = 31_536_000
 
@@ -140,7 +152,7 @@ class _Options:
 
 @dataclass(frozen=True, slots=True)
 class _Hit:
-    """A file to serve: its path, its ``stat`` and the ``Content-Encoding`` of a precompressed variant."""
+    """A file to serve: its path, its ``stat`` and the ``Content-Encoding`` of a precompressed variant or ``.svgz``."""
 
     path: str
     stat: os.stat_result
@@ -196,7 +208,12 @@ def _variant(opts: _Options, resolved: _FSPath, encoding: str) -> tuple[_FSPath,
     """The precompressed sibling of *resolved* for *encoding* (``app.js.br``), if a regular file inside the tree."""
     sibling = resolved.with_name(resolved.name + _ENCODING_SUFFIX[encoding])
     try:
-        if _inside(opts.base, sibling.resolve()) is None:
+        inside = _inside(opts.base, sibling.resolve())
+        if inside is None:
+            return None
+        if opts.dotfiles != "allow" and _is_hidden(
+            inside.as_posix(), allow_well_known=opts.dotfiles == "allow_well_known"
+        ):
             return None
         if not opts.follow_symlinks and sibling.is_symlink():
             return None
@@ -261,6 +278,8 @@ def _lookup(
         return found
     if not stat_module.S_ISREG(info.st_mode):
         return 404
+    if _is_svgz(resolved.name):
+        return _Hit(str(resolved), info, str(resolved), "gzip")
     if opts.precompressed and accepted:
         for encoding in opts.precompressed:
             if encoding in accepted:
@@ -270,8 +289,23 @@ def _lookup(
     return _Hit(str(resolved), info, str(resolved))
 
 
+def _is_svgz(path: str) -> bool:
+    return path.lower().endswith(".svgz")
+
+
 def _content_type(path: str) -> str:
-    guessed = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    """The media type of ``path``, which for ``app.js.gz`` is that of a gzip file and not of a script.
+
+    Whoever asks for such a file by name wants it as it is, so it gets no
+    ``Content-Encoding`` that a browser would undo. ``.svgz`` is the exception:
+    it is an image, and browsers show it only with ``Content-Encoding: gzip``.
+    """
+    guessed, coding = mimetypes.guess_type(path)
+    if _is_svgz(path):
+        guessed = "image/svg+xml"
+    elif coding is not None:
+        guessed = _COMPRESSED_TYPES.get(coding)
+    guessed = guessed or "application/octet-stream"
     if guessed.startswith("text/") or guessed in _CHARSET_TYPES:
         return f"{guessed}; charset=utf-8"
     return guessed

@@ -215,7 +215,9 @@ StaticFilesModule.for_root("/s", directory="./dist", dotfiles="allow")    # serv
 
 The policy is applied to the normalised request path before the filesystem is
 touched, and again to the resolved path, so `/s/../dist/.env` (which leaves the
-root and comes back) and symlinks into dot-directories are hidden as well. An
+root and comes back) and symlinks into dot-directories are hidden as well. If a
+[`precompressed`](#fingerprinted-assets-spa-fallback-and-precompressed-files) variant
+is a symlink to a hidden file, the uncompressed file is sent instead. An
 unknown value raises `ValueError` from `for_root`. Only reach for
 `dotfiles="allow"` when every dotfile in the directory is meant to be public.
 
@@ -249,6 +251,23 @@ StaticFilesModule.for_root(
   Lauren does not compress on the fly; use a middleware or the reverse proxy for that.
 - **`follow_symlinks=False`** — also refuse a symlink *inside* the tree (a link
   that leaves it is always a `403`). The default keeps today's behaviour.
+
+### Compressed files requested by name
+
+A request for `/app.js.gz` itself, or for `/backup.tar.gz`, is a download: the file
+is sent as it is, with the type of the compressed file and no `Content-Encoding`,
+so the browser saves what is on the disk.
+
+| File | `Content-Type` | `Content-Encoding` |
+|---|---|---|
+| `.gz`, `.tgz` | `application/gzip` | none |
+| `.br` | `application/x-brotli` | none |
+| `.bz2`, `.xz`, `.Z` | `application/x-bzip2`, `application/x-xz`, `application/x-compress` | none |
+| `.svgz` | `image/svg+xml; charset=utf-8` | `gzip` |
+
+`.svgz` differs because it is an image format: browsers show it only with
+`Content-Encoding: gzip`. To send `app.js.gz` as a script, link to `app.js` and use
+`precompressed`.
 
 ### Keeping small files in memory
 

@@ -23,10 +23,21 @@ stream, raise `LaurenFactory.create(..., send_timeout=)`; `None` brings back the
     - With servers other than uvicorn everything of the app is released, but the socket stays open until the client reads
       or leaves.
     - A client that takes a little every minute can still keep its connection.
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
 
 ### Added
 
 - `LaurenFactory.create(send_timeout=60.0)`, see above and "Clients that take nothing" in `docs/guides/websockets.md`.
+
+### Fixed
+
+- `StaticFilesModule` sent `app.js.gz`, requested by that name, as `text/javascript`, although its content is gzip. Such
+  files are now downloads with the type of the compressed file: `application/gzip` for `.gz` and `.tgz`,
+  `application/x-brotli` for `.br`, and so on. `.svgz` stays `image/svg+xml` and now has the `Content-Encoding: gzip`
+  without which browsers do not show it. If you link to `app.js.gz` and add the `Content-Encoding` in a middleware, link
+  to `app.js` and use `precompressed=("gzip",)` instead.
 
 ## [1.16.3] - 2026-12-25
 

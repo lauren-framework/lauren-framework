@@ -330,6 +330,70 @@ def test_without_precompressed_there_is_no_negotiation(tmp_path: Path) -> None:
     assert response.body == JS and response.header("vary") is None
 
 
+@pytest.mark.parametrize(
+    ("name", "media_type"),
+    [
+        ("app.js.gz", "application/gzip"),
+        ("notes.txt.br", "application/x-brotli"),
+        ("backup.tar.gz", "application/gzip"),
+        ("backup.tgz", "application/gzip"),
+        ("backup.tar.bz2", "application/x-bzip2"),
+        ("backup.tar.xz", "application/x-xz"),
+        ("old.tar.Z", "application/x-compress"),
+        ("logo.svg.gz", "application/gzip"),
+    ],
+)
+def test_a_compressed_file_asked_for_by_name_is_a_download(
+    tmp_path: Path, name: str, media_type: str
+) -> None:
+    site = _tree(tmp_path)
+    (site / name).write_bytes(b"compressed")
+    response = _client(site).get(f"/static/{name}", headers={"accept-encoding": "gzip, br"})
+    assert response.body == b"compressed"
+    assert response.header("content-type") == media_type
+    assert response.header("content-encoding") is None
+
+
+@pytest.mark.parametrize("name", ["icon.svgz", "ICON.SVGZ"])
+def test_svgz_is_an_svg_image_with_a_content_encoding(tmp_path: Path, name: str) -> None:
+    site = _tree(tmp_path)
+    (site / name).write_bytes(gzip.compress(b"<svg/>"))
+    (site / f"{name}.br").write_bytes(b"compressed twice")
+    response = _client(site, precompressed=("br",)).get(f"/static/{name}", headers={"accept-encoding": "br"})
+    assert gzip.decompress(response.body) == b"<svg/>"
+    assert response.header("content-type") == "image/svg+xml; charset=utf-8"
+    assert response.header("content-encoding") == "gzip"
+
+
+@pytest.mark.parametrize(
+    ("target", "served_under"),
+    [
+        (".secret", {"allow"}),
+        (".git/config", {"allow"}),
+        (".well-known/app.css.gz", {"allow", "allow_well_known"}),
+        ("build/app.css.gz", {"allow", "allow_well_known", "deny"}),
+    ],
+)
+@pytest.mark.parametrize("dotfiles", ["allow_well_known", "deny", "allow"])
+def test_the_dotfile_rule_covers_precompressed_variants(
+    tmp_path: Path, target: str, served_under: set[str], dotfiles: str
+) -> None:
+    site = _tree(tmp_path)
+    (site / target).parent.mkdir(exist_ok=True)
+    (site / target).write_bytes(b"the target")
+    try:
+        (site / "style.css.gz").symlink_to(site / target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available on this platform")
+    client = _client(site, precompressed=("gzip",), dotfiles=dotfiles)
+    response = client.get("/static/style.css", headers={"accept-encoding": "gzip"})
+    assert response.status_code == 200
+    if dotfiles in served_under:
+        assert response.body == b"the target" and response.header("content-encoding") == "gzip"
+    else:
+        assert response.body == b"body { margin: 0 }" and response.header("content-encoding") is None
+
+
 # ---------------------------------------------------------------------------
 # Immutable assets and max-age
 # ---------------------------------------------------------------------------
