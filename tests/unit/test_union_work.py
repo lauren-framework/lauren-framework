@@ -362,3 +362,32 @@ def test_a_wide_dict_is_read_once(work: list[int]) -> None:
     with pytest.raises(_Invalid):
         node.validate({"items": {str(index): {} for index in range(500)}, "number": "x"})
     assert work[0] <= 3 * 500
+
+
+@pytest.mark.parametrize("last", ["1", 1])
+def test_equal_unions_share_what_pydantic_decides(last: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every member has its own copy of ``A | B`` in its ``list[A | B]``: one decision for all of them."""
+    pytest.importorskip("pydantic")
+    from lauren._schema import _pydantic_unions
+
+    calls = [0]
+    named = _pydantic_unions._named
+
+    def counted(member: str) -> Any:
+        function = named(member)["function"]
+
+        def count(result: Any) -> Any:
+            calls[0] += 1
+            return function(result)
+
+        return {"type": "no-info", "function": count}
+
+    monkeypatch.setattr(_pydantic_unions, "_named", counted)
+    tp = _wide(8)
+    unions = _pydantic_unions.bounded_unions(tp, TypeCompiler().compile(tp).node)
+    assert unions is not None
+    value = {"child": {"items": [{} for _ in range(300)], "number": last}}
+    result = unions.validate(value)
+    assert {type(part).__name__ for part in (result, result.child, *result.child.items)} == {"Wide0"}
+    # Each member accepts ``{}``, and the two objects around the list.
+    assert calls[0] <= 8 * 302

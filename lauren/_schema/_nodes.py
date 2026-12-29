@@ -1079,7 +1079,8 @@ class SequenceNode(Node):
         if not isinstance(value, self._accepted):
             raise invalid(self._code, value)
         known, start = None, 0
-        verdicts = VERDICTS.get() if len(value) > SHORT else None
+        elements: Any = value
+        verdicts = VERDICTS.get() if len(elements) > SHORT else None
         if verdicts is not None:
             known = verdicts.nodes.setdefault(self, {})
             verdict = known.get(id(value))
@@ -1093,7 +1094,6 @@ class SequenceNode(Node):
         out: list[Any] = []
         append = out.append
         issues: list[ValidationIssue] | None = None
-        elements: Any = value
         for index, element in enumerate(elements):
             try:
                 append(validate(element))
