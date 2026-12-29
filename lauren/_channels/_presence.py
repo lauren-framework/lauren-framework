@@ -245,6 +245,8 @@ class Presence:
         self._forgotten: dict[tuple[str, str], None] = {}
         #: A call to the store failed, so it may have lost entries since.
         self._unsure = False
+        #: The last heartbeat failed; and: the one before this one did, so the other nodes get a beat to come back.
+        self._silent = self._spare = False
         #: There are users on other nodes, and the store knows them.
         self._shared = shared
         #: Then: whom the clients here may show, by topic and ``ref``: the key and the meta.
@@ -494,7 +496,10 @@ class Presence:
 
     async def _touch(self) -> None:
         """Keep this node alive in the store."""
-        if not await self._limited(self._store.touch_node(self._hub.node_id, self._ttl)):
+        self._spare, self._silent = self._silent, True
+        alive = await self._limited(self._store.touch_node(self._hub.node_id, self._ttl))
+        self._silent = False
+        if not alive:
             for connection in self._hub._connections.values():
                 self._forgotten.update(((topic, connection.id), None) for topic in connection.presence)
 
@@ -606,6 +611,8 @@ class Presence:
         return entry, previous
 
     async def _expire(self) -> None:
+        if self._silent or self._spare:
+            return  # the others could not reach the store either: the first one back must not remove them
         # The store names them once, so a late answer is waited for much longer.
         for entry in await self._limited(self._store.expire(), self._ttl):
             self._keep(entry.topic, leaves=[entry])

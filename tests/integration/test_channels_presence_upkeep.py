@@ -828,6 +828,36 @@ async def test_users_stay_on_the_screen_while_a_store_that_was_emptied_fills_aga
             await cluster.clock.advance(TTL / 3)
 
 
+async def test_after_an_outage_the_first_worker_waits_for_the_others() -> None:
+    """All of them were silent for longer than the ttl. A worker that stays away is still removed."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen, beat = Screen(cluster, ann), asyncio.Event()
+        assert await screen.names() == ["ann", "bob"]
+
+        async def refuse(*_: Any) -> None:
+            raise ConnectionError("the store is down")
+
+        async def late(operation: str, node_id: str = "", *_: Any) -> None:
+            if operation == "touch_node" and node_id == cluster.hubs[0].node_id:
+                await beat.wait()
+
+        cluster.store.trouble = refuse
+        for _ in range(4):
+            await cluster.clock.advance(TTL / 3)
+        cluster.store.trouble = late
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "bob"]
+        beat.set()
+        for _ in range(3):
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann", "bob"]
+
+        await cluster.kill(0)
+        for _ in range(4):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+
+
 async def test_a_page_reload_while_changes_are_sent_brings_nobody_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

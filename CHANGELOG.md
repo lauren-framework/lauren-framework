@@ -14,6 +14,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   sends them the difference as a `presence.diff` once it is subscribed again: who came within about a third of
   `PresenceConfig(ttl=...)`, who left after another third. Clients need no change.
   For this, each worker with a shared store and backend remembers the users of the topics its clients are tracked on.
+- **All users of the other workers left the screen for a moment** after an outage of the presence store that was longer
+  than `ttl`: the first worker that reached the store again removed the others before they could report back.
 - **A visitor could stay on some screens** if tracking failed although the store had saved the entry, and another client
   joined before it was removed.
 - **A presence store that hangs without an error** kept every connection that called `presence.track(...)` or
