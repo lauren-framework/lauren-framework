@@ -11,25 +11,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Security
 
-- **A long list in a union of dataclasses could keep a worker busy for many seconds.** You are affected if a body,
-  WebSocket message or stream item has a type such as `A | B` whose members have a list or dict of the same type,
-  such as `items: list[A | B]`. If one value was wrong, every member read the whole list again, and nested once, as often
-  as the number of members squared: a body of 1 MB took 6.5 seconds with two members, 26 seconds with four and 95 seconds
-  with eight. With `"warn"` and `"legacy"`, valid WebSocket messages and stream items were slow too. Now a list or dict is
-  read once for all members, and equal unions are decided once. The result and the issues are the same as before.
-  For WebSocket messages and stream items with `"warn"` and `"legacy"`, Pydantic now gets each part of the value once
-  for each member, however deep it is nested. The value it chooses is the same.
-  Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
-  messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
-  inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
-- The same types could keep a worker busy with many objects that are nested a few levels and hold a value to convert, such
-  as `"1"` for an `int`: with eight members a body of 50 KB took over 7 seconds, also a valid one. The locations of
-  issues that nobody reads are not written any more, and `child: A | B | None` in each member is judged once.
-- Dataclasses that refer to each other in a union and hold a Pydantic model, such as `model: Settings | None`, doubled
-  the time of WebSocket messages and stream items with each level, with `"warn"` and `"legacy"`: 175 bytes with 16 levels
-  took a second. Now each level is read once. This is not fixed for models with a model validator, a private attribute,
-  `extra="allow"` or a union of models in them, or if Pydantic is older than 2.8. There, use `Discriminated` or
-  `stdlib_models="enforce"`.
+- **Unions of dataclasses that contain themselves could keep a worker busy for seconds, or without end.** You are
+  affected if a body, WebSocket message or stream item has a type such as `A | B` whose members refer to that union
+  again, as in `child: A | B | None` or `items: list[A | B]`, in dataclasses or `TypedDict`s. Affected: 1.11.0 to 1.17.2.
+    - A body of 50 KB with nested objects took 7 to 8 seconds with eight members, also a valid one. 1 MB took up to 95
+      seconds.
+    - Stream items and WebSocket messages, with `"warn"` (the default) and `"legacy"`: if the dataclasses hold a Pydantic
+      model, such as `settings: Settings | None`, the time multiplied with every level of nesting. A few hundred bytes
+      were enough.
+
+  Now the time grows with the size only. The slowest input of 1 MB still takes about 5 to 16 seconds with eight members,
+  so keep `max_body_size` as small as you can. The results are the same as before.
+
+  **Not fixed yet:** the second case, if the Pydantic model or one inside it has a model validator, `model_post_init`, a
+  private attribute, an `__init__` of its own, `extra="allow"`, strict fields or a union of models, if it is a
+  `RootModel` or a Pydantic dataclass, or if Pydantic is older than 2.8. Use `Discriminated[A | B, "kind"]` for the
+  unions of dataclasses there, or `stdlib_models="enforce"`.
+
+  Until you can upgrade, use `Discriminated` for every such union, the inner ones too, and set a small `max_body_size`
+  and a small message limit for WebSockets.
 
 ## [1.17.2] - 2026-12-29
 
