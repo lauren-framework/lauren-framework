@@ -7,6 +7,29 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-29
+
+**What to do when you upgrade.** Look at this if you cache models with a `SecretStr`, `SecretBytes` or
+`lauren.config.Secret` and read them with `type=` or `cache.typed(...)`: every such read is a miss now, so
+`get_or_set` computes the value each time. A warning in the log names the class. Leave the secret out of what you cache.
+
+### Fixed
+
+- **Typed reads of the cache could give the defaults of a model instead of the stored values.** You are affected if you
+  read with `type=` or `cache.typed(...)` and the Pydantic model reads a field under another name (`alias=`,
+  `validation_alias=` or `alias_generator=`) or the `msgspec.Struct` has `rename=`. Such a field came back as its
+  default, without an error, also in models inside other models. If it had none, every read was a miss. Now the model
+  you stored comes back. Entries that are already in the store can be read as well, and what a read without `type=`
+  gives has not changed. Models with `populate_by_name=True` or only a `serialization_alias=` were not affected, nor
+  were Structs with `MsgspecEncoder`. A field that is read from the end of a list (`AliasPath("x", -1)`) makes the entry a
+  miss. Affected: 1.11.0 to 1.17.0. Until you can upgrade, set `populate_by_name=True`; for
+  Structs use `MsgspecEncoder`.
+- **A cached model came back with asterisks as its secret.** You are affected if you read a model with a `SecretStr`,
+  `SecretBytes` or `lauren.config.Secret` with `type=`. An entry has the secret itself only if a serializer of
+  yours writes it. Without it such a read is now a miss.
+- Pydantic models with computed fields and `extra="forbid"` can be read from the cache with `type=`. Every read was a
+  miss.
+
 ## [1.17.0] - 2026-12-28
 
 **What to do when you upgrade.** Most apps need only the first two points. Everything that 1.17 no longer accepts
