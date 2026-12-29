@@ -248,8 +248,10 @@ class StreamReader(Generic[T]):
             self._buffer += body
             self._done = True
         elif getattr(request, "_body_truncated", False):
+            self._done = True
             raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
         elif getattr(request, "_body_complete", False):  # nothing would arrive until the client leaves
+            self._done = True
             raise RuntimeError("request body has already been consumed as a stream")
 
     async def __anext__(self) -> T:
