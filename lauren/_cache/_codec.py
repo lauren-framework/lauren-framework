@@ -64,6 +64,21 @@ def _identity(data: Any) -> Any:
     return data
 
 
+def _unconverted(tp: Any) -> Callable[[Any], Any]:
+    """Give the data back as it is, unless it has a masked secret, which is of no use."""
+    from ._names import MaskedSecret, Reader
+
+    check = Reader(tp, only_secrets=True)
+
+    def _as_stored(data: Any) -> Any:
+        try:
+            return check(data)
+        except MaskedSecret:
+            raise TypeMismatch(f"a secret in {tp!r} is not stored") from None
+
+    return _as_stored
+
+
 def compile_decoder(tp: Any) -> Callable[[Any], Any]:
     """Build a function that turns decoded JSON data into ``tp`` (raising on mismatch)."""
     if tp is None or tp is Any or tp is object:
@@ -75,7 +90,7 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
     if origin in (typing.Union, types.UnionType):
         # Before the model check: ``Model | None`` must keep a cached ``None``.
         members = [a for a in args if a is not type(None)]
-        inner = compile_decoder(members[0]) if len(members) == 1 else _identity
+        inner = compile_decoder(members[0]) if len(members) == 1 else _unconverted(tp)
         allows_none = len(members) != len(args)
 
         def _union(data: Any) -> Any:
@@ -141,19 +156,7 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
             return data
 
         return _scalar
-    if hasattr(origin or tp, "get_secret_value"):
-        from ._names import MaskedSecret, Reader
-
-        check = Reader(tp)
-
-        def _secret(data: Any) -> Any:
-            try:
-                return check(data)
-            except MaskedSecret:
-                raise TypeMismatch(f"{tp!r} is not stored") from None
-
-        return _secret
-    return _identity
+    return _unconverted(tp)
 
 
 __all__ = ["CacheCodec", "JsonCacheCodec", "TypeMismatch", "compile_decoder"]
