@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `SessionConfig(load_timeout=2.0)` limits how long a request waits for its session. Without it, a session or revocation
+  store that hangs delays every request with a session cookie until the store's client gives up, also on routes that do
+  not use the session. After `load_timeout` seconds the request goes on as if the store were down: routes that do not use
+  the session answer, the others get a `503`, and nobody is logged out. The default is `None`: nothing changes. Use 1
+  second or more. Saving is not limited, so keep a timeout in the store's client. In a store of your own, `load` must
+  stand being cancelled (`docs/guides/sessions.md`, "Limit the wait for a slow store").
+
+### Deprecated
+
+- `SessionConfig(autoload=)`: it never had an effect, sessions are always loaded. Setting it, to `True` or `False`, now
+  emits a `DeprecationWarning`, and 2.0 removes it. Leave it out.
+
 ### Fixed
 
 - **Presence after an interruption of the pub/sub subscription.** When Redis restarts, for example, a worker misses for

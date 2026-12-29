@@ -150,7 +150,7 @@ The store is registered as a global provider, so a service can inject
 - a `__Host-` cookie without `secure=True` / `path="/"` / `domain=None`, or a
   `__Secure-` cookie without `secure=True`;
 - `secret` is empty (the cookie is always signed);
-- `max_age` / `idle_timeout` is non-positive;
+- `max_age` / `idle_timeout` / `load_timeout` is non-positive;
 - a handler injects `Session` but `sessions=` was never passed.
 
 Rotate secrets without logging everyone out: `secret=[new_key, old_key]` — the
@@ -195,6 +195,9 @@ await run_session_store_contract(lambda: store, advance=asyncio.sleep)
 - **A failing store is a 503, not a logout.** Every use of the session raises
   `SessionUnavailableError`; routes that do not use it answer as usual. Never
   catch it to treat the visitor as anonymous.
+- **A store that hangs delays every request with a session cookie**, also on routes that do
+  not use the session. `SessionConfig(load_timeout=2.0)` limits the wait (use 1 second or more).
+  It does not limit saving: set the timeout of the store's client too.
 - Always call `session.regenerate_id()` at login / privilege change (fixation).
 - `invalidate()` truly revokes a server-side session; a `SignedCookieSessionStore`
   cannot be revoked server-side (logout relies on the browser dropping the cookie).
