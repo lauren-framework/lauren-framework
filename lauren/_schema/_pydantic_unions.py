@@ -13,16 +13,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from contextvars import ContextVar
+from threading import RLock
 from typing import Any
 
 from .._json_rules import from_json, has_strict_part
-from ._nodes import _ATOMS, DiscriminatedNode, Field, Node, RefNode, TooMuchWork, UnionNode
+from ._nodes import DiscriminatedNode, Field, Node, RefNode, TooMuchWork, UnionNode
+from ._union_parts import Spot, parts_for
 
 #: Values below this are always validated in one go. A unit is an object, an array or one of their members.
 SMALL = 5_000
 #: Above it, how many times a part may be read on average before the unions are decided one by one.
 REPEATS = 4
+#: From here on it is quicker to decide them part by part, where that is possible, if parts are read twice on average.
+WORTH_IT = 200
 #: The most that deciding them one by one may cost, and how often it may read each part on average. A chain of small
 #: objects never gets there: Pydantic refuses more than 255 levels.
 MOST = 500_000
@@ -48,10 +53,42 @@ _FUNCTIONS = ("no-info", "with-info")
 _ITEMS = ("list", "set", "frozenset", "tuple", "tuple-variable", "tuple-positional")
 
 #: The member each union takes for each part, by the ids of both; ``None`` for a part no member takes.
-_CHOSEN: ContextVar[dict[tuple[int, int], str | None]] = ContextVar("lauren_chosen_members")
+_CHOSEN: ContextVar[dict[tuple[int, Any], str | None]] = ContextVar("lauren_chosen_members")
 
-#: The parts of a value that a schema reads: ``(schema, part)``. ``None`` if it does not read the value.
-Reader = Callable[[Any], "Iterable[tuple[Any, Any]] | None"]
+_NOT_COMPARED = ("ref", "metadata", "serialization")
+
+#: Schemas below another one: their class, how many readers there have one of it, and the ``id`` of each.
+Kids = tuple[int, int, frozenset[int]]
+
+
+class _Group:
+    """What equal schemas read."""
+
+    __slots__ = ("copies", "unions", "keys", "items", "values", "others", "readers")
+
+    def __init__(self, copies: frozenset[int], unions: list[Any]) -> None:
+        self.copies = copies
+        self.unions = unions
+        self.keys: dict[str, tuple[Kids, ...]] = {}
+        self.items: tuple[Kids, ...] = ()
+        self.values: tuple[Kids, ...] = ()
+        self.others: list[Reader] = []
+        self.readers = 0
+
+
+class Count:
+    """What a value costs."""
+
+    __slots__ = ("work", "size", "pairs")
+
+    def __init__(self, work: int, size: int, pairs: list[tuple[Any, Any, int]]) -> None:
+        self.work = work
+        self.size = size
+        #: The unions and the parts they have to decide, from the outside in, and how many equal ones there are.
+        self.pairs = pairs
+
+    def costs_too_much(self, most: int = SMALL, repeats: int = REPEATS) -> bool:
+        return self.work > max(most, repeats * self.size)
 
 
 def bounded_unions(tp: Any, node: Node | None) -> PydanticUnions | None:
@@ -123,8 +160,26 @@ class PydanticUnions:
         self._ours = self._recursive()
         self._same = self._equal()
         self._distinct = {id(schema): schema for schema in self._schemas if id(schema) in self._same.values()}
-        self._firsts: dict[int, Any] = {}
+        #: What :meth:`count` knows of the schemas: the first of each class of equal ones, and what they read.
+        self._firsts: list[tuple[Any, Any]] = []
+        self._classes: dict[int, int] = {}
+        self._by_id: dict[int, Any] = {}
+        self._groups: dict[tuple[int, frozenset[int]], _Group] = {}
+        self._lock = RLock()
         self._decide: dict[int, Any] = {}
+        #: Decides each part once, if this schema has nothing that needs the whole value.
+        self.parts = None if self._strict or not self._ours else parts_for(core_schema, self._definitions)
+        self._spots: list[tuple[int, Spot]] = []
+        #: What :data:`_CHOSEN` has for each union. Those outside of all others are decided as well, if they can be.
+        self._keys = dict(self._same)
+        if self.parts is not None:
+            keys: dict[int, int] = {}
+            for schema in sorted(self._schemas, key=lambda schema: id(schema) not in self._ours):
+                spot = self.parts.known(schema) if schema["type"] == "union" else None
+                if spot is not None:
+                    key = keys.setdefault(spot.index, self._same.get(id(schema), id(schema)))
+                    self._keys[id(schema)] = key
+            self._spots = [(key, self.parts.spots[index]) for index, key in keys.items()]
         self._final: Any = None
         self._plain: Any = None
 
@@ -241,66 +296,173 @@ class PydanticUnions:
 
     def costs_too_much(self, value: Any) -> bool:
         """Whether one plain validation would read the parts of ``value`` far more than once."""
-        return self._plan(value, stop=True) is None
+        return self.count(value).costs_too_much()
 
-    def _plan(
-        self, value: Any, *, stop: bool, most: int = SMALL, repeats: int = REPEATS
-    ) -> list[tuple[Any, Any, int]] | None:
-        """The unions and the parts they have to decide, from the outside in. ``None``: it costs too much to finish.
+    def count(self, value: Any) -> Count:
+        """How often Pydantic would read what, and the parts that its unions have to decide.
 
-        Equal unions are read once. How many there are is counted, because Pydantic reads the part for each.
+        Equal schemas are walked once. How many there are is counted, because Pydantic reads the part for each. Empty
+        objects are all the same, so they are counted as well.
         """
-        root = self._root
-        level: dict[tuple[int, int], list[Any]] = {(id(root), id(value)): [root, value, 1, {id(root)}]}
+        group = self._group(self._class(self._root), frozenset((id(self._root),)))
+        level: dict[Any, list[Any]] = {}
+        if type(value) is dict or type(value) is list:
+            level[0] = [group, value, 1, 1]
         work = size = 0
-        pairs: dict[tuple[int, int], tuple[Any, Any, int]] = {}
-        firsts = self._firsts
+        pairs: list[tuple[Any, Any, int]] = []
         while level:
-            below: dict[tuple[int, int], list[Any]] = {}
-            for schema, part, times, copies in level.values():
-                kind = type(part)
-                if kind is not dict and kind is not list:
-                    continue
-                readers, unions = self._read(schema)
-                if not stop:
-                    for union in unions:
-                        pairs[id(union), id(part)] = union, part, len(copies)
+            below: dict[Any, list[Any]] = {}
+            for group, part, times, number in level.values():
+                for union in group.unions:
+                    pairs.append((union, part, len(group.copies) * number))
                 weight = _weight(part)
-                counted = weight * len(copies)
-                for reader in readers:
+                work += times * weight * group.readers * number
+                size += weight * len(group.copies) * group.readers * number
+                if type(part) is dict:
+                    keys = group.keys
+                    if keys:
+                        for key in part if len(part) <= len(keys) else part.keys() & keys.keys():
+                            for kids in keys.get(key, ()):
+                                self._put(below, kids, (part[key],), times)
+                    for kids in group.values:
+                        self._put(below, kids, part.values(), times)
+                else:
+                    for kids in group.items:
+                        self._put(below, kids, part, times, id(part))
+                for reader in group.others:
                     read = reader(part)
                     if read is None:
                         continue
                     work += times * weight
-                    size += counted
+                    size += weight * len(group.copies)
                     for inner, element in read:
-                        if type(element) not in _ATOMS:
-                            first = firsts.get(id(inner)) or self._first(inner)
-                            entry = below.get((id(first), id(element)))
-                            if entry is None:
-                                entry = below[id(first), id(element)] = [first, element, 0, set()]
-                            entry[2] = min(entry[2] + times, MOST)
-                            entry[3].add(id(inner))
+                        kids = (self._class(inner), 1, frozenset((id(inner),)))
+                        self._put(below, kids, (element,), times)
+            for entry in below.values():
+                entry[0] = self._group(*entry[0])
             level = below
-        if stop and work > max(most, repeats * size):
-            return None
-        return list(pairs.values())
+        return Count(work, size, pairs)
+
+    def _put(
+        self,
+        below: dict[Any, list[Any]],
+        kids: Kids,
+        elements: Iterable[Any],
+        times: int,
+        array: int | None = None,
+    ) -> None:
+        """Notes that ``kids`` read ``elements``. The empty ones of an array have one entry together."""
+        index, each, copies = kids
+        times = min(times * each, MOST)
+        empty: dict[type, list[Any]] = {}
+        for element in elements:
+            kind = type(element)
+            if kind is not dict and kind is not list:
+                continue
+            if array is not None and not element:
+                if kind in empty:
+                    empty[kind][1] += 1
+                else:
+                    empty[kind] = [element, 1]
+                continue
+            key = (index, id(element))
+            entry = below.get(key)
+            if entry is None:
+                below[key] = [(index, copies), element, times, 1]
+            else:
+                entry[2] = min(entry[2] + times, MOST)
+                if not copies <= entry[0][1]:
+                    entry[0] = (index, entry[0][1] | copies)
+        for kind, (element, number) in empty.items():
+            entry = below.get((index, kind, array))
+            if entry is None:
+                below[index, kind, array] = [(index, copies), element, times, number]
+            else:
+                entry[0] = (index, entry[0][1] | copies)
+                entry[2] = min(entry[2] + times, MOST)
+
+    def _class(self, schema: Any) -> int:
+        """The number of a schema; equal ones have the same."""
+        known = self._classes.get(id(schema))
+        if known is not None:
+            return known
+        with self._lock:
+            return self._new_class(schema)
+
+    def _new_class(self, schema: Any) -> int:
+        inner = schema
+        while inner["type"] in ("nullable", "default"):
+            inner = inner["schema"]
+        first = self._distinct.get(self._same.get(id(inner), 0))
+        if first is not None:
+            schema_of = first
+            plain: Any = id(first)
+        else:
+            schema_of = schema
+            whole = any(reader.other for reader in self._read(schema)[0])
+            plain = id(schema) if whole else {k: v for k, v in schema.items() if k not in _NOT_COMPARED}
+        for number, (other, _) in enumerate(self._firsts):
+            if type(other) is type(plain) and other == plain:
+                break
+        else:
+            number = len(self._firsts)
+            self._firsts.append((plain, schema_of))
+        self._classes[id(schema)] = number
+        self._by_id[id(schema)] = schema
+        return number
+
+    def _group(self, index: int, copies: frozenset[int]) -> _Group:
+        """What the equal schemas ``copies`` read together."""
+        known = self._groups.get((index, copies))
+        if known is not None:
+            return known
+        first = self._firsts[index][1]
+        readers, unions = self._read(first)
+        made = _Group(copies, unions)
+        # Of equal unions only the first is read: their members are the same objects.
+        same = [readers] if id(first) in self._same else [self._read(self._by_id[one])[0] for one in copies]
+        for name in ("keys", "items", "values"):
+            found: dict[Any, dict[int, list[Any]]] = {}
+            for one in same:
+                for reader in one:
+                    for key, inner in getattr(reader, name):
+                        entry = found.setdefault(key, {}).setdefault(self._class(inner), [0, set()])
+                        entry[0] += 1
+                        entry[1].add(id(inner))
+            kids = {
+                key: tuple(
+                    (number, times // len(same), frozenset(ids)) for number, (times, ids) in one.items()
+                )
+                for key, one in found.items()
+            }
+            setattr(made, name, kids if name == "keys" else kids.get(None, ()))
+        made.others = [reader for reader in readers if reader.other]
+        made.readers = len(readers) - len(made.others)
+        self._groups[index, copies] = made
+        return made
 
     # -- deciding ----------------------------------------------------------
 
-    def validate(self, value: Any) -> Any:
+    def validate(self, value: Any, count: Count | None = None) -> Any:
         """What Pydantic makes of ``value``. Raises what it raises, though not with every issue."""
         if self._strict and from_json.get():
             return self._whole(value)
-        pairs = self._plan(value, stop=False) or []
+        pairs = (count or self.count(value)).pairs
         self._check_cost(value, pairs)
-        chosen: dict[tuple[int, int], str | None] = {}
+        chosen: dict[tuple[int, Any], str | None] = {}
+        if self.parts is not None:
+            with suppress(KeyError):
+                run = self.parts.decide(value)
+                for union, spot in self._spots:
+                    for part, made in run.done[spot.index].items():
+                        chosen[union, part] = None if made is None else str(made[3])
+                pairs = []
         token = _CHOSEN.set(chosen)
         try:
             from pydantic import ValidationError
 
             for union, part, _ in reversed(pairs):
-                key = self._same[id(union)], id(part)
+                key = self._same[id(union)], id(part) if part else type(part)
                 if key in chosen:
                     continue
                 try:
@@ -318,7 +480,7 @@ class PydanticUnions:
         """As :func:`~lauren._json_rules.validate_decoded`, but without the list of errors: it can be endless."""
         from pydantic import ValidationError
 
-        if self._plan(value, stop=True, most=MOST_STRICT, repeats=MOST_STRICT_REPEATS) is None:
+        if self.count(value).costs_too_much(MOST_STRICT, MOST_STRICT_REPEATS):
             raise TooMuchWork
         if self._plain is None:
             from pydantic_core import SchemaValidator
@@ -334,15 +496,6 @@ class PydanticUnions:
             if exc.error_count() > 1 or exc.errors()[0]["type"] != "json_invalid":
                 raise
         return self._plain.validate_python(value)
-
-    def _first(self, schema: Any) -> Any:
-        """The schema to read in place of an equal one."""
-        inner = schema
-        while inner["type"] in ("nullable", "default"):
-            inner = inner["schema"]
-        first = self._distinct.get(self._same.get(id(inner), 0), schema)
-        self._firsts[id(schema)] = first
-        return first
 
     def _check_cost(self, value: Any, pairs: list[tuple[Any, Any, int]]) -> None:
         """Each decision reads all that is below the part again."""
@@ -392,13 +545,13 @@ class PydanticUnions:
         if schema.get("type") == "definitions":
             return self._changed(schema["schema"])
         copy = {key: item if key in _NOT_SCHEMAS else self._changed(item) for key, item in schema.items()}
-        if id(schema) not in self._ours:
+        if id(schema) not in self._keys:
             return copy
         copy.pop("ref", None)
         members = {str(index): choice for index, choice in enumerate(_choices(copy))}
         return {
             "type": "tagged-union",
-            "discriminator": _chooser(self._same[id(schema)]),
+            "discriminator": _chooser(self._keys[id(schema)]),
             "choices": {**members, "any": copy},
         }
 
@@ -429,17 +582,52 @@ def _nested(schema: Any) -> list[Any]:
     return found
 
 
+class Reader:
+    """The parts of a value that a schema reads, by key, as items or as values, or as ``other`` gives them."""
+
+    __slots__ = ("keys", "items", "values", "other")
+
+    def __init__(
+        self,
+        keys: Iterable[tuple[str, Any]] = (),
+        items: Any = None,
+        values: Any = None,
+        other: Callable[[Any], Iterable[tuple[Any, Any]] | None] | None = None,
+    ) -> None:
+        self.keys = tuple(keys)
+        self.items = () if items is None else ((None, items),)
+        self.values = () if values is None else ((None, values),)
+        self.other = other
+
+    def __call__(self, value: Any) -> Iterable[tuple[Any, Any]] | None:
+        if self.other is not None:
+            return self.other(value)
+        if type(value) is dict:
+            found = [(schema, value[key]) for key, schema in self.keys if key in value]
+            return found + [(schema, part) for _, schema in self.values for part in value.values()]
+        if type(value) is list:
+            return [(schema, part) for _, schema in self.items for part in value]
+        return ()
+
+
 def _tagged_reader(reader: Reader, key: str, tag: Any) -> Reader:
-    return lambda value: reader(value) if type(value) is dict and value.get(key) == tag else None
+    return Reader(
+        other=lambda value: reader(value) if type(value) is dict and value.get(key) == tag else None
+    )
 
 
 def _any_reader(schema: Any) -> Reader:
-    return lambda value: [(schema, part) for part in _parts(value)]
+    return Reader(other=lambda value: [(schema, part) for part in _parts(value)])
 
 
 def _chooser(union: int) -> Callable[[Any], str | None]:
     # Scalars and parts without parts have not been decided: all members are tried, as always.
-    return lambda part: _CHOSEN.get().get((union, id(part)), "any") if type(part) in (dict, list) else "any"
+    def choose(part: Any) -> str | None:
+        if type(part) not in (dict, list):
+            return "any"
+        return _CHOSEN.get().get((union, id(part) if part else type(part)), "any")
+
+    return choose
 
 
 def _named(member: str) -> Any:
@@ -456,37 +644,35 @@ def _weight(value: Any) -> int:
 
 
 def _fields_reader(fields: list[tuple[str, Any]], *, listed: bool = False) -> Reader:
-    keys = []
+    keys: list[tuple[str, Any]] = []
     for name, field in fields:
         alias = field.get("validation_alias", field.get("alias", name))
-        keys.append(({name, alias} if isinstance(alias, str) else {name}, field["schema"]))
-
-    def read(value: Any) -> Iterable[tuple[Any, Any]]:
-        if type(value) is dict:
-            return [(schema, value[key]) for names, schema in keys for key in names if key in value]
-        return [(schema, part) for (_, schema), part in zip(keys, value)] if listed else ()
-
-    return read
+        keys.extend((key, field["schema"]) for key in ({name, alias} if isinstance(alias, str) else {name}))
+    by_key = Reader(keys)
+    if not listed:
+        return by_key
+    schemas = [field["schema"] for _, field in fields]
+    return Reader(other=lambda value: by_key(value) if type(value) is dict else list(zip(schemas, value)))
 
 
 def _items_reader(schema: Any) -> Reader:
     items = schema.get("items_schema")
+    if not items or isinstance(items, dict):
+        return Reader(items=items or None)
 
     def read(value: Any) -> Iterable[tuple[Any, Any]]:
-        if type(value) is not list or not items:
+        if type(value) is not list:
             return ()
-        if isinstance(items, dict):
-            return [(items, part) for part in value]
         more = schema.get("variadic_item_index")
         rest = items[more] if more is not None else schema.get("extras_schema")
         padded = [*items, *[rest] * max(len(value) - len(items), 0)]
         return [(item, part) for item, part in zip(padded, value) if item is not None]
 
-    return read
+    return Reader(other=read)
 
 
 def _values_reader(schema: Any) -> Reader:
-    return lambda value: [(schema, part) for part in value.values()] if schema and type(value) is dict else ()
+    return Reader(values=schema or None)
 
 
-__all__ = ["PydanticUnions", "TooMuchWork", "bounded_unions"]
+__all__ = ["Count", "PydanticUnions", "TooMuchWork", "bounded_unions"]
