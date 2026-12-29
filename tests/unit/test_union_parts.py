@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import random
-from typing import Any, Optional, Union
+from typing import Annotated, Any, Optional, Union
 
 import pytest
 
@@ -343,3 +343,32 @@ def test_models_beside_the_unions_are_never_refused_for_their_cost() -> None:
     for _ in range(150):
         value = {"child": value, "items": [{"number": index} for index in range(100)]}
     assert unions.validate(value).child is not None
+
+
+@dataclasses.dataclass
+class Named:
+    child: Annotated[Union[Named, Other, None], pydantic.Field(alias="kid")] = None
+    number: Annotated[int, pydantic.Field(validation_alias="no")] = 0
+
+
+@dataclasses.dataclass
+class Other:
+    child: Union[Named, Other, None] = None
+    number: Annotated[float, pydantic.Field(alias="no")] = 0
+
+
+def test_fields_with_an_alias() -> None:
+    adapter = pydantic.TypeAdapter(Union[Named, Other])
+    unions = PydanticUnions(adapter.core_schema)
+    assert unions.parts is not None
+    for seed in range(300):
+        rng = random.Random(seed)
+        value: Any = {}
+        for _ in range(rng.randint(1, 5)):
+            value = {rng.choice(["child", "kid"]): value}
+            if rng.random() < 0.5:
+                value["child"] = {"no": rng.choice([1, 1.5, "x"])}
+            if rng.random() < 0.6:
+                value[rng.choice(["no", "number"])] = rng.choice([1, 1.5, "1", "x"])
+        unions.parts.decide(value)
+        assert _result(unions.validate, value) == _result(adapter.validate_python, value)

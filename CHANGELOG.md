@@ -17,15 +17,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   as the number of members squared: a body of 1 MB took 6.5 seconds with two members, 26 seconds with four and 95 seconds
   with eight. With `"warn"` and `"legacy"`, valid WebSocket messages and stream items were slow too. Now a list or dict is
   read once for all members, and equal unions are decided once. The result and the issues are the same as before.
-  WebSocket messages and stream items with `"warn"` or `"legacy"` are only partly fixed: 1 MB still takes 6 seconds with
-  two members, 10 with four and 20 with eight, and more than three times as long if it is nested several levels deep. If
-  you have such types there, use `Discriminated`, `stdlib_models="enforce"` or a smaller size limit after the upgrade too.
+  For WebSocket messages and stream items with `"warn"` and `"legacy"`, Pydantic now gets each part of the value once
+  for each member, however deep it is nested. The value it chooses is the same.
   Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
   messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
   inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
 - The same types could keep a worker busy with many objects that are nested a few levels and hold a value to convert, such
   as `"1"` for an `int`: with eight members a body of 50 KB took over 7 seconds, also a valid one. The locations of
   issues that nobody reads are not written any more, and `child: A | B | None` in each member is judged once.
+- Dataclasses that refer to each other in a union and hold a Pydantic model, such as `model: Settings | None`, doubled
+  the time of WebSocket messages and stream items with each level, with `"warn"` and `"legacy"`: 175 bytes with 16 levels
+  took a second. Now each level is read once. This is not fixed for models with a model validator, a private attribute,
+  `extra="allow"` or a union of models in them, or if Pydantic is older than 2.8. There, use `Discriminated` or
+  `stdlib_models="enforce"`.
 
 ## [1.17.2] - 2026-12-29
 

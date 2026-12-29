@@ -30,6 +30,8 @@ _FIELDS = frozenset(
         "arguments-v3",
     }
 )
+#: Settings with which a field has more names than its alias.
+_BY_NAME = frozenset({"populate_by_name", "validate_by_name", "validate_by_alias"})
 _NOT_COMPARED = ("ref", "metadata", "serialization")
 
 _RUN: ContextVar[Run] = ContextVar("lauren_union_parts")
@@ -317,17 +319,21 @@ class Parts:
                 holder.get("extra_behavior", "ignore") == "allow"
                 or holder.get("extras_schema")
                 or (core.get("config") or {}).get("extra_fields_behavior") == "allow"
-                or any(f.keys() & {"alias", "validation_alias"} or f.get("init") is False for _, f in fields)
+                or (core.get("config") or {}).keys() & _BY_NAME
+                or any(
+                    "alias" in f or type(f.get("validation_alias", "")) is not str or f.get("init") is False
+                    for _, f in fields
+                )
             ):
                 raise Unsupported(kind)
             member = Member("fields", copy)
-            member.fields = frozenset(name for name, _ in fields)
+            member.fields = frozenset(field.get("validation_alias", name) for name, field in fields)
             children = []
             changed = []
             for name, field in fields:
                 child = self.spot(field["schema"])
                 if child is not None:
-                    children.append((name, child))
+                    children.append((field.get("validation_alias", name), child))
                     field = field | {"schema": self._stand_in(field["schema"], child)}
                 changed.append((name, field))
             member.children = tuple(children)
