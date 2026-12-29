@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from lauren import LaurenFactory, Request, Stream, controller, module, post
+from lauren import LaurenFactory, Request, Stream, controller, middleware, module, post
 from lauren.exceptions import RequestBodyTooLarge
 
 RECORDS = [{"n": 1}, {"n": 2, "s": "é"}]
@@ -37,7 +37,7 @@ class Upload:
             self._messages[-1]["more_body"] = False
         self._messages.append({"type": "http.disconnect"})
 
-    async def run(self, item: Any = dict, limit: int = 1000) -> Upload:
+    async def run(self, item: Any = dict, limit: int = 1000, middlewares: Any = ()) -> Upload:
         upload = self
 
         async def read(self: Any, request: Request, items: Any) -> dict[str, Any]:
@@ -69,7 +69,9 @@ class Upload:
             "query_string": b"",
             "headers": [(b"content-type", self._type.encode())],
         }
-        app = LaurenFactory.create(App, lazy_startup=True, max_body_size=limit)
+        app = LaurenFactory.create(
+            App, lazy_startup=True, max_body_size=limit, global_middlewares=list(middlewares)
+        )
         await app(scope, receive, send)
         return self
 
@@ -82,6 +84,39 @@ async def test_the_last_record_needs_no_line_end(name: str) -> None:
     for at in range(len(body) + 1):
         upload = await Upload(content_type, [body[:at], body[at:]]).run()
         assert (upload.seen, upload.status) == (RECORDS, 200), f"split at {at}"
+
+
+def _reads(how: str) -> Any:
+    @middleware()
+    class Reads:
+        async def dispatch(self, request: Request, call_next: Any) -> Any:
+            if how == "body":
+                await request.body()
+            else:
+                async for _ in request.stream():
+                    pass
+            return await call_next(request)
+
+    return Reads
+
+
+@pytest.mark.parametrize("name", BODIES)
+async def test_a_body_that_a_middleware_read(name: str) -> None:
+    content_type, first, last = BODIES[name]
+    upload = await Upload(content_type, [(first + last).encode()]).run(middlewares=[_reads("body")])
+    assert (upload.seen, upload.status) == (RECORDS, 200)
+
+
+async def test_a_body_that_a_middleware_read_as_a_stream_is_an_error() -> None:
+    """It is gone. Waiting for more would last until the client leaves."""
+    upload = await Upload("application/x-ndjson", [ONE.encode()]).run(middlewares=[_reads("stream")])
+    assert (upload.seen, upload.status) == ([], 500)
+    assert "already been consumed" in str(upload.error)
+
+
+async def test_an_empty_body_that_a_middleware_read() -> None:
+    upload = await Upload("application/x-ndjson", [b""]).run(middlewares=[_reads("body")])
+    assert (upload.seen, upload.status) == ([], 200)
 
 
 @pytest.mark.parametrize("name", BODIES)

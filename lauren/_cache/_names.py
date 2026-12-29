@@ -8,12 +8,14 @@ them without a type.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import sys
 import types
 import typing
 from collections.abc import Iterator, Mapping
 from itertools import islice
-from typing import Any
+from typing import Any, TypeVar
 
 from .._validation import is_dataclass, is_msgspec_struct, is_pydantic_model, is_typeddict
 
@@ -41,6 +43,7 @@ class _Fields:
         "aliases",
         "keys",
         "required",
+        "extra",
     )
 
     def __init__(self) -> None:
@@ -62,6 +65,8 @@ class _Fields:
         self.keys: frozenset[str | int] = frozenset()
         #: The fields without a default.
         self.required: set[str] = set()
+        #: The type of the values that belong to no field.
+        self.extra: Any = Any
 
     def add(self, name: str, tp: Any, path: tuple[str | int, ...], key: str) -> None:
         self.stored[key] = name
@@ -88,6 +93,37 @@ def _path(field: Any, name: str) -> tuple[str | int, ...]:
     return tuple(getattr(alias, "path", None) or (name,))
 
 
+def _extra_type(cls: Any) -> Any:
+    """``X`` of a model with ``__pydantic_extra__: dict[str, X]``."""
+    for base in cls.__mro__:
+        if base.__module__.startswith("pydantic."):
+            break
+        try:
+            hint = inspect.get_annotations(base).get("__pydantic_extra__")
+            if isinstance(hint, str):
+                hint = eval(hint, vars(sys.modules[base.__module__]), dict(vars(base)))  # noqa: S307 - as Pydantic does
+        except Exception:  # noqa: BLE001 - a name that is known to nobody here
+            return Any
+        if hint is not None:
+            args = typing.get_args(hint)
+            return args[1] if len(args) == 2 else Any
+    return Any
+
+
+def _is_named_tuple(tp: Any) -> bool:
+    cls = typing.get_origin(tp) or tp
+    return isinstance(cls, type) and issubclass(cls, tuple) and hasattr(cls, "_fields")
+
+
+def _filled(value: Any, params: Any, args: tuple[Any, ...]) -> Any:
+    """``value`` with ``args`` in the place of the type variables ``params``."""
+    given = dict(zip(params, args))
+    if isinstance(value, TypeVar):
+        return given.get(value, value)
+    wanted = getattr(value, "__parameters__", ()) if given else ()
+    return value[tuple(given.get(param, Any) for param in wanted)] if wanted else value
+
+
 def _pydantic_fields(cls: Any) -> _Fields:
     found = _Fields()
     config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
@@ -108,6 +144,8 @@ def _pydantic_fields(cls: Any) -> _Fields:
         if config.get("serialize_by_alias"):
             aliases[field.serialization_alias or field.alias or name] = name
     found.stored.update(aliases)
+    if config.get("extra") == "allow":
+        found.extra = _extra_type(cls)
     # ``model_computed_fields`` can be read from the class in newer versions only.
     computed = cls.__pydantic_decorators__.computed_fields
     keys = {*computed, *(field.info.alias for field in computed.values() if field.info.alias)}
@@ -134,11 +172,12 @@ def _fields_of(tp: Any) -> _Fields | None:
         if config.tag is not None:
             found.tags[config.tag_field] = (config.tag,)
         return found.done()
-    if is_dataclass(cls) or is_typeddict(cls):
+    if is_dataclass(cls) or is_typeddict(cls) or _is_named_tuple(cls):
         from .._di import _safe_class_hints
 
+        params, args = getattr(cls, "__parameters__", ()), typing.get_args(tp)
         for name, hint in _safe_class_hints(cls).items():
-            found.add(name, hint, (name,), name)
+            found.add(name, _filled(hint, params, args), (name,), name)
         return found.done()
     return None
 
@@ -164,14 +203,8 @@ def _alias_value(tp: Any) -> Any:
     """What ``type X = ...`` stands for, with the arguments of ``X[...]`` filled in. ``None`` for other types."""
     if isinstance(tp, type) or not hasattr(tp, "__value__"):
         return None
-    value, args = tp.__value__, typing.get_args(tp)
-    if not args:
-        return value
-    given = dict(zip(typing.get_origin(tp).__type_params__, args))
-    if value in given:
-        return given[value]
-    wanted = getattr(value, "__parameters__", ())
-    return value[tuple(given.get(param, Any) for param in wanted)] if wanted else value
+    args = typing.get_args(tp)
+    return _filled(tp.__value__, typing.get_origin(tp).__type_params__, args) if args else tp.__value__
 
 
 def _is_exactly(tp: Any, value: Any) -> bool:
@@ -210,8 +243,10 @@ def _flat(members: tuple[Any, ...]) -> Iterator[Any]:
 class Reader:
     """Changes entries for one type."""
 
-    def __init__(self, tp: Any) -> None:
+    def __init__(self, tp: Any, *, only_secrets: bool = False) -> None:
         self._type = tp
+        #: Give an entry back as it is, unless it has a masked secret.
+        self._only_secrets = only_secrets
         self._known: dict[Any, _Fields | None] = {}
         self._warned = False
         self._needed: bool | None = None
@@ -232,7 +267,8 @@ class Reader:
         if not self._needed:
             return data
         try:
-            return self._read(self._type, data)
+            read = self._read(self._type, data)
+            return data if self._only_secrets else read
         except MaskedSecret:
             if not self._warned:
                 self._warned = True
@@ -241,6 +277,10 @@ class Reader:
                     "Leave the secret out of what you cache",
                     getattr(self._type, "__name__", self._type),
                 )
+            raise
+        except (ValueError, RecursionError):
+            if self._only_secrets:
+                return data  # nothing is renamed, so nothing is in the way
             raise
 
     def _is_needed(self) -> bool:
@@ -259,9 +299,9 @@ class Reader:
             todo.append(_alias_value(tp))
             fields = self._fields(tp)
             if fields is not None:
-                if fields.renames:
+                if fields.renames and not self._only_secrets:
                     return True
-                todo.extend(fields.types.values())
+                todo.extend((*fields.types.values(), fields.extra))
         return False
 
     def _read(self, tp: Any, data: Any) -> Any:
@@ -281,6 +321,9 @@ class Reader:
                 raise MaskedSecret
             return data
         if isinstance(data, list):
+            if _is_named_tuple(tp) and (fields := self._fields(tp)) is not None:
+                hints = [fields.types.get(name, Any) for name in (origin or tp)._fields]
+                return [self._read(hint, item) for hint, item in zip(hints, data)] + data[len(hints) :]
             if not args:
                 return data
             if origin is tuple and args[-1] is not Ellipsis:
@@ -309,7 +352,7 @@ class Reader:
                 continue
             name = fields.stored.get(key) if by_name or key not in aliases else aliases[key]
             if name is None:
-                out[key] = value
+                out[key] = self._read(fields.extra, value)
             else:
                 _place(out, fields.paths[name], self._read(fields.types[name], value))
         return out
@@ -359,6 +402,8 @@ class Reader:
                 return None
             items, item_type = iter(data.values()), args[1] if len(args) == 2 else Any
         elif isinstance(data, list):
+            if _is_named_tuple(tp):
+                return (0, False) if len(data) <= len((origin or tp)._fields) else None
             if not args or not isinstance(origin, type) or _is_mapping(tp) or self._fields(tp) is not None:
                 return None
             items, item_type = iter(data), args[0]

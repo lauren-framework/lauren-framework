@@ -270,6 +270,31 @@ async def test_falls_back_to_buffered_body_when_middleware_buffered_first() -> N
     assert chunks == [b"buffered-by-middleware"]
 
 
+@pytest.mark.parametrize("body", [b"abc", b""])
+async def test_a_body_that_was_read_as_a_stream_is_an_error(body: bytes) -> None:
+    """It is gone. Waiting for more would last until the client leaves."""
+    req = _build_request([{"type": "http.request", "body": body, "more_body": False}])
+    assert b"".join([chunk async for chunk in req.stream()]) == body
+
+    stream = ByteStream(req)
+    with pytest.raises(RuntimeError, match="already been consumed"):
+        await stream.read_all()
+    assert stream.consumed
+    assert not req.disconnected
+
+
+async def test_the_rest_of_a_body_that_was_read_in_part() -> None:
+    req = _build_request(
+        [
+            {"type": "http.request", "body": b"abc", "more_body": True},
+            {"type": "http.request", "body": b"def", "more_body": False},
+        ]
+    )
+    async for _ in req.stream():
+        break
+    assert await ByteStream(req).read_all() == b"def"
+
+
 async def test_buffered_empty_body_yields_no_chunks() -> None:
     req = _build_request(
         [

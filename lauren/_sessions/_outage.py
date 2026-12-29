@@ -7,6 +7,7 @@ Requests that never look at their session are answered as usual.
 
 from __future__ import annotations
 
+from gzip import BadGzipFile
 from typing import Any, NoReturn
 
 from .._failure_log import FailureLog
@@ -15,7 +16,12 @@ from ._session import Session
 
 #: Parts of the class names with which client libraries report that a service was not reached.
 #: Few of them derive their errors from ``OSError``.
-_OUTAGE_NAMES = ("connect", "timeout", "network", "unavailable")
+_OUTAGE_NAMES = ("connect", "timeout", "network", "transport", "unavailable")
+
+
+def _is_bad_data(exc: OSError) -> bool:
+    """``gzip`` and ``bz2`` raise an ``OSError`` for data that is not theirs, such as an old session."""
+    return isinstance(exc, BadGzipFile) or exc.args == ("Invalid data stream",)
 
 
 def is_outage(exc: BaseException) -> bool:
@@ -24,7 +30,7 @@ def is_outage(exc: BaseException) -> bool:
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, OSError):
+        if isinstance(current, OSError) and not _is_bad_data(current):
             return True
         for cls in type(current).__mro__:
             name = cls.__name__.lower()

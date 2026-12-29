@@ -198,6 +198,7 @@ class StreamReader(Generic[T]):
         "_plan",
         "_index",
         "_received",
+        "_started",
     )
 
     def __init__(
@@ -219,6 +220,7 @@ class StreamReader(Generic[T]):
         self._done = False
         self._plan = plan
         self._index = 0
+        self._started = False
         #: Told each item and its size; set by the dispatcher when an item can have a tuple in it.
         self._received: Any = None
         # Without a compiled plan (a hand-built extraction) fall back to the
@@ -237,7 +239,24 @@ class StreamReader(Generic[T]):
     def __aiter__(self) -> "StreamReader[T]":
         return self
 
+    def _start(self) -> None:
+        """Take the body from the request if it was read before, by a middleware for example."""
+        self._started = True
+        request = self._request
+        body = getattr(request, "_body", None)
+        if body is not None:
+            self._buffer += body
+            self._done = True
+        elif getattr(request, "_body_truncated", False):
+            self._done = True
+            raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
+        elif getattr(request, "_body_complete", False):  # nothing would arrive until the client leaves
+            self._done = True
+            raise RuntimeError("request body has already been consumed as a stream")
+
     async def __anext__(self) -> T:
+        if not self._started:
+            self._start()
         while True:
             line = self._pop_line()
             if line is None and self._done:

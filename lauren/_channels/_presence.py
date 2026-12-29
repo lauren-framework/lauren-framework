@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
@@ -30,6 +30,10 @@ logger = logging.getLogger("lauren")
 
 #: Most changes in one ``presence.diff`` of the upkeep.
 _MAX_CHANGES = 100
+
+#: During an outage a client can connect again and again. Of the visitors whose entry or join failed, so that
+#: probably nobody knows them, this many are cleaned up afterwards; more are not remembered.
+_MAX_DOUBTFUL = 10_000
 
 
 class PresenceMetas(TypedDict):
@@ -227,8 +231,12 @@ class Presence:
         self._pending: dict[tuple[str, str], None] = {}
         #: Entries to register again, because the store forgot this node.
         self._forgotten: dict[tuple[str, str], None] = {}
+        #: A call to the store failed, so it may have lost entries since.
+        self._unsure = False
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
+        #: The leaves in ``_unsent`` whose join was refused too, by ``ref``.
+        self._doubtful: set[str] = set()
 
     # -- public API -----------------------------------------------------------
 
@@ -295,7 +303,8 @@ class Presence:
                 connection.presence[topic] = entry
                 self._hub._send_to(connection, EVENT_PRESENCE_STATE, roster)
             except BaseException:
-                if previous is None:
+                self._unsure = True
+                if previous is None and self._has_room(self._pending):
                     self._pending[topic, connection.id] = None  # the store may have applied it
                 raise
             finally:
@@ -326,6 +335,7 @@ class Presence:
         try:
             await self._limited(self._store.untrack(topic, entry.node_id, entry.connection_id))
         except Exception as exc:
+            self._unsure = True
             self._pending[topic, entry.connection_id] = None
             logger.warning("presence: could not remove %s from %r, will retry: %r", entry.key, topic, exc)
         await self._tell(topic, leaves=[entry])
@@ -357,6 +367,15 @@ class Presence:
             topic, EVENT_PRESENCE_DIFF, payload, exclude=frozenset((exclude,)) if exclude else frozenset()
         )
 
+    @staticmethod
+    def _has_room(doubtful: Sized) -> bool:
+        if len(doubtful) == _MAX_DOUBTFUL - 1:
+            logger.warning(
+                "presence: %d failed visitors wait for the end of the outage; further ones are not remembered",
+                _MAX_DOUBTFUL,
+            )
+        return len(doubtful) < _MAX_DOUBTFUL
+
     def _keep(
         self, topic: str, *, joins: Iterable[PresenceEntry] = (), leaves: Iterable[PresenceEntry] = ()
     ) -> None:
@@ -364,9 +383,13 @@ class Presence:
         unsent_joins, unsent_leaves = self._unsent.setdefault(topic, ({}, {}))
         unsent_joins.update((entry.ref, entry) for entry in joins)
         for entry in leaves:
-            unsent_leaves[entry.ref] = entry
             # The leave stays: a join that failed may have arrived all the same.
-            unsent_joins.pop(entry.ref, None)
+            if unsent_joins.pop(entry.ref, None) is not None:
+                if not self._has_room(self._doubtful):
+                    continue
+                self._doubtful.add(entry.ref)
+            unsent_leaves[entry.ref] = entry
+        self._done(topic)
 
     def _done(self, topic: str, *, joins: Iterable[str] = (), leaves: Iterable[str] = ()) -> None:
         """These changes, by ``ref``, need no announcement any more."""
@@ -375,6 +398,7 @@ class Presence:
             unsent_joins.pop(ref, None)
         for ref in leaves:
             unsent_leaves.pop(ref, None)
+            self._doubtful.discard(ref)
         if not unsent_joins and not unsent_leaves:
             self._unsent.pop(topic, None)
 
@@ -419,6 +443,7 @@ class Presence:
                 try:
                     await self._touch()
                 except Exception as exc:
+                    self._unsure = True
                     logger.warning("presence: heartbeat failed, retrying in %.1fs: %r", self._ttl / 3, exc)
                 if upkeep is None or upkeep.done():
                     upkeep = self._hub._spawn(self._upkeep())
@@ -434,11 +459,32 @@ class Presence:
 
     async def _upkeep(self) -> None:
         """Everything but the heartbeat: no step may stop another one."""
-        for step in (self._restore_all, self._remove_all, self._expire, self._announce_all):
+        for step in (self._find_lost, self._restore_all, self._remove_all, self._expire, self._announce_all):
             try:
                 await step()
             except Exception as exc:
                 logger.warning("presence: upkeep failed, retrying in %.1fs: %r", self._ttl / 3, exc)
+
+    async def _find_lost(self) -> None:
+        """After a failure: who is not in the store any more?
+
+        ``touch_node`` does not tell once somebody was tracked after the store had forgotten this node.
+        """
+        if not self._unsure:
+            return
+        tracked: dict[str, builtins.list[str]] = {}
+        for connection in self._hub._connections.values():
+            for topic in connection.presence:
+                tracked.setdefault(topic, []).append(connection.id)
+        self._unsure = False
+        try:
+            for topic, ids in tracked.items():
+                entries = await self._limited(self._store.list(topic))
+                found = {entry.connection_id for entry in entries if entry.node_id == self._hub.node_id}
+                self._forgotten.update(((topic, one), None) for one in ids if one not in found)
+        except BaseException:
+            self._unsure = True
+            raise
 
     async def _remove_all(self) -> None:
         await self._each(self._pending, self._remove)

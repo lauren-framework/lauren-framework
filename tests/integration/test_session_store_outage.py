@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bz2
+import gzip
 import json
 import logging
+import lzma
+import zlib
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -562,7 +566,28 @@ def _named(name: str) -> BaseException:
     return type(name, (Exception,), {})(SECRET_DETAIL)
 
 
-GARBAGE = [lambda: ValueError("x"), lambda: KeyError("x"), lambda: _named("DecodeError")]
+def _raised_by(decompress: Callable[[bytes], bytes]) -> Callable[[], BaseException]:
+    """What a serializer that compresses raises for a session that was stored without compression."""
+
+    def error() -> BaseException:
+        try:
+            decompress(b'{"user_id": "u1"}')
+        except Exception as exc:
+            return exc
+        raise AssertionError("no error")
+
+    return error
+
+
+GARBAGE = [
+    lambda: ValueError("x"),
+    lambda: KeyError("x"),
+    lambda: _named("DecodeError"),
+    _raised_by(gzip.decompress),
+    _raised_by(bz2.decompress),
+    _raised_by(lzma.decompress),
+    _raised_by(zlib.decompress),
+]
 OUTAGES = [
     lambda: ConnectionRefusedError("x"),
     lambda: TimeoutError("x"),
@@ -653,6 +678,12 @@ def test_errors_of_redis_count_as_outages() -> None:
     assert is_outage(redis.TimeoutError("x"))
     assert is_outage(redis.BusyLoadingError("x"))
     assert not is_outage(json.JSONDecodeError("x", "", 0))
+
+
+def test_errors_of_httpx_count_as_outages() -> None:
+    httpx = pytest.importorskip("httpx")
+    assert is_outage(httpx.ConnectTimeout("x"))
+    assert is_outage(httpx.RemoteProtocolError("Server disconnected without sending a response."))
 
 
 def test_an_outage_is_logged_once_with_its_cause(caplog: pytest.LogCaptureFixture) -> None:

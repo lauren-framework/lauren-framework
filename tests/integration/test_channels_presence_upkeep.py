@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -543,3 +544,81 @@ async def test_a_join_that_was_replaced_before_it_was_announced_is_not_announced
             assert not hub.presence._unsent
             assert await screen.names() == ["ann", "bob"], refs
         assert await screen.names() == ["ann"]
+
+
+# -- clients that come and go during an outage ------------------------------------------------
+
+
+@pytest.mark.parametrize("failing", ["store", "backend"])
+async def test_visitors_during_an_outage_do_not_fill_the_memory(
+    failing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Who was listed before the outage is still removed after it."""
+    monkeypatch.setattr(_presence, "_MAX_DOUBTFUL", 5)
+
+    async def refuse(*_: Any) -> None:
+        raise ConnectionError("the store is down")
+
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, presence = Screen(cluster, ann), cluster.hubs[0].presence
+        async with cluster.connect(0, "bob:t1"), cluster.connect(0, "cat:t1"):
+            assert await screen.names() == ["ann", "bob", "cat"]
+            if failing == "store":
+                cluster.store.trouble = refuse
+            else:
+                cluster.links[0].down = True
+            for number in range(20):
+                with contextlib.suppress(Exception):
+                    async with cluster.connect(0, f"visitor{number}:t1"):
+                        pass
+        left = presence._pending if failing == "store" else presence._unsent["t1"][1]
+        assert len(left) == 5 + 2
+
+        cluster.store.trouble, cluster.links[0].down = None, False
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+        assert await cluster.listed("t1") == {"ann"}
+        assert not presence._pending and not presence._unsent and not presence._doubtful
+
+
+async def test_a_new_visitor_does_not_hide_that_the_store_forgot_the_others() -> None:
+    """The visitor registers the worker again before its next heartbeat, which then finds nothing missing."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen = Screen(cluster, ann)
+        assert await screen.names() == ["ann", "bob"]
+
+        async def refuse(operation: str, node_id: str = "", *_: Any) -> None:
+            if node_id == cluster.hubs[0].node_id:
+                raise ConnectionError("no way to the store")
+
+        cluster.store.trouble = refuse
+        for _ in range(4):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+
+        cluster.store.trouble = None
+        async with cluster.connect(0, "cat:t1"):
+            await cluster.clock.advance(TTL / 3)
+            assert await cluster.listed("t1") == {"ann", "bob", "cat"}
+            assert await screen.names() == ["ann", "bob", "cat"]
+
+
+async def test_users_come_back_after_a_quick_restart_of_a_store_that_lost_them() -> None:
+    """Shorter than the time between two heartbeats: only a visitor met the failure."""
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen = Screen(cluster, ann)
+
+        async def refuse(*_: Any) -> None:
+            raise ConnectionError("the store restarts")
+
+        cluster.store.trouble = refuse
+        with contextlib.suppress(Exception):
+            async with cluster.connect(0, "eve:t1"):
+                pass
+        cluster.store._nodes.clear()
+        cluster.store._topics.clear()
+        cluster.store.trouble = None
+        async with cluster.connect(0, "cat:t1"):
+            await cluster.clock.advance(TTL / 3)
+            assert await cluster.listed("t1") == {"ann", "bob", "cat"}
+            assert await screen.names() == ["ann", "bob", "cat"]
