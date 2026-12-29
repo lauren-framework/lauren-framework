@@ -385,6 +385,6 @@ async def test_a_type_statement_with_parameters() -> None:
             "Report", pages=(scope["Page"][Address], []), pairs=(scope["Pair"][int, Address], {})
         )
     except pydantic.errors.PydanticSchemaGenerationError:
-        pytest.skip("this Pydantic refuses a type statement with parameters")
+        return pytest.skip("this Pydantic refuses a type statement with parameters")
     value = Report(pages=[HOME], pairs={"a": (HOME, 1)})
     assert await _again(Report, value) == value
