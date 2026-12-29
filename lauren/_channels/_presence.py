@@ -249,8 +249,8 @@ class Presence:
         self._shared = shared
         #: Then: whom the clients here may show, by topic and ``ref``: the key and the meta.
         self._known: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {}
-        #: Topics of which this node may have missed diffs.
-        self._stale: dict[str, None] = {}
+        #: Topics of which this node may have missed diffs, and the refs that the store did not list last time.
+        self._stale: dict[str, set[str]] = {}
         #: While rosters are read: the topic, and the refs that left meanwhile.
         self._readings: dict[object, tuple[str, set[str]]] = {}
         #: The log already tells that too many visitors came during the outage.
@@ -325,11 +325,13 @@ class Presence:
                     old = await self._call(self._store.list(topic))
                     leaves += [one for one in old if one.connection_id == connection.id]
                 await self._call(self._store.track(entry, self._ttl))
+                if self._shared and topic in self._hub._topics:
+                    self._known.setdefault(topic, {})  # changes while the roster is read count too
                 with self._reading(topic) as left:
                     roster = _metas(await self._call(self._store.list(topic)))
                 connection.presence[topic] = entry
-                if self._shared and topic in self._hub._topics:
-                    self._learn(self._known.setdefault(topic, {}), roster, left)
+                if topic in self._known:
+                    self._learn(self._known[topic], roster, left)
                 self._hub._send_to(connection, EVENT_PRESENCE_STATE, roster)
             except BaseException:
                 self._unsure = True
@@ -466,6 +468,8 @@ class Presence:
 
     async def _call(self, call: Coroutine[Any, Any, T]) -> T:
         """A call to the store that a client waits for: one that hangs must not keep the connection."""
+        if type(self._store) is InMemoryPresenceStore:
+            return await call  # never waits
         return await self._limited(call, max(self._ttl / 6, _TRACK_TIMEOUT))
 
     async def _run(self) -> None:
@@ -668,21 +672,30 @@ class Presence:
 
     def _interrupted(self) -> None:
         """The hub subscribed again: diffs of other nodes may be lost."""
-        self._stale = dict.fromkeys(self._known)
+        self._stale = {topic: self._stale.get(topic, set()) for topic in self._known}
 
     async def _catch_up_all(self) -> None:
         for topic in list(self._stale):
             # Not stale from here on: another interruption counts again.
-            self._stale.pop(topic, None)
+            missing = self._stale.pop(topic, set())
             try:
-                await self._catch_up(topic)
+                missing = await self._catch_up(topic, missing)
             except BaseException:
-                self._stale[topic] = None
+                self._stale[topic] = missing
                 raise
+            if missing:
+                self._stale[topic] = missing
 
-    async def _catch_up(self, topic: str) -> None:
-        """Tell the members here what changed between the roster of the store and what they know."""
-        before = dict(self._known.get(topic, {}))
+    async def _catch_up(self, topic: str, missing: set[str]) -> set[str]:
+        """Tell the members here what changed between the roster of the store and what they know.
+
+        A store that lost its data lists nobody until every node has registered its users again. So only who was
+        ``missing`` a beat ago too is gone; returns who is missing for the first time.
+        """
+        current = self._known.get(topic)
+        if current is None:
+            return set()
+        before = dict(current)
         with self._reading(topic) as left:
             entries = await self._limited(self._store.list(topic))
             listed = {entry.ref for entry in entries}
@@ -696,12 +709,15 @@ class Presence:
                 if entry.ref not in known and (entry.node_id != self._hub.node_id or entry.ref in here)
             ]
             # Users who are connected here are not gone: ``_find_lost`` registers them again.
-            leaves = [ref for ref in before if ref not in listed and ref not in here]
+            absent = [ref for ref in before if ref not in listed and ref not in here]
+            leaves = [ref for ref in absent if ref in missing]
             size = max(len(joins), len(leaves))
             for start in range(0, size, _MAX_CHANGES):
                 if start:
                     await self._clock.sleep(_CATCH_UP_PAUSE)
                 known = self._known.get(topic, {})
+                if known is not current:  # all members left meanwhile; who came since has a roster of its own
+                    return set()
                 gone: dict[str, PresenceMetas] = {}
                 for ref in leaves[start : start + _MAX_CHANGES]:
                     if ref in known:
@@ -710,6 +726,7 @@ class Presence:
                 new = _metas(one for one in joins[start : start + _MAX_CHANGES] if one.ref not in left)
                 if new or gone:
                     self._hub._deliver_here(topic, EVENT_PRESENCE_DIFF, {"joins": new, "leaves": gone})
+        return set(absent).difference(missing)
 
     def _is_current(self, entry: PresenceEntry) -> bool:
         """Whether nothing replaced ``entry``: a join after its leave would stay for ever."""

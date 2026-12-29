@@ -160,7 +160,10 @@ as well, such as `socket_timeout` on Redis: `presence.list` waits as long as the
 
 When a worker lost its subscription for a while, its clients may have missed who came
 and left. Once it is subscribed again, it compares the store with what it told them
-and sends the difference as `presence.diff`, within about a third of `ttl`.
+and sends the difference as `presence.diff`: who came within about a third of `ttl`, who
+left after another third. It waits that long because a store that lost its data lists the
+users of the other workers only after these have registered them again. This works for
+topics on which this worker tracks somebody, not for those whose members only listen.
 
 !!! note "Presence data is visible to the whole topic"
     Every member sees every `key` and `meta`. Do not put e-mail addresses or

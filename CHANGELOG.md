@@ -11,9 +11,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - **Presence after an interruption of the pub/sub subscription.** When Redis restarts, for example, a worker misses for
   a while who comes and leaves on other workers, and its clients went on showing users who had left. Now the worker
-  sends them the difference as a `presence.diff` once it is subscribed again, within about a third of
-  `PresenceConfig(ttl=...)`. Clients need no change. For this, each worker with a shared store and backend remembers
-  the users of the topics its clients are tracked on.
+  sends them the difference as a `presence.diff` once it is subscribed again: who came within about a third of
+  `PresenceConfig(ttl=...)`, who left after another third. Clients need no change.
+  For this, each worker with a shared store and backend remembers the users of the topics its clients are tracked on.
 - **A visitor could stay on some screens** if tracking failed although the store had saved the entry, and another client
   joined before it was removed.
 - **A presence store that hangs without an error** kept every connection that called `presence.track(...)` or
