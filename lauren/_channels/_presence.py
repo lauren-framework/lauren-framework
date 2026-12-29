@@ -231,6 +231,8 @@ class Presence:
         self._pending: dict[tuple[str, str], None] = {}
         #: Entries to register again, because the store forgot this node.
         self._forgotten: dict[tuple[str, str], None] = {}
+        #: A call to the store failed, so it may have lost entries since.
+        self._unsure = False
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
         #: The leaves in ``_unsent`` whose join was refused too, by ``ref``.
@@ -301,6 +303,7 @@ class Presence:
                 connection.presence[topic] = entry
                 self._hub._send_to(connection, EVENT_PRESENCE_STATE, roster)
             except BaseException:
+                self._unsure = True
                 if previous is None and self._has_room(self._pending):
                     self._pending[topic, connection.id] = None  # the store may have applied it
                 raise
@@ -332,6 +335,7 @@ class Presence:
         try:
             await self._limited(self._store.untrack(topic, entry.node_id, entry.connection_id))
         except Exception as exc:
+            self._unsure = True
             self._pending[topic, entry.connection_id] = None
             logger.warning("presence: could not remove %s from %r, will retry: %r", entry.key, topic, exc)
         await self._tell(topic, leaves=[entry])
@@ -439,6 +443,7 @@ class Presence:
                 try:
                     await self._touch()
                 except Exception as exc:
+                    self._unsure = True
                     logger.warning("presence: heartbeat failed, retrying in %.1fs: %r", self._ttl / 3, exc)
                 if upkeep is None or upkeep.done():
                     upkeep = self._hub._spawn(self._upkeep())
@@ -454,11 +459,32 @@ class Presence:
 
     async def _upkeep(self) -> None:
         """Everything but the heartbeat: no step may stop another one."""
-        for step in (self._restore_all, self._remove_all, self._expire, self._announce_all):
+        for step in (self._find_lost, self._restore_all, self._remove_all, self._expire, self._announce_all):
             try:
                 await step()
             except Exception as exc:
                 logger.warning("presence: upkeep failed, retrying in %.1fs: %r", self._ttl / 3, exc)
+
+    async def _find_lost(self) -> None:
+        """After a failure: who is not in the store any more?
+
+        ``touch_node`` does not tell once somebody was tracked after the store had forgotten this node.
+        """
+        if not self._unsure:
+            return
+        tracked: dict[str, builtins.list[str]] = {}
+        for connection in self._hub._connections.values():
+            for topic in connection.presence:
+                tracked.setdefault(topic, []).append(connection.id)
+        self._unsure = False
+        try:
+            for topic, ids in tracked.items():
+                entries = await self._limited(self._store.list(topic))
+                found = {entry.connection_id for entry in entries if entry.node_id == self._hub.node_id}
+                self._forgotten.update(((topic, one), None) for one in ids if one not in found)
+        except BaseException:
+            self._unsure = True
+            raise
 
     async def _remove_all(self) -> None:
         await self._each(self._pending, self._remove)

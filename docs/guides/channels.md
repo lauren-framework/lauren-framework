@@ -221,7 +221,8 @@ buffer go by unread is disconnected and can resume: it gets what is already on i
   on other topics, or between a broadcast and a frame sent directly with `ws.send_json`.
 - **Failures.** While the backend is unreachable, `broadcast` raises after
   delivering locally (on a topic with history: before). Subscriptions are
-  restored with backoff; messages of other nodes in between are lost. SSE streams on
+  restored with backoff; messages of other nodes in between are lost, `presence.diff`
+  events too (`presence.list(topic)` is still right). SSE streams on
   topics with history then get a `channels.gap`. A client that reconnects while the
   subscription is down may get messages twice, but misses none that are still kept.
   A `broadcast` that raised may still have been published: then all workers deliver
