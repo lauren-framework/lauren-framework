@@ -26,6 +26,15 @@ _FILE_HEADERS = (
     "last-modified",
 )
 
+#: What a compressed file is when it is asked for by its own name. The keys are the codings of ``mimetypes``.
+_COMPRESSED_TYPES: dict[str, str] = {
+    "br": "application/x-brotli",
+    "bzip2": "application/x-bzip2",
+    "compress": "application/x-compress",
+    "gzip": "application/gzip",
+    "xz": "application/x-xz",
+}
+
 EtagSource = bool | Literal["weak"] | Callable[[str, os.stat_result], str]
 
 
@@ -48,6 +57,24 @@ def _multipart_pieces(
     closing = f"\r\n--{boundary}--\r\n".encode("latin-1")
     pieces.append(closing)
     return pieces, length + len(closing)
+
+
+def is_svgz(path: str) -> bool:
+    return path.lower().endswith(".svgz")
+
+
+def guess_media_type(path: str) -> str:
+    """The media type for the extension of ``path``, which for ``app.js.gz`` is that of a gzip file, not of a script.
+
+    Whoever asks for such a file by name wants it as it is, so it gets no
+    ``Content-Encoding`` that a browser would undo. ``.svgz`` is an image format.
+    """
+    guessed, coding = mimetypes.guess_type(path)
+    if is_svgz(path):
+        guessed = "image/svg+xml"
+    elif coding is not None:
+        guessed = _COMPRESSED_TYPES.get(coding)
+    return guessed or "application/octet-stream"
 
 
 def stat_etag(stat: os.stat_result, *, weak: bool = False) -> str:
@@ -116,7 +143,7 @@ class FileResponse(Response):
         """
         name = os.fspath(path)
         if media_type is None:
-            media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            media_type = guess_media_type(name)
         response = cls(
             name,
             size=stat.st_size,

@@ -21,7 +21,6 @@ import dataclasses
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -34,6 +33,7 @@ from lauren import (
 from lauren._asgi import _coerce_to_response
 from lauren.testing import TestClient
 from lauren.types import ExecutionContext
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +80,7 @@ class TestCoerceToResponse:
         result = _coerce_to_response("hello world")
         assert result.body == b"hello world"
 
+    @pytest.mark.pydantic
     def test_pydantic_model(self):
         class MyModel(BaseModel):
             x: int = 1
@@ -90,6 +91,7 @@ class TestCoerceToResponse:
         data = json.loads(result.body)
         assert data["x"] == 5
 
+    @pytest.mark.pydantic
     def test_list_of_pydantic_models(self):
         class M(BaseModel):
             v: int

@@ -16,6 +16,9 @@ import dataclasses
 from typing import Optional
 
 import pytest
+
+pytest.importorskip("pydantic")
+pytest.importorskip("sqlmodel")
 import sqlmodel
 from pydantic import BaseModel
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column

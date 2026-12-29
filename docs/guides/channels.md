@@ -151,7 +151,10 @@ for example. `Presence` can also be injected directly.
 
 Leaving the topic or disconnecting untracks. When a whole worker dies, the others
 announce its users as gone within about `PresenceConfig(ttl=30)` seconds plus a
-third of it.
+third of it. A change that could not be announced, because the backend was down, is
+announced again every third of `ttl` until it works; clients may then see it twice.
+A store that does not answer a renewal within a sixth of `ttl` is asked again with the
+next one.
 
 !!! note "Presence data is visible to the whole topic"
     Every member sees every `key` and `meta`. Do not put e-mail addresses or
@@ -188,6 +191,8 @@ by live events. If the missed part is no longer kept it gets one `channels.gap`
 event (`{"topic": ...}`) instead: reload the state. The default backend keeps
 history in process memory, so a restart is a gap too.
 
+[Socket.IO recovery after a deploy](socketio.md#recovery-after-a-deploy) reads the same history.
+
 ## Slow clients
 
 A broadcast never waits for a client. Each has a bounded buffer:
@@ -211,11 +216,17 @@ buffer go by unread is disconnected and can resume: it gets what is already on i
   them later, except through SSE history. Keep what must not be lost in your
   database, and use channels to say that it changed.
 - **Order.** Messages one task broadcasts to a topic one after the other arrive in
-  that order. Nothing is promised between publishers, or between a broadcast and
-  a frame sent directly with `ws.send_json`.
+  that order. On a topic with `history=`, all subscribers on all workers get all
+  messages in one order, that of the history. Nothing is promised between publishers
+  on other topics, or between a broadcast and a frame sent directly with `ws.send_json`.
 - **Failures.** While the backend is unreachable, `broadcast` raises after
   delivering locally (on a topic with history: before). Subscriptions are
-  restored with backoff; messages of other nodes in between are lost.
+  restored with backoff; messages of other nodes in between are lost. SSE streams on
+  topics with history then get a `channels.gap`. A client that reconnects while the
+  subscription is down may get messages twice, but misses none that are still kept.
+  A `broadcast` that raised may still have been published: then all workers deliver
+  it, this one too when the topic has history. There is no time limit for the backend
+  to take a message, so give its client one, such as `socket_timeout` on Redis.
 - **Shutdown.** Open streams end, at the pace `stream_shutdown=` sets, so they do not
   use up the drain time. `on_shutdown="finish"` on the route or `EventStream` keeps one open
   (see [Server-Sent Events](server-sent-events.md#when-the-app-shuts-down)).
@@ -237,8 +248,14 @@ ChannelsModule.for_root(
 Core ships no networked backend: use an extension package or your own
 implementation of the protocol. A backend implements `PubSub` (`node_id`,
 `start`, `close`, `publish`, `subscribe`), plus `HistoryPubSub` for `history=`, and
-sends `message.to_wire()` / `ChannelMessage.from_wire(raw)`. Prove it with the suite
-that core's own backends pass:
+sends `message.to_wire()` / `ChannelMessage.from_wire(raw)`.
+
+On Redis, a subscription holds one connection for as long as it is open. The app opens one per
+worker, but every further `subscribe()` takes another out of the pool. Once subscriptions hold all
+`max_connections` of a `BlockingConnectionPool`, a `publish` waits for the pool's `timeout` and fails.
+Give subscriptions a client of their own, or add their number to `max_connections`.
+
+Prove a backend with the suite that core's own backends pass:
 
 <!-- docs-contract: fragment -->
 ```python
@@ -250,7 +267,15 @@ async def test_my_backend(check: str) -> None:
     await run_pubsub_contract(make_nodes, checks=[check])   # make_nodes(n) -> n linked backends
 ```
 
-`HISTORY_CONTRACT_CHECKS` covers history, `run_presence_store_contract` a presence
+A backend with history must append and publish in one atomic step (one Lua script on
+Redis). In two steps, messages of two workers can swap in between, and a client that
+resumes after the second never gets the first. Subscriptions must also return the
+node's own messages, with their `headers`: `broadcast` waits up to 5 seconds for them. If
+none ever comes back, only the first `broadcast` waits, and messages get no place in the history.
+
+`HISTORY_CONTRACT_CHECKS` covers history and this order, which is one per topic.
+`ORDER_CONTRACT_CHECKS` covers one order over all topics, which
+[Socket.IO recovery with several workers](socketio.md#recovery-with-several-workers) needs, `run_presence_store_contract` a presence
 store. Anyone who can publish to the backend can address every client, so protect
 it like your database.
 

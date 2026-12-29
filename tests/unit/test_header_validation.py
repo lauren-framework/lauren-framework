@@ -42,7 +42,6 @@ SETTERS: dict[str, Any] = {
 }
 
 VALUE_SETTERS: dict[str, Any] = {
-    "redirect": Response.redirect,
     "created": lambda v: Response.created(location=v),
     "media_type": lambda v: Response(b"", media_type=v),
     "media_type and headers": lambda v: Response(b"", media_type=v, headers=Headers([("x-a", "1")])),
@@ -53,7 +52,7 @@ VALUE_SETTERS: dict[str, Any] = {
     "incoming headers": lambda v: (
         Response(b"", headers=Headers._from_asgi([(b"x-echo", v.encode("latin-1", "replace"))]))
         if v != "\u4e2d"
-        else Response.redirect(v)
+        else Response.created(location=v)
     ),
 }
 
@@ -78,6 +77,12 @@ def test_an_invalid_name_is_refused(setter: str, name: str) -> None:
 def test_every_builder_refuses_an_invalid_value(setter: str, value: str) -> None:
     with pytest.raises(ValueError, match="header '"):
         VALUE_SETTERS[setter](value)
+
+
+@pytest.mark.parametrize("value", [value for value in BAD_VALUES if value.isascii()])
+def test_a_redirect_refuses_control_characters(value: str) -> None:
+    with pytest.raises(ValueError, match="header 'location'"):
+        Response.redirect(value)
 
 
 @pytest.mark.parametrize("value", ["", "a b", "a\tb", "caf\xe9", "a\xa0b", "\xad", "\x80", '"q"; a=%0d%0a'])

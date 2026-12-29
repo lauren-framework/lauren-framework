@@ -102,6 +102,7 @@ from ._wsproto import (
 from .signals import WebSocketClosed, WebSocketConnected, WebSocketMessageHandled
 from .types import CallHandler, ExecutionContext, Headers, Scope as DScope
 from .websockets import (
+    WS_HOOK_PROVIDER,
     WebSocket,
     WebSocketDisconnect,
     WebSocketError,
@@ -396,6 +397,8 @@ class CompiledGateway:
     concurrency: WsConcurrency | None = None
     #: The gateways this one shares its connections with (``None``: it has its own).
     shared: SharedPath | None = None
+    #: Event name -> its validated arguments, for a hook provider that dispatches events itself.
+    event_arguments: dict[str, Any] | None = None
 
 
 @dataclass
@@ -647,6 +650,12 @@ def compile_gateways(
                 handler=f"{cls.__name__}.{fn.__name__}",
             )
 
+        provider = cls.__dict__.get(WS_HOOK_PROVIDER)
+        event_arguments = (
+            provider.compile_arguments(cls, route=f"WEBSOCKET {path}", validation=validation)
+            if provider is not None
+            else None
+        )
         emits_registry, emits_checked = _compile_emits(cls, ctrl_meta, validation=validation, debug=debug)
 
         class_middlewares = reflect_middlewares(cls)
@@ -703,6 +712,7 @@ def compile_gateways(
             emits_checked=emits_checked,
             on_message_denied=ctrl_meta.on_message_denied,
             concurrency=ctrl_meta.concurrency,
+            event_arguments=event_arguments,
         )
         # Host-routed gateways are keyed ``host + path`` (``entry.handler_key``).
         key = entry.handler_key[1]
@@ -1390,6 +1400,7 @@ async def handle_websocket(
         protocol.bind(ws)
     # Outbound events are validated under ``debug=`` and in ``WsTestClient`` sessions.
     ws._emits = gateway.emits_checked if scope.get(TEST_SESSION_KEY) else gateway.emits
+    ws._event_arguments = gateway.event_arguments
 
     request_cache: dict[type, Any] = {}
     # EventPublisher (lauren.events) joins this connection's DI scope through it.

@@ -9,6 +9,7 @@ from urllib.parse import quote
 #: Characters that make a name need ``filename*``: anything but printable ASCII, a quote, a backslash, ``%``.
 _PLAIN = re.compile(r"[\x20-\x21\x23-\x24\x26-\x5b\x5d-\x7e]*")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_NOT_IN_A_NAME = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 #: ``attr-char`` of RFC 8187 §3.2.1 beyond the unreserved set ``quote`` already keeps.
 _ATTR_CHAR_SAFE = "!#$&+^`|"
 
@@ -29,6 +30,11 @@ def _ascii_fallback(name: str) -> str:
         else:
             out.append("_")
     return "".join(out)
+
+
+def clean_filename(name: str) -> str:
+    """``name`` with ``_`` for what :func:`content_disposition` cannot send: control characters, lone surrogates."""
+    return _NOT_IN_A_NAME.sub("_", name)
 
 
 def content_disposition(filename: str | None, *, inline: bool = False) -> str:

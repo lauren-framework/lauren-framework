@@ -192,9 +192,10 @@ class to the [error catalog](../reference/errors.md). Code that catches the erro
 itself sees it like any other exception.
 
 The typed streaming-*request* reader (`StreamReader[T]`, the `Stream[T]` extractor)
-still ends its iteration when the client closes the connection — for an endless
-client-to-server feed that *is* how the stream ends — but sets
-`request.disconnected` too.
+still ends its iteration when the client closes the connection between two records —
+for an endless client-to-server feed that *is* how the stream ends — but sets
+`request.disconnected` too. In the middle of a record it raises the same
+`ConnectionResetError`.
 
 ---
 

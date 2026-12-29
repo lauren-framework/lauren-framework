@@ -18,10 +18,10 @@ import collections.abc
 import dataclasses
 import json
 import types
-import typing
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, Union, get_args, get_origin
 
+from .._typing import is_typed_dict_qualifier
 from ..exceptions import ExtractorError, UnresolvableParameterError
 from ._backends import MsgspecStructNode
 from ._compiler import LAX, STRICT, CompileError, TypeCompiler, split_annotated, type_name
@@ -35,11 +35,6 @@ MAX_PATCH_DEPTH = 64
 
 _NATIVE, _PYDANTIC, _MSGSPEC = "native", "pydantic", "msgspec"
 _UNIONS: tuple[Any, ...] = (Union, types.UnionType)
-_WRAPPERS: tuple[Any, ...] = (
-    typing.Required,
-    typing.NotRequired,
-    getattr(typing, "ReadOnly", typing.Required),
-)
 _MAPPINGS: tuple[Any, ...] = (dict, collections.abc.Mapping, collections.abc.MutableMapping)
 _SEQUENCES: tuple[Any, ...] = (list, tuple, collections.abc.Sequence, collections.abc.MutableSequence)
 
@@ -410,7 +405,7 @@ class PatchCompiler:
         if isinstance(tp, dataclasses.InitVar):
             return self.view(tp.type, owner)
         origin, args = get_origin(tp), get_args(tp)
-        if origin in _WRAPPERS:
+        if is_typed_dict_qualifier(origin):
             return self.view(args[0], owner)
         if origin in _UNIONS:
             return self._union(args, owner)
@@ -510,9 +505,10 @@ class PatchCompiler:
     def _plain_fields(self, cls: type, owner: str) -> list[_Field]:
         """A stdlib dataclass / TypedDict / NamedTuple that pydantic or msgspec validates."""
         from .._di import _safe_class_hints
+        from .._validation import is_typeddict, typed_dict_required_keys
 
         hints = _safe_class_hints(cls, include_extras=True)
-        required: Any = getattr(cls, "__required_keys__", hints.keys())
+        required: Any = typed_dict_required_keys(cls) if is_typeddict(cls) else hints.keys()
         names: Any = hints
         aliased = owner == _PYDANTIC
         if dataclasses.is_dataclass(cls):
@@ -567,10 +563,8 @@ def _reads_dataclass_aliases() -> bool:
 def _pydantic_alias(annotation: Any) -> str | None:
     """The alias of a ``TypedDict`` / dataclass field declared as ``Annotated[T, Field(alias=...)]``."""
     base, metadata = split_annotated(annotation)
-    if get_origin(base) in _WRAPPERS:
+    if is_typed_dict_qualifier(get_origin(base)):
         return _pydantic_alias(get_args(base)[0])
-    if get_origin(annotation) in _WRAPPERS:
-        return _pydantic_alias(get_args(annotation)[0])
     for item in metadata:
         alias = getattr(item, "validation_alias", None) or getattr(item, "alias", None)
         if isinstance(alias, str):

@@ -7,6 +7,8 @@ import math
 import threading
 from typing import Any, AsyncIterator
 
+import anyio
+import anyio.from_thread
 import pytest
 
 from lauren import (
@@ -436,11 +438,17 @@ def test_a_sync_handler_times_out_on_time_while_its_thread_keeps_running() -> No
     release = threading.Event()
     finished: list[str] = []
 
+    def run_out(deadline: Deadline) -> None:
+        assert deadline.cancel_scope is not None
+        deadline.cancel_scope.deadline = anyio.current_time()
+
     @controller("/t")
     class Blocking:
-        @get("/b", timeout=0.05)
-        def b(self) -> dict:
+        @get("/b", timeout=60)
+        def b(self, deadline: Deadline) -> dict:
             started.set()
+            # The budget ends now: a short one could be over before a busy machine starts the thread.
+            anyio.from_thread.run_sync(run_out, deadline)
             release.wait(10)
             finished.append("done")
             return {}

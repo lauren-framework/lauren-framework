@@ -464,3 +464,71 @@ async def test_contract_tolerates_float_noise_from_coarse_clocks() -> None:
     ran = await run_store_contract(lambda: _CoarseClockStore(max_entries=10_000), checks=["ttl_semantics"])
 
     assert ran == ["ttl_semantics"]
+
+
+class _TextStore(MemoryStore):
+    """Converts values, as Redis clients do."""
+
+    async def set(self, key: str, value: Any, *, ttl: float | None = None) -> None:
+        await super().set(key, value if isinstance(value, bytes) else str(value).encode(), ttl=ttl)
+
+
+class _FloatCounters(MemoryStore):
+    async def incr(self, key: str, amount: int = 1, *, ttl: float | None = None) -> int:
+        return int(float(await super().incr(key, amount, ttl=ttl)))
+
+
+class _ShortLived(MemoryStore):
+    """Fails with an error of its own backend."""
+
+    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        if ttl is not None and ttl > 1e12:
+            raise RuntimeError("invalid expire time")
+        await super().set(key, value, ttl=ttl)
+
+    async def incr(self, key: str, amount: int = 1, *, ttl: float | None = None) -> int:
+        try:
+            return await super().incr(key, amount, ttl=ttl)
+        except ValueError:
+            raise RuntimeError("no number") from None
+
+
+@pytest.mark.parametrize(
+    ("store", "check", "message"),
+    [
+        (_TextStore, "value_types", r"set\(\) must accept a bytearray|set\(\) stores a bytearray as bytes"),
+        (_FloatCounters, "counter_range", r"exact sum 9007199254740993, not 9007199254740992"),
+        (
+            _ShortLived,
+            "counter_range",
+            r"by 1 \(counters are .*\) must raise ValueError, not RuntimeError: no num",
+        ),
+        (
+            _ShortLived,
+            "counter_format",
+            r"incr\(\) of b'007' .* must raise ValueError, not RuntimeError: no number",
+        ),
+        (
+            _ShortLived,
+            "long_ttl",
+            r"set\(\) must accept ttl=1e\+18; .* raised RuntimeError: invalid expire time",
+        ),
+    ],
+)
+async def test_the_contract_says_what_a_store_must_do_and_what_it_did(
+    store: type[MemoryStore], check: str, message: str
+) -> None:
+    with pytest.raises(AssertionError, match="Store contract violated: .*") as failure:
+        await run_store_contract(lambda: store(max_entries=100), checks=[check])
+    failure.match(message)
+
+
+async def test_a_refused_incr_keeps_value_and_expiry() -> None:
+    clock = ManualClock()
+    store = MemoryStore(max_entries=10, clock=clock)
+    await store.set("n", str(2**63 - 1).encode(), ttl=30)
+
+    with pytest.raises(ValueError, match="64-bit"):
+        await store.incr("n")
+
+    assert (await store.get("n"), await store.ttl("n")) == (str(2**63 - 1).encode(), 30)

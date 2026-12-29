@@ -132,16 +132,15 @@ async def test_streaming_without_a_request_still_sends_every_chunk() -> None:
 
 
 @pytest.mark.parametrize("head", [False, True])
+@pytest.mark.parametrize("body", [b"", b"ignored"])
 @pytest.mark.parametrize("status", [204, 304])
-async def test_the_body_of_a_status_without_content_is_not_sent(status: int, head: bool) -> None:
+async def test_a_status_without_content_has_no_content_length(status: int, body: bytes, head: bool) -> None:
     send = _Recorder()
+    headers = Headers([("x-a", "1"), ("content-length", "7")])
 
-    await _send_response(
-        Response(b"ignored", status=status, headers=Headers([("x-a", "1")])), send, head=head
-    )
+    await _send_response(Response(body, status=status, headers=headers), send, head=head)
 
-    assert send.headers()[b"x-a"] == b"1"
-    assert send.headers().get(b"content-length") == (b"0" if status == 204 else None)
+    assert send.headers() == {b"x-a": b"1"}
     assert send.body() == b"" and send.messages[-1]["more_body"] is False
 
 
@@ -153,6 +152,29 @@ async def test_a_stream_with_a_status_without_content_is_closed_unread(status: i
 
     await _send_response(response, send)
 
-    assert b"content-length" not in send.headers()  # no server would find the 10 bytes
+    assert b"content-length" not in send.headers()
     assert send.body() == b"" and send.messages[-1]["more_body"] is False
     assert stream.next_calls == 0 and stream.closed
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("status", [100, 101, 103, 199])
+async def test_an_informational_status_is_refused_before_anything_is_sent(
+    status: int, streamed: bool
+) -> None:
+    stream = _TrackedStream()
+    send = _Recorder()
+
+    with pytest.raises(ValueError, match=f"{status}.*send_early_hints"):
+        await _send_response(Response(b"", status=status, stream=stream if streamed else None), send)
+
+    assert send.messages == [] and stream.closed is streamed
+
+
+@pytest.mark.parametrize("status", [200, 205, 404])
+async def test_an_empty_body_of_another_status_has_content_length_zero(status: int) -> None:
+    send = _Recorder()
+
+    await _send_response(Response(b"", status=status), send)
+
+    assert send.headers()[b"content-length"] == b"0"

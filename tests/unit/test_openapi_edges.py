@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from lauren import DecoratorUsageError, Lauren, LaurenFactory, OpenAPIConfig, get, module
+from lauren import DecoratorUsageError, Lauren, LaurenFactory, OpenAPIConfig, controller, get, module
 from lauren._asgi._docs import docs_init_js, oauth2_redirect_html
 from lauren._asgi._openapi import _ensure_component, _plain_schema, _python_type_to_schema
 from lauren._openapi._runtime import UNSET
@@ -185,3 +186,53 @@ def test_json_schema_for_rejects_non_body_types_and_inlines_the_root() -> None:
 def test_schema_registry_rejects_unknown_component_name_policies() -> None:
     with pytest.raises(ValueError, match="component_names"):
         _SchemaRegistry(TypeCompiler(), component_names="bogus")  # type: ignore[arg-type]
+
+
+def _same_name(count: int, *extra: type) -> type:
+    def make(index: int) -> type:
+        @controller(f"/c{index}")
+        class Same:
+            @get("/")
+            async def read(self) -> int: ...
+
+        return Same
+
+    @module(controllers=[*extra, *map(make, range(count))])
+    class App: ...
+
+    return App
+
+
+def test_duplicate_operation_ids_skip_names_that_are_taken():
+    @controller("/taken")
+    class Same_read:  # its IDs are the ones a duplicate of ``Same.read`` would get
+        @get("/3", operation_id="Same_read_3")
+        async def three(self) -> int: ...
+
+    document = LaurenFactory.create(_same_name(4, Same_read), openapi_url="/openapi.json").openapi()
+    ids = [path["get"]["operationId"] for path in document["paths"].values()]
+    assert ids == ["Same_read_3", "Same_read", "Same_read_2", "Same_read_4", "Same_read_5"]
+
+
+def test_the_cost_of_duplicate_operation_ids_is_linear():
+    def lines(count: int) -> int:
+        root, seen = _same_name(count), 0
+
+        def count_line(frame, event, arg):
+            nonlocal seen
+            seen += event == "line"
+            return count_line
+
+        previous = sys.gettrace()
+        sys.settrace(
+            lambda frame, event, arg: count_line if frame.f_code.co_name == "_operation_id" else None
+        )
+        try:
+            LaurenFactory.create(root, openapi_url="/openapi.json")
+        finally:
+            sys.settrace(previous)
+        return seen
+
+    small, large = lines(20), lines(80)
+    assert small > 20
+    assert large < small * 4.5

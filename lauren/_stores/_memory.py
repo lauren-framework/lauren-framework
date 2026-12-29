@@ -25,9 +25,11 @@ from ._protocol import check_key, check_ttl, check_value
 
 V = TypeVar("V")
 
-#: What ``incr`` accepts as a stored integer (the Redis ``INCR`` rule: no
-#: whitespace, sign other than ``-``, or digit separators).
-_INTEGER = re.compile(rb"-?[0-9]+")
+#: What ``incr`` accepts as a stored integer (the Redis ``INCR`` rule: as ``incr``
+#: writes it, without whitespace, ``+``, leading zeros or digit separators).
+_INTEGER = re.compile(rb"0|-?[1-9][0-9]{0,18}")
+#: Counters are signed 64-bit integers, as in Redis.
+_MIN_COUNTER, _MAX_COUNTER = -(2**63), 2**63 - 1
 
 #: Capacity used when the framework creates a store implicitly
 #: (``StoresModule.for_root()``, ``CacheModule`` without a store, the
@@ -109,6 +111,10 @@ class TTLMap(Generic[V]):
                 if exp is None or now < exp:
                     evicted += 1
         return evicted
+
+    def set_value(self, key: str, value: V) -> None:
+        """Replace the value of an existing entry, which keeps its expiry and its turn to be evicted."""
+        self._data[key] = (value, self._data[key][1])
 
     def set_expiry(self, key: str, expires_at: float | None) -> None:
         """Replace the expiry of an existing (unexpired) entry."""
@@ -224,6 +230,19 @@ class MemoryStore:
             self._map.set_expiry(key, self._expiry(now, seconds))
             return True
 
+    async def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool:
+        """Set a new TTL only when the key holds ``expected`` (atomic)."""
+        check_key(key)
+        wanted = check_value(expected)
+        seconds = check_ttl(ttl, allow_none=False)
+        with self._lock:
+            now = self._map.clock()
+            entry = self._map.get(key, now)
+            if entry is None or entry[0] != wanted:
+                return False
+            self._map.set_expiry(key, self._expiry(now, seconds))
+            return True
+
     async def ttl(self, key: str) -> float | None:
         check_key(key)
         with self._lock:
@@ -242,6 +261,7 @@ class MemoryStore:
             now = self._map.clock()
             self._map.maybe_sweep(now)
             entry = self._map.get(key, now)
+            current = 0
             if entry is None:
                 value, expires_at = amount, self._expiry(now, seconds)
             else:
@@ -249,6 +269,8 @@ class MemoryStore:
                     raise ValueError(f"the value at {key!r} is not an integer")
                 current = int(entry[0])
                 value, expires_at = current + amount, entry[1]
+            if not all(_MIN_COUNTER <= number <= _MAX_COUNTER for number in (amount, current, value)):
+                raise ValueError(f"incr of {key!r} by {amount} leaves the range of a 64-bit counter")
             self._map.put(key, str(value).encode("ascii"), expires_at, now)
             return value
 

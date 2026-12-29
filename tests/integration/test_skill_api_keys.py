@@ -22,6 +22,9 @@ from lauren import (
 )
 from lauren.exceptions import ForbiddenError, UnauthorizedError
 from lauren.testing import TestClient
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 SCOPE_KEY = "required_scope"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-from pydantic import BaseModel
+import pytest
 
 from lauren import (
     Cookie,
@@ -23,6 +23,7 @@ from lauren import (
     put,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -200,23 +201,27 @@ class UserModule:
 
 
 class TestJsonBody:
+    @pytest.mark.pydantic
     def test_post_valid(self):
         client = build_app(UserModule)
         r = client.post("/users/", json={"name": "Alice", "age": 30})
         assert r.status_code == 201
         assert r.json() == {"name": "Alice", "age": 30}
 
+    @pytest.mark.pydantic
     def test_post_invalid(self):
         client = build_app(UserModule)
         r = client.post("/users/", json={"name": "Alice", "age": "thirty"})
         assert r.status_code == 422
         assert r.json()["error"]["code"].startswith("extractor")
 
+    @pytest.mark.pydantic
     def test_post_missing_field(self):
         client = build_app(UserModule)
         r = client.post("/users/", json={"name": "Alice"})
         assert r.status_code == 422
 
+    @pytest.mark.pydantic
     def test_put(self):
         client = build_app(UserModule)
         r = client.put("/users/5", json={"name": "Bob", "age": 25})

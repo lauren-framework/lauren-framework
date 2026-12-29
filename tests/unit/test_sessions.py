@@ -253,6 +253,26 @@ class TestInMemoryStore:
         loaded = await store.load("s")
         assert loaded is not None and loaded["obj"] is marker
 
+    async def test_changes_in_nested_values_do_not_reach_the_store(self):
+        def data() -> dict:
+            return {"cart": [{"n": 1}], "user": {"tags": ["a"]}, "pair": ([1], 2), "seen": {1}}
+
+        def change(session: dict) -> None:
+            session["cart"][0]["n"] = 2
+            session["cart"].append("x")
+            session["user"]["tags"].clear()
+            session["pair"][0].append(3)
+            session["seen"].add(2)
+
+        store = InMemorySessionStore()
+        saved = data()
+        await store.save("s", saved, max_age=None)
+        change(saved)
+        loaded = await store.load("s")
+        assert loaded == data()
+        change(loaded)
+        assert await store.load("s") == data()
+
     async def test_deleting_an_unknown_session_is_a_no_op(self):
         store = InMemorySessionStore()
         await store.delete("never-saved")

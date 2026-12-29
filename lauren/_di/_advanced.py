@@ -208,14 +208,54 @@ class OptionalMiss:
 MISS: Any = object()
 #: Handed to waiters when the construction they waited on was cancelled.
 _RETRY: Any = object()
-#: Flight keys the current task is building (re-entrancy detection).
-_BUILDING: contextvars.ContextVar[frozenset[Any]] = contextvars.ContextVar(
-    "lauren_di_building", default=frozenset()
+#: Flight keys the current task is building (re-entrancy detection), the innermost first:
+#: ``(key, outer)``. Tasks started while building inherit it.
+_BUILDING: contextvars.ContextVar[tuple[Any, Any] | None] = contextvars.ContextVar(
+    "lauren_di_building", default=None
 )
 
 
+def _is_building(key: Any) -> bool:
+    entry = _BUILDING.get()
+    while entry is not None:
+        if entry[0] == key:
+            return True
+        entry = entry[1]
+    return False
+
+
+async def lead_flight(table: dict[Any, Any], key: Any, computation: Awaitable[T]) -> T:
+    """Await ``computation`` as the one flight for ``key``, which ``table`` must not contain.
+
+    ``table[key]`` is only the event loop until somebody waits. The first waiter replaces it
+    with a future (see :func:`single_flight`), and only then is there an outcome to publish.
+    """
+    table[key] = asyncio.get_running_loop()
+    marker = _BUILDING.set((key, _BUILDING.get()))
+    outcome: Any = _RETRY
+    failure: BaseException | None = None
+    try:
+        outcome = await computation
+        return outcome  # type: ignore[no-any-return]
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _BUILDING.reset(marker)
+        flight = table.pop(key)
+        if asyncio.isfuture(flight):
+            if failure is None:
+                flight.set_result(outcome)
+            else:
+                flight.set_exception(failure)
+                flight.exception()  # nobody may be waiting any more: mark it retrieved
+        flight = failure = None  # the exception's traceback refers to this frame
+
+
 async def single_flight(
-    table: dict[Any, asyncio.Future[Any]],
+    table: dict[Any, Any],
     key: Any,
     compute: Callable[[], Awaitable[T]],
     lookup: Callable[[], Any],
@@ -225,9 +265,9 @@ async def single_flight(
     """Run ``compute`` once for ``key``, however many callers ask at the same time.
 
     ``lookup`` returns the finished value or :data:`MISS`. The first caller to
-    find ``key`` absent from ``table`` becomes the *leader*: it registers a
-    future, computes, and publishes the outcome. Concurrent callers await that
-    future instead of computing again.
+    find ``key`` absent from ``table`` becomes the *leader* and computes
+    (:func:`lead_flight`). Concurrent callers await its outcome instead of
+    computing again.
 
     * A failure reaches every waiter and the entry is cleared, so a later call
       retries.
@@ -243,31 +283,15 @@ async def single_flight(
             return hit  # type: ignore[no-any-return]
         pending = table.get(key)
         if pending is None:
-            break
-        if reentry_error is not None and key in _BUILDING.get():
+            return await lead_flight(table, key, compute())
+        if reentry_error is not None and _is_building(key):
             raise reentry_error()
+        if not asyncio.isfuture(pending):
+            # Made on the leader's loop, so that a waiter on another one gets an error, not a hang.
+            pending = table[key] = pending.create_future()
         outcome = await asyncio.shield(pending)
         if outcome is not _RETRY:
             return outcome  # type: ignore[no-any-return]
-    flight: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-    table[key] = flight
-    marker = _BUILDING.set(_BUILDING.get() | {key})
-    try:
-        result = await compute()
-    except asyncio.CancelledError:
-        flight.set_result(_RETRY)
-        raise
-    except BaseException as exc:
-        flight.set_exception(exc)
-        flight.exception()  # nobody may be waiting: mark it retrieved
-        raise
-    else:
-        flight.set_result(result)
-        return result
-    finally:
-        _BUILDING.reset(marker)
-        if table.get(key) is flight:
-            del table[key]
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +334,7 @@ class Lazy(Generic[T]):
         self._framework_values = framework_values
         self._value: Any = None
         self._ready = False
-        self._flights: dict[Any, asyncio.Future[Any]] = {}
+        self._flights: dict[Any, Any] = {}
 
     async def get(self) -> T:
         """Return the dependency, resolving it on the first call."""
@@ -506,5 +530,6 @@ __all__ = [
     "OptionalMiss",
     "OptionalSpec",
     "label",
+    "lead_flight",
     "single_flight",
 ]

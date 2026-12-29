@@ -241,6 +241,23 @@ def test_invalid_quoted_or_extended_parameters_are_malformed(header) -> None:
         _parse_header_parameters(header)
 
 
+@pytest.mark.parametrize("charset", ["UTF-8", "utf-8", "ISO-8859-1", "iso-8859-1"])
+def test_extended_filename_charsets(charset) -> None:
+    from lauren._multipart import _parse_header_parameters
+
+    value = "%C3%A9" if charset.lower() == "utf-8" else "%E9"
+    assert _parse_header_parameters(f"form-data; filename*={charset}'fr'{value}")["filename"] == "é"
+
+
+@pytest.mark.parametrize("parameter", ["filename*", "filename*0*"])
+@pytest.mark.parametrize("charset", ["punycode", "idna", "utf-7", "utf-16", "unicode_escape", "cp1252"])
+def test_other_extended_filename_charsets_are_malformed(charset, parameter) -> None:
+    from lauren._multipart import _parse_header_parameters
+
+    with pytest.raises(ExtractorError):
+        _parse_header_parameters(f"form-data; name=x; {parameter}={charset}''name")
+
+
 @pytest.mark.parametrize("boundary", ["x" * 71, "résumé", "bad\r\nvalue", "bad "])
 def test_boundary_rejects_oversize_non_ascii_or_unsafe_values(boundary) -> None:
     with pytest.raises(ExtractorError):

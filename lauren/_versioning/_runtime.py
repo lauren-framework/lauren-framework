@@ -20,8 +20,9 @@ import dataclasses
 import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+from .._routing._versions import VersionNode, allowed_by_version
 from ..exceptions import (
     GoneError,
     HTTPError,
@@ -37,6 +38,16 @@ if TYPE_CHECKING:
 
 #: Placeholder of per-version document URLs (``openapi_url="/openapi/{version}.json"``).
 VERSION_PLACEHOLDER = "{version}"
+#: Template combinations :meth:`VersionRuntime._served` remembers (an app rarely has more than routes).
+_MAX_SERVED = 1024
+
+
+class _Served(NamedTuple):
+    """What the versions answer at one path, in release order."""
+
+    versions: tuple[str, ...]
+    #: Allowed method → the versions that answer it.
+    by_method: dict[str, tuple[str, ...]]
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +186,8 @@ class VersionRuntime:
             tuple(dict.fromkeys(name for s in config.strategies for name in s.vary)) if config else ()
         )
         self._deprecations: dict[int, tuple[Deprecation, list[str]]] = {}
+        #: What the versions answer where a path reaches these route templates (see :meth:`_served`).
+        self._served_at: dict[tuple[VersionNode, ...], _Served] = {}
 
     # -- Phase 5: declarations ----------------------------------------------------
 
@@ -541,26 +554,19 @@ class VersionRuntime:
         asked: bool,
     ) -> HTTPError:
         """Why nothing matched: 405 in the requested version, an unsupported version, or a 404."""
-        allowed = {
-            version: methods
-            for version in self.versions
-            if (tree := self._router.version_tree(version)) is not None
-            and (methods := _allowed(tree, path, host))
-        }
-        vary = [("vary", ", ".join(self._vary))] if self._vary and allowed else None
-        if method == "OPTIONS" and allowed and not (known and asked):
+        served = self._served(path, host)
+        vary = [("vary", ", ".join(self._vary))] if self._vary and served is not None else None
+        if method == "OPTIONS" and served is not None and not (known and asked):
             # A CORS preflight or a capability query carries no version: every version's methods.
-            union = sorted(
-                {*(m for methods in allowed.values() for m in methods), *(refused.allow if refused else ())}
-            )
+            union = sorted({*served.by_method, *(refused.allow if refused else ())})
             return MethodNotAllowedError(f"{method} not allowed for {path}", allow=union, headers=vary)
-        serving = [version for version, methods in allowed.items() if method in methods]
+        serving = served.by_method.get(method) if served is not None else None
         if refused is not None and (known or not serving):
             return MethodNotAllowedError(str(refused), allow=refused.allow, headers=vary)
-        if not allowed:
+        if served is None:
             return RouteNotFoundError(f"No route matches {method} {path}")
         assert self.config is not None
-        supported = serving or list(allowed)
+        supported = list(serving or served.versions)
         requested = wanted[0] if wanted else None
         message = (
             f"API version {requested!r} is not supported here"
@@ -575,6 +581,28 @@ class VersionRuntime:
             detail={"reason": "unsupported_version", "requested": requested, "supported": supported},
             headers=vary,
         )
+
+    def _served(self, path: str, host: str | None) -> _Served | None:
+        """What each version answers at ``path``, ``None`` when no version has it.
+
+        The answer depends only on the route templates the path reaches, so it is worked out once
+        for each combination of them: the cost of a refusal does not grow with the versions.
+        """
+        nodes = self._router.version_nodes(path, host)
+        if not nodes:
+            return None
+        served = self._served_at.get(nodes)
+        if served is None:
+            allowed = allowed_by_version(nodes)
+            versions = tuple(version for version in self.versions if version in allowed)
+            by_method: dict[str, list[str]] = {}
+            for version in versions:
+                for method in allowed[version]:
+                    by_method.setdefault(method, []).append(version)
+            served = _Served(versions, {method: tuple(found) for method, found in by_method.items()})
+            if len(self._served_at) < _MAX_SERVED:
+                self._served_at[nodes] = served
+        return served
 
     def plain_accept(self, header: str | None) -> str | None:
         """``Accept`` for response negotiation: vendor version types read as what they stand for."""
@@ -655,11 +683,6 @@ def _lookup(
         return found
     entry, params = router.find(method, path)
     return entry, params, {}
-
-
-def _allowed(router: Any, path: str, host: str | None) -> list[str]:
-    methods = {m for tree, _ in router._candidates(host) for m in tree.allowed_methods(path)}
-    return sorted(methods)
 
 
 __all__ = ["VERSION_PLACEHOLDER", "VersionPolicy", "VersionRuntime"]

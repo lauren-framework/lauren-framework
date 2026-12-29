@@ -201,6 +201,7 @@ from .exceptions import (
     RouterConflictError,
     ServiceUnavailableError,
     SessionConfigError,
+    SessionUnavailableError,
     StartupError,
     StateTypeError,
     TooManyRequestsError,
@@ -798,6 +799,7 @@ __all__ = [
     "InterceptorConfigError",
     "ExceptionHandlerConfigError",
     "SessionConfigError",
+    "SessionUnavailableError",
     "ConfigValidationError",
     "OpenAPISchemaError",
     "ExtractorError",
@@ -880,7 +882,7 @@ _SUBMODULES = frozenset(
     (
         "_cache _channels _health _plugins _scheduling _signing _socketio _staticfiles _stores "
         "_ws_runtime _wsproto cache channels commands config docs health http_caching pagination "
-        "plugins reflect scheduling sessions socketio stores urls versioning websockets"
+        "plugins reflect scheduling sessions socketio stores urls versioning webhooks websockets"
     ).split()
 )
 

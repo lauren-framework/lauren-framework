@@ -6,8 +6,9 @@ They must not hold up anybody else, nor outlive the timeouts that were configure
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
-import time
+import selectors
 from typing import Any
 
 import pytest
@@ -33,6 +34,40 @@ from lauren.websockets import JsonEnvelopeProtocol
 
 from .test_socketio_recovery import Peer as SocketIOPeer
 from .test_socketio_recovery import Server, settle
+
+
+class _Idle(selectors.DefaultSelector):
+    """Instead of waiting for the next timer, puts the clock forward to it."""
+
+    now = 0.0
+
+    def select(self, timeout: float | None = None) -> Any:
+        ready = super().select(0 if timeout else timeout)
+        if timeout and not ready:
+            self.now += timeout
+        return ready
+
+
+class VirtualClock(asyncio.SelectorEventLoop):
+    """Time passes only while everything waits, so a busy machine does not make a timer fire too early."""
+
+    def __init__(self) -> None:
+        self._idle = _Idle()
+        super().__init__(self._idle)
+
+    def time(self) -> float:
+        return self._idle.now
+
+
+def on_a_virtual_clock(test: Any) -> Any:
+    """For tests in which nothing sends without a pause: how long they compute does not matter."""
+
+    @functools.wraps(test)
+    def run(**arguments: Any) -> None:
+        with asyncio.Runner(loop_factory=VirtualClock) as runner:
+            runner.run(test(**arguments))
+
+    return run
 
 
 class Rooms(BroadcastGroup):
@@ -105,6 +140,7 @@ class App:
 
 
 @pytest.mark.parametrize("send", ["broadcast", "emit"])
+@on_a_virtual_clock
 async def test_a_room_goes_on_without_a_member_that_takes_nothing(send: str) -> None:
     app = App(Rooms())
     clients = await app.clients(5)
@@ -123,9 +159,11 @@ async def test_a_room_goes_on_without_a_member_that_takes_nothing(send: str) -> 
     assert all(len(client.texts) == 1 for client in others)  # although the call still waits
     assert not first.done()
 
-    started = time.monotonic()
+    started = asyncio.get_running_loop().time()
     assert await first == 3
-    assert time.monotonic() - started < 3  # the limit is for all of them together, as is the close
+    assert (
+        asyncio.get_running_loop().time() - started < 3
+    )  # the limit is for all of them together, as is the close
     assert app.rooms.member_count("room") == 3
     for client in stuck:
         await asyncio.wait_for(client.task, 5)
@@ -135,6 +173,7 @@ async def test_a_room_goes_on_without_a_member_that_takes_nothing(send: str) -> 
     assert all(len(client.texts) == 2 for client in others)
 
 
+@on_a_virtual_clock
 async def test_without_a_limit_a_broadcast_waits_for_every_member() -> None:
     class Patient(BroadcastGroup):
         send_timeout = None
@@ -150,6 +189,7 @@ async def test_without_a_limit_a_broadcast_waits_for_every_member() -> None:
     assert clients[0].texts == ["late"] and app.closed == []
 
 
+@on_a_virtual_clock
 async def test_a_slow_member_gets_every_message_in_order() -> None:
     app = App(BroadcastGroup())
     clients = await app.clients(3)
@@ -162,6 +202,7 @@ async def test_a_slow_member_gets_every_message_in_order() -> None:
         assert client.texts == [str(number) for number in range(50)]
 
 
+@on_a_virtual_clock
 async def test_a_cancelled_broadcast_does_not_go_out_later() -> None:
     app = App(BroadcastGroup())
     clients = await app.clients(2)
@@ -189,6 +230,7 @@ async def test_a_handler_that_sends_to_a_dropped_client_ends() -> None:
     assert app.closed == [1013]
 
 
+@on_a_virtual_clock
 async def test_an_idle_timeout_ends_a_connection_that_takes_no_close_frame() -> None:
     app = App(BroadcastGroup(), limits=WsLimits(idle_timeout=0.1))
     (client,) = await app.clients(1)
@@ -285,11 +327,14 @@ async def request(app: Any, path: str, send: Any, gone: asyncio.Event) -> None:
 async def test_a_producer_that_never_waits_leaves_the_event_loop_its_turns(path: str) -> None:
     closed: list[str] = []
     sent = 0
+    cut_short = True
 
     async def endless() -> Any:
+        nonlocal cut_short
         try:
             for _ in range(3_000_000):  # not for ever, or a failure would never be reported
                 yield "x"
+            cut_short = False
         finally:
             closed.append(path)
 
@@ -315,12 +360,19 @@ async def test_a_producer_that_never_waits_leaves_the_event_loop_its_turns(path:
         sent += 1
 
     gone = asyncio.Event()
-    asyncio.get_running_loop().call_later(0.1, gone.set)
-    started = time.monotonic()
+
+    async def leave() -> None:
+        while not sent:
+            await asyncio.sleep(0)
+        for _ in range(20):  # turns, which come at least after every 20 ms
+            await asyncio.sleep(0)
+        gone.set()
+
+    leaving = asyncio.create_task(leave())
     await request(LaurenFactory.create(AppModule), path, send, gone)
     assert closed == [path]
     assert sent > 10
-    assert time.monotonic() - started < 1.5
+    assert leaving.done() and cut_short
 
 
 async def test_a_websocket_handler_that_only_sends_leaves_the_event_loop_its_turns() -> None:
@@ -390,6 +442,7 @@ class Feed:
         return serving
 
 
+@on_a_virtual_clock
 async def test_a_topic_stream_ends_when_its_client_takes_nothing() -> None:
     feed = Feed()
     serving = await feed.overflow()
@@ -398,6 +451,7 @@ async def test_a_topic_stream_ends_when_its_client_takes_nothing() -> None:
     assert feed.closed and feed.taken == 0
 
 
+@on_a_virtual_clock
 async def test_a_response_that_is_slow_but_read_goes_on_after_its_topic_stream_ended() -> None:
     feed = Feed()
     serving = await feed.overflow()
@@ -472,6 +526,7 @@ def limited(seconds: float | None) -> tuple[Any, list[str]]:
 
 
 @pytest.mark.parametrize("path", ["/events", "/endable", "/download", "/page"])
+@on_a_virtual_clock
 async def test_a_response_ends_when_its_client_takes_nothing(path: str) -> None:
     app, ended = limited(0.2)
     sent = 0
@@ -502,6 +557,7 @@ async def test_a_websocket_handler_ends_when_its_client_takes_nothing(path: str)
     assert ended == (["on_connect"] if path == "/connect" else ["on_message", "left 1013"])
 
 
+@on_a_virtual_clock
 async def test_a_slow_client_and_one_without_a_limit_are_left_alone() -> None:
     for seconds, pause in ((0.2, 0.1), (None, 0.3)):
         app, ended = limited(seconds)
@@ -516,6 +572,7 @@ async def test_a_slow_client_and_one_without_a_limit_are_left_alone() -> None:
         assert sent[-1]["more_body"] is False and len(sent) == 102
 
 
+@on_a_virtual_clock
 async def test_a_cancellation_from_outside_is_not_mistaken_for_the_limit() -> None:
     app, ended = limited(5.0)
 

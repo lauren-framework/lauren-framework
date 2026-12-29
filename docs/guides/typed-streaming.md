@@ -135,6 +135,10 @@ chunk is framed according to the request's `Content-Type`:
 | `application/x-ndjson` | NDJSON (newline-delimited) |
 | `application/json+stream` or absent | JSON Lines (default) |
 
+The last record needs no line end (in SSE: no blank line). If the client leaves in the
+middle of a record, iteration raises `ConnectionResetError`; if it leaves between two
+records, iteration ends.
+
 One record may be as large as the `max_body_size` of the route or app (1 MB by default);
 a larger one raises `RequestBodyTooLarge` (413). An SSE event counts with all of its
 lines. The stream as a whole has no limit.
@@ -298,7 +302,7 @@ The default (when `Content-Type` / `Accept` is absent or `*/*`) is **JSON Lines*
 | When | Behaviour |
 |---|---|
 | First record invalid | 422 `ExtractorError` with `detail.field`, `detail.format`, `detail.errors` |
-| First record has malformed JSON | 422 `ExtractorError` with `detail.fragment` |
+| First record has malformed JSON | 422 `ExtractorError` with `detail.fragment` (400 with `ContentConfig(malformed_body_status=400)`) |
 | Mid-stream record invalid | Trailing error frame appended; response status stays 200 |
 
 ### `try/finally` in the producer

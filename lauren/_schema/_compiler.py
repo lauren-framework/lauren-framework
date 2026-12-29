@@ -34,6 +34,7 @@ import typing
 import uuid
 from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin
 
+from .._typing import is_one_of, is_read_only, is_typed_dict_qualifier
 from ._issues import MISSING, ValidationFailed, _Invalid
 from ._jsonschema import emit
 from ._markers import Alias, Strict, ValidationPolicy, check_pattern, own_validation_config, to_camel
@@ -94,15 +95,6 @@ _MAPPING_ORIGINS = (dict, collections.abc.Mapping, collections.abc.MutableMappin
 _NUMERIC_KINDS = frozenset({"int", "float", "decimal"})
 _LENGTH_KINDS = frozenset({"str", "bytes", "list", "tuple", "set", "frozenset", "dict"})
 _LEGACY_LENGTH_KINDS = frozenset({"str"})
-_TYPED_DICT_WRAPPERS: tuple[Any, ...] = tuple(
-    w
-    for w in (
-        getattr(typing, "Required", None),
-        getattr(typing, "NotRequired", None),
-        getattr(typing, "ReadOnly", None),
-    )
-    if w
-)
 
 
 def type_name(tp: Any) -> str:
@@ -457,7 +449,7 @@ class TypeCompiler:
             return self._build_union(get_args(tp), flavor)
         if origin is Literal:
             return LiteralNode(get_args(tp), strict=flavor == STRICT)
-        if tp in _SEQUENCE_ORIGINS or origin in _SEQUENCE_ORIGINS:
+        if is_one_of(tp, _SEQUENCE_ORIGINS) or origin in _SEQUENCE_ORIGINS:
             return self._build_sequence(tp, origin, flavor)
         if tp in _MAPPING_ORIGINS or origin in _MAPPING_ORIGINS:
             args = get_args(tp)
@@ -673,9 +665,11 @@ class TypeCompiler:
                 cls, fields, forbid=forbid, limit=self.max_issues, output=output
             )
         elif kind == "typeddict":
-            total = bool(getattr(cls, "__total__", True))
+            from .._validation import typed_dict_required_keys
+
+            required_keys = typed_dict_required_keys(cls)
             for name, ann in hints.items():
-                required = _typed_dict_required(ann, total)
+                required = _typed_dict_required(ann, name in required_keys)
                 td_field = make(
                     name, _strip_typed_dict_wrappers(ann), required=required, default=MISSING, init=True
                 )
@@ -803,32 +797,31 @@ def _accepts_blank(node: Node) -> bool:
     return False
 
 
-def _typed_dict_required(ann: Any, total: bool) -> bool:
+def _typed_dict_required(ann: Any, default: bool) -> bool:
     """Whether a TypedDict key is required, read from the *resolved* annotation.
 
-    ``__required_keys__`` cannot be trusted under ``from __future__ import
-    annotations`` on Python 3.11 (``Required[...]`` is still a string when the
-    class is created), so ``Required`` / ``NotRequired`` are read here.
+    That sees an alias of ``NotRequired[...]`` local to a function, too. ``default``: what
+    ``typed_dict_required_keys`` says, for an annotation without ``Required`` / ``NotRequired``.
     """
     while True:
         origin = get_origin(ann)
         if origin is None:
-            return total
-        if origin is Annotated or origin is getattr(typing, "ReadOnly", Annotated):
+            return default
+        if origin is Annotated or is_read_only(origin):
             ann = get_args(ann)[0]
             continue
         if origin is typing.Required:
             return True
         if origin is typing.NotRequired:
             return False
-        return total
+        return default
 
 
 def _strip_typed_dict_wrappers(ann: Any) -> Any:
-    while get_origin(ann) in _TYPED_DICT_WRAPPERS:
+    while (origin := get_origin(ann)) is not None and is_typed_dict_qualifier(origin):
         ann = get_args(ann)[0]
     base, metadata = split_annotated(ann)
-    if metadata and get_origin(base) in _TYPED_DICT_WRAPPERS:
+    if metadata and is_typed_dict_qualifier(get_origin(base)):
         return Annotated[(_strip_typed_dict_wrappers(base), *metadata)]  # type: ignore[valid-type]
     return ann
 

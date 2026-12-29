@@ -470,6 +470,7 @@ See [Reference → Reflect](../reference/reflect.md) for the full API.
 
 ## See also
 
+* [Signed Webhooks](signed-webhooks.md) — a ready-made guard that checks who sent a request.
 * [Custom Middleware](custom-middleware.md) — for cross-cutting concerns that aren't yes/no decisions.
 * [Custom Extractors](custom-extractors.md) — for typed request parsing.
 * [Custom Exception Handlers](custom-exception-handlers.md) — for translating guard-raised errors into responses.

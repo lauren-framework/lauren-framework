@@ -114,6 +114,11 @@ global_middlewares = [
 When a middleware answers itself, for example with a `429`, those inside it do not run, and
 those outside it still see the response.
 
+!!! warning "Mounted apps have their own list"
+    Global middlewares do not run for `app.mount(...)` or `mounts=`. `trusted_hosts`, `rate_limit` and `cors`
+    protect a mounted app only if you pass them to that app too, see
+    [Your global middlewares do not run for a mount](proxy-and-static-files.md#your-global-middlewares-do-not-run-for-a-mount).
+
 ## Behind a reverse proxy
 
 Behind a proxy or load balancer, every request comes from the proxy's address over plain HTTP.
@@ -482,7 +487,8 @@ time too.
 - **A handler that reads a stream has already seen the first bytes** when a `400` or `413` occurs.
   Do not keep a partial result.
 - **Signatures of the raw body.** A middleware that checks one must come before `decompression` in
-  the list. Reading the body there applies `max_body_size` to the compressed bytes too.
+  the list. Reading the body there applies `max_body_size` to the compressed bytes too. The guard
+  for [signed webhooks](signed-webhooks.md) runs after it and checks the decompressed bytes.
 - Large bodies are decoded in a thread, so they do not block other requests.
 
 All options: [`decompression`](../reference/middlewares.md#lauren.middlewares.decompression).

@@ -24,12 +24,22 @@ class Store(Protocol):
     """Async key-value store with per-key TTLs (values are bytes, keys are str).
 
     ``ttl`` is seconds as a ``float``; ``None`` means "no expiry" and a
-    value ``<= 0`` raises :class:`ValueError`. Every backend must pass the
-    shared contract suite in :mod:`lauren.testing.store_contract`.
+    value ``<= 0``, infinite or NaN raises :class:`ValueError`. Any other TTL is
+    accepted; a backend may cut it to its own maximum, of 100 years or more.
+
+    Values are ``bytes`` (``bytearray`` and ``memoryview`` are copied); anything else,
+    such as ``str`` or ``int``, raises :class:`TypeError` instead of being converted.
+
+    Every backend must pass the shared contract suite in
+    :mod:`lauren.testing.store_contract`.
 
     A backend may also define ``async def startup(self)`` and
     ``async def aclose(self)``; :class:`~lauren.stores.StoresModule` and
     ``SessionConfig(store=...)`` run them with the app's lifecycle.
+
+    Optional as well: ``async def expire_if_equal(self, key, expected, ttl) -> bool``
+    sets a new TTL only when the key holds ``expected``, atomically. ``Lock(renew=True)``
+    and ``@idempotent`` renew with it, and with ``get`` then ``expire`` without it.
     """
 
     async def get(self, key: str) -> bytes | None:
@@ -57,7 +67,11 @@ class Store(Protocol):
         ...
 
     async def incr(self, key: str, amount: int = 1, *, ttl: float | None = None) -> int:
-        """Atomically add ``amount`` (creating the key at ``0``); ``ttl`` applies only on creation."""
+        """Atomically add ``amount`` (creating the key at ``0``); ``ttl`` applies only on creation.
+
+        Counters are signed 64-bit integers, stored as ``str()`` writes them. A value in another
+        form (``b"007"``) or a result out of range raises :class:`ValueError` and changes nothing.
+        """
         ...
 
     async def set_if_absent(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
@@ -86,6 +100,34 @@ def check_ttl(ttl: float | None, *, allow_none: bool = True) -> float | None:
     return float(ttl)
 
 
+async def expire_if_equal(store: Store, key: str, expected: bytes, ttl: float) -> bool:
+    """Set a new TTL when ``key`` holds ``expected``; ``False`` when it does not.
+
+    Atomic when the store has an ``expire_if_equal`` of its own. Otherwise the key can
+    change hands between the two calls; the new holder's TTL is then replaced once.
+    """
+    atomic = getattr(store, "expire_if_equal", None)
+    if atomic is not None and not _is_outdated(type(store)):
+        return bool(await atomic(key, expected, ttl))
+    if await store.get(key) != expected:
+        return False
+    return await store.expire(key, ttl)
+
+
+def _is_outdated(cls: type) -> bool:
+    """Whether ``cls`` replaces ``get`` or ``expire`` but only inherits ``expire_if_equal``.
+
+    Such a subclass, for example of ``MemoryStore``, may use other keys or values than the
+    inherited method, which would not find the key and let a running holder's lock end.
+    """
+    for base in cls.__mro__:
+        if "expire_if_equal" in vars(base):
+            return False
+        if "get" in vars(base) or "expire" in vars(base):
+            return True
+    return False
+
+
 def check_key(key: str) -> str:
     """Reject non-string keys early (a common source of silent cache misses)."""
     if not isinstance(key, str):
@@ -109,4 +151,4 @@ def check_prefix(prefix: str) -> str:
     return prefix
 
 
-__all__ = ["Store", "check_key", "check_prefix", "check_ttl", "check_value"]
+__all__ = ["Store", "check_key", "check_prefix", "check_ttl", "check_value", "expire_if_equal"]

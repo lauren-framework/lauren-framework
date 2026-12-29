@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, Field
+import pytest
 
 from lauren.streaming import (
     STREAM_FORMATS,
@@ -30,6 +30,7 @@ from lauren.streaming import (
     extract_streaming_item_type,
     negotiate_stream_format,
 )
+from tests.fixtures.optional import BaseModel, Field
 
 
 class Chunk(BaseModel):
@@ -143,6 +144,7 @@ class TestSseFrameExtractor:
 
 
 class TestAdapterBuild:
+    @pytest.mark.pydantic
     def test_adapter_is_not_cached_process_wide(self):
         # Apps build adapters once at startup and keep them on their compiled
         # plans; there is no module-level cache (Golden Rule 5).
@@ -151,6 +153,7 @@ class TestAdapterBuild:
         assert a1 is not a2
         assert not hasattr(__import__("lauren.streaming").streaming, "_ADAPTER_CACHE")
 
+    @pytest.mark.pydantic
     def test_adapter_validates_concrete_model(self):
         adapter = _build_adapter(Chunk)
         assert adapter is not None

@@ -212,6 +212,7 @@ nav:
     - OpenAPI Security from Guards: guides/openapi-security.md
     - Proxy & Static Files: guides/proxy-and-static-files.md
     - URLs, Proxies & Signed Links: guides/urls-and-proxies.md
+    - Signed Webhooks: guides/signed-webhooks.md
     - Background Tasks: guides/background-tasks.md
     - Scheduling & Hosted Services: guides/scheduling.md
     - Commands & Scripts: guides/commands-and-scripts.md
@@ -240,6 +241,7 @@ nav:
     - Responses: reference/responses.md
     - Pagination: reference/pagination.md
     - URLs & Proxies: reference/urls.md
+    - Webhooks: reference/webhooks.md
     - WebSockets: reference/websockets.md
     - Channels: reference/channels.md
     - Reflect: reference/reflect.md

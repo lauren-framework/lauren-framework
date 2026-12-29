@@ -7,6 +7,264 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-28
+
+**What to do when you upgrade.** Most apps need only the first two points. Everything that 1.17 no longer accepts
+is listed here or under Changed and Fixed.
+
+1. **Changes inside a session value are no longer saved by the in-memory store**, as with every other store. After
+   `session["cart"].append(x)`, call `session.mark_modified()`. A warning in the log names the keys.
+2. **Sessions while the store is down:** what uses the session gets a `503`. Let global middlewares and exception
+   handlers that read the session catch `SessionUnavailableError`, and do not treat such visitors as logged out. If you
+   wrote your own `SessionStore`, return `None` from `load` for data you cannot decode.
+3. **Exception handlers and broken bodies:** a broken body read with `request.json()`, `text()` or `form()` now also
+   matches a handler for `ExtractorError` or `HTTPError`. If you registered it before one for `ValueError` or
+   `json.JSONDecodeError`, it runs instead, and its status is sent.
+4. **Large forms:** `request.form()` answers 413 to more than 1000 fields, as `Form[...]` does. If yours have more, raise
+   `MultipartConfig.max_fields`.
+5. **`@interval` jobs with `exclusive=True` and a shared lock** no longer run when a worker starts, but at fixed times.
+   Add a `@run_once` job if you need the run at the start.
+6. **Socket.IO handlers that already mark arguments with `Json[...]`** start to validate them. A marker that cannot work,
+   such as one on the `connect` handler or with a pipe, stops the app at startup.
+7. **A `TypedDict` that inherits from another** may now require keys it did not, or the reverse. So may one with
+   `Required` or `NotRequired` in a module with `from __future__ import annotations`.
+8. **Your own `Store` or `HistoryPubSub`:** run the contract suites again; they have new checks.
+
+**During the deploy**, workers with 1.16 and 1.17 can share a store. Two things hold only once all workers are updated: a
+retried `@idempotent` logout always deletes the cookie, and a session whose logout met a failing store is refused
+everywhere. Turn on `SocketIORecovery(store=...)` only after that.
+
+### Security
+
+- **`StaticFilesModule(precompressed=...)` could send a dotfile.** If `app.js.gz` is a symlink to a dotfile inside the
+  served directory, a request for `app.js` got that file. Now the uncompressed `app.js` is sent, unless
+  `dotfiles="allow"`. You are affected only if your directory contains such a link.
+
+### Added
+
+- Signed webhooks (`lauren.webhooks`): `@use_guards(webhook_guard(secret=...))` checks the signature of a request
+  before its body is parsed and before the handler runs. It supports the Standard Webhooks format (`v1`) and, with
+  `HmacScheme`, the HMAC headers of GitHub, Shopify, Slack, Stripe and others. Several secrets can be valid at once,
+  signed timestamps have a tolerance, and every refusal is the same `401`. `scheme.sign(...)` signs outgoing webhooks
+  and test requests. See the
+  [Signed Webhooks guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/signed-webhooks.md).
+- Socket.IO event handlers can have their arguments validated: mark a parameter with `Json[...]`, as in a plain gateway
+  (`docs/guides/socketio.md`). A refused event does not reach the handler. The client gets the issues in its
+  acknowledgement and in an `error` event, and AsyncAPI lists the event with its types. Marked arguments are always
+  enforced, whatever `ValidationPolicy(stdlib_models=...)` says. Parameters without the marker get what the client sent,
+  as before. `Json[...]` had no effect there until now, so a handler that already uses it starts to validate.
+- `lauren.testing.channels_contract.ORDER_CONTRACT_CHECKS`: an optional check that a `PubSub` backend delivers the
+  messages of all topics in one order, which `shared=True` needs.
+- `Lock(..., renew=True)` keeps a lock for as long as its block runs, so a job that takes longer than `ttl` is not
+  started a second time. `lock.lost` tells the holder that the lock ended early, with or without `renew`
+  (`docs/guides/caching.md`).
+- Stores may define `expire_if_equal(key, expected, ttl)`, which renews a lock in one atomic step. `MemoryStore` has it.
+  Stores without it work as before. The store contract has two new checks, `expire_if_equal` and `lock_renewal`.
+- `StoreSchedulerLock(store)` makes `exclusive=True` jobs run on one worker when all workers share a store. While a job
+  runs, the lock is renewed and no other worker starts the job's next fire, unless `max_instances` is above 1
+  (`docs/guides/scheduling.md`). Custom `SchedulerLock` classes work as before and can add the optional `hold_running`
+  method to get the same.
+- `lauren.testing.sessions_contract`: `run_session_store_contract` and `run_revocation_store_contract` check a
+  `SessionStore` or `RevocationStore` of your own against the rules lauren's stores follow, on types, copies, expiry,
+  deletion, ids and parallel use.
+- `session.mark_modified()` saves the session after a change the session cannot notice, such as
+  `session["cart"].append(x)`.
+- The contract suite for a `Store` has four new checks: `counter_range`, `counter_format`, `long_ttl` and `value_types`.
+  If you wrote a store of your own, for example on Redis, it may fail them; the message says which rule is broken and
+  what the store did instead. `run_store_contract(checks=...)` leaves checks out. The rules are in the table of the
+  [caching guide](https://github.com/lauren-framework/lauren-framework/blob/main/docs/guides/caching.md).
+- `InMemorySessionStore(strict=True)` treats session data like the shared stores and the cookie store: a `date` in the
+  session is an error, a tuple comes back as a list. Use it in development and tests to notice this before production.
+- When a session holds a value that JSON cannot store, the error names its place, such as `session['user']['born'] is a
+  date`. It does not show the value.
+- A startup warning for a `@cache_response` route behind a guard that has no `key=`. The cache does not know whom the
+  guard let in, so with a guard that reads a cookie or an API key, one user's response is sent to all of them. Pass
+  `key=`, or `allow_authenticated=True` if the response is the same for every caller; both silence the warning, as does
+  `vary` on a header with credentials, such as `X-API-Key`.
+- Three guides for setups that surprise: global middlewares such as `trusted_hosts`, `rate_limit` and `cors` do not run
+  for mounted apps (`docs/guides/proxy-and-static-files.md`), a CDN in front of nginx makes `https` look like `http`
+  (`docs/guides/urls-and-proxies.md`), and cached routes behind a guard (`docs/guides/caching.md`).
+- `SocketIORecovery(shared=True)`: a Socket.IO client that lost its connection is also restored when it comes back to
+  another worker, with its rooms, state and missed events, in order and once. It needs `ChannelsModule` with a `PubSub`
+  backend that connects the workers, and the old worker must still be running (`docs/guides/socketio.md`).
+- `SocketIORecovery(shared=True, store="default", save_timeout=5.0)`: clients are also restored after a deploy. A worker
+  that shuts down saves them in a store of `StoresModule`, and the worker they reach next continues from there. Events
+  sent in between come from the history of the topics, which every room needs. After a crash, clients still get a new
+  connection.
+- `HISTORY_CONTRACT_CHECKS` has a new check, `history_order`. A `HistoryPubSub` of your own has to pass it: every
+  subscription gets the retained messages of a topic in the order of the history. On Redis that takes one Lua script
+  that appends and publishes. `history_live` now also checks that a node gets its own retained messages back, with their
+  `headers`. `broadcast()` waits for them, because they tell it the place of the message among the others. Without them
+  the first broadcast on a topic with history takes 5 seconds, and clients that reconnect may get messages twice.
+
+### Changed
+
+- Many handlers with the same operation ID no longer take quadratic time at startup.
+- Finding the mounted application for a request takes the same work for one mount and for a hundred. Before, every
+  request tried each mount in turn. The same mount is chosen as before.
+- Creating an instance of an injectable class no longer resolves its string annotations again. With
+  `from __future__ import annotations`, resolving a request-scoped class with one dependency takes about half the time.
+- `LaurenFactory.create` looks up string annotations by name instead of copying the variables of every calling
+  function. They resolve to the same types.
+- The signature of an injectable class is read once instead of for each instance. Building a request-scoped instance
+  takes about a third of the time. An `__init__` that is replaced later still counts for the next instance.
+  Changing `__signature__` or `__wrapped__` on the `__init__` function itself, or the code of a metaclass's `__call__`,
+  no longer does once the signature was read.
+- Building a request-scoped instance makes no `asyncio` future unless a second task asks for the same instance
+  meanwhile, which saves about another quarter of the time.
+- Middleware, guards and interceptors that are singletons, the default, cost less per request. With five global ones of
+  each kind a small request takes about a fifth less time. Order, short-circuits and error handling are unchanged.
+- With `versioning=` by header, query parameter, media type or a custom function, a refused request (404, 405, an
+  unsupported version, a CORS preflight) no longer tries every API version. Its cost used to grow with the number of
+  versions, up to about three times for 20 of them, and now stays the same. Responses are unchanged.
+- `@interval` jobs with `exclusive=True` ran once per worker, because each worker counted from its own start. With a lock
+  that workers share, they now fire at the multiples of the interval since 1970-01-01 UTC, so each fire runs once
+  (`docs/guides/scheduling.md`). Jobs on the default in-memory lock, jobs without `exclusive` and `mode="fixed_delay"`
+  still count from the start. What apps with a shared lock notice, also with a single worker:
+    - The job no longer runs when a worker starts. Add a `@run_once` job if you need that.
+    - The first fire can come at any time within one interval after the start (plus `initial_delay`). A daily job fires
+      at 00:00 UTC.
+- Every request takes about 1.7 to 3.4 µs less: about a fifth for a small JSON route, a 404 or a small JSON body. The
+  request object sets fewer attributes, the dispatcher uses fewer coroutines, and the standard library JSON encoder
+  makes fewer Python calls. Messages, logs, signals and the bytes of a response are unchanged. The app no longer calls
+  `lease()` and `acquire_request()` of its `RequestArena`, so a subclass that overrides them has no effect.
+- Path, query, header and cookie parameters reach the handler sooner: a request with four query parameters takes about
+  a sixth less time, one with five parameters from all four places about the same. Values and error responses are
+  unchanged.
+- `InMemorySessionStore`, the default, no longer keeps changes made to a session value in place, such as
+  `session["cart"].append(x)`. Call the new `session.mark_modified()` afterwards to save it. Other stores
+  never kept such changes. The in-memory store did because requests shared the stored lists and dicts: a change stayed
+  even when the request failed. It now copies plain dicts, lists, tuples and sets, nested ones too.
+- With any store, a change in place that is not saved is logged as a warning, once per key name and without the value.
+- A `filename*` in an upload must be in UTF-8 or ISO-8859-1, the charsets of RFC 5987; browsers send UTF-8. Any other is
+  answered like other malformed forms. Until now the client could name any codec of Python, and some, such as
+  `punycode`, take many times the CPU time.
+- `MemoryStore.incr` follows the rules of Redis: a counter that would leave the range of 64 bits and a stored value like
+  `b"007"` raise `ValueError`. It used to count on, and the same code then failed on Redis.
+- `Response.file(filename=)` replaces a control character by `_`; until now it raised `ValueError`.
+- `request.form()` answers 413 to more than `MultipartConfig.max_fields` fields, 1000 by default, as `Form[...]` does.
+  Raise it with `LaurenFactory.create(..., content=ContentConfig(multipart=MultipartConfig(max_fields=...)))`.
+
+### Fixed
+
+- Schedulers that share one `InMemorySchedulerLock` in a process no longer run an exclusive job twice at the same time
+  when it takes longer than its interval.
+- During shutdown, a worker no longer deletes another worker's claim on an exclusive job when its own had run out.
+- The Redis session store and the Redis scheduler lock in the guides and skills had the connection problem that 1.16.1
+  fixed in `RedisRateLimitStore`. If you copied one, replace `redis.from_url(url)` with
+  `redis.Redis.from_pool(redis.BlockingConnectionPool.from_url(url))`.
+- A cache store that is down or full no longer turns cached routes into a `500`. `Cache.get` returns a miss, and
+  `get_or_set` and `@cache_response` compute the result without storing it. The error is logged, at most once a minute.
+  `set`, `delete` and `invalidate_tags` still raise, because the old data may still be there.
+- **A presence store that did not answer stopped the heartbeat.** You are affected if a call to your `PresenceStore`
+  can hang, for example on a connection without a timeout. One such call was enough: the worker did not renew its
+  entries any more, and after a `ttl` all of its users were gone for everybody although they were connected. The
+  heartbeat now gives up on a call after `ttl / 6` seconds and does not wait for the rest of the upkeep. When a client
+  leaves, the store also has `ttl / 6` seconds, then the others are told and the removal is tried again later.
+- `StaticFilesModule` sent `app.js.gz`, requested by that name, as `text/javascript`, although its content is gzip. Such
+  files are now downloads with the type of the compressed file: `application/gzip` for `.gz` and `.tgz`,
+  `application/x-brotli` for `.br`, and so on. `Response.file` without `media_type=` guesses the same types. `.svgz` stays
+  `image/svg+xml`; `StaticFilesModule` now adds the `Content-Encoding: gzip` without which browsers do not show it. If you
+  link to `app.js.gz` and add the `Content-Encoding` in a middleware, link to `app.js` and use `precompressed=("gzip",)`
+  instead.
+- A `204` had `Content-Length: 0`, which RFC 9110 forbids. The header is gone.
+- A handler or middleware that responds with a `1xx` status now gets a `ValueError`, and the client a `500`. Such a status
+  is never the final one, so the client went on waiting. `request.send_early_hints()` works as before.
+- The `RedisStore` in the `redis-caching` skill. If you copied it, copy it again:
+    - `incr` returned a wrong number above 2^53 (the stored one was right), and near 2^63 a negative one.
+    - A very long `ttl` raised an error of Redis. With `incr`, the key was then left without any expiry.
+    - A counter beyond 64 bits raises `ValueError` instead of an error of Redis.
+    - `str`, `int` and `float` values raise `TypeError` as in `MemoryStore`. They used to be stored as text.
+- **A broken body was answered with 500 by routes that read it themselves.** `request.json()`, `text()` and `form()` now
+  raise the error the extractors raise: 422, or 400 with `ContentConfig(malformed_body_status=400)`. So does `Stream[T]`
+  for a record that is not UTF-8 or has a number of more than 4300 digits; its other JSON errors were always 422 and now
+  follow `malformed_body_status` too. Code that catches `json.JSONDecodeError`, `UnicodeDecodeError` or `ValueError`
+  around them works as before.
+- `Response.redirect` answered 500 for a target with characters such as `中`, and sent `é` as a byte that browsers can
+  misread. Both are now percent-encoded as UTF-8.
+- `request.url` and `request.full_url` percent-encode bytes outside ASCII that a client sent unencoded in the query. They
+  were shown as latin-1 characters, so `é` in UTF-8 looked like `Ã©`.
+- **A `TypedDict` got the wrong required keys.** In a module with `from __future__ import annotations`, a body without
+  a `NotRequired` key was answered with 422, and one without a `Required` key of a `total=False` class was accepted.
+  A class that inherits from another one gave its own `total=` to the inherited keys in every `Form[...]`, in the
+  OpenAPI document, and in `Json[...]` with `ValidationPolicy(stdlib_models="enforce")`. All of them now follow the
+  declaration, as in Pydantic. So a form or body that lacks a key its base class requires gets a 422 where it was
+  accepted, and one that lacks only optional keys is accepted. `ReadOnly` of `typing_extensions` is known as well.
+- When the session or revocation store fails, routes that do not use the session answer as usual instead of with a `500`.
+  Every use of the session gives a `503` with the new `SessionUnavailableError` (`session_unavailable`), and so does a
+  change that cannot be saved. The cause is logged, at most once a minute. See "When a store fails" in
+  `docs/guides/sessions.md`.
+- A logout that ran while the store failed could be undone: another request of the same session wrote it back, and then
+  could not check whether it had ended. lauren now also looks for the note about an ended session when it loads one.
+  What apps notice, with a `Store` such as Redis:
+    - Each request with a valid session makes one more request to the store.
+    - The note (`ended:<id>`) is kept for a day longer than a session lasts, 15 days by default, instead of for one day.
+      Without `max_age` and `idle_timeout` it never expires, as the sessions themselves.
+    - Workers with an older version do not look for the note when they load a session. If a logout on a new worker could
+      write the note but not delete the session, the client is told that it worked, and the old cookie is still valid on
+      the old workers, also after a downgrade.
+- With the cookie store and a revocation store, `regenerate_id()` no longer revokes the old cookie when the new one would
+  be too large to send.
+- A stored session that cannot be decoded gives the visitor a new session. Before, every request of that visitor got a
+  `500` until the stored session expired. A `SessionStore` of your own has to return `None` for such data: an error from
+  `load` counts as a store that fails, a `503`. The Redis store in the guide did not do that; if you copied it, see
+  `load` there.
+- **A `Stream[T]` body could lose its last record.** You are affected if a client sends JSON Lines, NDJSON or SSE and
+  does not end the last record with a line break (in SSE: a blank line). Such records were dropped without an error, so
+  `{"a": 1}` alone gave an empty stream. They now reach the handler, and are refused like any other when they are
+  invalid. SSE bodies with `\r\n` line ends, whose events never reached the handler, work now.
+- A client that left in the middle of a `Stream[T]` record could leave a record behind: `12` of `123`. Iteration now
+  raises `ConnectionResetError` then, as `ByteStream` does. A client that leaves between two records still ends the
+  stream.
+- **A retried logout did not delete the session cookie.** You are affected if a logout route has `@idempotent`. When the
+  browser did not get the first response, the replayed one said that the logout had worked, but the browser kept its
+  cookie. With the cookie store and no `revocation_store` the user was still logged in. Now a retry of a request that
+  called `session.invalidate()`, or `session.clear()` without putting a user back in, ends the session and deletes the
+  cookie. A retry that comes with another valid session gets a `422` (`idempotency_caller_mismatch`) and that session
+  stays; until now it was told that the logout had worked. Responses stored before the upgrade are replayed as before.
+  While workers with 1.16 and 1.17 share a store, a retry deletes the cookie only if both requests reach a worker with
+  1.17.
+- **An event stream could lose a message without a `channels.gap`.** You are affected if you use `history=` with several
+  workers. When two workers published on a topic at the same moment, a client could get the second message first. If it
+  lost its connection right then, it resumed after the second one and never got the first. Clients of all workers now get
+  the messages of such a topic in the order of the history. What apps notice:
+    - `broadcast()` on a topic with history returns when the message has come back from the backend, and delivers even
+      when its caller is cancelled. If the message does not come back within 5 seconds, it is delivered without a place
+      in the history. When a subscription that used to work delivers nothing at all for 30 seconds after that, the
+      worker subscribes again.
+    - A message whose `broadcast()` raised or was cancelled, but which was published all the same, now reaches the
+      clients of this worker too. Only those of the other workers got it.
+    - When the caller of `broadcast()` is cancelled, the backend has 5 more seconds to take the message. At most 1000
+      such messages are waited for at a time.
+    - After a lost subscription, streams on topics with history get a `channels.gap`, because messages of other workers
+      may be missing. A client that reconnects before that gets everything since the last message whose place was known,
+      so some messages may arrive twice.
+- **Users who had left could stay in the list of a room.** You are affected if you use `channels.presence` and your
+  pub/sub backend or presence store fails at times. The news that somebody left was sent once: when that failed, the
+  clients of the other workers showed the user until they reloaded. The same happened to users of a crashed worker and
+  to the old entry after `presence.update()`. Such changes are now announced again every `ttl / 3` seconds until it
+  works. Two more faults of this kind are fixed: one entry that could not be removed stopped the heartbeat, so that
+  after a `ttl` all users of the worker were gone; and after a restart of the store some users could stay missing.
+  The news is sent in parts of 100 users.
+- **A user who came back could be missing from the list of a room.** You are affected if your presence store fails at
+  times. When it had refused to remove a user, and the user was tracked again on the same connection just when the
+  removal was tried again, the new entry could be removed.
+- Metadata without a hash stopped the app at startup with "unhashable type: 'dict'", for example in `size:
+  Annotated[int, {"unit": "ms"}]` or `Query[list[Annotated[int, {"unit": "ms"}]]]`. Parameters without a marker and
+  query, header, cookie, path and form parameters were affected; with `stdlib_models="enforce"` or
+  `response_validation="filter"` or `"strict"` also `Json[...]`, `Stream[...]` and return types. Such types now work
+  like the same type with other metadata.
+- With `response_validation="filter"` or `"strict"`, a list, string or number where a `TypedDict` is declared was
+  reported as an internal `TypeError`. It is now a `response_validation_error` with the place in the log, like for other
+  models. In a union, a member that takes the value is used, such as the list in `A | B | list[int]`. Responses with
+  `Discriminated` unions of `TypedDict`s always failed with a 500; they now work.
+- A `Discriminated` union whose classes refer to the union itself, such as a tree with `child: Tree | None` and
+  `Tree = Discriminated[Leaf | Branch, "kind"]`, refused every valid value with a 422: "Expected one of:
+  ["ForwardRef('leaf')", ...]". You are affected if the tag is declared as `kind: Literal["leaf"]` and the reference is a
+  string, as with `from __future__ import annotations`. Bodies, streams, WebSocket messages and checked responses
+  failed, and the OpenAPI document showed the wrong tags. If the classes spelled the union out instead of using a name
+  for it, the import of the module never ended. Both now work.
+
 ## [1.16.6] - 2026-12-28
 
 **What to do when you upgrade.** Look at this if a handler returns a tuple, or if you use Socket.IO.

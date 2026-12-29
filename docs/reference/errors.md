@@ -56,6 +56,7 @@ LaurenError
 │   ├── PreconditionRequiredError  → 428  code=precondition_required
 │   ├── TooManyRequestsError  → 429  code=too_many_requests
 │   ├── ServiceUnavailableError  → 503  code=service_unavailable
+│   │   └── SessionUnavailableError  → 503  code=session_unavailable
 │   ├── RequestTimeoutError  → 504  code=request_timeout
 │   ├── UnauthorizedError  → 401  code=unauthorized
 │   ├── ForbiddenError  → 403  code=forbidden
@@ -122,6 +123,7 @@ best-effort, so they are collected rather than aborting shutdown.
 | `PreconditionRequiredError` | `HTTPError` | 428 | `precondition_required` | <span id="precondition-required"></span>The request must be conditional: a route that requires `If-Match` got none. |
 | `TooManyRequestsError` | `HTTPError` | 429 | `too_many_requests` | <span id="too-many-requests"></span>The client sent too many requests; `retry_after=` sets `Retry-After`. |
 | `ServiceUnavailableError` | `HTTPError` | 503 | `service_unavailable` | <span id="service-unavailable"></span>The server cannot handle the request right now; `retry_after=` sets `Retry-After`. |
+| `SessionUnavailableError` | `ServiceUnavailableError` | 503 | `session_unavailable` | <span id="session-unavailable"></span>The session could not be checked or saved, because the session or revocation store failed. |
 | `RequestTimeoutError` | `HTTPError` | 504 | `request_timeout` | <span id="request-timeout"></span>A server-side deadline was exceeded while handling the request (504). |
 | `UnauthorizedError` | `HTTPError` | 401 | `unauthorized` | <span id="unauthorized"></span>Authentication is missing or invalid; `challenge=` sets `WWW-Authenticate`. |
 | `ForbiddenError` | `HTTPError` | 403 | `forbidden` | <span id="forbidden"></span>The caller is not allowed — also what a guard returning `False` raises by default. |

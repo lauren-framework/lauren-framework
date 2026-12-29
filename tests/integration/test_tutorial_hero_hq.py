@@ -21,7 +21,7 @@ _TUTORIAL_DIR = pathlib.Path(__file__).resolve().parents[2] / "docs" / "tutorial
 if str(_TUTORIAL_DIR) not in sys.path:
     sys.path.insert(0, str(_TUTORIAL_DIR))
 
-pytestmark = pytest.mark.pydantic  # the dossier models use Pydantic
+pytest.importorskip("pydantic")  # the dossier models use Pydantic
 
 from hero_hq.main import build_app  # noqa: E402
 from lauren.testing import TestClient, WsTestClient  # noqa: E402

@@ -19,7 +19,7 @@ All four return a `CustomProvider` record you list in a module's `providers=[...
 from lauren import use_value, module
 
 @module(providers=[
-    use_value(provide="REDIS", value=redis.from_url("redis://localhost")),
+    use_value(provide="REDIS", value=redis_client),
     use_value(provide="CONFIG", value={"debug": True, "feature_x": False}),
     use_value(provide=CatsService, value=mock_cats_service),  # test override
 ])

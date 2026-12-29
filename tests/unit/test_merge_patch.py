@@ -9,8 +9,10 @@ import enum
 import uuid
 from typing import Annotated, Any, Literal, NamedTuple, NewType, NotRequired, TypedDict
 
-import pydantic
 import pytest
+
+pytest.importorskip("pydantic")
+import pydantic
 import typing_extensions
 
 from lauren import Discriminated, ExtractorError, MergePatch

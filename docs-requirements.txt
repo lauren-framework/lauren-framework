@@ -6,5 +6,8 @@ pymdown-extensions>=10.7
 # not exist on PyPI).  The [python] extra pulls in mkdocstrings-python which
 # provides the Python handler backed by griffe.
 mkdocstrings[python]>=0.27
+# Pinned: docs/generated-reference is compared with its output in CI (`nox -s reference`),
+# and other versions write some signatures differently. Regenerate when changing it.
+griffe==2.5.0
 # ruff is used by mkdocstrings for signature formatting in the API reference.
 ruff>=0.4

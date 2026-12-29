@@ -21,7 +21,6 @@ from __future__ import annotations
 from typing import Optional
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -36,6 +35,7 @@ from lauren import (
     patch,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +238,7 @@ class TestImplicitMultiValueQueryParams:
 
 
 class TestImplicitBodyParams:
+    @pytest.mark.pydantic
     def test_model_auto_extracted_from_body(self):
         class CreateItem(BaseModel):
             name: str
@@ -254,6 +255,7 @@ class TestImplicitBodyParams:
         assert r.json()["name"] == "widget"
         assert r.json()["price"] == pytest.approx(9.99)
 
+    @pytest.mark.pydantic
     def test_model_field_validation_error(self):
         class CreateItem(BaseModel):
             name: str
@@ -268,6 +270,7 @@ class TestImplicitBodyParams:
         r = _build(C).post("/items/", json={"name": "widget", "price": "not-a-float"})
         assert r.status_code == 422
 
+    @pytest.mark.pydantic
     def test_optional_body_present(self):
         class PatchBody(BaseModel):
             name: str | None = None
@@ -298,6 +301,7 @@ class TestImplicitBodyParams:
         # when no body is sent for an optional body param. Accept both.
         assert r.status_code in (200, 422)
 
+    @pytest.mark.pydantic
     def test_nested_model(self):
         class Address(BaseModel):
             city: str
@@ -327,6 +331,7 @@ class TestImplicitBodyParams:
 
 
 class TestMixedImplicitParams:
+    @pytest.mark.pydantic
     def test_path_and_query_and_body(self):
         class UpdateBody(BaseModel):
             title: str
@@ -360,6 +365,7 @@ class TestMixedImplicitParams:
             "count": 3,
         }
 
+    @pytest.mark.pydantic
     def test_multiple_query_params_and_body(self):
         class CreateOrder(BaseModel):
             product_id: int
@@ -393,6 +399,7 @@ class TestMixedImplicitParams:
             "quantity": 100,
         }
 
+    @pytest.mark.pydantic
     def test_path_and_optional_query_and_body(self):
         class Note(BaseModel):
             text: str
@@ -422,6 +429,7 @@ class TestMixedImplicitParams:
         assert body["pinned"] is True
         assert body["text"] == "remember this"
 
+    @pytest.mark.pydantic
     def test_full_crud_style(self):
         class ItemBody(BaseModel):
             name: str
@@ -491,6 +499,7 @@ class TestExplicitMarkersCoexistWithImplicit:
         assert r.status_code == 200
         assert r.json() == {"q": "hello", "value": 3}
 
+    @pytest.mark.pydantic
     def test_explicit_query_model(self):
         """Query[Model] pulls model fields from query string."""
 
@@ -508,6 +517,7 @@ class TestExplicitMarkersCoexistWithImplicit:
         assert r.status_code == 200
         assert r.json() == {"active": False, "page": 3}
 
+    @pytest.mark.pydantic
     def test_explicit_query_model_with_implicit_body(self):
         """Explicit Query[Model] for filters + implicit Json body."""
 
@@ -560,6 +570,7 @@ class TestExplicitExtractorRegressions:
         assert r.status_code == 200
         assert r.json() == {"page": 7}
 
+    @pytest.mark.pydantic
     def test_explicit_json_body(self):
         class Payload(BaseModel):
             name: str
@@ -574,6 +585,7 @@ class TestExplicitExtractorRegressions:
         assert r.status_code == 200
         assert r.json() == {"name": "alice"}
 
+    @pytest.mark.pydantic
     def test_explicit_and_implicit_in_same_handler(self):
         """Mixing explicit Path[int] with implicit str query param."""
         from lauren import Path
@@ -610,6 +622,7 @@ class TestExplicitExtractorRegressions:
 
 
 class TestEdgeCases:
+    @pytest.mark.pydantic
     def test_handler_with_only_implicit_body(self):
         class Body(BaseModel):
             x: int
@@ -646,6 +659,7 @@ class TestEdgeCases:
         assert r.status_code == 200
         assert r.json() == {"item_id": 5, "format": "json"}
 
+    @pytest.mark.pydantic
     def test_implicit_body_with_nested_model(self):
         class Inner(BaseModel):
             val: int
@@ -674,6 +688,7 @@ class TestEdgeCases:
         r = _build(C).get("/?n=not-an-int")
         assert r.status_code == 422
 
+    @pytest.mark.pydantic
     def test_implicit_body_no_body_sent_returns_422(self):
         class Required(BaseModel):
             name: str

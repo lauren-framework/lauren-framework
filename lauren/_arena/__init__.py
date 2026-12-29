@@ -281,13 +281,22 @@ class RequestArena:
         :meth:`Request.reset(**kwargs)` so every attribute set by
         ``__init__`` is fresh.
         """
+        req = self._take_request()
+        if req is None:
+            return factory(**kwargs)
+        req.reset(**kwargs)
+        return req
+
+    def _take_request(self) -> Any:
+        """A pooled :class:`Request` that the caller has to ``reset()``, or ``None`` to make a new one.
+
+        The dispatcher's own way in: :meth:`acquire_request` packs and unpacks its arguments twice.
+        """
         if self._request_pool:
-            req = self._request_pool.pop()
-            req.reset(**kwargs)
             self._stats.request_hits += 1
-            return req
+            return self._request_pool.pop()
         self._stats.request_misses += 1
-        return factory(**kwargs)
+        return None
 
     def release_request(self, req: Any) -> None:
         """Return a :class:`Request` to the pool.

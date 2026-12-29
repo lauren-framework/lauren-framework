@@ -342,6 +342,97 @@ name in its default `server` block, so check it with
 app = LaurenFactory.create(AppModule, proxy=ProxyConfig(trusted=["172.16.0.0/12"], trust_prefix=True))
 ```
 
+### Two proxies, for example a CDN in front of nginx
+
+With the nginx configuration above, an app behind CDN → nginx takes every request for `http`, even if the browser
+used `https`. Links get the wrong scheme and `https_redirect` never stops redirecting. nginx replaces the
+`X-Forwarded-Proto` of the CDN with the scheme of the connection between the two. And with `max_hops=2`, lauren looks
+for the scheme that belongs to the second hop, but the header has only one entry.
+
+Let nginx append its own value instead, as it does for `X-Forwarded-For`:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto "$http_x_forwarded_proto, $scheme";
+```
+
+The same goes for every other forwarded header you trust: one with fewer entries than there are proxies is ignored. So
+the `X-Forwarded-Prefix /backend` from above no longer counts, and links lose `/backend`. Repeat what nginx sets on its
+own, once per proxy. With `trust_host=True`, that is the way for a fixed public name as well:
+
+```nginx
+proxy_set_header X-Forwarded-Prefix "/backend, /backend";
+proxy_set_header X-Forwarded-Host "shop.example, shop.example";   # only with trust_host=True
+```
+
+Then name both proxies in `trusted` and set `max_hops=2`:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, controller, get, module
+from lauren.testing import TestClient
+from lauren.types import Request
+from lauren.urls import ProxyConfig
+
+
+@controller("/whoami")
+class WhoAmI:
+    @get("/")
+    async def whoami(self, request: Request) -> list:
+        return [request.client.host, request.scheme]
+
+    @get("/base")
+    async def base(self, request: Request) -> str:
+        return str(request.base_url)
+
+
+@module(controllers=[WhoAmI])
+class AppModule:
+    pass
+
+
+NGINX, CDN = "10.0.0.5", "192.0.2.10"
+proxy = ProxyConfig(trusted=["10.0.0.0/8", "192.0.2.0/24"], max_hops=2)    # nginx, the networks of the CDN
+
+with TestClient(LaurenFactory.create(AppModule, proxy=proxy), client=(NGINX, 4000)) as client:
+
+    def seen(forwarded_for: str, proto: str) -> list:
+        headers = {"x-forwarded-for": forwarded_for, "x-forwarded-proto": proto}
+        return client.get("/whoami/", headers=headers).json()
+
+    # nginx appended the CDN's address and the scheme of the CDN's connection to it.
+    assert seen(f"203.0.113.9, {CDN}", "https, http") == ["203.0.113.9", "https"]
+    # nginx replaced the CDN's scheme: https is lost, whatever the one value says.
+    assert seen(f"203.0.113.9, {CDN}", "http") == ["203.0.113.9", "http"]
+    assert seen(f"203.0.113.9, {CDN}", "https") == ["203.0.113.9", "http"]
+    # Somebody goes around the CDN and invents both headers: only nginx's own entries count.
+    assert seen("203.0.113.9, 198.51.100.66", "https, http") == ["198.51.100.66", "http"]
+
+proxy = ProxyConfig(trusted=["10.0.0.0/8", "192.0.2.0/24"], max_hops=2, trust_prefix=True, trust_host=True)
+
+with TestClient(LaurenFactory.create(AppModule, proxy=proxy), client=(NGINX, 4000)) as client:
+
+    def base(forwarded_for: str, prefix: str, host: str) -> str:
+        headers = {
+            "host": "app",
+            "x-forwarded-for": forwarded_for,
+            "x-forwarded-proto": "https, https",
+            "x-forwarded-prefix": prefix,
+            "x-forwarded-host": host,
+        }
+        return client.get("/whoami/base", headers=headers).text
+
+    twice = ("/backend, /backend", "shop.example, shop.example")
+    assert base(f"203.0.113.9, {CDN}", *twice) == "https://shop.example/backend/"
+    assert base("198.51.100.66", *twice) == "https://shop.example/backend/"    # not through the CDN
+    assert base(f"203.0.113.9, {CDN}", "/backend", "shop.example") == "https://app/"    # one entry: ignored
+```
+
+- The CDN has to replace an `X-Forwarded-Proto` that the client sent. Check this in its documentation.
+- CDNs publish their networks, and change them now and then. If one is missing in `trusted`, the CDN's address counts as
+  the client: many users share a rate limit, and the scheme is that of the connection to nginx.
+- `max_hops` is the number of proxies. With `max_hops=1`, the CDN is always taken for the client.
+
 ### Choosing one layer (uvicorn `--proxy-headers`)
 
 | Setup | Lauren config |

@@ -16,7 +16,6 @@ hooks, state, OpenAPI, and built-in docs endpoints.
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     CallNext,
@@ -39,6 +38,7 @@ from lauren import (
 )
 from lauren.exceptions import DecoratorUsageError, LifecycleViolationError
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------

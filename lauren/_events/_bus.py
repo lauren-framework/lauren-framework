@@ -787,7 +787,7 @@ class EventPublisher:
 
 
 def _background_tasks(request: Request) -> BackgroundTasks:
-    """The request's ``BackgroundTasks`` queue, created on first use like ``_invoke_handler`` does."""
+    """The request's ``BackgroundTasks`` queue, created on first use like the dispatcher does."""
     tasks: BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
     if tasks is None:
         tasks = BackgroundTasks()
