@@ -6742,7 +6742,7 @@ JS client::
 First-class, signed-cookie session management. Enable it with one factory
 kwarg; misconfiguration fails at startup, never at runtime.
 
-### `SessionConfig(*, secret=None, store=None, cookie_name="lauren_session", max_age=1209600, idle_timeout=None, rolling=False, path="/", domain=None, secure=True, http_only=True, same_site="lax", serializer=None, autoload=True, revocation_store=None, user_id_key="user_id")`
+### `SessionConfig(*, secret=None, store=None, cookie_name="lauren_session", max_age=1209600, idle_timeout=None, rolling=False, path="/", domain=None, secure=True, http_only=True, same_site="lax", serializer=None, autoload=True, revocation_store=None, user_id_key="user_id", load_timeout=None)`
 
 The single declaration point — passed as `LaurenFactory.create(..., sessions=SessionConfig(...))`
 (also a `Lauren(sessions=...)` constructor kwarg). Secure by default: the
@@ -6769,7 +6769,11 @@ app = LaurenFactory.create(
   `SessionConfig(secret=settings.session_secret)` works with typed configuration.
 - `same_site="none"` requires `secure=True`; a `__Host-`/`__Secure-`
   `cookie_name` is validated against `secure`/`path`/`domain`; `max_age` /
-  `idle_timeout` must be positive — each rejected with `SessionConfigError`.
+  `idle_timeout` / `load_timeout` must be positive — each rejected with `SessionConfigError`.
+- `load_timeout` (seconds, `None` = no limit) limits how long a request waits for its session, all store calls
+  of the load together. After it the request goes on as if the store were down (see **Failing stores**). Use 1 or
+  more. Saving is not limited, so set the timeout of the store's client as well.
+- `autoload` is deprecated: it never had an effect, and setting it emits a `DeprecationWarning`. Leave it out.
 
 **Rule:** the signing secret is mandatory (the cookie is always signed).
 Keep it out of source control and rotate by prepending a new value.
@@ -7066,7 +7070,7 @@ client `presence.state` and everyone `presence.diff` (`{"joins", "leaves"}`), bo
 meta=...)` merges, `untrack(ws, topic)` removes, `await list(topic)` returns
 `{key: [meta, ...]}` over all nodes. Users of a crashed node disappear after `ttl`
 (plus up to a third of it). A diff the backend refused is sent again every `ttl / 3`
-seconds. Document the events with
+seconds, and a node whose subscription was interrupted sends its clients what they missed. Document the events with
 `@emits(PresenceDiff, event="presence.diff")` (`lauren.channels.PresenceDiff`).
 
 ### Backends

@@ -7,6 +7,38 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `SessionConfig(load_timeout=2.0)` limits how long a request waits for its session. Without it, a session or revocation
+  store that hangs delays every request with a session cookie until the store's client gives up, also on routes that do
+  not use the session. After `load_timeout` seconds the request goes on as if the store were down: routes that do not use
+  the session answer, the others get a `503`, and nobody is logged out. The default is `None`: nothing changes. Use 1
+  second or more. Saving is not limited, so keep a timeout in the store's client. In a store of your own, `load` must
+  stand being cancelled (`docs/guides/sessions.md`, "Limit the wait for a slow store").
+
+### Deprecated
+
+- `SessionConfig(autoload=)`: it never had an effect, sessions are always loaded. Setting it, to `True` or `False`, now
+  emits a `DeprecationWarning`, and 2.0 removes it. Leave it out.
+
+### Fixed
+
+- **Presence after an interruption of the pub/sub subscription.** When Redis restarts, for example, a worker misses for
+  a while who comes and leaves on other workers, and its clients went on showing users who had left. Now the worker
+  sends them the difference as a `presence.diff` once it is subscribed again: who came within about a third of
+  `PresenceConfig(ttl=...)`, who left after another third. Clients need no change.
+  For this, each worker with a shared store and backend remembers the users of the topics its clients are tracked on.
+- **All users of the other workers left the screen for a moment** after an outage of the presence store that was longer
+  than `ttl`: the first worker that reached the store again removed the others before they could report back.
+- **A visitor could stay on some screens** if tracking failed although the store had saved the entry, and another client
+  joined before it was removed.
+- **A presence store that hangs without an error** kept every connection that called `presence.track(...)` or
+  `update(...)`, and its tasks. They now raise `TimeoutError` after 5 seconds, or a sixth of `ttl` if that is more.
+- The warning that no more than 10,000 failed visitors are remembered comes once for each outage. It could be repeated.
+- **Typed reads of the cache:** a masked secret in a tuple of fixed length or in a union, such as
+  `type=tuple[int, SecretStr]` or `type=str | SecretStr`, is a miss with a warning, as elsewhere since 1.17.2. It came
+  back as a string of asterisks.
+
 ## [1.17.2] - 2026-12-29
 
 **What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,

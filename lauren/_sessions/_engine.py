@@ -27,6 +27,7 @@ without a ``Set-Cookie``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import math
@@ -56,6 +57,7 @@ SESSION_STATE: StateKey[Session] = StateKey("session")
 _MAX_NAMED = 100
 
 _LOAD_FAILED = "could not load a session; requests that use it get a 503"
+_LOAD_TOO_SLOW = "could not load a session within load_timeout; requests that use it get a 503"
 _SAVE_FAILED = "could not save a session"
 _DELETE_FAILED = "could not delete a session"
 _END_FAILED = "could not end a session"
@@ -112,11 +114,11 @@ class _SessionEngine:
         "secure",
         "http_only",
         "same_site",
-        "autoload",
         "client_side",
         "max_cookie_bytes",
         "revocation",
         "user_id_key",
+        "load_timeout",
         "_named",
         "_failures",
     )
@@ -134,11 +136,11 @@ class _SessionEngine:
         self.secure = resolved.secure
         self.http_only = resolved.http_only
         self.same_site = resolved.same_site
-        self.autoload = resolved.autoload
         self.client_side = resolved.client_side
         self.max_cookie_bytes = resolved.max_cookie_bytes
         self.revocation = resolved.revocation
         self.user_id_key = resolved.user_id_key
+        self.load_timeout = resolved.load_timeout
         self._named: set[str] = set()
         self._failures = FailureLog(logger)
         if isinstance(self.store, (StoreSessionStore, InMemorySessionStore)):
@@ -151,11 +153,18 @@ class _SessionEngine:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        loaded = None
+        loaded = limit = None
         try:
-            loaded = await self._load(request)
+            if self.load_timeout is None:
+                loaded = await self._load(request)
+            else:
+                # Loading only reads (and deletes rows of ended sessions), so it can stop anywhere.
+                # A save cannot: nobody would know whether it has happened.
+                async with asyncio.timeout(self.load_timeout) as limit:
+                    loaded = await self._load(request)
         except Exception as exc:
-            self._failures.error(_LOAD_FAILED, exc)
+            too_slow = limit is not None and limit.expired()
+            self._failures.error(_LOAD_TOO_SLOW if too_slow else _LOAD_FAILED, exc)
         if loaded is None:
             # Not "no session": that would log the user out, or skip a revocation check. Outside of
             # ``except``: else the store's error would be the context of every error of the request.

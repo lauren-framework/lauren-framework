@@ -247,7 +247,7 @@
 "lauren.reflect.ReflectedComposition" = ["name", "decorators"]
 "lauren.SessionConfig" = [
     "secret", "store", "cookie_name", "max_age", "idle_timeout", "rolling", "path", "domain",
-    "secure", "http_only", "same_site", "serializer", "autoload", "revocation_store", "user_id_key",
+    "secure", "http_only", "same_site", "serializer", "autoload", "revocation_store", "user_id_key", "load_timeout",
 ]
 "lauren.Router" = ["config", "methods", "has_hosts", "add_route", "freeze", "find", "find_host", "allowed_methods", "routes", "static_route_count"]
 "lauren.RouteEntry" = [

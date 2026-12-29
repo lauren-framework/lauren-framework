@@ -12,6 +12,8 @@ session policy fails at startup, never at runtime.
 
 from __future__ import annotations
 
+import sys
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -25,9 +27,23 @@ from ._serializer import JSONSessionSerializer, SessionSerializer
 from ._signing import Signer, normalize_secrets
 from ._store import InMemorySessionStore, SessionStore
 
+#: More seconds than a float can hold are as endless as ``math.inf``.
+_LONGEST = sys.float_info.max
 _SAME_SITE_CANONICAL = {"lax": "Lax", "strict": "Strict", "none": "None"}
 #: One signing secret: plain, or wrapped in :class:`lauren.config.Secret`.
 _SecretValue = str | bytes | Secret[str] | Secret[bytes]
+
+
+class _LeftOut(int):
+    """``True`` for a field that nobody has set; ``dataclasses.replace()`` and copies hand it on."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "True"
+
+
+_AUTOLOAD: Any = _LeftOut(1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +74,9 @@ class SessionConfig:
     http_only: bool = True
     same_site: str = "lax"
     serializer: SessionSerializer | None = None
-    autoload: bool = True
+    #: Deprecated: it never had an effect. The session is loaded for every request
+    #: with a cookie. Leave it out.
+    autoload: bool = _AUTOLOAD
     #: Opt-in revocation index. When set, every cookie carries a token id
     #: and an issued-at stamp; ``invalidate()`` deny-lists the token and
     #: ``RevocationStore.revoke_user(...)`` enables "log out everywhere".
@@ -70,6 +88,19 @@ class SessionConfig:
     #: Session key holding the authenticated user id, consulted for the
     #: per-user revocation cutoff. Only used when ``revocation_store`` is set.
     user_id_key: str = "user_id"
+    #: The most seconds a request waits for its session to be loaded, all calls of
+    #: ``store`` and ``revocation_store`` for it together. After that the request goes
+    #: on as if the store were down: only what uses the session gets a 503. Use 1
+    #: second or more. ``None`` sets no limit. Saving has none either.
+    load_timeout: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.autoload, _LeftOut):
+            warnings.warn(
+                "SessionConfig(autoload=) has no effect and will be removed in 2.0: leave it out",
+                DeprecationWarning,
+                stacklevel=3,
+            )
 
 
 @dataclass(slots=True)
@@ -88,11 +119,11 @@ class ResolvedSessionConfig:
     secure: bool
     http_only: bool
     same_site: str  # canonical: "Lax" | "Strict" | "None"
-    autoload: bool
     client_side: bool
     max_cookie_bytes: int
     revocation: RevocationStore | None
     user_id_key: str
+    load_timeout: float | None
     raw: SessionConfig = field(repr=False, default=None)  # type: ignore[assignment]
 
 
@@ -161,6 +192,14 @@ def resolve_session_config(config: SessionConfig) -> ResolvedSessionConfig:
         if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value <= 0):
             raise _fail(f"{label} must be a positive integer or None; got {value!r}", **{label: value})
 
+    limit: Any = config.load_timeout
+    if limit is not None and (
+        not isinstance(limit, (int, float)) or isinstance(limit, bool) or not 0 < limit <= _LONGEST
+    ):
+        raise _fail(
+            f"load_timeout must be a positive number of seconds or None; got {limit!r}", load_timeout=limit
+        )
+
     # --- store + secret ---------------------------------------------
     store = adapt_session_store(
         config.store if config.store is not None else InMemorySessionStore(), config.serializer
@@ -206,10 +245,10 @@ def resolve_session_config(config: SessionConfig) -> ResolvedSessionConfig:
         secure=config.secure,
         http_only=config.http_only,
         same_site=same_site,
-        autoload=config.autoload,
         client_side=client_side,
         max_cookie_bytes=max_cookie_bytes,
         revocation=adapt_revocation_store(config.revocation_store),
         user_id_key=config.user_id_key,
+        load_timeout=None if limit is None else float(limit),
         raw=config,
     )
