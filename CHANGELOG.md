@@ -14,16 +14,18 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - **Unions of dataclasses that contain themselves could keep a worker busy for seconds, or without end.** You are
   affected if a body, WebSocket message or stream item has a type such as `A | B` whose members refer to that union
   again, as in `child: A | B | None` or `items: list[A | B]`, in dataclasses or `TypedDict`s. Affected: 1.11.0 to 1.17.2.
-    - A body of 50 KB with nested objects took over 7 seconds with eight members, also a valid one. 1 MB took up to 95
-      seconds.
+    - A body of 50 KB with nested objects took over 7 seconds with eight members, also a valid one. 1 MB took over
+      90 seconds.
     - Stream items and WebSocket messages, with `"warn"` (the default) and `"legacy"`: if the dataclasses hold a Pydantic
       model, such as `settings: Settings | None`, the time multiplied with every level of nesting. A few hundred bytes
       were enough.
 
-  Now the time grows with the size only. The slowest input of 1 MB still takes about 5 to 16 seconds with eight members,
-  so keep `max_body_size` as small as you can. The results are the same as before.
+  Now the time grows with the size only. 1 MB can still take up to about 30 seconds with eight members, so keep
+  `max_body_size` as small as you can. Handlers get the same values as before; constructors may run less often.
 
   **Not fixed yet** is the second case for:
+    - types in which your code runs: a `__post_init__` or `__new__` in one of the dataclasses, or a validator such as
+      `AfterValidator`;
     - models with a model validator, `model_post_init`, a private attribute, an `__init__` of their own, `extra="allow"`,
       strict fields, or a tuple, a dataclass or a union of models in their fields, also if a model inside them has these;
       `RootModel` and Pydantic dataclasses;

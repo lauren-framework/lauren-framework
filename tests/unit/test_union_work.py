@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import Any, Literal, NamedTuple, Optional, TypedDict, Union
+from typing import Annotated, Any, Literal, NamedTuple, Optional, TypedDict, Union
 
 import pytest
 
@@ -26,7 +26,7 @@ from lauren._schema._issues import _Invalid
 from lauren._schema._nodes import ModelNode
 from lauren.testing import TestClient
 from lauren.types import Discriminated
-from lauren.validation import TypeCompiler, ValidationFailed
+from lauren.validation import Gt, TypeCompiler, ValidationFailed
 
 DEPTH = 12  # without a memory the work is far above every limit here, and still ends
 
@@ -470,3 +470,26 @@ def test_gathered_issues_read_like_a_list() -> None:
     assert [issue.loc for issue in outer] == [("x", "[key]", "a"), ("x", "[key]", "b"), (), (0, "d")]
     assert [issue.loc for issue in top] == [("top", "x", "[key]", "a"), ("top", "x", "[key]", "b"), ("top",)]
     assert (len(top), len(outer), top[-1].loc, bool(Issues())) == (3, 4, ("top",), False)
+
+
+@dataclasses.dataclass
+class NoLimit:
+    n: int = 0
+
+
+@dataclasses.dataclass
+class WithLimit:
+    items: list[Union[NoLimit, WithLimit]] = dataclasses.field(default_factory=list)
+    amount: Annotated[int, Gt(0)] = 1
+
+
+@pytest.mark.parametrize(
+    ("first", "enforced"),
+    [(None, True), (NoLimit, True), (WithLimit, False), (Optional[Union[NoLimit, WithLimit]], False)],
+)
+def test_sharing_equal_unions_does_not_change_what_is_enforced(first: Any, enforced: bool) -> None:
+    """A type with a constraint gives objects under ``"warn"`` too, unless a type compiled before hides it: as in 1.17.2."""
+    compiler = TypeCompiler()
+    if first is not None:
+        compiler.compile(first)
+    assert compiler.compile(Union[NoLimit, WithLimit]).explicit is enforced

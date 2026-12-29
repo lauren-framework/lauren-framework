@@ -367,7 +367,7 @@ class TypeCompiler:
         self._cache: dict[tuple[Any, int], Node] = {}
         self._building: dict[tuple[Any, int], RefNode] = {}
         #: The unions of two members or more, without ``None``: ``A | B | None`` in each member is one union.
-        self._unions: dict[tuple[Any, int], UnionNode] = {}
+        self._unions: dict[tuple[tuple[Any, int], bool], UnionNode] = {}
         #: When true, ``FieldDescriptor`` constraints that do not apply to the
         #: parameter type are dropped (the pre-engine behaviour) with a warning.
         self.soft_legacy = self._policy.stdlib_models != "enforce"
@@ -559,9 +559,9 @@ class TypeCompiler:
                 limit=self.max_issues,
             )
             key = _hashable_key(tuple(members), flavor)  # in their order, unlike the types themselves
-            inner = union if key is None else self._unions.setdefault(key, union)
-            # One further in was built first, when it was not known yet what its members consist of.
-            inner.explicit = inner.explicit or union.explicit
+            # Not shared with one that differs in ``explicit``: the one further in is built before it is known whether its
+            # members have constraints. That flag decides if the handler gets objects, so each keeps its own.
+            inner = union if key is None else self._unions.setdefault((key, union.explicit), union)
         if not optional:
             return inner
         blank = flavor == STRING and not _accepts_blank(inner)
