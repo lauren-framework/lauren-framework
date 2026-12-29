@@ -367,7 +367,7 @@ def test_a_wide_dict_is_read_once(work: list[int]) -> None:
 @pytest.mark.parametrize("last", ["1", 1])
 def test_equal_unions_share_what_pydantic_decides(last: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every member has its own copy of ``A | B`` in its ``list[A | B]``: one decision for all of them."""
-    pytest.importorskip("pydantic")
+    pydantic = pytest.importorskip("pydantic")
     from lauren._schema import _pydantic_unions
 
     calls = [0]
@@ -385,6 +385,8 @@ def test_equal_unions_share_what_pydantic_decides(last: Any, monkeypatch: pytest
     monkeypatch.setattr(_pydantic_unions, "_named", counted)
     tp = _wide(8)
     unions = _pydantic_unions.bounded_unions(tp, TypeCompiler().compile(tp).node)
+    if unions is None and tuple(int(part) for part in pydantic.VERSION.split(".")[:2]) < (2, 8):
+        pytest.skip("this Pydantic cannot read recursive dataclasses of the app")
     assert unions is not None
     value = {"child": {"items": [{} for _ in range(300)], "number": last}}
     result = unions.validate(value)

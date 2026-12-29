@@ -17,9 +17,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   as the number of members squared: a body of 1 MB took 6.5 seconds with two members, 26 seconds with four and 95 seconds
   with eight. With `"warn"` and `"legacy"`, valid WebSocket messages and stream items were slow too. Now a list or dict is
   read once for all members, and equal unions are decided once. The result and the issues are the same as before.
-  WebSocket messages and stream items with `"warn"` or `"legacy"` are only four to eight times as fast as before: 1 MB
-  still takes 10 to 20 seconds with four members, and up to 40 seconds with eight. If you have such types there, use
-  `Discriminated`, `stdlib_models="enforce"` or a smaller size limit after the upgrade as well.
+  WebSocket messages and stream items with `"warn"` or `"legacy"` are only partly fixed: 1 MB still takes 6 seconds with
+  two members, 10 with four and 20 with eight, and more than three times as long if it is nested several levels deep. If
+  you have such types there, use `Discriminated`, `stdlib_models="enforce"` or a smaller size limit after the upgrade too.
   Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
   messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
   inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
