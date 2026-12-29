@@ -22,6 +22,7 @@ failures of all parameters into one 422.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json as _jsonlib
 import logging
@@ -45,11 +46,11 @@ from ._backends import (
 )
 from ._compiler import STRING, CompileError, TypeCompiler, split_annotated, type_name
 from ._fits import Fits, compile_fits
-from ._issues import ValidationIssue, _Invalid, make_issue
+from ._issues import MISSING, ValidationIssue, _Invalid, make_issue
 from ._model_parts import ModelCheck, compile_model_check, whole_check
 from ._nodes import AnyNode, DiscriminatedNode, Node, SequenceNode, TupleNode, UnionNode
 from ._nodes import OptionalNode as _OptionalNode
-from ._pydantic_unions import PydanticUnions, TooMuchWork, bounded_unions
+from ._pydantic_unions import WORTH_IT, Count, PydanticUnions, TooMuchWork, bounded_unions
 
 NATIVE, LEGACY, WARN, ENFORCE = "native", "legacy", "warn", "enforce"
 
@@ -843,11 +844,11 @@ class ItemPlan:
             return None
         return []
 
-    def _decide_unions(self, unions: PydanticUnions, data: Any) -> Any:
+    def _decide_unions(self, unions: PydanticUnions, data: Any, count: Count) -> Any:
         """The value Pydantic makes of ``data``. ``errors`` lists what lauren found: Pydantic's list would be endless."""
         cause: Exception
         try:
-            return unions.validate(data)
+            return unions.validate(data, count)
         except TooMuchWork as exc:
             found, cause = [make_issue("value_error", ctx={"error": "the value is nested too deeply"})], exc
         except Exception as exc:
@@ -874,9 +875,16 @@ class ItemPlan:
                     errors = _legacy_errors(exc)
             raise ItemFailure(issues, errors, None)
         unions = self.unions
-        if unions is not None and unions.costs_too_much(data):
-            value = self._decide_unions(unions, data)
-        else:
+        count = None if unions is None else unions.count(data)
+        value = MISSING
+        if unions is not None and count is not None:
+            if count.costs_too_much():
+                value = self._decide_unions(unions, data, count)
+            elif unions.parts is not None and count.work > WORTH_IT and count.work > 2 * count.size:
+                # The same, only sooner. What is refused goes on, for the errors of Pydantic.
+                with contextlib.suppress(Exception):
+                    value = unions.validate(data, count, by_parts=True)
+        if value is MISSING:
             try:
                 value = self._legacy(data)
             except Exception as exc:
