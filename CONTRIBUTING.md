@@ -19,7 +19,7 @@ runs in GitHub Actions (see [Tests](#4-tests)).
 
 ## 2. Design Philosophy (Read First)
 
-Please read `.CLAUDE.md` — it is the canonical source of design
+Please read `CLAUDE.md` — it is the canonical source of design
 invariants. The short version:
 
 - **Startup validates; runtime dispatches.** Any misuse must be

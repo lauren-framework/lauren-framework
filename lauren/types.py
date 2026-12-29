@@ -1373,6 +1373,8 @@ class ByteStream:
     chunk and completes — the handler still sees the full payload,
     just without the zero-copy property for that specific request.
     This fallback keeps the behaviour robust to middleware ordering.
+    A body that was read to its end with :meth:`Request.stream` is gone:
+    iteration raises :class:`RuntimeError`, as :meth:`Request.body` does.
     """
 
     __slots__ = ("_request", "_consumed", "_total")
@@ -1414,6 +1416,9 @@ class ByteStream:
         if req._body_truncated:
             self._consumed = True
             raise ConnectionResetError(TRUNCATED_BODY_MESSAGE)
+        if req._body_complete:  # nothing would arrive until the client leaves
+            self._consumed = True
+            raise RuntimeError("request body has already been consumed as a stream")
         if self._total == 0:
             try:
                 req._reject_declared_oversize()
