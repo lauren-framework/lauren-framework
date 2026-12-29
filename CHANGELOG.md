@@ -7,7 +7,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-## [1.17.2]
+## [1.17.2] - 2026-12-29
 
 **What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,
 `SecretBytes` or `lauren.config.Secret`, or such secrets themselves, and read them with `type=`: every such read is a
