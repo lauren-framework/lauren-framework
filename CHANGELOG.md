@@ -7,15 +7,30 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.17.2]
+
 **What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,
 `SecretBytes` or `lauren.config.Secret`, or such secrets themselves, and read them with `type=`: every such read is a
 miss now, as it is for models since 1.17.1. Leave the secret out of what you cache.
+
+### Security
+
+- **Clients that reconnect while the presence store or the pub/sub backend is down could fill the memory.** You are
+  affected if you use `channels.presence` with a store or backend on the network. Each visit during an outage left a
+  record, about 0.2 KB with the store down and about 1 KB plus the `meta` of the user with the backend down, until the
+  service was back. Now 10,000 such visits are remembered. Users who were listed before the outage and left during it
+  are always removed from the list. After an outage with more visits than that, a visitor whose call failed but arrived
+  all the same can stay listed. Affected: since 1.15.0 with the store down, since 1.17.0 with the backend down.
 
 ### Fixed
 
 - **A `Stream[T]` got nothing if a middleware had read the body.** With a real server the handler even waited until the
   client left. Now it gets the records of a body that was read with `request.body()`, `text()` or `json()`. If the
   body was read with `request.stream()`, it is gone, and the handler gets a `RuntimeError`, as from `request.body()`.
+  So does a handler with a `ByteStream`, which waited in the same way.
+- **Users could be missing from presence after an outage of the store.** You are affected if the store lost its entries,
+  or the outage was longer than `PresenceConfig(ttl=...)`. If a new user was tracked on a worker before its next
+  heartbeat, the others on that worker were not listed again until they reconnected. Affected: since 1.15.0.
 - **Sessions after a change to a serializer that compresses.** You are affected in 1.17.0 and 1.17.1 if your own session
   serializer uses `gzip` or `bz2` and users still have sessions that were stored without it. These users got a `503`
   until their session expired. Now they get a new session, as for all other data that cannot be decoded.

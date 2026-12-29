@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
@@ -30,6 +30,10 @@ logger = logging.getLogger("lauren")
 
 #: Most changes in one ``presence.diff`` of the upkeep.
 _MAX_CHANGES = 100
+
+#: During an outage a client can connect again and again. Of the visitors whose entry or join failed, so that
+#: probably nobody knows them, this many are cleaned up afterwards; more are not remembered.
+_MAX_DOUBTFUL = 10_000
 
 
 class PresenceMetas(TypedDict):
@@ -229,6 +233,8 @@ class Presence:
         self._forgotten: dict[tuple[str, str], None] = {}
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
+        #: The leaves in ``_unsent`` whose join was refused too, by ``ref``.
+        self._doubtful: set[str] = set()
 
     # -- public API -----------------------------------------------------------
 
@@ -295,7 +301,7 @@ class Presence:
                 connection.presence[topic] = entry
                 self._hub._send_to(connection, EVENT_PRESENCE_STATE, roster)
             except BaseException:
-                if previous is None:
+                if previous is None and self._has_room(self._pending):
                     self._pending[topic, connection.id] = None  # the store may have applied it
                 raise
             finally:
@@ -357,6 +363,15 @@ class Presence:
             topic, EVENT_PRESENCE_DIFF, payload, exclude=frozenset((exclude,)) if exclude else frozenset()
         )
 
+    @staticmethod
+    def _has_room(doubtful: Sized) -> bool:
+        if len(doubtful) == _MAX_DOUBTFUL - 1:
+            logger.warning(
+                "presence: %d failed visitors wait for the end of the outage; further ones are not remembered",
+                _MAX_DOUBTFUL,
+            )
+        return len(doubtful) < _MAX_DOUBTFUL
+
     def _keep(
         self, topic: str, *, joins: Iterable[PresenceEntry] = (), leaves: Iterable[PresenceEntry] = ()
     ) -> None:
@@ -364,9 +379,13 @@ class Presence:
         unsent_joins, unsent_leaves = self._unsent.setdefault(topic, ({}, {}))
         unsent_joins.update((entry.ref, entry) for entry in joins)
         for entry in leaves:
-            unsent_leaves[entry.ref] = entry
             # The leave stays: a join that failed may have arrived all the same.
-            unsent_joins.pop(entry.ref, None)
+            if unsent_joins.pop(entry.ref, None) is not None:
+                if not self._has_room(self._doubtful):
+                    continue
+                self._doubtful.add(entry.ref)
+            unsent_leaves[entry.ref] = entry
+        self._done(topic)
 
     def _done(self, topic: str, *, joins: Iterable[str] = (), leaves: Iterable[str] = ()) -> None:
         """These changes, by ``ref``, need no announcement any more."""
@@ -375,6 +394,7 @@ class Presence:
             unsent_joins.pop(ref, None)
         for ref in leaves:
             unsent_leaves.pop(ref, None)
+            self._doubtful.discard(ref)
         if not unsent_joins and not unsent_leaves:
             self._unsent.pop(topic, None)
 
