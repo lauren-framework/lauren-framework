@@ -27,9 +27,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   issues that nobody reads are not written any more, and `child: A | B | None` in each member is judged once.
 - Dataclasses that refer to each other in a union and hold a Pydantic model, such as `model: Settings | None`, doubled
   the time of WebSocket messages and stream items with each level, with `"warn"` and `"legacy"`: 175 bytes with 16 levels
-  took a second. Now each level is read once. This is not fixed for models with a model validator, a private attribute,
-  `extra="allow"` or a union of models in them, or if Pydantic is older than 2.8. There, use `Discriminated` or
-  `stdlib_models="enforce"`.
+  took a second. Now each level is read once if the model is a plain one. It is not fixed for:
+  - models with a model validator, a private attribute, `extra="allow"`, an `__init__` of their own, or a tuple, a
+    dataclass or a union of models in their fields; `RootModel` and dataclasses of Pydantic
+  - a model with other models in its fields that is a member of the union itself
+  - dataclasses that have a model and also a tagged union, a tuple of fixed length with a model or dataclass in it, or a
+    field with `AliasChoices`, `AliasPath` or `populate_by_name`
+  - Pydantic before 2.8
+
+  There, use `Discriminated` for the union or `stdlib_models="enforce"`.
 
 ## [1.17.2] - 2026-12-29
 
