@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-29
+
 **What to do when you upgrade.** Look at this if you cache models with a `SecretStr`, `SecretBytes` or
 `lauren.config.Secret` and read them with `type=` or `cache.typed(...)`: every such read is a miss now, so
 `get_or_set` computes the value each time. A warning in the log names the class. Leave the secret out of what you cache.
