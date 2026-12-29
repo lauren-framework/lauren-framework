@@ -154,7 +154,13 @@ announce its users as gone within about `PresenceConfig(ttl=30)` seconds plus a
 third of it. A change that could not be announced, because the backend was down, is
 announced again every third of `ttl` until it works; clients may then see it twice.
 A store that does not answer a renewal within a sixth of `ttl` is asked again with the
-next one.
+next one. `track` and `update` raise `TimeoutError` when a call to the store takes longer
+than 5 seconds, or a sixth of `ttl` if that is more. Give the store's client a time limit of its own
+as well, such as `socket_timeout` on Redis: `presence.list` waits as long as the client does.
+
+When a worker lost its subscription for a while, its clients may have missed who came
+and left. Once it is subscribed again, it compares the store with what it told them
+and sends the difference as `presence.diff`, within about a third of `ttl`.
 
 !!! note "Presence data is visible to the whole topic"
     Every member sees every `key` and `meta`. Do not put e-mail addresses or
@@ -221,8 +227,8 @@ buffer go by unread is disconnected and can resume: it gets what is already on i
   on other topics, or between a broadcast and a frame sent directly with `ws.send_json`.
 - **Failures.** While the backend is unreachable, `broadcast` raises after
   delivering locally (on a topic with history: before). Subscriptions are
-  restored with backoff; messages of other nodes in between are lost, `presence.diff`
-  events too (`presence.list(topic)` is still right). SSE streams on
+  restored with backoff; messages of other nodes in between are lost, except that
+  [presence](#presence) catches up. SSE streams on
   topics with history then get a `channels.gap`. A client that reconnects while the
   subscription is down may get messages twice, but misses none that are still kept.
   A `broadcast` that raised may still have been published: then all workers deliver

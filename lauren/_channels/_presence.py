@@ -9,7 +9,8 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence, Sized
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
@@ -19,6 +20,7 @@ from ._connection import Connection
 from ._types import (
     EVENT_PRESENCE_DIFF,
     EVENT_PRESENCE_STATE,
+    ChannelMessage,
     PresenceEntry,
     config_error,
     require_positive,
@@ -34,6 +36,12 @@ _MAX_CHANGES = 100
 #: During an outage a client can connect again and again. Of the visitors whose entry or join failed, so that
 #: probably nobody knows them, this many are cleaned up afterwards; more are not remembered.
 _MAX_DOUBTFUL = 10_000
+
+#: Seconds that tracking a user may wait for the store, if a sixth of the ``ttl`` is not longer.
+_TRACK_TIMEOUT = 5.0
+
+#: Seconds between two diffs with what a node missed, so that a big topic does not get all of them at once.
+_CATCH_UP_PAUSE = 0.05
 
 
 class PresenceMetas(TypedDict):
@@ -194,6 +202,7 @@ class _Hub(Protocol):
     """What presence needs from :class:`~lauren.channels.Channels`, which owns it."""
 
     _connections: dict[str, Connection]
+    _topics: dict[str, Any]
 
     @property
     def node_id(self) -> str: ...
@@ -201,6 +210,7 @@ class _Hub(Protocol):
     def _member(self, ws: Any, topic: str) -> Connection: ...
     def _encode(self, data: Any) -> bytes: ...
     def _send_to(self, connection: Connection, event: str, data: Any) -> None: ...
+    def _deliver_here(self, topic: str, event: str, payload: Any) -> None: ...
     def _spawn(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]: ...
     async def _atomic(self, coro: Coroutine[Any, Any, T]) -> T: ...
     async def _announce(
@@ -219,7 +229,9 @@ class Presence:
     A connection is untracked when it leaves the topic or disconnects.
     """
 
-    def __init__(self, hub: _Hub, config: PresenceConfig, store: PresenceStore, *, node_local: bool) -> None:
+    def __init__(
+        self, hub: _Hub, config: PresenceConfig, store: PresenceStore, *, node_local: bool, shared: bool
+    ) -> None:
         self._hub = hub
         self._ttl = float(config.ttl)
         self._clock: Clock = config.clock or SystemClock()
@@ -233,6 +245,16 @@ class Presence:
         self._forgotten: dict[tuple[str, str], None] = {}
         #: A call to the store failed, so it may have lost entries since.
         self._unsure = False
+        #: There are users on other nodes, and the store knows them.
+        self._shared = shared
+        #: Then: whom the clients here may show, by topic and ``ref``: the key and the meta.
+        self._known: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {}
+        #: Topics of which this node may have missed diffs.
+        self._stale: dict[str, None] = {}
+        #: While rosters are read: the topic, and the refs that left meanwhile.
+        self._readings: dict[object, tuple[str, set[str]]] = {}
+        #: The log already tells that too many visitors came during the outage.
+        self._told_full = False
         #: Diffs the backend refused: the joins and the leaves of a topic, by ``ref``.
         self._unsent: dict[str, tuple[dict[str, PresenceEntry], dict[str, PresenceEntry]]] = {}
         #: The leaves in ``_unsent`` whose join was refused too, by ``ref``.
@@ -296,11 +318,18 @@ class Presence:
             previous = connection.presence.get(topic)
             # Diffs that arrive while the roster is read must reach the client after it.
             held = connection.held[topic] = deque(maxlen=connection.outbox.size)
-            self._pending.pop((topic, connection.id), None)
+            failed_before = self._pending.pop((topic, connection.id), self) is None
+            leaves = [previous] if previous else []
             try:
-                await self._store.track(entry, self._ttl)
-                roster = _metas(await self._store.list(topic))
+                if failed_before:  # that entry may have arrived, and somebody may have seen it
+                    old = await self._call(self._store.list(topic))
+                    leaves += [one for one in old if one.connection_id == connection.id]
+                await self._call(self._store.track(entry, self._ttl))
+                with self._reading(topic) as left:
+                    roster = _metas(await self._call(self._store.list(topic)))
                 connection.presence[topic] = entry
+                if self._shared and topic in self._hub._topics:
+                    self._learn(self._known.setdefault(topic, {}), roster, left)
                 self._hub._send_to(connection, EVENT_PRESENCE_STATE, roster)
             except BaseException:
                 self._unsure = True
@@ -311,7 +340,7 @@ class Presence:
                 del connection.held[topic]
                 for frame in held:
                     connection.outbox.put(frame)
-        await self._diff(topic, joins=[entry], leaves=[previous] if previous else [], exclude=connection.id)
+        await self._diff(topic, joins=[entry], leaves=leaves, exclude=connection.id)
 
     async def _update(self, connection: Connection, topic: str, meta: dict[str, Any]) -> None:
         async with connection.lock:
@@ -319,7 +348,11 @@ class Presence:
             if previous is None or connection.closed:
                 raise WebSocketError(f"presence.update: the connection is not tracked on {topic!r}")
             entry = self._entry(connection, topic, previous.key, {**previous.meta, **meta})
-            await self._store.track(entry, self._ttl)
+            try:
+                await self._call(self._store.track(entry, self._ttl))
+            except BaseException:
+                self._unsure = True
+                raise
             connection.presence[topic] = entry
         await self._diff(topic, joins=[entry], leaves=[previous])
 
@@ -367,9 +400,9 @@ class Presence:
             topic, EVENT_PRESENCE_DIFF, payload, exclude=frozenset((exclude,)) if exclude else frozenset()
         )
 
-    @staticmethod
-    def _has_room(doubtful: Sized) -> bool:
-        if len(doubtful) == _MAX_DOUBTFUL - 1:
+    def _has_room(self, doubtful: Sized) -> bool:
+        if len(doubtful) >= _MAX_DOUBTFUL - 1 and not self._told_full:
+            self._told_full = True
             logger.warning(
                 "presence: %d failed visitors wait for the end of the outage; further ones are not remembered",
                 _MAX_DOUBTFUL,
@@ -431,6 +464,10 @@ class Presence:
             work.cancel()
             timer.cancel()
 
+    async def _call(self, call: Coroutine[Any, Any, T]) -> T:
+        """A call to the store that a client waits for: one that hangs must not keep the connection."""
+        return await self._limited(call, max(self._ttl / 6, _TRACK_TIMEOUT))
+
     async def _run(self) -> None:
         """Heartbeat and janitor: every ``ttl / 3`` seconds, until cancelled.
 
@@ -459,11 +496,17 @@ class Presence:
 
     async def _upkeep(self) -> None:
         """Everything but the heartbeat: no step may stop another one."""
-        for step in (self._find_lost, self._restore_all, self._remove_all, self._expire, self._announce_all):
+        steps = (
+            *(self._find_lost, self._restore_all, self._remove_all, self._expire, self._announce_all),
+            self._catch_up_all,
+        )
+        for step in steps:
             try:
                 await step()
             except Exception as exc:
                 logger.warning("presence: upkeep failed, retrying in %.1fs: %r", self._ttl / 3, exc)
+        if not self._pending and not self._doubtful:
+            self._told_full = False  # the outage is over
 
     async def _find_lost(self) -> None:
         """After a failure: who is not in the store any more?
@@ -472,22 +515,42 @@ class Presence:
         """
         if not self._unsure:
             return
-        tracked: dict[str, builtins.list[str]] = {}
+        tracked: dict[str, builtins.list[Connection]] = {}
         for connection in self._hub._connections.values():
             for topic in connection.presence:
-                tracked.setdefault(topic, []).append(connection.id)
+                tracked.setdefault(topic, []).append(connection)
         self._unsure = False
         try:
-            for topic, ids in tracked.items():
+            for topic, connections in tracked.items():
                 entries = await self._limited(self._store.list(topic))
-                found = {entry.connection_id for entry in entries if entry.node_id == self._hub.node_id}
-                self._forgotten.update(((topic, one), None) for one in ids if one not in found)
+                found = {
+                    entry.connection_id: entry for entry in entries if entry.node_id == self._hub.node_id
+                }
+                for connection in connections:
+                    entry, stored = connection.presence.get(topic), found.get(connection.id)
+                    if entry is None or (stored is not None and stored.ref == entry.ref):
+                        continue
+                    self._forgotten[topic, connection.id] = None
+                    if stored is not None:  # from a call that failed and arrived all the same
+                        self._keep(topic, leaves=[stored])
         except BaseException:
             self._unsure = True
             raise
 
     async def _remove_all(self) -> None:
-        await self._each(self._pending, self._remove)
+        listed: dict[str, dict[str, PresenceEntry]] = {}
+
+        async def remove(topic: str, connection_id: str) -> None:
+            if topic not in listed:
+                entries = await self._limited(self._store.list(topic))
+                listed[topic] = {
+                    one.connection_id: one for one in entries if one.node_id == self._hub.node_id
+                }
+            removed = await self._limited(self._remove(topic, connection_id))
+            if removed and connection_id in listed[topic]:  # a roster that was read meanwhile had it
+                self._keep(topic, leaves=[listed[topic][connection_id]])
+
+        await self._each(self._pending, remove)
 
     async def _restore_all(self) -> None:
         await self._each(self._forgotten, self._restore)
@@ -508,17 +571,17 @@ class Presence:
                 raise
             todo.pop(item, None)
 
-    async def _remove(self, topic: str, connection_id: str) -> None:
-        await self._limited(self._remove_entry(topic, connection_id))
-
-    async def _remove_entry(self, topic: str, connection_id: str) -> None:
+    async def _remove(self, topic: str, connection_id: str) -> bool:
+        """Remove an entry, unless its connection is tracked again."""
         connection = self._hub._connections.get(connection_id)
         if connection is None:
             await self._store.untrack(topic, self._hub.node_id, connection_id)
-            return
-        async with connection.lock:  # it may be tracked again: not between the check and the removal
-            if (topic, connection_id) in self._pending:
-                await self._store.untrack(topic, self._hub.node_id, connection_id)
+            return True
+        async with connection.lock:  # not between the check and the removal
+            if (topic, connection_id) not in self._pending:
+                return False
+            await self._store.untrack(topic, self._hub.node_id, connection_id)
+            return True
 
     async def _restore(self, topic: str, connection_id: str) -> None:
         """The store forgot this node (it was unreachable for a ttl): register an entry again."""
@@ -564,6 +627,89 @@ class Presence:
             if left or present:
                 await self._limited(self._send(topic, present, list(left.values())))
             self._done(topic, joins=joined, leaves=left)
+
+    # -- after an interruption of the pub/sub subscription ---------------------------
+
+    @contextmanager
+    def _reading(self, topic: str) -> Iterator[set[str]]:
+        """Collects the refs that leave ``topic`` while its roster, which may still have them, is read."""
+        reading, left = object(), set[str]()
+        self._readings[reading] = (topic, left)
+        try:
+            yield left
+        finally:
+            del self._readings[reading]
+
+    @staticmethod
+    def _learn(
+        known: dict[str, tuple[str, dict[str, Any]]], joins: Mapping[str, PresenceMetas], left: set[str]
+    ) -> None:
+        for key, value in joins.items():
+            for meta in value["metas"]:
+                if meta["ref"] not in left:
+                    known[meta["ref"]] = (key, meta)
+
+    def _delivered(self, message: ChannelMessage) -> None:
+        """The hub gives a ``presence.diff`` to this node's members."""
+        known = self._known.get(message.topic)
+        if known is None:
+            return
+        try:
+            diff = json.loads(message.data)
+            left = {meta["ref"] for value in diff["leaves"].values() for meta in value["metas"]}
+            self._learn(known, diff["joins"], set())
+        except (ValueError, LookupError, TypeError, AttributeError):
+            return  # not from here: an app may use the name for an event of its own
+        for topic, collected in self._readings.values():
+            if topic == message.topic:
+                collected |= left
+        for ref in left:
+            known.pop(ref, None)
+
+    def _interrupted(self) -> None:
+        """The hub subscribed again: diffs of other nodes may be lost."""
+        self._stale = dict.fromkeys(self._known)
+
+    async def _catch_up_all(self) -> None:
+        for topic in list(self._stale):
+            # Not stale from here on: another interruption counts again.
+            self._stale.pop(topic, None)
+            try:
+                await self._catch_up(topic)
+            except BaseException:
+                self._stale[topic] = None
+                raise
+
+    async def _catch_up(self, topic: str) -> None:
+        """Tell the members here what changed between the roster of the store and what they know."""
+        before = dict(self._known.get(topic, {}))
+        with self._reading(topic) as left:
+            entries = await self._limited(self._store.list(topic))
+            listed = {entry.ref for entry in entries}
+            members = self._hub._topics[topic].members.values() if topic in self._hub._topics else ()
+            here = {member.presence[topic].ref for member in members if topic in member.presence}
+            known = self._known.get(topic, {})
+            joins = [
+                entry
+                for entry in entries
+                # Of this node's own entries, the others wait for their removal.
+                if entry.ref not in known and (entry.node_id != self._hub.node_id or entry.ref in here)
+            ]
+            # Users who are connected here are not gone: ``_find_lost`` registers them again.
+            leaves = [ref for ref in before if ref not in listed and ref not in here]
+            size = max(len(joins), len(leaves))
+            for start in range(0, size, _MAX_CHANGES):
+                if start:
+                    await self._clock.sleep(_CATCH_UP_PAUSE)
+                known = self._known.get(topic, {})
+                gone: dict[str, PresenceMetas] = {}
+                for ref in leaves[start : start + _MAX_CHANGES]:
+                    if ref in known:
+                        key, meta = known[ref]
+                        gone.setdefault(key, {"metas": []})["metas"].append(meta)
+                new = _metas(one for one in joins[start : start + _MAX_CHANGES] if one.ref not in left)
+                if new or gone:
+                    self._hub._deliver_here(topic, EVENT_PRESENCE_DIFF, {"joins": new, "leaves": gone})
 
     def _is_current(self, entry: PresenceEntry) -> bool:
         """Whether nothing replaced ``entry``: a join after its leave would stay for ever."""

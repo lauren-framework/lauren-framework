@@ -7,6 +7,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Presence after an interruption of the pub/sub subscription.** When Redis restarts, for example, a worker misses for
+  a while who comes and leaves on other workers, and its clients went on showing users who had left. Now the worker
+  sends them the difference as a `presence.diff` once it is subscribed again, within about a third of
+  `PresenceConfig(ttl=...)`. Clients need no change. For this, each worker with a shared store and backend remembers
+  the users of the topics its clients are tracked on.
+- **A visitor could stay on some screens** if tracking failed although the store had saved the entry, and another client
+  joined before it was removed.
+- **A presence store that hangs without an error** kept every connection that called `presence.track(...)` or
+  `update(...)`, and its tasks. They now raise `TimeoutError` after 5 seconds, or a sixth of `ttl` if that is more.
+- The warning that no more than 10,000 failed visitors are remembered comes once for each outage. It could be repeated.
+- **Typed reads of the cache:** a masked secret in a tuple of fixed length or in a union, such as
+  `type=tuple[int, SecretStr]` or `type=str | SecretStr`, is a miss with a warning, as elsewhere since 1.17.2. It came
+  back as a string of asterisks.
+
 ## [1.17.2] - 2026-12-29
 
 **What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,
