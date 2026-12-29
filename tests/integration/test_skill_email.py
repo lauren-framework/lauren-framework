@@ -8,6 +8,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 from lauren import (

@@ -1,6 +1,6 @@
 ---
 name: webhook-dispatcher
-description: Implements an outbound webhook dispatcher with HMAC-SHA256 request signing, retry logic with exponential backoff, and delivery status tracking. Use when notifying external systems of events via HTTP POST callbacks.
+description: Implements an outbound webhook dispatcher with Standard Webhooks signatures (HMAC-SHA256), retry logic with exponential backoff, and delivery status tracking. Use when notifying external systems of events via HTTP POST callbacks.
 ---
 
 > Use `codemap find "WebhookDispatcher"` to check if a dispatcher is already registered.
@@ -32,24 +32,20 @@ class WebhookDelivery:
 
 ```python
 import asyncio
-import hashlib
-import hmac
 import json
 import uuid
 
 import httpx
 
 from lauren import injectable, Scope
+from lauren.webhooks import StandardWebhooks
 
 @injectable(scope=Scope.SINGLETON)
 class WebhookDispatcher:
-    def __init__(self, secret: str = "webhook-secret", timeout: float = 10.0) -> None:
+    def __init__(self, secret: str, timeout: float = 10.0) -> None:
         self._secret = secret
         self._timeout = timeout
         self._deliveries: list[WebhookDelivery] = []
-
-    def _sign(self, payload_bytes: bytes) -> str:
-        return hmac.new(self._secret.encode(), payload_bytes, hashlib.sha256).hexdigest()
 
     async def dispatch(
         self,
@@ -63,7 +59,6 @@ class WebhookDispatcher:
             "data": payload,
             "timestamp": int(time.time()),
         }).encode()
-        signature = self._sign(body)
         delivery = WebhookDelivery(
             webhook_id=str(uuid.uuid4()),
             url=url,
@@ -81,9 +76,9 @@ class WebhookDispatcher:
                         content=body,
                         headers={
                             "Content-Type": "application/json",
-                            "X-Webhook-Signature": f"sha256={signature}",
                             "X-Webhook-Event": event,
-                            "X-Webhook-Delivery": delivery.webhook_id,
+                            # The id stays the same for every attempt, the time is new.
+                            **StandardWebhooks().sign(body, secret=self._secret, id=delivery.webhook_id),
                         },
                     )
                 if r.status_code < 400:
@@ -197,27 +192,41 @@ class PaymentService:
 ## Signature verification (receiver side)
 
 ```python
-import hmac, hashlib
+from lauren import Json, controller, post, use_guards
+from lauren.webhooks import webhook_guard
 
-def verify_webhook(body: bytes, signature_header: str, secret: str) -> bool:
-    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
+@controller("/hooks")
+class Hooks:
+    @post("/orders")
+    @use_guards(webhook_guard(secret=ORDERS_WEBHOOK_SECRET))
+    async def orders(self, event: Json[dict]) -> None: ...
 ```
 
 ## Module wiring
 
 ```python
-from lauren import module
+import os
 
-@module(providers=[WebhookDispatcher, WebhookRegistry, WebhookService])
+from lauren import module, use_factory
+
+@module(
+    providers=[
+        use_factory(
+            provide=WebhookDispatcher,
+            factory=lambda: WebhookDispatcher(secret=os.environ["WEBHOOK_SECRET"]),
+        ),
+        WebhookRegistry,
+        WebhookService,
+    ]
+)
 class WebhookModule:
     pass
 ```
 
 ## Key points
 
-- Always use `hmac.compare_digest` for signature comparison to prevent timing attacks.
-- The `X-Webhook-Signature: sha256=<hex>` header mirrors the GitHub/Stripe convention.
+- Never compare signatures yourself: `webhook_guard` does it in constant time, checks the timestamp and accepts several secrets. See the Signed Webhooks guide.
+- The secret is `"whsec_"` plus the base64 of 24 to 64 random bytes. If your receivers do not trust each other, give each its own. Provide it from your settings; there is no default.
 - Webhooks are triggered by `@on_event(mode="background")` handlers, so they never block the HTTP response and a failing delivery never fails the operation that published the event (it is logged and signalled as `EventHandlerFailed`).
 - Map domain event classes to stable public event names; never send the domain object's internals unfiltered.
 - For high-volume production use, move delivery to a task queue (e.g., Celery or ARQ) and store `WebhookDelivery` rows in a database.

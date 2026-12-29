@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._protocol import Store, check_key, check_prefix
+from ._protocol import Store, check_key, check_prefix, expire_if_equal
 
 
 class PrefixedStore:
@@ -52,6 +52,10 @@ class PrefixedStore:
 
     async def expire(self, key: str, ttl: float) -> bool:
         return await self._base.expire(self._key(key), ttl)
+
+    async def expire_if_equal(self, key: str, expected: bytes, ttl: float) -> bool:
+        """Renew ``key`` while it holds ``expected``; atomic when the base store's method is."""
+        return await expire_if_equal(self._base, self._key(key), expected, ttl)
 
     async def ttl(self, key: str) -> float | None:
         return await self._base.ttl(self._key(key))

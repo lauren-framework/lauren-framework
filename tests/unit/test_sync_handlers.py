@@ -6,7 +6,7 @@ methods to be used as route handlers alongside (or instead of) ``async def``.
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+import pytest
 
 from lauren import (
     Json,
@@ -23,6 +23,7 @@ from lauren import (
     put,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 def build(root_module: type) -> TestClient:
@@ -162,16 +163,19 @@ class SyncBodyModule:
 
 
 class TestSyncWithBody:
+    @pytest.mark.pydantic
     def test_post_with_body(self):
         r = build(SyncBodyModule).post("/body/create", json={"name": "Widget", "price": 9.99})
         assert r.status_code == 200
         assert r.json() == {"name": "Widget", "price": 9.99}
 
+    @pytest.mark.pydantic
     def test_put_with_path_and_body(self):
         r = build(SyncBodyModule).put("/body/update/7", json={"name": "Gadget", "price": 19.99})
         assert r.status_code == 200
         assert r.json() == {"id": 7, "name": "Gadget"}
 
+    @pytest.mark.pydantic
     def test_patch(self):
         r = build(SyncBodyModule).patch("/body/patch/3", json={"name": "Thingamajig", "price": 1.5})
         assert r.json() == {"id": 3, "updated": True, "name": "Thingamajig"}

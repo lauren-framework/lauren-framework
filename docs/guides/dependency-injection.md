@@ -687,6 +687,9 @@ class AppModule: ...
 
 Violations raise `DIScopeViolationError` at startup.
 
+Guards, interceptors and middleware that run on every request are cheapest as singletons; see
+[Prefer singletons for what runs on every request](interceptors.md#prefer-singletons-for-what-runs-on-every-request).
+
 ### Scope inheritance with `use_class` / `use_factory`
 
 The scope you pass to `use_class(scope=…)` or `use_factory(scope=…)` overrides

@@ -1,0 +1,545 @@
+"""Presence while the pub/sub backend or the store fails or hangs: no ghosts, and the heartbeat goes on."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+import pytest
+
+from lauren import LaurenFactory, WebSocket, module, on_connect, on_message, ws_controller
+from lauren._channels import _presence
+from lauren.channels import (
+    ChannelMessage,
+    Channels,
+    ChannelsModule,
+    InMemoryPresenceStore,
+    InMemoryPubSub,
+    PresenceConfig,
+    PresenceEntry,
+)
+from lauren.scheduling import ManualClock
+from lauren.testing import WsTestClient
+
+TTL = 30.0
+
+
+@ws_controller("/ws")
+class Gateway:
+    """``?user:topic+topic``: joins the topics and is tracked on them."""
+
+    def __init__(self, channels: Channels) -> None:
+        self.channels = channels
+
+    @on_connect
+    async def joined(self, ws: WebSocket) -> None:
+        user, _, topics = ws.query_string.decode().partition(":")
+        for topic in topics.split("+"):
+            await self.channels.join(ws, topic)
+            await self.channels.presence.track(ws, topic, key=user)
+
+    @on_message("update")
+    async def update(self, ws: WebSocket) -> None:
+        await self.channels.presence.update(ws, "t1", meta={"new": True})
+
+    @on_message("ping")
+    async def ping(self) -> None: ...
+
+
+class Backend(InMemoryPubSub):
+    down = False
+
+    async def publish(self, message: ChannelMessage) -> str:
+        if self.down:
+            raise ConnectionError("pub/sub is down")
+        return await super().publish(message)
+
+
+class Store(InMemoryPresenceStore):
+    """Runs ``trouble(operation, *arguments)`` before each operation."""
+
+    trouble: Callable[..., Any] | None = None
+
+    async def _before(self, *call: Any) -> None:
+        if self.trouble is not None:
+            await self.trouble(*call)
+
+    async def track(self, entry: Any, ttl: float) -> None:
+        await self._before("track", entry.node_id, entry.topic)
+        await super().track(entry, ttl)
+
+    async def untrack(self, topic: str, node_id: str, connection_id: str) -> None:
+        await self._before("untrack", node_id, topic)
+        await super().untrack(topic, node_id, connection_id)
+
+    async def touch_node(self, node_id: str, ttl: float) -> bool:
+        await self._before("touch_node", node_id)
+        return await super().touch_node(node_id, ttl)
+
+    async def expire(self) -> Any:
+        await self._before("expire")
+        return await super().expire()
+
+
+class Cluster:
+    def __init__(self) -> None:
+        self.clock = ManualClock()
+        self.store = Store(clock=self.clock.monotonic, distributed=True)
+        self.links: list[Any] = Backend.cluster(2)
+        self.apps = []
+        for link in self.links:
+            presence = PresenceConfig(ttl=TTL, store=self.store, clock=self.clock)
+
+            @module(imports=[ChannelsModule.for_root(pubsub=link, presence=presence)], controllers=[Gateway])
+            class AppModule: ...
+
+            self.apps.append(LaurenFactory.create(AppModule))
+        self.hubs: list[Channels] = [app._channels for app in self.apps]
+
+    def connect(self, worker: int, who: str) -> Any:
+        return WsTestClient(self.apps[worker]).connect("/ws", query_string=who)
+
+    async def kill(self, worker: int) -> None:
+        """No cleanup and no more heartbeats."""
+        for task in self.hubs[worker]._loops:
+            task.cancel()
+        await asyncio.gather(*self.hubs[worker]._loops, return_exceptions=True)
+
+    async def listed(self, topic: str) -> set[str]:
+        return set(await self.hubs[0].presence.list(topic))
+
+
+@asynccontextmanager
+async def running() -> AsyncIterator[Cluster]:
+    cluster = Cluster()
+    for app in cluster.apps:
+        await app.startup()
+    try:
+        yield cluster
+    finally:
+        cluster.store.trouble = None
+        for link in cluster.links:
+            link.down = False
+        for app in cluster.apps:
+            await app.shutdown()
+
+
+class Screen:
+    """What a client shows that applies ``presence.state`` and ``presence.diff`` by ``ref``."""
+
+    def __init__(self, cluster: Cluster, ws: Any) -> None:
+        self.cluster, self.ws = cluster, ws
+        self.shown: dict[str, str] = {}
+
+    async def names(self) -> list[str]:
+        await self.cluster.clock.advance()  # the other worker's messages are on their way
+        await self.ws.request("ping")  # everything sent before the reply is here now
+        while self.ws._inbox():
+            frame = await self.ws.receive_event()
+            if frame["event"] == "presence.state":
+                self._apply(frame["data"], {})
+            elif frame["event"] == "presence.diff":
+                self._apply(**frame["data"])
+        return sorted(self.shown.values())
+
+    def _apply(self, joins: Any, leaves: Any) -> None:
+        for value in leaves.values():
+            for meta in value["metas"]:
+                self.shown.pop(meta["ref"], None)
+        for key, value in joins.items():
+            self.shown.update((meta["ref"], key) for meta in value["metas"])
+
+
+# -- a backend that fails ------------------------------------------------------------------
+
+
+async def test_users_of_a_dead_worker_disappear_although_the_backend_was_down() -> None:
+    """The store names them once: what could not be announced then is announced later."""
+    async with running() as cluster, cluster.connect(0, "ann:t1+t2") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(1, "bob:t1+t2"):
+            assert await screen.names() == ["ann", "ann", "bob", "bob"]
+            await cluster.kill(1)
+            cluster.links[0].down = True
+            for _ in range(5):
+                await cluster.clock.advance(TTL / 3)
+            assert await cluster.listed("t1") == {"ann"}
+            cluster.links[0].down = False
+            await cluster.clock.advance(TTL / 3)
+
+            assert await screen.names() == ["ann", "ann"]
+
+
+async def test_a_user_who_left_while_the_backend_was_down_disappears_elsewhere() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(0, "bob:t1"):
+            assert await screen.names() == ["ann", "bob"]
+            cluster.links[0].down = True
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "bob"]
+        cluster.links[0].down = False
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+
+
+async def test_an_update_the_backend_refused_leaves_one_entry_and_then_none() -> None:
+    """Its new entry has a new ref; the old one must go from every screen, and a join must not follow a leave."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(0, "bob:t1") as bob, cluster.connect(0, "eve:t1") as eve:
+            assert await screen.names() == ["ann", "bob", "eve"]
+            cluster.links[0].down = True
+            for ws in (bob, eve):
+                await ws.send_event("update")
+            await cluster.clock.advance()
+            await eve.close()
+            cluster.links[0].down = False
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann", "bob"]
+
+        assert await screen.names() == ["ann"]
+
+
+async def test_one_entry_that_cannot_be_removed_does_not_stop_the_heartbeat() -> None:
+    async def trouble(operation: str, *arguments: str) -> None:
+        if operation == "untrack" and arguments[1] == "t1":
+            raise ConnectionError("wrong shard")
+
+    async with running() as cluster, cluster.connect(0, "ann:t2") as ann:
+        screen = Screen(cluster, ann)
+        cluster.store.trouble = trouble
+        async with cluster.connect(0, "bob:t1"):
+            pass
+        for _ in range(6):
+            await cluster.clock.advance(TTL / 3)
+
+        assert await cluster.listed("t2") == {"ann"}
+        assert await screen.names() == ["ann"]
+
+
+async def test_a_forgotten_worker_registers_all_its_users_again_although_one_fails() -> None:
+    calls = 0
+
+    async def trouble(operation: str, *arguments: str) -> None:
+        nonlocal calls
+        calls += operation == "track"
+        if operation == "track" and calls == 2:
+            raise ConnectionError("still starting")
+
+    async with (
+        running() as cluster,
+        cluster.connect(0, "ann:t1") as ann,
+        cluster.connect(0, "bob:t1"),
+        cluster.connect(0, "eve:t1"),
+    ):
+        screen = Screen(cluster, ann)
+        cluster.store._nodes.clear()
+        cluster.store._topics.clear()  # the store was restarted
+        cluster.store.trouble = trouble
+        for _ in range(3):
+            await cluster.clock.advance(TTL / 3)
+
+        assert await cluster.listed("t1") == {"ann", "bob", "eve"}
+        assert await screen.names() == ["ann", "bob", "eve"]
+
+
+# -- a store that hangs --------------------------------------------------------------------
+
+
+def hanging(operation: str, *, times: int = 1_000) -> Any:
+    """Calls of ``operation`` do not return, the first ``times`` of them."""
+    calls = 0
+
+    async def trouble(name: str, *arguments: str) -> None:
+        nonlocal calls
+        calls += name == operation
+        if name == operation and calls <= times:
+            await asyncio.Event().wait()
+
+    return trouble
+
+
+@pytest.mark.parametrize(("operation", "times"), [("touch_node", 1), ("expire", 1_000)])
+async def test_a_call_that_hangs_does_not_stop_the_heartbeat(operation: str, times: int) -> None:
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        await cluster.kill(1)
+        cluster.store.trouble = hanging(operation, times=times)
+        for _ in range(12):
+            await cluster.clock.advance(TTL / 6)
+            assert await cluster.listed("t1") == {"ann"}
+        assert await screen.names() == ["ann"]
+
+
+async def test_the_janitor_works_again_after_a_call_that_hung() -> None:
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        async with cluster.connect(1, "bob:t1"):
+            await cluster.kill(1)
+            cluster.store.trouble = hanging("expire", times=1)
+            for _ in range(8):
+                await cluster.clock.advance(TTL / 3)
+
+            assert await screen.names() == ["ann"]
+
+
+async def test_an_answer_that_comes_late_still_names_the_users_who_are_gone() -> None:
+    """``expire()`` has removed them by then: nobody else will hear of them."""
+    late = asyncio.Event()
+
+    async with running() as cluster, cluster.connect(0, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        expire = cluster.store.expire
+
+        async def slow() -> Any:
+            gone = await expire()
+            if gone:
+                await late.wait()
+            return gone
+
+        cluster.store.expire = slow  # type: ignore[method-assign]
+        async with cluster.connect(1, "bob:t1"):
+            await cluster.kill(1)
+            for _ in range(5):
+                await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann", "bob"]
+            late.set()
+            await cluster.clock.advance(TTL / 3)
+
+            assert await screen.names() == ["ann"]
+
+
+async def test_a_user_who_leaves_while_the_store_hangs_is_gone_soon() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        bob = cluster.connect(0, "bob:t1")
+        await bob.__aenter__()
+        assert await screen.names() == ["ann", "bob"]
+        cluster.store.trouble = hanging("untrack", times=1)
+        leaving = asyncio.ensure_future(bob.close())
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+        await leaving
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"ann"}
+
+
+# -- limits, and a connection that is tracked again -------------------------------------------
+
+
+async def test_all_visitors_whose_join_may_have_arrived_disappear() -> None:
+    """The joins arrived, only the answers were lost. Then the backend is down while everybody leaves."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, link = Screen(cluster, ann), cluster.links[0]
+        hub, publish = cluster.hubs[0], link.publish
+
+        async def lose_the_answer(message: ChannelMessage) -> str:
+            await publish(message)
+            raise ConnectionError("the answer was lost")
+
+        left = [PresenceEntry("t1", f"visitor{n}", {}, f"ref{n}", hub.node_id, f"c{n}") for n in range(1_100)]
+        link.publish = lose_the_answer
+        assert not await hub.presence._tell("t1", joins=left)
+        assert len(await screen.names()) == 1_101
+        del link.publish
+        link.down = True
+        for entry in left:
+            hub.presence._keep("t1", leaves=[entry])
+        link.down = False
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+        assert not hub.presence._unsent
+
+
+async def test_a_visitor_whose_join_arrived_although_it_failed_disappears() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        link = cluster.links[0]
+        publish = link.publish
+
+        async def lose_the_answer(message: ChannelMessage) -> str:
+            await publish(message)
+            if message.topic == "t1":
+                raise ConnectionError("the answer was lost")
+            return ""
+
+        link.publish = lose_the_answer
+        async with cluster.connect(0, "bob:t2"):
+            hub = cluster.hubs[0]
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            assert await screen.names() == ["ann", "bob"]
+            del link.publish
+            link.down = True
+        link.down = False
+        await cluster.clock.advance(TTL / 3)
+
+        assert await screen.names() == ["ann"]
+
+
+async def test_many_changes_are_announced_in_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A part that arrived is not sent again."""
+    monkeypatch.setattr(_presence, "_MAX_CHANGES", 2)
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        visitors = [cluster.connect(0, f"v{n}:t1") for n in range(5)]
+        for visitor in visitors:
+            await visitor.__aenter__()
+        await screen.names()
+        link = cluster.links[0]
+        link.down = True
+        for visitor in visitors:
+            await visitor.close()
+        link.down = False
+        sizes: list[int] = []
+        publish = link.publish
+
+        async def count(message: ChannelMessage) -> str:
+            sizes.append(message.data.count(b'"ref"'))
+            if len(sizes) == 2:
+                raise ConnectionError("down again")
+            return await publish(message)
+
+        link.publish = count
+        await cluster.clock.advance(TTL / 3)
+        await cluster.clock.advance(TTL / 3)
+
+        assert sizes == [2, 2, 2, 1]
+        assert await screen.names() == ["ann"]
+
+
+async def test_a_late_removal_does_not_take_away_a_new_entry() -> None:
+    """The store refused to remove the entry; when that is tried again, the user has come back."""
+    refused = False
+    reached, go_on = asyncio.Event(), asyncio.Event()
+
+    async def trouble(operation: str, *arguments: str) -> None:
+        nonlocal refused
+        if operation == "untrack" and arguments[1] == "t1":
+            if not refused:
+                refused = True
+                raise ConnectionError("down")
+            reached.set()
+            await go_on.wait()
+
+    async with running() as cluster, cluster.connect(0, "ann:t2"), cluster.connect(0, "bob:t1"):
+        presence = cluster.hubs[0].presence
+        (bob,) = cluster.hubs[0].local_members("t1")
+        cluster.store.trouble = trouble
+        await presence.untrack(bob, "t1")
+        await cluster.clock.advance(TTL / 3)
+        await asyncio.wait_for(reached.wait(), 5)
+        back = asyncio.ensure_future(presence.track(bob, "t1", key="bob"))
+        await asyncio.sleep(0)
+        go_on.set()
+        await back
+
+        assert await cluster.listed("t1") == {"bob"}
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"bob"}
+
+
+async def test_who_leaves_while_the_join_is_announced_again_disappears() -> None:
+    """The announcement of the join arrives, that of the leave does not."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        hub, link = cluster.hubs[0], cluster.links[0]
+        async with cluster.connect(0, "bob:t2"):
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            link.down = True
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            link.down = False
+            publish, on_its_way, go_on = link.publish, asyncio.Event(), asyncio.Event()
+
+            async def slow(message: ChannelMessage) -> str:
+                on_its_way.set()
+                await go_on.wait()
+                return await publish(message)
+
+            link.publish = slow
+            await cluster.clock.advance(TTL / 3)
+            await asyncio.wait_for(on_its_way.wait(), 5)
+            del link.publish
+            link.down = True
+            await hub.leave(bob, "t1")
+            link.down = False
+            go_on.set()
+            assert await screen.names() == ["ann", "bob"]
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann"]
+
+
+async def test_a_user_whose_registration_arrived_although_it_failed_is_no_ghost() -> None:
+    """The store has the entry, but its answer was lost, so the application was told that it failed."""
+    async with running() as cluster, cluster.connect(0, "ann:t2"):
+        hub = cluster.hubs[0]
+        (ann,) = hub.local_members("t2")
+        await hub.join(ann, "t1")
+        track = InMemoryPresenceStore.track
+
+        async def lose_the_answer(entry: Any, ttl: float) -> None:
+            await track(cluster.store, entry, ttl)
+            raise ConnectionError("the answer was lost")
+
+        cluster.store.track = lose_the_answer  # type: ignore[method-assign]
+        with pytest.raises(ConnectionError):
+            await hub.presence.track(ann, "t1", key="ann")
+        del cluster.store.track
+        assert await cluster.listed("t1") == {"ann"}
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == set()
+        assert await cluster.listed("t2") == {"ann"}
+
+
+async def test_who_leaves_while_others_are_registered_again_stays_away(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The store was restarted; the worker registers its users one after the other, and one leaves meanwhile."""
+    async with running() as cluster, cluster.connect(0, "ann:t1"), cluster.connect(0, "bob:t1"):
+        presence = cluster.hubs[0].presence
+        users = {member.presence["t1"].key: member for member in cluster.hubs[0]._connections.values()}
+        cluster.store._nodes.clear()
+        cluster.store._topics.clear()
+        left = False
+
+        async def trouble(operation: str, *arguments: str) -> None:
+            nonlocal left
+            if operation == "track" and not left:
+                left = True
+                await presence.untrack(users["bob"].ws, "t1")
+
+        cluster.store.trouble = trouble
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert left and await cluster.listed("t1") == {"ann"}
+        assert [record.getMessage() for record in caplog.records if "upkeep" in record.getMessage()] == []
+
+
+async def test_a_join_that_was_replaced_before_it_was_announced_is_not_announced() -> None:
+    """Nobody would ever announce that it left."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, link = Screen(cluster, ann), cluster.links[0]
+        async with cluster.connect(0, "bob:t2"):
+            hub = cluster.hubs[0]
+            (bob,) = hub.local_members("t2")
+            await hub.join(bob, "t1")
+            link.down = True
+            with pytest.raises(ConnectionError):
+                await hub.presence.track(bob, "t1", key="bob")
+            link.down = False
+            await hub.presence.update(bob, "t1", meta={"new": True})
+            refs = dict(screen.shown)
+            await cluster.clock.advance(TTL / 3)
+            assert not hub.presence._unsent
+            assert await screen.names() == ["ann", "bob"], refs
+        assert await screen.names() == ["ann"]

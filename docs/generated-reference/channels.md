@@ -60,8 +60,10 @@ joins topics with :meth:`join`, an SSE response subscribes with
 
 Delivery is at most once and never waits for a client: every subscriber has
 a bounded buffer. Messages that one task broadcasts to a topic one after
-another arrive in that order; order across publishers is not defined, nor is
-order between broadcasts and frames sent directly with ``ws.send_*``.
+another arrive in that order. On a topic with ``history=`` every subscriber of
+every node gets all messages in one order, that of the history. Order across
+publishers is not defined on other topics, nor is order between broadcasts
+and frames sent directly with ``ws.send_*``.
 
 #### `Channels.join`
 
@@ -302,9 +304,9 @@ class PubSub
 A message backplane shared by every node (worker process) of an application.
 
 Delivery is at most once. Messages one publisher awaits one after another
-on one topic arrive in that order; nothing is promised across publishers.
-A node also receives its own messages back (the hub ignores them by
-``origin_node``). ``publish`` never waits for subscribers and raises when
+on one topic arrive in that order; nothing is promised across publishers
+(see :class:`HistoryPubSub` for retained messages).
+A node also receives its own messages back, with their ``headers``. ``publish`` never waits for subscribers and raises when
 the backend is unreachable. A backend that is not shared between processes
 sets ``distributed = False``.
 
@@ -350,6 +352,11 @@ A backend that can also keep recent messages (needed for ``history=``).
 
 Ids are opaque printable ASCII without spaces, commas or newlines, and
 increase along the topic's stream.
+
+Every subscription receives the retained messages of a topic in the order of its
+history, whichever node published them, its own included. Append and publish in one
+atomic step (one Lua script on Redis): in two steps, messages of two nodes can swap
+in between, and a client that resumes after the second never gets the first.
 
 #### `HistoryPubSub.publish_retained`
 
@@ -412,7 +419,7 @@ One message on a topic, as it travels through a :class:`PubSub` backend.
 an event's arguments, whose binary values are the ``attachments``). ``event`` is the name
 clients receive; ``None`` marks a raw frame sent without an envelope (what
 ``BroadcastGroup.broadcast`` publishes). ``origin_node`` is the publishing
-node, which already delivered the message to its own members; ``exclude``
+node, which delivers the message to its own members itself; ``exclude``
 lists the connection ids every node skips. ``id`` is assigned by the backend.
 
 #### `ChannelMessage.to_wire`

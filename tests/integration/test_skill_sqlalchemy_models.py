@@ -19,6 +19,9 @@ from lauren import (
     pre_destruct,
 )
 from lauren.testing import TestClient
+import pytest
+
+pytest.importorskip("pydantic")
 from pydantic import BaseModel
 
 

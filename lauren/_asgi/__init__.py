@@ -19,7 +19,7 @@ import anyio.to_thread
 from .._typing import resolve_type_hints
 
 from .._arena import RequestArena
-from .._di import INJECTABLE_META, DIContainer, InjectableMeta
+from .._di import INJECTABLE_META, MISS, DIContainer, InjectableMeta
 from .._di._scope import finalize_scope
 from .._di._overrides import active_override_plan
 from .._di.custom import CustomProvider
@@ -197,6 +197,7 @@ from ..types import (
     ServerInfo,
 )
 from .._sessions import Session as _SessionType, configure_sessions
+from .._sessions._outage import require_session
 from .._pagination._base import PageResponse as _PageResponse
 from .._versioning._runtime import VersionRuntime
 from .._urls._forwarded import CompiledProxy, Forwarded, ProxyConfig, resolve_forwarded
@@ -1293,6 +1294,8 @@ class LaurenApp:
         self._streams_open = OpenStreams()
         # The ``lauren.channels`` hub, when ``ChannelsModule`` is imported.
         self._channels: Any = None
+        #: Puts Socket.IO clients into a ``Store`` for the next worker, when asked to.
+        self._save_clients: Callable[[], Awaitable[None]] | None = None
         # Settings still waiting on an AsyncSource (``lauren.config``); the
         # factory sets it and ``startup()`` resolves it before any hook runs.
         self._config_pending: Any = None
@@ -1373,6 +1376,9 @@ class LaurenApp:
         # Mounted sub-applications, ordered by descending prefix length so the
         # most-specific prefix wins when multiple prefixes could match.
         self._mounts: list[tuple[str, Any]] = []
+        # What a request reads: the application of each prefix, the length of the shortest prefix
+        # and the one after the longest.
+        self._mount_index: tuple[dict[str, Any], int, int] = ({}, 0, 1)
         # The same mounts in registration order (with their lifespan flag) and
         # the sub-applications this app started — see ``_mounts.py``.
         self._mount_log: list[tuple[str, Any, bool]] = []
@@ -1759,6 +1765,9 @@ class LaurenApp:
         # Keep longest prefix first — stable sort preserves insertion order
         # among equal-length prefixes.
         self._mounts.sort(key=lambda t: len(t[0]), reverse=True)
+        table = self._mount_index[0]
+        table.setdefault(path, app)  # of two mounts at one prefix, the first gets the requests
+        self._mount_index = (table, len(self._mounts[-1][0]), len(self._mounts[0][0]) + 1)
 
     @property
     def mounts(self) -> list[tuple[str, Any]]:
@@ -2067,6 +2076,8 @@ class LaurenApp:
                         context="Shutdown",
                         error=type(exc).__name__,
                     )
+        if self._save_clients is not None:  # while the store and the pub/sub backend still run
+            await self._save_clients()
         # 3. DI lifecycle hooks.
         self._logger.log("Running @pre_destruct hooks", context="Shutdown")
         errors = await self._lifecycle.run_pre_destruct(timeout=drain_timeout)
@@ -2196,7 +2207,7 @@ class LaurenApp:
             code=code,
             error_format=self._error_format,
             encoder=encoder or self._json_encoder,
-            instance=_instance_reference(request.path) if request is not None else None,
+            instance=self._problem_instance(request.path) if request is not None else None,
             problem_type_base=self._problem_type_base,
             debug=debug,
         )
@@ -2554,13 +2565,17 @@ class LaurenApp:
         logger.warning(message)
         self._logger.warn(message, context="ResponseContract", route=route, error=type(exc).__name__)
 
+    def _problem_instance(self, path: str) -> str | None:
+        """The ``instance`` member for ``path``; only RFC 9457 responses have one."""
+        return _instance_reference(path) if self._error_format == "rfc9457" else None
+
     def _render_middleware_error(self, err: LaurenError, path: str) -> Response:
         """Render an error a built-in middleware answers with (reached through the request context)."""
         return _error_response(
             err,
             error_format=self._error_format,
             encoder=self._json_encoder,
-            instance=_instance_reference(path),
+            instance=self._problem_instance(path),
             problem_type_base=self._problem_type_base,
         )
 
@@ -2770,7 +2785,8 @@ class LaurenApp:
             # Acquire the arena lease before building the global middleware
             # chain so that ``framework_values`` is available for DI
             # resolution of global middleware instances.
-            async with self._arena.lease() as alloc:
+            alloc = self._arena._acquire()  # ``lease()`` without its context manager
+            try:
                 # ``request_cache`` holds request-scoped DI instances; the
                 # extractor/guard/controller paths all receive the same
                 # pooled dict so a single cache entry is visible to every
@@ -2914,12 +2930,14 @@ class LaurenApp:
                             # the controller's owning module just like
                             # before.
                             guard_owning = owning_module if guard_cls in compiled.guards else None
-                            guard = await self._container.resolve(
-                                guard_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=guard_owning,
-                            )
+                            guard = self._container._built(guard_cls, framework_values, guard_owning)
+                            if guard is MISS:
+                                guard = await self._container.resolve(
+                                    guard_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=guard_owning,
+                                )
                             ok = await guard.can_activate(ctx)
                             if not ok:
                                 # ``ForbiddenError`` unless the guard declares
@@ -2956,21 +2974,37 @@ class LaurenApp:
                             if _negotiation.vary:
                                 req2._negotiated_media_type = _negotiated or _negotiation.offers[0]  # type: ignore[attr-defined]
 
+                        # Response contract (declared status, typed results,
+                        # filter/strict projection) — ``None`` keeps the plain path.
+                        _plan = compiled.response_plan
+
                         # ------------ inner invocation (wrapped by interceptors) ---
                         _received: Received | None = None
 
-                        async def _invoke_handler() -> Any:
+                        #
+                        # The result is coerced here, so that every layer of the
+                        # chain — including the outermost interceptor — receives a
+                        # fully coerced ``Response`` from ``call_handler.handle()``.
+                        # This removes the burden of understanding the full coercion
+                        # table from interceptor authors: they always see a stable
+                        # ``Response`` object with ``.status_code``, ``.headers``,
+                        # ``.body``, etc.
+                        async def _coerced_invoke() -> Response:
                             nonlocal _received
                             _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
                             # Instantiate controller + extract args
-                            controller = await self._container.resolve(
-                                compiled.controller_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=owning_module,
+                            controller = self._container._built(
+                                compiled.controller_cls, framework_values, owning_module
                             )
+                            if controller is MISS:
+                                controller = await self._container.resolve(
+                                    compiled.controller_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=owning_module,
+                                )
                             # Build kwargs directly into the pooled dict.
                             # ``kwargs_dict`` starts empty (``alloc.kwargs`` was
                             # cleared on lease acquisition); we clear any prior
@@ -2982,11 +3016,12 @@ class LaurenApp:
                             failures: list[tuple[Extraction, ExtractorError]] | None = None
                             reported = 0
                             for ext in compiled.extractions:
-                                if ext.source == "request":
+                                source = ext.source
+                                if source == "request":
                                     kwargs_dict[ext.name] = req2
-                                elif ext.source == "execution_context":
+                                elif source == "execution_context":
                                     kwargs_dict[ext.name] = ctx
-                                elif ext.source == "background_tasks":
+                                elif source == "background_tasks":
                                     # Lazy-create once per request; same instance
                                     # for all bg params in the same handler.
                                     _bg: _BackgroundTasks | None = req2.state.get(_BG_TASKS_ATTR)
@@ -2994,32 +3029,38 @@ class LaurenApp:
                                         _bg = _BackgroundTasks()
                                         req2.state._lauren_bg_tasks = _bg
                                     kwargs_dict[ext.name] = _bg
-                                elif ext.source == "deadline":
+                                elif source == "deadline":
                                     kwargs_dict[ext.name] = _deadline_of(req2)
-                                elif ext.source == "request_context":
+                                elif source == "request_context":
                                     kwargs_dict[ext.name] = (
                                         _ctx if _ctx is not None else _observe.detached_context(req2)
                                     )
-                                elif ext.source == "session":
+                                elif source == "session":
                                     # The session engine (installed by the factory
                                     # when sessions= is set) populated this before
                                     # routing; startup validation guarantees it is
                                     # present whenever a handler injects Session.
-                                    kwargs_dict[ext.name] = req2.state.session
-                                elif ext.source == "state_key" and not ext.pipes:
+                                    kwargs_dict[ext.name] = require_session(req2.state.session)
+                                elif source == "state_key" and not ext.pipes:
                                     # ``Annotated[T, Key]``: a dict read; a missing
                                     # value raises the key's error (500 by default).
                                     kwargs_dict[ext.name] = read_state_key(req2, ext)
                                 else:
+                                    # The plans of path / query / header / cookie
+                                    # parameters have nothing to await.
+                                    read = getattr(ext.compiled, "read", None)
                                     try:
-                                        kwargs_dict[ext.name] = await extract_parameter(
-                                            req2,
-                                            ext,
-                                            container=self._container,
-                                            request_cache=request_cache,
-                                            owning_module=owning_module,
-                                            execution_context=ctx,
-                                        )
+                                        if read is not None and not ext.pipes:
+                                            kwargs_dict[ext.name] = read(req2, ext)
+                                        else:
+                                            kwargs_dict[ext.name] = await extract_parameter(
+                                                req2,
+                                                ext,
+                                                container=self._container,
+                                                request_cache=request_cache,
+                                                owning_module=owning_module,
+                                                execution_context=ctx,
+                                            )
                                     except ExtractorError as extraction_error:
                                         if failures is None:
                                             failures = []
@@ -3058,48 +3099,30 @@ class LaurenApp:
                                 if _descriptor is not None
                                 else compiled.handler_fn.__get__(controller, compiled.controller_cls)
                             )
+                            raw: Any
                             if _tm is not None:
-                                return await _observe.timed_call(
+                                raw = await _observe.timed_call(
                                     compiled, _bound, kwargs, req2, _tm, _t_extract
                                 )
-                            if compiled.is_coroutine:
-                                return await _bound(**kwargs)
-                            _bnd, _kw = _bound, kwargs
-                            if compiled.lifetime is not None:
-                                return await compiled.lifetime.run_sync(req2, _bnd, _kw)
-                            return await anyio.to_thread.run_sync(lambda: _bnd(**_kw))
-
-                        # Build interceptor chain (innermost first, then wrap
-                        # outward so the first declared interceptor is outermost).
-                        #
-                        # The innermost CallHandler wraps a coercing shim so that
-                        # every layer of the chain — including the outermost
-                        # interceptor — receives a fully coerced ``Response`` from
-                        # ``call_handler.handle()``.  This removes the burden of
-                        # understanding the full coercion table from interceptor
-                        # authors: they always see a stable ``Response`` object
-                        # with ``.status_code``, ``.headers``, ``.body``, etc.
-                        _captured_streaming_item_type = compiled.streaming_item_type
-                        _captured_req2 = req2
-                        _captured_effective_encoder = effective_encoder
-                        # Response contract (declared status, typed results,
-                        # filter/strict projection) — ``None`` keeps the plain path.
-                        _plan = compiled.response_plan
-
-                        async def _coerced_invoke() -> Response:
-                            raw = returned = await _invoke_handler()
+                            elif compiled.is_coroutine:
+                                raw = await _bound(**kwargs)
+                            elif compiled.lifetime is not None:
+                                raw = await compiled.lifetime.run_sync(req2, _bound, kwargs)
+                            else:
+                                raw = await anyio.to_thread.run_sync(functools.partial(_bound, **kwargs))
+                            returned = raw
                             if type(raw) is tuple:
-                                self._note_tuple(raw, _captured_req2)
+                                self._note_tuple(raw, req2)
                             if _received is not None:
                                 raw = _received.as_data(returned)
                             #: A tuple from the request does not have the status that ``-> tuple[T, int]`` declares.
                             as_data = raw is not returned and type(raw) is list
-                            if _captured_streaming_item_type is not None and not isinstance(raw, Response):
+                            if compiled.streaming_item_type is not None and not isinstance(raw, Response):
                                 return await _coerce_streaming_response(
                                     raw,
-                                    item_type=_captured_streaming_item_type,
-                                    request=_captured_req2,
-                                    encoder=_captured_effective_encoder,
+                                    item_type=compiled.streaming_item_type,
+                                    request=req2,
+                                    encoder=effective_encoder,
                                     adapter=compiled.streaming_adapter,
                                     plan=_plan,
                                     on_violation=self._log_contract_violation,
@@ -3111,20 +3134,22 @@ class LaurenApp:
                                     raw,
                                     _negotiation,
                                     _negotiated,
-                                    _captured_effective_encoder,
+                                    effective_encoder,
                                     _plan,
-                                    _captured_req2,
+                                    req2,
                                     as_data=as_data,
                                 )
                             if _plan is not None:
-                                return _plan.coerce(raw, _captured_effective_encoder, as_data=as_data)
+                                return _plan.coerce(raw, effective_encoder, as_data=as_data)
                             return _coerce_to_response(
                                 raw,
-                                encoder=_captured_effective_encoder,
+                                encoder=effective_encoder,
                                 pagination=self._pagination,
                                 tuple_status=self._tuple_status,
                             )
 
+                        # Build interceptor chain (innermost first, then wrap
+                        # outward so the first declared interceptor is outermost).
                         invoke = (
                             _coerced_invoke if _tm is None else _observe.timed_coerce(_coerced_invoke, _tm)
                         )
@@ -3137,13 +3162,17 @@ class LaurenApp:
                         call_handler = CallHandler(invoke)
                         for inter_cls in reversed(effective_interceptors):
                             inter_owning = owning_module if inter_cls in compiled.interceptors else None
-                            inter_inst = await self._container.resolve(
-                                inter_cls,
-                                request_cache=request_cache,
-                                framework_values=framework_values,
-                                owning_module=inter_owning,
+                            inter_inst = self._container._built(inter_cls, framework_values, inter_owning)
+                            if inter_inst is MISS:
+                                inter_inst = await self._container.resolve(
+                                    inter_cls,
+                                    request_cache=request_cache,
+                                    framework_values=framework_values,
+                                    owning_module=inter_owning,
+                                )
+                            call_handler = CallHandler(
+                                functools.partial(inter_inst.intercept, ctx, call_handler)
                             )
-                            call_handler = _wrap_interceptor(inter_inst, ctx, call_handler)
 
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
@@ -3249,14 +3278,18 @@ class LaurenApp:
                             # ``on_disconnect="cancel"`` / ``timeout=``: the request stage
                             # runs under a cancel scope (routes without either skip this).
                             chain = functools.partial(_lifetime.run, run_handler)
+                        if compiled.middleware_chain:
+                            req.state  # as for the global ones below
                         # Controller → route middlewares; the global ones already wrap
                         # _route_and_run. They resolve within the controller's module.
                         for mw_cls in reversed(compiled.middleware_chain):
-                            mw_instance = await self._container.resolve(
-                                mw_cls,
-                                framework_values=framework_values,
-                                owning_module=owning_module,
-                            )
+                            mw_instance = self._container._built(mw_cls, framework_values, owning_module)
+                            if mw_instance is MISS:
+                                mw_instance = await self._container.resolve(
+                                    mw_cls,
+                                    framework_values=framework_values,
+                                    owning_module=owning_module,
+                                )
                             chain = _wrap_middleware(mw_instance, chain)
                         routed = await chain(req)
                     except Exception as e:
@@ -3287,24 +3320,24 @@ class LaurenApp:
                     try:
                         global_chain: CallNext = _route_and_run
                         if self._global_middlewares:
+                            # Make ``state`` now: a middleware may pass on a copy of the request,
+                            # which has to share it with this one.
+                            request.state
                             global_chain = _wrap_attributed(_route_and_run, "request pipeline", _attribute)
                         for mw_cls in reversed(self._global_middlewares):
-                            mw_name = getattr(mw_cls, "__qualname__", None) or getattr(
-                                mw_cls, "__name__", repr(mw_cls)
-                            )
                             try:
-                                mw_instance = await self._container.resolve(
-                                    mw_cls,
-                                    framework_values=framework_values,
-                                    owning_module=None,
-                                )
+                                mw_instance = self._container._built(mw_cls, framework_values, None)
+                                if mw_instance is MISS:
+                                    mw_instance = await self._container.resolve(
+                                        mw_cls,
+                                        framework_values=framework_values,
+                                        owning_module=None,
+                                    )
                             except Exception as resolve_err:
-                                _attribute(resolve_err, f"global middleware {mw_name} (resolution)")
+                                _attribute(resolve_err, f"{_global_middleware_origin(mw_cls)} (resolution)")
                                 raise
-                            global_chain = _wrap_attributed(
-                                _wrap_middleware(mw_instance, global_chain),
-                                f"global middleware {mw_name}",
-                                _attribute,
+                            global_chain = _wrap_global_middleware(
+                                mw_cls, mw_instance, global_chain, _attribute
                             )
                         response = await global_chain(request)
                     except Exception as err:  # noqa: BLE001 — the request-wide error boundary
@@ -3331,6 +3364,8 @@ class LaurenApp:
                 self._log_request(request, response, t0, handler=handler_qualname)
                 final_response = response
                 return response
+            finally:
+                self._arena._release(alloc)
         finally:
             # Fire RequestComplete on every exit path (success, handled
             # HTTPError, internal error, routing miss). Skipped only
@@ -3394,13 +3429,18 @@ class LaurenApp:
             # Match mounts against the app-relative path, not an unstripped
             # ``root_path=``. The public root is inherited by the child.
             raw, mount_root = self._split_root(scope)
-            original_root = scope.get("root_path") or ""
-            own_prefix = (
-                mount_root[len(original_root) :] if mount_root.startswith(original_root) else mount_root
-            )
-            for prefix, sub in self._mounts:
-                if raw == prefix or raw.startswith(prefix + "/"):
-                    stripped = raw[len(prefix) :] or "/"
+            # A mount serves its prefix and what follows it after a slash. Look up the path itself,
+            # then the path up to each slash, from the longest prefix any mount has to the shortest.
+            table, shortest, limit = self._mount_index
+            end = len(raw)
+            if end >= limit:
+                end = raw.rfind("/", 0, limit)
+            while end >= shortest:
+                prefix = raw[:end]
+                sub = table.get(prefix)
+                if sub is not None:
+                    own_prefix = mount_root.removeprefix(scope.get("root_path") or "")
+                    stripped = raw[end:] or "/"
                     # A trusted proxy's view travels to the sub-app in its scope.
                     child_scope = dict(self._forwarded_scope(scope, self._proxy) if self._proxy else scope)
                     child_scope["path"] = stripped
@@ -3413,6 +3453,7 @@ class LaurenApp:
                     finally:
                         _observe.exit_mount(_mount_token)
                     return
+                end = raw.rfind("/", 0, end)
         if self._send_timeout is not None:
             send = LimitedSend(send, self._send_timeout)
         if scope["type"] == "websocket":
@@ -3437,13 +3478,10 @@ class LaurenApp:
                 authority = _forwarded_authority(forwarded, headers)
                 if forwarded.prefix:
                     public_root = forwarded.prefix + public_root
-        # Acquire a Request through the arena so pooled instances are
-        # reused where possible. ``acquire_request`` dispatches to
-        # :meth:`Request.reset` for pooled instances and to the
-        # ``factory`` for fresh ones — the caller need not know which
-        # path was taken.
-        request = self._arena.acquire_request(
-            Request,
+        # Reuse a pooled Request where possible: ``reset`` takes the
+        # arguments of the constructor.
+        pooled: Request | None = self._arena._take_request()
+        fresh = (Request if pooled is None else pooled.reset)(
             method=scope["method"],
             path=effective_path,
             raw_query_string=scope.get("query_string", b"") or b"",
@@ -3459,6 +3497,7 @@ class LaurenApp:
             authority=authority,
             urls=self._urls,
         )
+        request: Request = fresh if pooled is None else pooled  # type: ignore[assignment]
         request.__dict__["__lauren_content__"] = self._content
         if self._send_timeout is not None:
             send.on_stall = request._note_disconnect  # type: ignore[attr-defined]
@@ -3496,7 +3535,10 @@ class LaurenApp:
                 # follow a *sent* response, so they are discarded, not run.
                 _cancel_background_tasks(request)
                 return
-            _bg: _BackgroundTasks | None = request.state.get(_BG_TASKS_ATTR)
+            # No ``state``, no background tasks: do not make one to find out.
+            _bg: _BackgroundTasks | None = (
+                None if request._state is None else request._state.get(_BG_TASKS_ATTR)
+            )
             pathsend = "http.response.pathsend" in (scope.get("extensions") or ())
             _file: OpenFile | None = None
             try:
@@ -3609,7 +3651,11 @@ class LaurenApp:
                 self._in_flight.discard(task)
             # Whatever ended the request (abandoned, send failed, cancelled, an error): it
             # finishes exactly once, then the context slot is reset.
-            await _observe.end_http(_ctx, request, response, _cancelled)
+            try:
+                if not _ctx._finished:
+                    await _observe.finish_http(_ctx, request, response, cancelled=_cancelled)
+            finally:
+                _observe.close_context(_ctx)
             # Return the Request instance to the pool for reuse. Done
             # *after* ``_send_response`` (and background tasks) so any
             # awaitable body finishes first — if the body is a streaming
@@ -3855,11 +3901,41 @@ def _wrap_middleware(instance: Any, next_call: CallNext) -> CallNext:
     async def wrapped(request: Request) -> Response:
         response = await instance.dispatch(request, next_call)
         if not isinstance(response, Response):
-            raise TypeError(
-                f"middleware {type(instance).__qualname__}.dispatch returned "
-                f"{type(response).__name__}; it must return a Response"
-            )
+            raise _not_a_response(instance, response)
         return response
+
+    return wrapped
+
+
+def _not_a_response(instance: Any, response: Any) -> TypeError:
+    return TypeError(
+        f"middleware {type(instance).__qualname__}.dispatch returned "
+        f"{type(response).__name__}; it must return a Response"
+    )
+
+
+def _global_middleware_origin(cls: Any) -> str:
+    name = getattr(cls, "__qualname__", None) or getattr(cls, "__name__", repr(cls))
+    return f"global middleware {name}"
+
+
+def _wrap_global_middleware(
+    cls: Any,
+    instance: Any,
+    next_call: CallNext,
+    attribute: Callable[[BaseException, str], None],
+) -> CallNext:
+    """:func:`_wrap_middleware` and :func:`_wrap_attributed` in one coroutine per request."""
+
+    async def wrapped(request: Request) -> Response:
+        try:
+            response = await instance.dispatch(request, next_call)
+            if not isinstance(response, Response):
+                raise _not_a_response(instance, response)
+            return response
+        except Exception as exc:
+            attribute(exc, _global_middleware_origin(cls))
+            raise
 
     return wrapped
 
@@ -3871,9 +3947,9 @@ def _wrap_attributed(
 ) -> CallNext:
     """Report exceptions escaping ``call`` to the request's error attribution.
 
-    Wrapped around each global middleware (and around the route boundary when
-    global middleware exists) so the request-wide error boundary can name the
-    component that raised. Attribution is first-wins per exception object: the
+    Wrapped around the route boundary when global middleware exists (each of
+    those reports its own, see :func:`_wrap_global_middleware`) so the
+    request-wide error boundary can name the component that raised. Attribution is first-wins per exception object: the
     innermost wrapper an exception passes through claims it, so an outer
     middleware that merely lets the error propagate does not steal it.
     """
@@ -3886,15 +3962,6 @@ def _wrap_attributed(
             raise
 
     return wrapped
-
-
-def _wrap_interceptor(instance: Any, ctx: ExecutionContext, next_handler: CallHandler) -> CallHandler:
-    """Wrap *next_handler* with *instance*'s ``intercept`` method."""
-
-    async def fn() -> Any:
-        return await instance.intercept(ctx, next_handler)
-
-    return CallHandler(fn)
 
 
 def _coerce_to_response(
@@ -4333,8 +4400,11 @@ async def _send_response(
     A buffered HEAD response keeps the ``content-length`` its body would have
     had; a streaming one is never iterated — its iterator's ``aclose()`` runs
     when it has one — and keeps only a ``content-length`` it already set.
-    A 204 or 304 response has no content (RFC 9110 §15.3.5, §15.4.5). A body or stream it was
-    given is not sent: the client would take the bytes for the next response.
+    A 204 or 304 response has no content (RFC 9110 §15.3.5, §15.4.5): it is sent like
+    a HEAD response, without a ``transfer-encoding`` (some servers end a chunked body even if
+    there is none) and without a ``content-length``. §8.6 forbids it for a 204; for a
+    304 it may be that of the 200, but uvicorn with httptools then waits for the body.
+    A 1xx is not a final response: it raises ``ValueError`` before anything is sent.
 
     With ``request`` a streaming body is cancelled as soon as the client
     disconnects (:func:`~lauren._asgi._lifetime.send_stream`), whatever the
@@ -4345,34 +4415,40 @@ async def _send_response(
     instead of being streamed through Python. An event stream is entered in ``streams`` while
     it is sent, for the app to end it at shutdown.
     """
-    raw_headers: list[tuple[bytes, bytes]] = [
-        (k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.raw()
-    ]
+    raw_headers: list[tuple[bytes, bytes]]
     stream = response.stream_body
-    no_content = response.status in (204, 304)
-    head = head or no_content
-    if stream is None or no_content:
-        raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-    if no_content:  # some servers end a chunked body even if there is none
-        raw_headers = [(k, v) for k, v in raw_headers if k.lower() != b"transfer-encoding"]
-    if stream is None:
-        body = b"" if no_content else response.body
-        if response.status != 304:  # RFC 9110 §8.6: a 304 may only repeat the 200's length, never 0
-            raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status,
-                "headers": raw_headers,
-            }
+    status = response.status
+    if status < 200:
+        if stream is not None:
+            await _close_unread_stream(stream)
+        raise ValueError(
+            f"{status} is not a final status, so a handler or middleware cannot respond with it. "
+            "For 103 Early Hints use request.send_early_hints()."
         )
+    no_content = status in (204, 304)
+    head = head or no_content
+    if stream is None:
+        raw_headers = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in response.headers.raw()
+            if k != "content-length" and not (no_content and k == "transfer-encoding")
+        ]
+        body = response.body
+        if not no_content:
+            raw_headers.append((b"content-length", b"%d" % len(body)))
+        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b"" if head else body, "more_body": False})
     else:
+        raw_headers = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in response.headers.raw()
+            if not (no_content and k in ("content-length", "transfer-encoding"))
+        ]
         try:
             await send(
                 {
                     "type": "http.response.start",
-                    "status": response.status,
+                    "status": status,
                     "headers": raw_headers,
                 }
             )
@@ -4888,7 +4964,7 @@ class LaurenFactory:
         # Stores (``StoresModule.for_root``): lifecycle-managed singletons,
         # registered before sessions so a backend shared with
         # ``SessionConfig(store=...)`` has its hooks owned by its Store token.
-        install_stores(graph, container)
+        store_registry = install_stores(graph, container)
         # Sessions (optional). Validate the config, build + register the
         # session engine and store, then install the engine as the
         # OUTERMOST global middleware so it loads the session before any
@@ -4896,7 +4972,7 @@ class LaurenFactory:
         # response. ``configure_sessions`` raises ``SessionConfigError`` on
         # any unsafe config — at startup, never at runtime.
         if sessions is not None:
-            session_engine_cls = configure_sessions(sessions, container)
+            session_engine_cls = configure_sessions(sessions, container, logger=_log)
             # After the plugins' "outermost" middlewares, before everything else.
             effective_global_middlewares.insert(
                 plugin_run.outermost_count if plugin_run is not None else 0, session_engine_cls
@@ -5405,7 +5481,7 @@ class LaurenFactory:
 
         # ``@cache_response`` / ``@idempotent``: fail without a Cache, and make
         # the framework interceptor the innermost one on those routes only.
-        compile_cache_routes(compiled_handlers, container, logger=_log)
+        compile_cache_routes(compiled_handlers, container, logger=_log, global_guards=effective_global_guards)
 
         # ``@cache_control`` / ``@etag`` / ``@require_if_match``: one compiled policy per route.
         compile_http_policies(
@@ -5741,6 +5817,15 @@ class LaurenFactory:
         if channels is not None:
             channels._bind(container=container, encoder=app._json_encoder)
             app._channels = channels
+        shared_stores = {
+            key: gw.protocol.store
+            for key, gw in ws_gateways.items()
+            if gw.shared is not None and getattr(getattr(gw.protocol, "recovery", None), "shared", False)
+        }
+        if shared_stores:
+            from .._socketio_saved import connect_workers
+
+            app._save_clients = connect_workers(channels, shared_stores, store_registry)
         # Stash OpenAPI customisation on the app so the generator picks it
         # up when the user (or the docs endpoint) calls ``app.openapi()``.
         app._openapi_info = openapi_info  # type: ignore[attr-defined]

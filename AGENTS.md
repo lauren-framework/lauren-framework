@@ -164,6 +164,7 @@ on decorators.
 | `lauren/_modules/_routing.py`     | Routing-tree placements (`module_routed_twice`) and effective module policies (`ModulePolicies`: guards, interceptors, middlewares, exception handlers, tags, metadata levels, `on_disconnect` / `timeout`) |
 | `lauren/routing.py`               | Public routing surface: `RoutingConfig`, `PathConverter`, `RouterModule`, `Route` |
 | `lauren/_routing/_tree.py`        | `Route` nodes and `RouterModule.register` (the generated routing-tree module) |
+| `lauren/_routing/_versions.py`    | Index of all version trees: which API versions serve a path, in one walk (404 / 405 / unsupported version) |
 | `lauren/_routing/_compose.py`     | Effective path composition (`global_prefix`, module prefix, controller prefix, route path), `global_prefix_exclude`, route-conflict details |
 | `lauren/versioning.py`            | Public versioning surface: `@version`, `@deprecated`, `ApiVersion`, `Versioning`, `Deprecation`, `VERSION_NEUTRAL` |
 | `lauren/_versioning/`             | Version rules and dates (`_model.py`), strategies (`_strategies.py`), per-app resolution, selection, headers and per-version documents (`_runtime.py`) |
@@ -209,9 +210,11 @@ on decorators.
 | `lauren/_codecs/`                 | Media types (`_media`), RFC 9110 `Accept` parser + negotiation shared with streams (`_accept`), codecs (`_codec`), `ContentConfig` resolution and per-route `ContentGate` / `BodyDecoding` / `Negotiation` compiled in Phase 5 (`_plan`) |
 | `lauren/_cache/`                  | `Cache` service (`_service`), entry layout (`_entry`), codecs + typed decode (`_codec`), decorators (`_policy`), response-cache keying / store rules / interceptor (`_response`), idempotency interceptor (`_idempotency`), `CacheModule` + factory hooks (`_module`) |
 | `lauren/testing/store_contract.py` | Shared `Store` contract suite (`run_store_contract`, `STORE_CONTRACT_CHECKS`) for core and extension backends |
+| `lauren/testing/sessions_contract.py` | Shared `SessionStore` / `RevocationStore` contract suites, for core's and any other backend |
 | `lauren/_signing.py`              | The shared HMAC signer: key rotation, constant-time verify, per-feature `namespace` (sessions, pagination cursors, signed URLs) |
 | `lauren/urls.py`                  | Public URL surface (`URL`, `UrlBuilder`, `ProxyConfig`, `UrlSigningConfig`, `ValidSignature`) |
 | `lauren/_urls/`                   | Route names + `RouteTable` + `UrlBuilder` (`_registry`), URL templates and the path-parameter formatting hook (`_template`), `URL` + request `url_for` accessors (`_url`), name syntax (`_names`), `ProxyConfig` + `resolve_forwarded` (`_forwarded`), URL signer (`_signing`), factory hooks (`_module`) |
+| `lauren/webhooks.py`              | Signed webhooks: `webhook_guard` / `WebhookGuard`, `StandardWebhooks`, `HmacScheme` (verify and `sign`); replay protection is `@idempotent(header="webhook-id")` |
 | `lauren/pagination.py`            | Public pagination surface (`OffsetPagination`, `PageNumberPagination`, `CursorPagination`, `PaginationConfig`, `Page`, `CursorPage`, `paginate_sequence`) |
 | `lauren/_pagination/`             | Pagination internals: config resolution (`_config`), paging values + `PaginationPlan` (`_params`, the `"pagination"` extraction source), cursor codec (`_cursor`), `Link` URLs (`_links`), page rendering (`_page`), OpenAPI contribution (`_openapi`) |
 | `lauren/streaming.py`             | StreamingResponse[T], Stream, StreamReader   |
@@ -311,6 +314,8 @@ A change is ready for merge when:
 
 - [ ] The tests covering the change pass locally, and the full suite is green in
       GitHub Actions on `dev` (never run it locally; see Test Policy).
+- [ ] After changing public docstrings or signatures: `nox -s reference`, and
+      commit `docs/generated-reference/`.
 - [ ] `nox -s docs_contract` passes: every doc code block compiles, the
       `run` examples execute, documented attributes exist (new ones are
       added to `docs_contract.toml`), and generated fact regions are
@@ -420,6 +425,7 @@ Welcome aboard.
 | Broadcast to WebSocket / SSE clients, presence, topic authorization | `lauren/channels.py` | `skills/building-lauren-channels/` |
 | Paginate a list endpoint (offset, page number, cursor) | `lauren/pagination.py` | `skills/rest-crud-endpoints/` §Pagination |
 | Build URLs to routes, run behind a proxy, sign links | `lauren/urls.py` | `docs/guides/urls-and-proxies.md` |
+| Check signed webhooks, sign your own | `lauren/webhooks.py` | `docs/guides/signed-webhooks.md` |
 | Read typed configuration / secrets | `lauren/config.py` | `skills/building-lauren-config/` |
 | Add field constraints / validate payloads | `lauren/validation.py`, `lauren/_schema/` | `skills/building-lauren-controllers/` §Validation |
 | List routes, audit guards, validate an app without starting it | `lauren/reflect/_manifest.py`, `lauren/_diagnostics.py` | `skills/inspecting-lauren-apps/` |
@@ -485,6 +491,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | Stores, caching, response caching, idempotency keys | `docs/guides/caching.md` |
 | Pagination, envelopes, `Link` headers, signed cursors | `docs/guides/pagination.md` |
 | Named routes, `url_for`, trusted proxies, signed URLs | `docs/guides/urls-and-proxies.md` |
+| Signed webhooks, incoming and outgoing | `docs/guides/signed-webhooks.md` |
 | Domain events between modules | `docs/guides/events.md` |
 | Request context, request ids, `RequestFinished`, trace propagation, `Server-Timing` | `docs/guides/observability.md` |
 | Health probes, lifecycle state, draining | `docs/guides/health-checks.md` |
@@ -533,6 +540,7 @@ Full index: [`skills/README.md`](skills/README.md)
 | `StartupError` (`reason="gateway_version_unsupported"` / `"gateway_deprecation_unsupported"`) | `@version` on a gateway without path versions, or `@deprecated` on a gateway | Version gateways with `Versioning.uri()`; announce a retirement in a message |
 | `RouterConflictError` (`reason="duplicate_route_name"`) | Two routes share an explicit `name=` | Rename one (names are namespaced by `@controller(name=)` / `@module(name=)`) |
 | `StartupError` (`reason="url_signing_disabled"` / `"invalid_proxy_config"`) | `ValidSignature` without `url_signing=`, or a bad `ProxyConfig(trusted=...)` entry | Pass `url_signing=UrlSigningConfig(secret=...)`; list addresses / CIDRs / `"unix"` |
+| `GuardConfigError` (`reason="invalid_webhook_config"`) | An `HmacScheme` that does not fit together, or no usable webhook secret | `detail["field"]` names the option; Standard Webhooks secrets are base64, pass `bytes` for a raw key |
 | `StartupError` (`reason="cache_module_missing"`) | A route uses `@cache_response` / `@idempotent` but no `Cache` is provided | Import `CacheModule.for_root()` into the app |
 | `StartupError` (`reason="duplicate_store_name"` / `"invalid_store"`) | Two default stores / one store name registered twice, or a store factory that returned a non-`Store` | Configure each store once in `StoresModule.for_root(...)` |
 | `StartupError` (`reason="channels_config"` / `"channels_backend_invalid"` / `"presence_backend_mismatch"` / `"invalid_topic_pattern"`) | A bad `ChannelsModule.for_root(...)` option, a backend missing methods (or without history for `history=`), a shared presence store with a per-process backend, an ambiguous policy pattern | Fix the option the message names; import one `for_root()` class per app |

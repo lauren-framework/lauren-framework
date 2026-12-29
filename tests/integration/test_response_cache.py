@@ -515,6 +515,81 @@ def test_session_routes_without_a_key_log_a_warning(caplog: pytest.LogCaptureFix
     assert len(messages) == 1 and "GET /acct" in messages[0] and "/acct/keyed" not in messages[0]
 
 
+@controller("/plans")
+class _Plans:
+    @get("/shared")
+    @cache_response(ttl=5)
+    async def shared(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/guarded")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5)
+    async def guarded(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/keyed")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5, key=lambda ctx: ctx.request.state.get("user"))
+    async def keyed(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/vary")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5, vary=("cookie",))
+    async def vary(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/api-key")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5, vary=("X-API-Key",))
+    async def api_key(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/declared")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5, allow_authenticated=True)
+    async def declared(self) -> dict:
+        return {}  # pragma: no cover
+
+    @get("/session")
+    @use_guards(AdminOnly)
+    @cache_response(ttl=5)
+    async def session(self, session: Session) -> dict:
+        return {}  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    "where, routes",
+    [
+        ("route", ["GET /plans/guarded"]),
+        ("module", ["GET /plans/guarded", "GET /plans/shared"]),
+        ("app", ["GET /plans/guarded", "GET /plans/shared"]),
+    ],
+)
+def test_guarded_routes_without_a_key_log_a_warning(
+    where: str, routes: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    guards = [AdminOnly]
+
+    @module(
+        imports=[CacheModule.for_root()], controllers=[_Plans], guards=guards if where == "module" else None
+    )
+    class PlansModule:
+        pass
+
+    with caplog.at_level(logging.WARNING, logger="lauren"):
+        LaurenFactory.create(
+            PlansModule,
+            sessions=SessionConfig(secret="s" * 32),
+            global_guards=guards if where == "app" else None,
+        )
+    messages = [r.getMessage() for r in caplog.records if "behind a guard" in r.getMessage()]
+    assert len(messages) == 1
+    assert f"({', '.join(routes)})" in messages[0]
+    assert "key=" in messages[0] and "allow_authenticated=True" in messages[0]
+
+
 # ---------------------------------------------------------------------------
 # The host belongs to the key
 # ---------------------------------------------------------------------------

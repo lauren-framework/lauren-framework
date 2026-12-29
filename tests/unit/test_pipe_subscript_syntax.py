@@ -10,7 +10,6 @@ subscript expressions are evaluated immediately (not stringified by PEP 563).
 from typing import Annotated, get_args, get_origin
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -31,6 +30,7 @@ from lauren.extractors import (
     parse_extractor_hint,
 )
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +429,7 @@ class TestSubscriptPipesEndToEnd:
         r = TestClient(app).get("/c/3")
         assert r.json() == {"loaded": 3}
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_json_body_with_subscript_pipe(self):
         class Payload(BaseModel):

@@ -18,7 +18,6 @@ Covers:
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     LaurenFactory,
@@ -35,6 +34,7 @@ from lauren import (
 )
 from lauren.extractors import PipeContext
 from lauren.testing import TestClient
+from tests.fixtures.optional import BaseModel
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +348,7 @@ class TestPipeModuleVisibility:
 
 
 class TestBodyPipes:
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_pipe_runs_after_pydantic_validation(self):
         class CreateUser(BaseModel):

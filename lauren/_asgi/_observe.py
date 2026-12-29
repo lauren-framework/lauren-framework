@@ -196,15 +196,6 @@ async def finish_http(
         await signals.emit(event)
 
 
-async def end_http(ctx: RequestContext, request: Request, response: Response | None, cancelled: bool) -> None:
-    """The last step of ``__call__``: finish the request if nothing did yet, then reset the slot."""
-    try:
-        if not ctx._finished:
-            await finish_http(ctx, request, response, cancelled=cancelled)
-    finally:
-        close_context(ctx)
-
-
 def _declared_length(response: Response) -> int:
     declared = response.headers.get("content-length")
     try:
@@ -290,7 +281,6 @@ __all__ = [
     "CountingSend",
     "close_context",
     "detached_context",
-    "end_http",
     "enter_mount",
     "exit_mount",
     "finish_http",

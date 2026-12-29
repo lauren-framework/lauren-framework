@@ -160,7 +160,8 @@ should be closed explicitly (they support `async with`).
 Never use a client filename as a destination path. Prefer generated storage
 names. `save()` does not create directories or overwrite existing files unless
 explicitly asked. `safe_filename` is a convenience, not an authorization policy.
-RFC 5987/2231 `filename*` values are decoded and preferred over `filename`.
+RFC 5987/2231 `filename*` values are decoded and preferred over `filename`. Their
+charset must be `UTF-8` or `ISO-8859-1`; any other is a malformed body.
 
 ## Raw forms and errors
 
@@ -168,7 +169,7 @@ RFC 5987/2231 `filename*` values are decoded and preferred over `filename`.
 `get`, indexing and `items()` select the first value; `getall(name)` returns an
 independent list; `multi_items()` preserves every pair in wire order.
 `await request.multipart()` shares this cache. `request.form()` retains its
-URL-encoded `dict[str, list[str]]` contract. Raw `Form[dict]` and bare `Form`
+URL-encoded `dict[str, list[str]]` contract, with the same `max_fields`. Raw `Form[dict]` and bare `Form`
 return the same dictionary shape for URL-encoded or multipart text fields.
 Legacy raw-dict routes retain lenient content-type behavior unless strict
 checking is enabled; typed forms reject unsupported media with 415.

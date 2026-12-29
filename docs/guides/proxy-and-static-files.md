@@ -90,6 +90,76 @@ registration order, so `/api/v2` always wins over `/api` when both are mounted.
 The sub-app therefore sees itself as serving from the root, while browsers and
 CDNs see the full `root_path` for relative-URL generation.
 
+### Your global middlewares do not run for a mount
+
+Lauren hands the request to the sub-app before its own request handling starts. So nothing that you pass to the
+outer `LaurenFactory.create` as `global_middlewares=`, `global_guards=`, `global_interceptors=`,
+`global_exception_handlers=` or `sessions=` applies to it. That includes
+[`trusted_hosts`, `rate_limit` and `cors`](middlewares.md): a mount accepts every host, has no rate limit and answers
+no preflight request, until the sub-app does so itself.
+
+What the outer app does pass on is the address, scheme and host that [`ProxyConfig`](urls-and-proxies.md#trusted-reverse-proxies)
+found.
+
+Give a mounted Lauren app the same list:
+
+<!-- docs-contract: run -->
+```python
+from lauren import LaurenFactory, controller, get, module
+from lauren.middlewares import cors, rate_limit, trusted_hosts
+from lauren.testing import TestClient
+
+
+@controller("/ping")
+class PingController:
+    @get("/")
+    async def ping(self) -> dict:
+        return {"ok": True}
+
+
+@module(controllers=[PingController])
+class AppModule:
+    pass
+
+
+@module(controllers=[PingController])
+class AdminModule:
+    pass
+
+
+shared = [
+    trusted_hosts(allowed_hosts=["api.example.com"]),
+    cors(allow_origins=["https://app.example.com"]),
+    rate_limit(per_minute=100),
+]
+app = LaurenFactory.create(
+    AppModule,
+    global_middlewares=shared,
+    mounts={
+        "/open": LaurenFactory.create(AdminModule),                                # none of them runs
+        "/admin": LaurenFactory.create(AdminModule, global_middlewares=shared),    # all of them run
+    },
+)
+
+with TestClient(app) as client:
+    stranger = {"host": "evil.example"}
+    assert client.get("/ping/", headers=stranger).status_code == 400
+    assert client.get("/open/ping/", headers=stranger).status_code == 200
+    assert client.get("/admin/ping/", headers=stranger).status_code == 400
+
+    ours = {"host": "api.example.com", "origin": "https://app.example.com"}
+    first = client.get("/ping/", headers=ours)
+    second = client.get("/admin/ping/", headers=ours)
+    assert second.headers["access-control-allow-origin"] == "https://app.example.com"
+    # One rate_limit() counts for both apps. Call it twice for separate limits.
+    assert [first.headers["x-ratelimit-remaining"], second.headers["x-ratelimit-remaining"]] == ["99", "98"]
+```
+
+Lauren middlewares do not fit a foreign app such as Starlette's `StaticFiles`. Use the middlewares of its own
+framework, or let the reverse proxy check hosts and limit requests. If you only want a prefix and a policy for one
+part of your own app, you do not need a mount: a module with
+[`prefix=` and `guards=`](module-routing.md) stays inside the outer app, and the global middlewares run.
+
 ### lifespan
 
 Lifespan events (`startup` / `shutdown`) of the sub-app are **not** forwarded.
@@ -215,7 +285,9 @@ StaticFilesModule.for_root("/s", directory="./dist", dotfiles="allow")    # serv
 
 The policy is applied to the normalised request path before the filesystem is
 touched, and again to the resolved path, so `/s/../dist/.env` (which leaves the
-root and comes back) and symlinks into dot-directories are hidden as well. An
+root and comes back) and symlinks into dot-directories are hidden as well. If a
+[`precompressed`](#fingerprinted-assets-spa-fallback-and-precompressed-files) variant
+is a symlink to a hidden file, the uncompressed file is sent instead. An
 unknown value raises `ValueError` from `for_root`. Only reach for
 `dotfiles="allow"` when every dotfile in the directory is meant to be public.
 
@@ -249,6 +321,23 @@ StaticFilesModule.for_root(
   Lauren does not compress on the fly; use a middleware or the reverse proxy for that.
 - **`follow_symlinks=False`** — also refuse a symlink *inside* the tree (a link
   that leaves it is always a `403`). The default keeps today's behaviour.
+
+### Compressed files requested by name
+
+A request for `/app.js.gz` itself, or for `/backup.tar.gz`, is a download: the file
+is sent as it is, with the type of the compressed file and no `Content-Encoding`,
+so the browser saves what is on the disk.
+
+| File | `Content-Type` | `Content-Encoding` |
+|---|---|---|
+| `.gz`, `.tgz` | `application/gzip` | none |
+| `.br` | `application/x-brotli` | none |
+| `.bz2`, `.xz`, `.Z` | `application/x-bzip2`, `application/x-xz`, `application/x-compress` | none |
+| `.svgz` | `image/svg+xml; charset=utf-8` | `gzip` |
+
+`.svgz` differs because it is an image format: browsers show it only with
+`Content-Encoding: gzip`. To send `app.js.gz` as a script, link to `app.js` and use
+`precompressed`.
 
 ### Keeping small files in memory
 

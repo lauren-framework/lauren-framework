@@ -121,6 +121,10 @@ Run the decorated singleton method every ``seconds``.
 ``mode="fixed_rate"`` fires on a grid anchored at startup (``READY``) plus
 ``initial_delay``, so the first run is ``initial_delay`` seconds after
 startup; ``"fixed_delay"`` waits ``seconds`` after each run completes.
+With ``exclusive=True`` and a lock that workers share, a ``"fixed_rate"``
+job fires at the multiples of ``seconds`` since 1970-01-01 UTC instead (a
+minute: at second 0), the first time ``initial_delay`` or more after
+startup, so that all workers have the same fires.
 ``seconds`` / ``initial_delay`` / ``timeout`` / ``jitter`` /
 ``misfire_grace`` take seconds or a :class:`~datetime.timedelta`. See
 :func:`cron` for the common options. Requires ``ScheduleModule.for_root()``.
@@ -421,10 +425,19 @@ before an exclusive run and skips the run (``JobSkipped(reason="locked")``)
 when it returns ``False``. The key names one fire time, so the claim is
 held until ``ttl`` runs out rather than released after the run: a worker
 that gets to a fire late must not run it again. ``ttl`` is therefore longer than
-the time to the next fire, and at least an hour (for intervals under two
-seconds: the ``timeout``, else the period). A claim blocks no other fire, also
+the time to the next fire, and at least an hour (less for intervals under two
+seconds). A claim blocks no other fire, also
 when its holder crashed. ``release`` is called only when a claimed run never
-started (the scheduler was stopping).
+started (the scheduler was stopping, or see below), and only within ``ttl``.
+
+The claim on a fire does not keep the *next* fire from starting on another
+worker while a long run is still going. A lock prevents that when it also has
+``async hold_running(key, *, ttl)``. The scheduler calls it with
+``f"lauren:job:{name}:running"`` before a run of a job with
+``max_instances=1``. It returns ``None`` when somebody else holds the key,
+and otherwise an object with ``async release()`` and a ``lost`` attribute;
+the lock keeps ``key`` until ``release()`` and lets it expire ``ttl`` seconds
+after a crash. Locks without the method work as before.
 
 #### `SchedulerLock.acquire`
 
@@ -466,6 +479,14 @@ def acquire(self, key: str, ttl: float) -> bool
 ```python
 def release(self, key: str) -> None
 ```
+
+#### `InMemorySchedulerLock.hold_running`
+
+```python
+def hold_running(self, key: str, ttl: float) -> Any
+```
+
+Hold ``key`` until its ``release()``; ``None`` when a run holds it already.
 
 ### `ManualClock`
 

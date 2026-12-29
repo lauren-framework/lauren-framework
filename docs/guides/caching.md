@@ -100,12 +100,17 @@ class Store(Protocol):
     def namespace(self, prefix: str) -> Store: ...
 ```
 
+A store may also define `expire_if_equal(key, expected, ttl) -> bool`, which sets a new TTL only when the key holds
+`expected`. It is optional, and [renewed locks](#locks) are safer with it.
+
 | Operation | Semantics |
 |---|---|
 | `get` / `set` / `delete` / `exists` | Bytes values, string keys; `delete` returns how many keys existed. |
-| `ttl=` | Seconds as a float. `None` means no expiry; `<= 0` raises `ValueError`. |
+| Values | `bytes`; a `bytearray` or `memoryview` is copied. `str`, `int` and everything else raise `TypeError`. |
+| `ttl=` | Seconds as a float. `None` means no expiry; `<= 0`, infinity and NaN raise `ValueError`. Any other number is accepted; a backend may cut it to its own maximum, of 100 years or more. |
 | `expire` / `ttl` | Set / read the remaining lifetime (`ttl()` is `None` when absent or without expiry). |
 | `incr` | Atomic; creates the key at `0`; applies `ttl` **only when it creates the key** — the rate-limit and quota idiom. |
+| Counters | Signed 64-bit integers, stored as `str()` writes them. Going past the range, or `incr` of a value like `b"007"` or `b"+1"`, raises `ValueError` and changes nothing. |
 | `set_if_absent` | Atomic `SET NX` — locks, idempotency keys, single-flight across processes. |
 | `delete_if_equal` | Atomic compare-and-delete — safe lock release. |
 | `namespace("cache")` | A cheap view writing `cache:<key>`; views nest and share the parent's capacity and connection. |
@@ -276,6 +281,27 @@ tags when written; a read compares them and treats any difference as a miss.
 backend. Generations are read *before* the factory runs, so an invalidation
 that lands while a value is being computed leaves that value already stale.
 
+### When the store fails
+
+A cache that is down or full costs speed, not the request:
+
+| Call | When the store raises |
+|---|---|
+| `get` | Returns `None`, a miss |
+| `get_or_set` | Calls the factory and returns its value without storing it |
+| `@cache_response` | Runs the handler and sends its response without storing it |
+| `set`, `delete`, `invalidate_tags` | Raise the store's error |
+
+The last three raise because the old data may still be there: catch the error where
+old data is acceptable until its `ttl` ends. An entry whose tags cannot be checked is
+a miss. After the first error, the same call does not use the store again, except to
+release a lock it holds.
+
+The error is logged with its traceback at most once a minute per `Cache`. Errors of your
+factory or handler are raised as always. A store that hangs still costs its
+timeout, so give the client of your backend a short one. `@idempotent`
+[needs its store](#when-something-goes-wrong).
+
 ---
 
 ## Response caching — `@cache_response`
@@ -354,6 +380,68 @@ will). OpenAPI marks cached operations with `x-cache-ttl`.
     injects `session: Session` without `key=` (or `vary` on `cookie` /
     `authorization`) logs a startup warning.
 
+### Cached routes behind a guard
+
+The guard runs before the cache, so nobody gets a response that the guard refuses. But the cache does not know *whom*
+the guard let in. If the guard reads a cookie, a session or a header such as `X-API-Key`, all admitted callers share
+one entry per URL. If it reads `Authorization`, nothing is cached at all. Say which one you want:
+
+<!-- docs-contract: run -->
+```python
+from lauren import ExecutionContext, LaurenFactory, controller, get, injectable, module, use_guards
+from lauren.cache import CacheModule, cache_response
+from lauren.testing import TestClient
+
+
+@injectable()
+class SignedIn:
+    async def can_activate(self, ctx: ExecutionContext) -> bool:
+        ctx.request.state.user = ctx.request.cookies.get("user")    # verify a real login here
+        return ctx.request.state.user is not None
+
+
+@controller("/account")
+@use_guards(SignedIn)
+class AccountController:
+    @get("/orders")
+    @cache_response(ttl=30, key=lambda ctx: ctx.request.state.user)    # one entry per user
+    async def orders(self, ctx: ExecutionContext) -> dict:
+        return {"orders of": ctx.request.state.user}
+
+    @get("/prices")
+    @cache_response(ttl=30, allow_authenticated=True)    # the same for everybody who is signed in
+    async def prices(self) -> dict:
+        return {"basic": 5}
+
+    @get("/profile")
+    @cache_response(ttl=30)    # wrong, and lauren warns at startup
+    async def profile(self, ctx: ExecutionContext) -> dict:
+        return {"name": ctx.request.state.user}
+
+
+@module(imports=[CacheModule.for_root()], controllers=[AccountController])
+class AccountModule:
+    pass
+
+
+with TestClient(LaurenFactory.create(AccountModule)) as client:
+
+    def fetch(path: str, user: str) -> dict:
+        return client.get(path, headers={"cookie": f"user={user}"}).json()
+
+    assert fetch("/account/orders", "ada") == {"orders of": "ada"}
+    assert fetch("/account/orders", "bob") == {"orders of": "bob"}
+    assert fetch("/account/profile", "ada") == {"name": "ada"}
+    assert fetch("/account/profile", "bob") == {"name": "ada"}    # somebody else's profile
+    assert client.get("/account/profile").status_code == 403
+```
+
+A cached route behind a guard (of the route, its controller, its module or the whole app) that has none of `key=`,
+`vary` on a header with credentials (`Cookie`, `Authorization`, `X-API-Key`, `API-Key`, `X-Auth-Token`,
+`X-Access-Token`) and `allow_authenticated=True` logs a startup warning. Lauren cannot know which header a guard reads,
+what `key=` returns, or whether a middleware does the login instead, so no warning does not mean that the entries are
+kept apart.
+
 ---
 
 ## Idempotency keys — `@idempotent`
@@ -378,7 +466,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
 | Same `K`, same payload, finished | Stored response replayed with `Idempotent-Replayed: true` |
 | Same `K` while the first request still runs | `409` `ConflictError` with `Retry-After: 1` |
 | Same `K`, different payload | `422`, `code="idempotency_key_mismatch"` |
-| Same `K`, same payload, not clearly the same caller, or another host | `422`, `code="idempotency_caller_mismatch"` |
+| Same `K`, same payload, not clearly the same caller, another host, or a logout of another session | `422`, `code="idempotency_caller_mismatch"` |
 | Same `K`, finished, but the response was streamed or the store rejected it | `409`, `code="idempotency_response_not_stored"` |
 | Handler raised, answered 5xx or ran out of time | Nothing stored — the retry runs the handler again |
 
@@ -389,7 +477,7 @@ async def create_payment(self, body: Json[PaymentIn]) -> PaymentOut: ...
   somebody else than user 7 of another, return both:
   `scope=lambda ctx: f"{ctx.request.host}:{ctx.request.state.get('user_id')}"`.
 - `Set-Cookie` is dropped from stored responses, so a retry gets the body but no
-  cookie.
+  cookie. A logout is the exception, see [Sessions and retries](#sessions-and-retries).
 - The OpenAPI document lists the header and the `400`, `409` and `422` answers.
 - After `ttl` (one day by default) the key is forgotten, and a request with it
   runs the handler.
@@ -440,6 +528,27 @@ Consequences:
 - lauren cannot see other credentials, such as a client certificate, a custom header or a token in the query. Such
   routes need `scope`. A route with guards logs a warning the first time a request shows no known credentials.
 
+### Sessions and retries
+
+A replay never contains the session cookie of the first response: whoever gets it would be in that session.
+
+- **Logout.** If the handler called `session.invalidate()` or `session.clear()`, a retry ends its session as well: the
+  answer deletes the cookie, and the session is removed from the store or revoked. So a browser that lost the first
+  answer is logged out after the retry.
+- **`clear()` and then new data** is a logout only if no user is left: lauren looks at `SessionConfig(user_id_key=)`,
+  by default `"user_id"`. If the session had no user under that key before either, it counts as ended only when it is
+  empty. If you keep the user under another key, set `user_id_key` or log out with `invalidate()`. `clear()` in a
+  request without a session, or with an empty one, is not recorded as a logout, so a retry is answered like any other.
+- **Another session.** If the retry comes with a session that is still valid and not the one that was ended, it gets
+  `422` (`idempotency_caller_mismatch`) and its session stays as it is. This happens when a `scope` covers several
+  users, and when somebody logged in again before the retry. With the cookie store and no `revocation_store`, lauren
+  knows a session only by its cookie, so a cookie that was renewed or changed in the meantime counts as another
+  session too. The client then sends the logout with a new key. A valid `Session` that your own middleware made
+  without an `id` gets the `422` always.
+- **A key taken out of the session** (`del session["user"]`) is not recognised as a logout. Use `invalidate()`.
+- **Login.** A retry gets the body but no session cookie, so the user is not logged in. Do not put `@idempotent` on a
+  login route.
+
 ---
 
 ## Locks
@@ -455,6 +564,34 @@ from lauren.stores import Lock
 async with Lock(store, "nightly-report", ttl=300, wait=5):
     await build_report()          # TimeoutError if the lock stayed taken for 5 s
 ```
+
+### Work that may take longer than the `ttl`
+
+By default the lock ends after `ttl`, even if the holder is still working, and then a second worker can start the same
+job. With `renew=True` lauren extends the lock every `ttl / 3` while the block runs:
+
+<!-- docs-contract: fragment -->
+```python
+async with Lock(store, "nightly-report", ttl=30, renew=True) as lock:
+    report = await build_report()
+    if lock.lost:
+        raise RuntimeError("another worker may have taken over")
+    await publish(report)
+```
+
+- Renewal ends with the block, also when the block raises or is cancelled. After a crash the lock is free within `ttl`,
+  so a short `ttl` is fine.
+- A block shorter than `ttl / 3` makes no extra store calls.
+- A lock can still be lost: when the store is unreachable or the event loop is blocked for `ttl`, or when the store
+  drops the key. Lauren then logs a warning and sets `lock.lost`, but does not stop your code. Check `lock.lost` before
+  each step that must not happen twice. It makes no store call, and after the block it says whether the lock was held to
+  the end. `lost` also works without `renew=True`.
+- `renew=True` is opt-in because without it `ttl` also limits a holder that hangs. A renewed lock stays taken for as
+  long as its holder hangs, so give the work itself a time limit, for example with `asyncio.timeout()`. With `acquire()`
+  instead of `async with`, renewal runs until `release()`.
+- Renewing is one atomic step when the store has `expire_if_equal`, as `MemoryStore` does. With other stores it is `get`
+  and then `expire`. If the lock changes hands between the two calls, the new holder's remaining time is set to `ttl`
+  once; the lock itself stays with the new holder.
 
 The same two primitives give other features a distributed lock. A scheduler's
 single-runner lock (`acquire(key, *, ttl) -> bool`, `release(key)`), for
@@ -490,7 +627,11 @@ class StoreBackedLock:
 shared backend: implement `Store` over Redis (or use an extension package that
 does) and pass it to `StoresModule.for_root(default=...)`. Implement
 `namespace()` by returning `PrefixedStore(self, prefix)` and prove the backend
-with the [contract suite](#testing):
+with the [contract suite](#testing).
+
+Keep the clocks of the workers synchronised, for example with NTP. A `ttl` runs on the backend's clock, but
+`stale_ttl` and the `Age` header compare the times of different workers: one whose clock is ahead refreshes
+entries too early.
 
 <!-- docs-contract: fragment -->
 ```python
@@ -518,6 +659,7 @@ class RedisStore:
 
     # … set / delete / exists / expire / ttl / incr (a Lua script: the TTL applies only to
     #   a new key) / delete_if_equal (a Lua compare-and-delete) …
+    #   optional: expire_if_equal (a Lua compare-and-pexpire), for atomic lock renewal
 
     def namespace(self, prefix: str) -> PrefixedStore:
         return PrefixedStore(self, prefix)
@@ -577,6 +719,9 @@ async def test_my_store_contract(check: str) -> None:
 
 `advance(seconds)` may be async — a networked backend can pass `asyncio.sleep`
 with short TTLs. Without it the expiry checks are skipped.
+
+Later lauren versions can add checks. A failure says which rule is broken and what
+the store did instead. To postpone one, leave its name out of `checks=`.
 
 ---
 

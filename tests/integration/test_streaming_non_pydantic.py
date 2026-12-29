@@ -78,6 +78,7 @@ class TestBuildAdapterNonPydantic:
         assert isinstance(result, Greet3)
         assert result.message == "hello"
 
+    @pytest.mark.pydantic
     def test_plain_pydantic_model_still_works(self) -> None:
         from pydantic import BaseModel
 
@@ -224,6 +225,7 @@ class TestPydanticModelStreamingRegressions:
         kwargs = {"json_encoder": encoder} if encoder is not None else {}
         return TestClient(LaurenFactory.create(AppModule, **kwargs))
 
+    @pytest.mark.pydantic
     def test_stdlib_encoder(self) -> None:
         r = self._make_pydantic_client().get("/p/stream", headers={"Accept": "application/x-ndjson"})
         assert r.status_code == 200
@@ -231,6 +233,7 @@ class TestPydanticModelStreamingRegressions:
         assert json.loads(lines[0]) == {"label": "first", "score": 10}
 
     @pytest.mark.skipif(not HAS_MSGSPEC, reason="msgspec not installed")
+    @pytest.mark.pydantic
     def test_msgspec_encoder_with_pydantic_items(self) -> None:
         r = self._make_pydantic_client(MsgspecEncoder()).get(
             "/p/stream", headers={"Accept": "application/x-ndjson"}

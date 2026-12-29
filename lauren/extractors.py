@@ -63,6 +63,7 @@ from typing import (
 
 from ._json_rules import from_json
 from ._metadata import StateKey
+from ._typing import is_one_of
 from .exceptions import ExtractorError, ExtractorFieldError, MissingProviderError
 from .types import ByteStream as RequestByteStream
 from .types import ExecutionContext, Request
@@ -1352,12 +1353,12 @@ def _is_implicit_query_type(annotation: object) -> bool:
         # ``size: Annotated[int, Le(100)] = 10`` — validation markers on a
         # bare scalar keep it a query parameter.
         inner = get_args(inner)[0]
-    if inner in _SCALAR_TYPES:
+    if is_one_of(inner, _SCALAR_TYPES):
         return True
     origin = get_origin(inner)
     if origin in (list, tuple):
         args = get_args(inner)
-        if args and args[0] in _SCALAR_TYPES:
+        if args and is_one_of(args[0], _SCALAR_TYPES):
             return True
     return False
 

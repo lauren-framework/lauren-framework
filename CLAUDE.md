@@ -118,7 +118,7 @@ lauren/                      — framework package
 ├── _plugins/                — `LaurenPlugin` / `AppBuilder` plugin phase (`_builder.py`) and the shared `AppOptions` model (`_options.py`); public surface in `plugins.py`
 ├── _metadata.py             — typed metadata / state keys, merge policy, decorator composition, provenance checks (private)
 ├── _pagination/             — pagination: PaginationConfig resolution, paging plans ("pagination" source), cursor codec, Link URLs, Page rendering, OpenAPI contribution
-├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details
+├── _routing/                — radix-tree HTTP router; `_tree.py` = `Route` / `RouterModule`, `_compose.py` = effective path composition (`global_prefix`, module prefix) and conflict details, `_versions.py` = one index over all API version trees for refusals
 ├── _scheduling/             — hosted-service supervisor, scheduler, cron parser, clocks, ScheduleModule (private)
 ├── _signing.py              — the shared HMAC signer (key rotation, constant-time verify, namespaces): sessions, cursors, signed URLs
 ├── _schema/                 — native validation engine: type compiler, validator nodes, issues,
@@ -129,6 +129,7 @@ lauren/                      — framework package
 ├── _stream_shutdown.py      — `StreamShutdown` + the registry of open event streams (`app.close_connections()`)
 ├── _ws_shutdown.py          — `WsShutdown` + the open-connection registry (`app.close_websockets()`)
 ├── _socketio.py             — Engine.IO/Socket.IO adapter (private)
+├── _socketio_args.py        — validated `Json[...]` arguments of Socket.IO events (private)
 ├── _stores/                 — Store protocol, bounded MemoryStore/TTLMap, Lock, StoresModule (private)
 ├── _channels/               — real-time channels: hub, bounded outboxes, topic policies, presence, PubSub protocol + in-memory backend, ChannelsModule (private)
 ├── _cache/                  — Cache service, @cache_response / @idempotent runtime, CacheModule (private)
@@ -517,6 +518,8 @@ WebSockets and SSE are first-class peers of HTTP, not bolt-ons.
 - **Channels** (`lauren.channels`): topics shared by WebSocket and SSE clients,
   presence, policies, history. Delivery is at most once and `broadcast` never
   waits for a client (bounded `Outbox` per socket, bounded buffer per stream).
+  On a topic with `history=` a node delivers its own messages when they come back over
+  its subscription, never earlier: every subscriber gets the order of the history.
   A networked backend comes from an extension package or your own implementation
   of `PubSub` / `PresenceStore`, and passes `lauren.testing.channels_contract`.
 - **SSE = `EventStream`.** A handler returns
@@ -1154,7 +1157,7 @@ exit).
 - `lauren/stores.py` / `lauren/_stores/` — `Store` protocol, `MemoryStore` and
   its `TTLMap` engine, `PrefixedStore`, `Lock`, `StoresModule` (Phase 2 hook
   `install_stores`); session adapters in `lauren/_sessions/_adapters.py`;
-  contract suite in `lauren/testing/store_contract.py`.
+  contract suites in `lauren/testing/store_contract.py` and `sessions_contract.py`.
 - `lauren/cache.py` / `lauren/_cache/` — `Cache` (single-flight, tags,
   stale-while-revalidate), `CacheModule` (Phase 2d `install_cache`), the
   `@cache_response` / `@idempotent` policies and their interceptors, compiled

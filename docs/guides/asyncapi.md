@@ -92,6 +92,7 @@ first call.
 | the handler's return annotation, unless `reply="never"` | the operation's `reply`: a `<event>.reply` message whose payload is `ok: true` with `data` typed by the annotation (`null` for `-> None`, any for an unannotated handler or `WsReply`) **or** `ok: false` with the shared `WsError` component |
 | `@emits(TokenUsage, event="token_usage")` | a `send` operation and its message (`data` is the serialisation schema) |
 | `@on_message("*")`, `"__binary__"` | messages named `wildcard` / `binary` (base64 payload, `application/octet-stream`) |
+| `@on_socketio_event("chat")` with `Json[...]` arguments | a `receive` operation; the payload is the array `[{"const": "chat"}, <argument>, ...]` ([Socket.IO](socketio.md#validated-arguments)) |
 | guards decorated with `@openapi_security(...)` | operation `security`: class-level and global WebSocket guards protect every operation, a method-level guard only its own |
 | a protocol other than the JSON envelope | `text/plain` messages carrying the protocol's data schema |
 

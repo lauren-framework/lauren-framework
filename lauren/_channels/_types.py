@@ -14,6 +14,8 @@ from ..exceptions import BadRequestError, StartupError
 MAX_TOPIC_LENGTH = 512
 #: Topics starting with this belong to the framework.
 INTERNAL_PREFIX = "$"
+#: The header of a message that only marks a place in a topic's history. No client sees it.
+MARKER = "lauren-marker"
 #: Topics of one user / one connection: clients only reach their own (or through a policy).
 USER_PREFIX = "user:"
 CONNECTION_PREFIX = "conn:"
@@ -38,7 +40,7 @@ class ChannelMessage:
     an event's arguments, whose binary values are the ``attachments``). ``event`` is the name
     clients receive; ``None`` marks a raw frame sent without an envelope (what
     ``BroadcastGroup.broadcast`` publishes). ``origin_node`` is the publishing
-    node, which already delivered the message to its own members; ``exclude``
+    node, which delivers the message to its own members itself; ``exclude``
     lists the connection ids every node skips. ``id`` is assigned by the backend.
     """
 

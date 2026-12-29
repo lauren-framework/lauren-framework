@@ -52,7 +52,7 @@ from ._scheduling._clock import Clock, ManualClock, SystemClock
 from ._scheduling._context import JobContext, ServiceContext
 from ._scheduling._cron import CronExpression
 from ._scheduling._decorators import HostedServiceMeta, ScheduleMeta, cron, hosted_service, interval, run_once
-from ._scheduling._lock import InMemorySchedulerLock, SchedulerLock
+from ._scheduling._lock import InMemorySchedulerLock, SchedulerLock, StoreSchedulerLock
 from ._scheduling._module import ScheduleModule
 from ._scheduling._scheduler import JobInfo, JobRun, SchedulerRegistry
 from ._scheduling._supervisor import HostedServiceInfo
@@ -88,6 +88,7 @@ __all__ = [
     # locks
     "SchedulerLock",
     "InMemorySchedulerLock",
+    "StoreSchedulerLock",
     # clocks
     "Clock",
     "SystemClock",

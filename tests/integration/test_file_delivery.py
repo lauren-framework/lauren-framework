@@ -85,6 +85,28 @@ def _client(tmp_path: Path, **file_options: Any) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("name", "media_type"),
+    [
+        ("app.js.gz", "application/gzip"),
+        ("backup.tgz", "application/gzip"),
+        ("notes.txt.br", "application/x-brotli"),
+        ("backup.tar.xz", "application/x-xz"),
+        ("ICON.SVGZ", "image/svg+xml"),
+        ("app.css", "text/css"),
+        ("data.unknown-type", "application/octet-stream"),
+    ],
+)
+async def test_the_type_of_a_compressed_file_is_not_that_of_its_content(
+    tmp_path: Path, name: str, media_type: str
+) -> None:
+    (tmp_path / name).write_bytes(b"x")
+    response = await Response.file(tmp_path / name)
+    assert response.headers.get("content-type") == media_type
+    assert response.headers.get("content-encoding") is None
+    assert (await Response.file(tmp_path / name, media_type="a/b")).headers.get("content-type") == "a/b"
+
+
 def test_a_file_response_declares_its_length_validators_and_ranges(tmp_path: Path) -> None:
     response = _client(tmp_path).get("/f/data")
 
@@ -203,14 +225,11 @@ def test_inline_disposition_uses_the_same_serializer(tmp_path: Path) -> None:
     assert (response.header("content-disposition") or "").startswith('inline; filename="u.txt"; filename*=')
 
 
-def test_a_control_character_in_the_filename_is_rejected_when_building(tmp_path: Path) -> None:
-    (tmp_path / "x.txt").write_bytes(b"abc")
-
-    async def build() -> None:
-        await Response.file(tmp_path / "x.txt", filename="a\r\nSet-Cookie: x=1")
-
-    with pytest.raises(ValueError, match="control"):
-        asyncio.run(build())
+def test_a_line_break_in_the_filename_adds_no_header(tmp_path: Path) -> None:
+    response = _client(tmp_path).get("/f/name", params={"n": "a\r\nSet-Cookie: x=1"})
+    assert response.status_code == 200
+    assert response.header("content-disposition") == 'attachment; filename="a__Set-Cookie: x=1"'
+    assert response.header("set-cookie") is None
 
 
 # ---------------------------------------------------------------------------

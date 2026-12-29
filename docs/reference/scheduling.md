@@ -46,6 +46,8 @@ for the full story.
 
 ::: lauren.scheduling.InMemorySchedulerLock
 
+::: lauren.scheduling.StoreSchedulerLock
+
 ## Clocks
 
 ::: lauren.scheduling.Clock

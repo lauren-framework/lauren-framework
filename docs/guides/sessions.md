@@ -96,6 +96,7 @@ It also carries identity and lifecycle:
 | `session.id` | Opaque server-side id (`""` for the cookie store before first save). |
 | `session.is_new` | `True` when no valid session cookie was presented. |
 | `session.is_modified` | `True` after any mutation, regeneration, or invalidation. |
+| `session.mark_modified()` | Save the session, for a value you [changed in place](#pay-for-what-you-touch-persistence). |
 | `session.is_invalidated` | `True` after `invalidate()`. |
 | `session.regenerate_id()` | Issue a fresh id, keeping the data — see [Login / logout](#login-logout-and-session-fixation). |
 | `session.invalidate()` | Clear the session, delete the server row, expire the cookie. |
@@ -112,6 +113,24 @@ session costs no store write and emits no `Set-Cookie`:
 async def whoami(self, session: Session) -> dict:
     return {"user": session.get("user_id")}   # pure read → no Set-Cookie
 ```
+
+Changing a value **in place** does not count as a modification, so it is lost, whatever the store.
+Call `mark_modified()` to save it:
+
+<!-- docs-contract: fragment -->
+```python
+session["cart"].append(item)     # not saved on its own
+session.mark_modified()          # saved
+```
+
+When a request loses such a change, lauren logs a warning, once per name. It names the key, never the
+value. It notices changes in plain dicts, lists, tuples and sets, not in your own objects;
+`mark_modified()` saves those too. Assigning the value again (`session["cart"] = session["cart"]`) also works.
+
+`mark_modified()` does nothing after `invalidate()`. On a new, empty session, a server-side store
+saves it and the visitor gets a cookie; the cookie store sends none until there is data.
+
+With `rolling=True` every request saves the session, so nothing is lost.
 
 ---
 
@@ -136,9 +155,30 @@ The default: process-local and **bounded**. Sessions expire after `max_age`
 (checked on load and swept proactively, so a session written once and never
 revisited — an anonymous visitor, a bot — does not linger), and at most
 `max_entries` (default 100 000) are kept, least recently used dropped first.
-`InMemorySessionStore(max_entries=..., sweep_interval=60.0, clock=None)`; the
+`InMemorySessionStore(max_entries=..., sweep_interval=60.0, clock=None, strict=False)`; the
 `clock` exists for tests. Fine for development and single-worker deployments —
 **not** for multi-worker production (each worker has its own map).
+
+It keeps your objects as they are. Every other store **serializes** the session, so some code works
+only until you change the store. With `strict=True` the in-memory store serializes too, and you
+notice in development and tests:
+
+| Value in the session | Default | `strict=True`, a shared store or the cookie store |
+|---|---|---|
+| `date`, `set`, `bytes`, your own object | Kept | `TypeError` that names the place, so a `500` |
+| Dict with keys of different types, such as `1` and `"a"` | Kept | `TypeError` that names the place, so a `500` |
+| `(1, 2)` | A tuple | A list |
+| `{1: "a"}` | Key `1` | Key `"1"` |
+| Order of dict keys | Kept | Sorted |
+
+```python
+from lauren import InMemorySessionStore, SessionConfig
+
+sessions = SessionConfig(secret="…", store=InMemorySessionStore(strict=True))
+```
+
+The table is for the default JSON serializer. With a `serializer` of your own in the
+`SessionConfig`, `strict=True` uses that one.
 
 ### `SignedCookieSessionStore`
 
@@ -203,13 +243,16 @@ class RedisSessionStore:
     requires_secret: ClassVar[bool] = True
     client_side: ClassVar[bool] = False
 
-    def __init__(self, url: str = "redis://localhost:6379") -> None:
+    def __init__(self, url: str = "redis://localhost:6379/0", max_connections: int = 50) -> None:
         self._url = url
+        self._max_connections = max_connections
         self._r: redis.Redis | None = None
 
     @post_construct
     async def connect(self) -> None:          # runs at app.startup()
-        self._r = redis.from_url(self._url)
+        # Under load, commands wait for a free connection. The default pool raises instead.
+        pool = redis.BlockingConnectionPool.from_url(self._url, max_connections=self._max_connections)
+        self._r = redis.Redis.from_pool(pool)
         await self._r.ping()
 
     @pre_destruct
@@ -222,10 +265,13 @@ class RedisSessionStore:
 
     async def load(self, session_id: str) -> dict[str, Any] | None:
         raw = await self._r.get(f"sess:{session_id}")
-        return json.loads(raw) if raw else None
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None                       # any error means "not reachable": a 503 every time
 
     async def save(self, session_id: str, data: dict[str, Any], *, max_age: int | None) -> None:
-        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age)
+        await self._r.set(f"sess:{session_id}", json.dumps(data), ex=max_age or None)
 
     async def delete(self, session_id: str) -> None:
         await self._r.delete(f"sess:{session_id}")
@@ -234,6 +280,12 @@ class RedisSessionStore:
 app = LaurenFactory.create(AppModule, sessions=SessionConfig(secret=SECRET, store=RedisSessionStore()))
 ```
 
+The pool matters: since redis-py 8, the one `redis.from_url` creates raises
+`MaxConnectionsError` when 100 commands already run, and those requests get a `500`.
+`BlockingConnectionPool` waits up to 20 seconds for a free connection (`timeout=`).
+
+Write a store of your own? [Test it](#testing-a-store-of-your-own) with lauren's contract suite.
+
 The same rule applies to `revocation_store=`. Each object's hooks run once, even
 if you also register it elsewhere. (A plain `use_value(provide=..., value=...)`
 registration still never runs hooks.)
@@ -241,6 +293,45 @@ registration still never runs hooks.)
 Because the store is registered as a global provider, any service can inject
 `store: SessionStore` directly — for example an admin endpoint that revokes a
 user's session.
+
+### When a store fails
+
+While the session store or the revocation store cannot be reached, nobody knows whether a cookie is still
+valid. lauren then logs nobody in and nobody out:
+
+| Situation | The client gets |
+|---|---|
+| The route does not use the session | The normal response; the cookie stays |
+| A handler declares `session: Session`, or a guard or middleware reads `request.state.session` | `503` (`session_unavailable`); a handler that declares it does not run |
+| A changed session cannot be saved | `503`, although the handler has run |
+| `rolling=True` cannot renew the lifetime of an unchanged session | The normal response, without a new cookie |
+| A logout (`invalidate()`, `clear()`) cannot end the session | `503`; the cookie stays, so the client can try again |
+| `session.regenerate_id()` cannot save the new session or end the old one | `503`; the cookie stays |
+
+Every use of such a session raises `SessionUnavailableError`, also `bool(session)`, `"key" in session` and
+`session.is_new`. Only `repr(session)` works. The cause is in the log, at most once a minute for each kind of failure,
+and never in the response. The session is loaded for every request that has a cookie, so a store that hangs
+delays all of these until its client gives up: set a short timeout there.
+
+A global middleware that reads the session, for example to log the user, turns every route into a `503` for
+visitors with a cookie. Let it catch `SessionUnavailableError` and log "unknown" instead. The same goes for an exception
+handler that reads the session: an error in a handler is a `500`. Never treat such a visitor as logged out.
+
+If a route with `@idempotent` changes the session and that cannot be saved, the client gets a `503`, but the handler's
+response is stored. A retry with the same key gets that response, and the change to the session is missing. A retried
+logout does end the session.
+
+A `503` does not say whether the store carried out the last step: a connection can break after it. So data may have been
+saved, and after a failed logout or `regenerate_id()` the old session may have ended. The visitor then has to log in
+again. The reverse does not happen: a logout that was answered normally is done, and no later request brings the
+session back. With a store of your own, this has the limits described
+[below](#a-logout-while-other-requests-are-running).
+
+A stored session that the serializer cannot decode counts as an invalid cookie: the visitor gets a new session
+and has to log in again. If your serializer needs a service, for example for a key, let its connection
+and timeout errors through, or raise your own error `from` them. They then give a `503`. Any other error, such as
+"too many requests" from a key service, counts as undecodable unless you raise `SessionUnavailableError` for it. In a
+session store of your own, return `None` from `load` for data you cannot decode: any error it raises is a `503`.
 
 ---
 
@@ -276,6 +367,9 @@ async def logout(self, session: Session) -> dict:
     keeps working. Use `invalidate()` to log somebody out. With a `revocation_store`,
     `clear()` refuses the copy too.
 
+If the logout route is `@idempotent`, a retry deletes the cookie too, see
+[Sessions and retries](caching.md#sessions-and-retries).
+
 ### A logout while other requests are running
 
 A session that has ended stays ended, also when a slower request of the same browser loaded it before the logout and
@@ -285,7 +379,8 @@ session, such as a flash message, moves to a new id. A login is never dropped: i
 meanwhile, it gets one of its own.
 
 This holds for `InMemorySessionStore`, for every [`Store`](#any-store), and for the cookie store with a
-[`revocation_store`](#revocation). They remember for a day that a session has ended. With a `SessionStore` you wrote
+[`revocation_store`](#revocation). They keep a small note that a session has ended, for a day longer than a session
+lasts, and lauren looks for it when it loads a session and after it saved one. With a `SessionStore` you wrote
 yourself, lauren can only call `load()` once more before it saves. That covers a logout that is over by then, not one
 that happens between the two calls. Put a `Store` behind `StoreSessionStore` if you need the guarantee.
 
@@ -372,10 +467,15 @@ The default `InMemoryRevocationStore` is dev/single-worker: TTL-pruned and
 bounded by `max_entries` (default 100 000). An entry evicted to make room is no
 longer enforced — size `max_entries` above the revocations you expect within
 one `max_age`; a warning is logged the first time a live entry is evicted. For
-multi-worker production implement the `RevocationStore` Protocol over Redis (a
-shared blocklist is the whole point). Revocation requires a finite `max_age` (or
+multi-worker production pass a shared [`Store`](#any-store) as `revocation_store=`, or implement
+the `RevocationStore` Protocol and [test it](#testing-a-store-of-your-own). Revocation requires a finite `max_age` (or
 `idle_timeout`) so entries can self-prune — `SessionConfigError` at startup
 otherwise.
+
+**Several workers need synchronised clocks** (NTP or chrony, which most servers run already). The cutoff is
+the time of the worker that calls `revoke_user()`, and a session carries the time of the worker that started
+it. If that worker's clock was 5 seconds ahead, a session it started less than 5 seconds before the call counts
+as newer and stays valid. The end of a cookie's lifetime is compared in the same way.
 
 !!! note "Cost"
     Revocation trades a little of the cookie store's statelessness for true
@@ -480,6 +580,50 @@ storing `Set-Cookie` (opt in with `persist_cookies=True`). See the
 
 ---
 
+### Testing a store of your own
+
+`run_session_store_contract` checks what lauren expects from a `SessionStore`. The built-in
+stores and the Redis recipe above pass the same checks:
+
+<!-- docs-contract: fragment -->
+```python
+import asyncio
+
+import pytest
+
+from lauren.testing.sessions_contract import SESSION_STORE_CONTRACT_CHECKS, run_session_store_contract
+
+
+@pytest.mark.parametrize("check", SESSION_STORE_CONTRACT_CHECKS)
+async def test_my_session_store(check: str) -> None:
+    store = RedisSessionStore("redis://localhost:6379/0")
+    await store.connect()
+    try:
+        await run_session_store_contract(lambda: store, advance=asyncio.sleep, checks=[check])
+    finally:
+        await store.close()
+```
+
+| Check | What the store must do |
+|---|---|
+| `protocol`, `new_id` | Have the attributes and methods. Return a new id every time, with at least 120 random bits |
+| `round_trip`, `independent` | Return what was saved, `None` for an unknown id and `{}` for an empty session. Replace the whole session on `save()` |
+| `types` | Return JSON values with their types: `None`, booleans, integers of up to 64 bits, finite floats, strings, lists, and dicts with any string as key |
+| `copies` | Keep its data when the caller changes a saved or loaded dict, nested values too |
+| `deletion` | Delete only the named session. Do nothing for an unknown id |
+| `max_age`, `expiry` | Forget a session after `max_age` seconds. `0` and `None` mean no limit. Every `save()` sets the limit anew; `load()` does not |
+| `concurrency` | Keep sessions apart, and each one whole, with 1000 at the same time (`concurrency=` changes the number) |
+
+- `advance` moves the store's clock. Pass `asyncio.sleep` for a real one, or the method of a fake
+  clock. Without it, `expiry` is skipped.
+- Tuples, sets, other objects, larger integers and NUL characters are not covered: some stores keep
+  them, others change or refuse them.
+- The suite deletes the sessions it saves, so the store need not be empty.
+- For a `client_side` store, only `protocol` and `new_id` run.
+
+`run_revocation_store_contract` does the same for a `RevocationStore`. For a key-value `Store`, use the
+[`Store` suite](caching.md#testing) instead; the adapters for sessions and revocation are lauren's.
+
 ## Comparison with FastAPI / Starlette sessions
 
 | | Lauren | Starlette `SessionMiddleware` |
@@ -509,5 +653,5 @@ the session and populates `request.state.user`.
 - **A bundled Redis backend** — Lauren core has no third-party runtime deps; the
   Redis store above is a recipe, and any Redis implementation of the
   [`Store`](caching.md) protocol works as a session store too.
-- **WebSocket session writes** — a gateway may read the session off the upgrade
-  cookie, but there is no response frame to attach a `Set-Cookie` to.
+- **Sessions in WebSocket gateways** — sessions are loaded and saved for HTTP requests only, and a
+  WebSocket has no response to attach a `Set-Cookie` to. A gateway cannot inject `Session`.

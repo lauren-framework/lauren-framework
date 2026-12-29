@@ -85,7 +85,8 @@ every stdlib model. In 1.x the default is `"warn"` (see
 markers or `@validation_config`, like `CreateUser` above, is enforced in every
 mode because it was written for the engine. Typed `Form[T]` bindings are also
 always enforced, regardless of `stdlib_models`; see
-[Forms and File Uploads](file-uploads.md).
+[Forms and File Uploads](file-uploads.md). So are `Json[...]` arguments of
+[Socket.IO events](socketio.md#validated-arguments).
 
 ## Supported types and coercion
 
@@ -128,7 +129,8 @@ Construction semantics:
 * An instance of the target dataclass or `NamedTuple` is accepted as it is.
 * `TypedDict` values are new dicts holding only the declared keys;
   `Required` / `NotRequired` / `total=False` are honoured.
-* Recursive types (`children: list[Node]`) work.
+* Recursive types (`children: list[Node]`) work, also when a class of a
+  `Discriminated` union refers to the union.
 * A field type the engine does not know (an arbitrary class) is reported at
   startup: in `"enforce"` mode as `UnresolvableParameterError`, otherwise as a
   warning, and that parameter keeps the pre-engine behaviour.

@@ -6,6 +6,11 @@ Data path of a broadcast::
                  ├─ local streams ──► one bounded buffer per SSE subscriber
                  └─ PubSub.publish ─► every other node's hub ──► the same fan-out there
 
+On a topic with history the local fan-out waits for the backend too: this node's own
+messages come back over its subscription, between those of the other nodes, so that every
+subscriber gets the order of the history. A client resumes after the last id it saw; a
+message that came later than its successor would be skipped by that.
+
 The hub holds one backend subscription and widens it while a topic has at least
 one local member or stream. State changes run in their own tracked tasks
 (:meth:`Channels._atomic`), so a cancelled handler never leaves a half-done join.
@@ -15,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import itertools
 import json
 import logging
 import random
@@ -52,6 +58,8 @@ from ._types import (
     EVENT_GAP,
     EVENT_LAGGED,
     EVENT_PRESENCE_DIFF,
+    INTERNAL_PREFIX,
+    MARKER,
     USER_PREFIX,
     ChannelMessage,
     GlobTable,
@@ -69,6 +77,21 @@ T = TypeVar("T")
 #: Seconds disconnect and shutdown wait for the backend before moving on.
 _CLEANUP_TIMEOUT = 5.0
 _BACKOFF_FIRST, _BACKOFF_MAX = 0.1, 30.0
+#: How long a broadcast on a topic with history waits for its message to come back over the
+#: subscription, and for the answer of the backend when the message came back first.
+_ECHO_TIMEOUT = 5.0
+#: A subscription that delivers nothing at all for so long after an own message is replaced.
+_SILENCE_TIMEOUT = 30.0
+#: What broadcasts leave behind whose caller was cancelled: how long the backend may still take for
+#: the message, and how many of them there may be.
+_CANCELLED_TIMEOUT = 5.0
+_MAX_CANCELLED = 1_000
+#: How many own messages that were delivered before they came back are remembered.
+_MAX_AHEAD = 10_000
+#: The header by which a node finds the broadcast that an own message belongs to.
+_ECHO = "lauren-echo"
+#: The header of a message whose place in the history is unknown here: no client resumes after it.
+_UNPLACED = "lauren-unplaced"
 #: Joins the per-topic positions of a multi-topic stream id (never part of a backend id).
 _POSITION_SEPARATOR = ","
 #: Longest ``Last-Event-ID`` worth looking at.
@@ -90,9 +113,48 @@ class _Topic:
 
     def __init__(self) -> None:
         self.members: dict[str, Connection] = {}
-        self.streams: set[_Stream] = set()
+        self.streams: set[Any] = set()  # ``_Stream``, or a listener of the framework
         #: Members that lost their connection and may come back, by its id.
         self.away: dict[str, Connection] = {}
+
+
+class _Echo:
+    """An own message on a topic with history whose broadcast has not delivered it yet."""
+
+    __slots__ = ("topic", "task", "over", "delivered", "sending", "_timer")
+
+    def __init__(self, topic: str) -> None:
+        self.topic = topic
+        #: The broadcast.
+        self.task: asyncio.Task[int] | None = None
+        #: Resolved when it came back, or when there is no use in waiting for it.
+        self.over: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        #: How many subscribers got it when it came back.
+        self.delivered: int | None = None
+        #: The backend has not answered yet.
+        self.sending = True
+        self._timer: asyncio.TimerHandle | None = None
+
+    def stop(self) -> None:
+        if not self.over.done():
+            self.over.set_result(None)
+
+    def limit(self, seconds: float) -> None:
+        """Wait only so long for the answer of the backend from now on."""
+        if self.sending and self._timer is None:
+            self._timer = asyncio.get_running_loop().call_later(seconds, self.hurry)
+
+    def sent(self) -> None:
+        self.sending = False
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def hurry(self) -> None:
+        """Do not wait any longer."""
+        if self.sending and self.task is not None:
+            self.task.cancel()
+        else:
+            self.stop()
 
 
 class _Events:
@@ -242,8 +304,10 @@ class Channels:
 
     Delivery is at most once and never waits for a client: every subscriber has
     a bounded buffer. Messages that one task broadcasts to a topic one after
-    another arrive in that order; order across publishers is not defined, nor is
-    order between broadcasts and frames sent directly with ``ws.send_*``.
+    another arrive in that order. On a topic with ``history=`` every subscriber of
+    every node gets all messages in one order, that of the history. Order across
+    publishers is not defined on other topics, nor is order between broadcasts
+    and frames sent directly with ``ws.send_*``.
     """
 
     def __init__(
@@ -267,12 +331,27 @@ class Channels:
         #: Topics the current backend subscription covers.
         self._interest: set[str] = set()
         self._subscription: Subscription | None = None
+        #: Own messages on topics with history that are being published.
+        self._echoes: dict[str, _Echo] = {}
+        self._echo_ids = itertools.count(1)
+        #: Those of them whose caller was cancelled, oldest first.
+        self._cancelled: dict[_Echo, None] = {}
+        #: Own messages that were delivered before they came back, oldest first.
+        self._ahead: dict[str, None] = {}
+        #: Whether own messages come back over this subscription; ``None``: not known yet.
+        self._returns_own: bool | None = None
+        #: How many messages came over the subscriptions, to notice one that is silent.
+        self._received = 0
+        self._silence: asyncio.TimerHandle | None = None
+        self._late = False
         self._topic_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._loops: list[asyncio.Task[None]] = []
         self._started = False
         self._draining = False
         self._closed = False
+        #: Set when Socket.IO clients may move between workers (``lauren._socketio_handover``).
+        self._handover: Any = None
         self.presence = Presence(
             self,
             presence,
@@ -417,7 +496,11 @@ class Channels:
 
     def local_topics(self) -> list[str]:
         """The topics with a member or stream on this node."""
-        return [topic for topic, entry in self._topics.items() if entry.members or entry.streams]
+        return [
+            topic
+            for topic, entry in self._topics.items()
+            if (entry.members or entry.streams) and not topic.startswith(INTERNAL_PREFIX)
+        ]
 
     def local_members(self, topic: str) -> list[WebSocket]:
         """The WebSockets on ``topic`` connected to this node (see ``presence.list`` for all nodes)."""
@@ -590,10 +673,37 @@ class Channels:
             if topic not in self._topics:
                 self._spawn(self._release(topic))
 
+    def _listen(self, topic: str, handover: Any) -> None:
+        """Pass what nodes publish on ``topic`` to ``handover.offer``, once the interest is in sync."""
+        self._handover = handover
+        self._topics.setdefault(topic, _Topic()).streams.add(handover)
+
+    def _unlisten(self, topic: str, handover: Any) -> None:
+        entry = self._topics.get(topic)
+        if entry is not None:
+            entry.streams.discard(handover)
+            self._drop_if_empty(topic, entry)
+            if not self._closed:
+                self._spawn(self._release(topic))
+
+    async def _hold(self, ws: Any, topics: list[str], parked: list[Any]) -> _ParkedConnection:
+        """Subscribe to the topics of a client that comes from another node, as if it were away here.
+
+        The result is in ``parked`` before anything is awaited, for the caller to drop.
+        """
+        rooms = _ParkedConnection(self, Connection(ws, None), tuple(topics))  # type: ignore[arg-type]
+        parked.append(rooms)
+        for topic in topics:
+            self._topics.setdefault(topic, _Topic()).away[rooms.connection.id] = rooms.connection
+        for topic in topics:
+            await self._sync_interest(topic)
+        return rooms
+
     def _forget_away(self, parked: _ParkedConnection) -> None:
         for topic in parked.topics:
             entry = self._topics.get(topic)
-            if entry is not None and entry.away.pop(parked.connection.id, None) is not None:
+            if entry is not None and entry.away.get(parked.connection.id) is parked.connection:
+                del entry.away[parked.connection.id]
                 self._drop_if_empty(topic, entry)
                 if topic not in self._topics and not self._closed:
                     self._spawn(self._release(topic))
@@ -615,6 +725,7 @@ class Channels:
                     self._interest.add(topic)
             elif topic not in self._topics and topic in self._interest:
                 self._interest.discard(topic)
+                self._stop_waiting(topic)
                 await subscription.remove(topic)
 
     async def _release(self, topic: str) -> None:
@@ -669,16 +780,138 @@ class Channels:
     async def _publish(self, message: ChannelMessage, *, retain: bool = True) -> int:
         self._check_open()
         history = self._history.match(message.topic) if retain and self._history else None
+        sent = None
+        if self._handover is not None:
+            message, sent = self._handover.sending(message)
         if history is not None:
-            # The id must be known before local subscribers see the message.
-            message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
-            delivered = self._deliver(replace(message, id=message_id))
+            # To the end even when the caller is cancelled: other nodes may have the message.
+            echo = _Echo(message.topic)
+            task = echo.task = self._spawn(self._publish_retained(message, history, echo))
+            if sent is not None:
+                task.add_done_callback(lambda _: sent.set_result(None))
+            try:
+                delivered = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                self._leave_behind(echo, task)
+                raise
         else:
-            delivered = self._deliver(message)
-            await self._pubsub.publish(message)
+            try:
+                delivered = self._deliver(message)
+                await self._pubsub.publish(message)
+            finally:
+                if sent is not None:
+                    sent.set_result(None)
         # Let the writers run: a burst of broadcasts must not fill buffers by itself.
         await asyncio.sleep(0)
         return delivered
+
+    async def _publish_retained(self, message: ChannelMessage, history: HistoryConfig, echo: _Echo) -> int:
+        """Publish on a topic with history and wait until the message came back in its place."""
+        key = str(next(self._echo_ids))
+        self._echoes[key] = echo
+        subscription, received = self._subscription, self._received
+        if (
+            self._closed
+            or subscription is None
+            or message.topic not in self._interest
+            or self._returns_own is False
+        ):
+            echo.stop()
+        try:
+            message = replace(message, headers={**message.headers, _ECHO: key})
+            try:
+                message_id = await self._pubsub.publish_retained(message, history)  # type: ignore[attr-defined]
+            except (Exception, asyncio.CancelledError):
+                if echo.delivered is not None:  # published, and only the answer is missing
+                    return echo.delivered
+                raise
+            finally:
+                echo.sent()
+            if not echo.over.done():
+                await asyncio.wait({echo.over}, timeout=_ECHO_TIMEOUT)
+            if not echo.over.done():
+                self._missing(message.topic, subscription, received)
+        finally:
+            del self._echoes[key]
+        if echo.delivered is not None:
+            return echo.delivered
+        if self._started:  # messages of other nodes may be missing before it
+            message = replace(message, headers={**message.headers, _UNPLACED: "1"})
+        if message.topic in self._topics:
+            self._ahead[key] = None
+            if len(self._ahead) > _MAX_AHEAD:
+                del self._ahead[next(iter(self._ahead))]
+        return self._deliver(replace(message, id=message_id))
+
+    def _leave_behind(self, echo: _Echo, task: asyncio.Task[int]) -> None:
+        """Nobody waits for this broadcast any more: finish it, but within limits."""
+        if task.done():
+            return
+        self._cancelled[echo] = None
+        task.add_done_callback(lambda _: self._cancelled.pop(echo, None))
+        echo.limit(_CANCELLED_TIMEOUT)
+        if len(self._cancelled) > _MAX_CANCELLED:
+            oldest = next(iter(self._cancelled))
+            del self._cancelled[oldest]
+            oldest.hurry()
+
+    def _receive(self, message: ChannelMessage) -> None:
+        """Deliver what came over the subscription, except own messages that were delivered already."""
+        self._received += 1
+        if message.origin_node != self.node_id:
+            self._deliver(message)
+            return
+        key = message.headers.get(_ECHO)
+        if key is None:
+            return
+        self._returns_own = True
+        echo = self._echoes.get(key)
+        if echo is None:
+            if key in self._ahead:
+                del self._ahead[key]
+            else:  # its broadcast failed or was cancelled, but the message was published
+                self._deliver(message)
+        elif echo.delivered is None:
+            echo.delivered = self._deliver(message)
+            self._late = False
+            echo.stop()
+            echo.limit(_ECHO_TIMEOUT)
+
+    def _missing(self, topic: str, subscription: Subscription | None, received: int) -> None:
+        """An own message did not come back in time: it is late, or the subscription is dead."""
+        if not self._late:
+            self._late = True
+            logger.warning(
+                "channels: a message on %r did not come back from the pub/sub backend within %.1fs; "
+                "subscriptions must return the node's own messages with their headers",
+                topic,
+                _ECHO_TIMEOUT,
+            )
+        if self._returns_own is None:
+            self._returns_own = False  # probably it never does: do not wait again until one comes
+        elif self._returns_own and self._silence is None and received == self._received:
+            self._silence = asyncio.get_running_loop().call_later(
+                _SILENCE_TIMEOUT - _ECHO_TIMEOUT, self._replace, subscription, received
+            )
+
+    def _replace(self, subscription: Subscription | None, received: int) -> None:
+        """Close a subscription if it is still silent: :meth:`_dispatch` opens the next one."""
+        self._silence = None
+        if self._closed or subscription is None or subscription is not self._subscription:
+            return
+        if received != self._received:
+            return
+        logger.warning("channels: the pub/sub subscription is silent, subscribing again")
+        self._subscription = None
+        self._returns_own = None  # once is enough if own messages do not come back
+        self._stop_waiting()
+        self._spawn(subscription.aclose())
+
+    def _stop_waiting(self, topic: str | None = None) -> None:
+        """Own messages (on ``topic``) no longer come back: their broadcasts deliver them."""
+        for echo in self._echoes.values():
+            if topic in (None, echo.topic):
+                echo.stop()
 
     async def _publish_raw(
         self, topic: str, data: bytes, format: PayloadFormat, exclude: AnyWebSocket | None
@@ -743,6 +976,8 @@ class Channels:
 
     def _deliver(self, message: ChannelMessage) -> int:
         """Queue ``message`` for this node's subscribers; never waits for any of them."""
+        if message.headers and MARKER in message.headers:
+            return 0
         entry = self._topics.get(message.topic)
         if entry is None:
             return 0
@@ -754,7 +989,10 @@ class Channels:
             protocol = connection.ws._protocol
             key = id(protocol)
             if key not in frames:
-                frames[key] = self._message_frame(protocol, message)
+                frame = self._message_frame(protocol, message)
+                if self._handover is not None:
+                    frame = self._handover.keyed(protocol, frame, message)
+                frames[key] = frame
             frame = frames[key]
             if frame is None:
                 continue
@@ -769,7 +1007,10 @@ class Channels:
                     continue
                 protocol = connection.ws._protocol
                 if id(protocol) not in frames:
-                    frames[id(protocol)] = self._message_frame(protocol, message)
+                    frame = self._message_frame(protocol, message)
+                    if self._handover is not None:
+                        frame = self._handover.keyed(protocol, frame, message)
+                    frames[id(protocol)] = frame
                 connection.ws._recovery.keep(frames[id(protocol)])
         for stream in tuple(entry.streams):
             stream.offer(message)
@@ -870,13 +1111,14 @@ class Channels:
                 found.append(topic)
             else:
                 positions[topic] = position
-                found.extend(message for message in replay.messages if _is_text(message))
+                found.extend(m for m in replay.messages if _is_text(m) and MARKER not in m.headers)
         return found
 
     def _event(self, message: ChannelMessage, positions: dict[str, str]) -> ServerSentEvent:
         event_id: str | None = None
         if message.id is not None and message.topic in positions:
-            if message.event != EVENT_PRESENCE_DIFF:  # not retained: no position to resume from
+            # A presence diff is not retained: no position to resume from.
+            if message.event != EVENT_PRESENCE_DIFF and _UNPLACED not in message.headers:
                 positions[message.topic] = message.id
             event_id = _POSITION_SEPARATOR.join(positions.values()) or None
         text = message.data.decode("utf-8")
@@ -953,14 +1195,15 @@ class Channels:
                 if subscription is None:
                     subscription = await self._subscribe()
                     logger.info("channels: resubscribed to the pub/sub backend")
+                    self._report_gaps()
                 async for message in subscription:
                     delay = _BACKOFF_FIRST
-                    if message.origin_node != self.node_id:
-                        self._deliver(message)
+                    self._receive(message)
                 error: Exception | None = None
             except Exception as exc:
                 error = exc
             lost, subscription, self._subscription = subscription or self._subscription, None, None
+            self._stop_waiting()
             pause = delay * random.uniform(0.5, 1.0)
             logger.warning("channels: pub/sub subscription lost, reconnecting in %.1fs: %r", pause, error)
             if lost is not None:
@@ -970,6 +1213,14 @@ class Channels:
                     logger.debug("channels: closing the lost subscription failed: %r", exc)
             await asyncio.sleep(pause)
             delay = min(delay * 2, _BACKOFF_MAX)
+
+    def _report_gaps(self) -> None:
+        """Tell the streams that can be resumed that messages of other nodes may be missing."""
+        for topic, entry in self._topics.items():
+            if entry.streams and self._history.match(topic) and not topic.startswith(INTERNAL_PREFIX):
+                gap = ChannelMessage(topic=topic, event=EVENT_GAP, data=self._encode({"topic": topic}))
+                for stream in tuple(entry.streams):
+                    stream.offer(gap)
 
     def _end_streams(self, *, everything: bool = False) -> None:
         """Start of shutdown: end SSE responses so that draining does not wait for them.
@@ -991,9 +1242,12 @@ class Channels:
         if connections:
             await self._settle(self._disconnect_all(connections))
         self._closed = True
+        if self._silence is not None:
+            self._silence.cancel()
         for loop_task in self._loops:
             loop_task.cancel()
         await asyncio.gather(*self._loops, return_exceptions=True)
+        self._stop_waiting()
         if self._tasks:
             _, unfinished = await asyncio.wait(set(self._tasks), timeout=_CLEANUP_TIMEOUT)
             for task in unfinished:

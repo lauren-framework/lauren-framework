@@ -10,8 +10,10 @@ import typing
 from pathlib import Path
 from typing import Annotated, Any
 
-import pydantic
 import pytest
+
+pytest.importorskip("pydantic")
+import pydantic
 
 import lauren._typing.forwardref as forwardref
 from lauren import (

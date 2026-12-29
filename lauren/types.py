@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import enum
+import functools
 import json as jsonlib
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
@@ -28,13 +30,13 @@ from typing import (
     overload,
     runtime_checkable,
 )
-from urllib.parse import parse_qsl, quote
+from urllib.parse import quote, unquote_plus
 
 from ._disconnect import TRUNCATED_BODY_MESSAGE, Shield, ensure_watcher, peek_disconnect
 from ._config._secret import REDACTED, is_secret
 from ._forms._config import MultipartConfig
 from ._forms._upload import _UploadStorage
-from ._http._disposition import content_disposition
+from ._http._disposition import clean_filename, content_disposition
 from ._http._fields import COMMON_MEDIA_TYPES, COMMON_NAMES, check_cookie, check_field
 from ._http._early_hints import Link, check_links
 from ._http._validators import (
@@ -48,8 +50,25 @@ from ._http._validators import (
 )
 from ._metadata import _UNSET, MetadataKey, MetadataSetKey, StateKey, read_metadata
 from ._sse_wire import event_line, id_line, json_line, value_lines
-from ._urls._url import DEFAULT_PORTS, PATH_SAFE, URL, UrlAccess, compose_origin, join_root, parse_authority
-from .exceptions import MissingStateError, RequestBodyTooLarge, StateTypeError
+from ._urls._url import (
+    DEFAULT_PORTS,
+    PATH_SAFE,
+    URL,
+    UrlAccess,
+    compose_origin,
+    encode_non_ascii,
+    join_root,
+    parse_authority,
+    query_text,
+)
+from .exceptions import (
+    BadRequestError,
+    ExtractorError,
+    HTTPError,
+    MissingStateError,
+    RequestBodyTooLarge,
+    StateTypeError,
+)
 
 T = TypeVar("T")
 
@@ -153,10 +172,12 @@ class Headers(Mapping[str, str]):
         return any(k == key for k, _ in self._items)
 
     def get(self, key: str, default: Any = None) -> Any:
-        try:
-            return self[key]
-        except KeyError:
-            return default
+        # Not through ``self[key]``: most lookups miss, and raising costs more than looking.
+        key = key.lower()
+        for k, v in self._items:
+            if k == key:
+                return v
+        return default
 
     def getall(self, key: str) -> list[str]:
         key = key.lower()
@@ -551,6 +572,29 @@ class Preconditions:
         return response
 
 
+_EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
+
+
+def _parse_query(raw: bytes) -> dict[str, list[str]]:
+    """The values of each key, in order: what ``parse_qsl(..., keep_blank_values=True)`` finds."""
+    parsed: dict[str, list[str]] = {}
+    if not raw:
+        return parsed
+    text = raw.decode("latin-1")
+    quoted = "%" in text or "+" in text
+    for pair in text.split("&"):
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        if quoted:
+            key, value = unquote_plus(key), unquote_plus(value)
+        if key in parsed:
+            parsed[key].append(value)
+        else:
+            parsed[key] = [value]
+    return parsed
+
+
 class Request(UrlAccess):
     """Incoming HTTP request.
 
@@ -571,9 +615,28 @@ class Request(UrlAccess):
     persist. Copy anything you need to keep.
     """
 
-    # Client-disconnect state (F32). Class-level defaults: ``reset()`` clears the
-    # instance ``__dict__``, so an unset attribute reads as "no" and neither
-    # ``__init__`` nor ``reset`` pays a store for a request that never needs them.
+    # Class-level defaults: ``reset()`` clears the instance ``__dict__``, so an attribute
+    # that nobody set reads as its default, and neither ``__init__`` nor ``reset`` pays a
+    # store for it.
+
+    #: ``{name}`` labels of a host-routed request (``HostParam``), set by the router.
+    _host_params: Mapping[str, str] = _EMPTY_HOST_PARAMS
+    #: Parsed on first use, like the cookies.
+    _query_params: dict[str, list[str]] | None = None
+    _cookies: dict[str, str] | None = None
+    _body: bytes | None = None
+    _body_consumed: bool = False
+    #: Made on first use (see ``state``).
+    _state: State | None = None
+    # Route metadata injected by the dispatcher.
+    _matched_route: Any | None = None
+    _handler_class: type | None = None
+    _handler_func: Callable[..., Any] | None = None
+    _route_template: str | None = None
+    #: A trusted proxy's ``host[:port]`` (``None``: the ``Host`` header).
+    _authority_value: str | None = None
+
+    # Client-disconnect state (F32).
     _disconnected: bool = False
     #: The version chosen from a header, query parameter, ... (set by version routing).
     _api_version: str | None = None
@@ -610,31 +673,17 @@ class Request(UrlAccess):
         self._raw_query_string = raw_query_string
         self._headers = headers or Headers()
         self._path_params: dict[str, str] = dict(path_params or {})
-        # ``{name}`` labels of a host-routed request (``HostParam``); set by
-        # the router, shared empty mapping otherwise.
-        self._host_params: Mapping[str, str] = _EMPTY_HOST_PARAMS
-        self._query_params: dict[str, list[str]] | None = None
         self._client = client or ClientInfo(None, None)
         self._server = server or ServerInfo(None, None)
         self._receive = receive or _empty_receive
-        self._body: bytes | None = None
-        self._body_consumed = False
-        self._state = State()
         self._app_state = app_state or AppState()
         self._max_body_size = max_body_size
-        # Route metadata injected by runtime:
-        self._matched_route: Any | None = None
-        self._handler_class: type | None = None
-        self._handler_func: Callable[..., Any] | None = None
-        self._route_template: str | None = None
-        # Cookies cache
-        self._cookies: dict[str, str] | None = None
-        # URL model: ASGI scheme, public root path, a trusted proxy's
-        # ``host[:port]`` (``None``: the Host header) and the app's UrlBuilder.
+        # URL model: ASGI scheme, public root path and the app's UrlBuilder.
         self._scheme = scheme
         self._root_path = root_path
-        self._authority_value = authority
         self._urls = urls
+        if authority is not None:
+            self._authority_value = authority
         # ASGI ``scope["extensions"]``: stored only when the server sent some,
         # so the common case adds no attribute (see the ``extensions`` property).
         if extensions:
@@ -668,11 +717,11 @@ class Request(UrlAccess):
         re-running ``__init__`` — the saving is small per-call but
         compounds measurably under load.
 
-        Every attribute set by ``__init__`` is re-set here; per-request
-        caches (``_query_params``, ``_cookies``, ``_body``) are cleared
-        so the previous request's data cannot leak across the pool.
-        The route-metadata slots (``_matched_route`` etc.) are wiped
-        too — the dispatcher re-populates them after routing.
+        Every attribute set by ``__init__`` is re-set here. Per-request
+        caches (``_query_params``, ``_cookies``, ``_body``), ``_state`` and
+        the route metadata (``_matched_route`` etc.) go back to their
+        class-level defaults, so the previous request's data cannot leak
+        across the pool.
 
         ``Request`` is deliberately **not** slotted, so *all* state —
         the canonical fields below and anything user code, middleware,
@@ -701,31 +750,19 @@ class Request(UrlAccess):
         # *fresh* dict rather than clearing the existing one: the previous
         # request's code may still hold a reference to the very dict
         # ``path_params`` returned, and clearing it in place would mutate
-        # what that code sees. (Same reasoning as the fresh ``State()``
-        # below.)
+        # what that code sees. (``state`` makes a fresh ``State`` for the
+        # same reason.)
         self._path_params = {}
-        self._host_params = _EMPTY_HOST_PARAMS
-        self._query_params = None
         self._client = client
         self._server = server
         self._receive = receive
-        self._body = None
-        self._body_consumed = False
-        # ``State`` and ``AppState`` are user-visible; we never reuse
-        # ``State`` because user code may hold references to the
-        # previous object. A fresh instance is the only correct choice.
-        self._state = State()
         self._app_state = app_state
         self._max_body_size = max_body_size
-        self._matched_route = None
-        self._handler_class = None
-        self._handler_func = None
-        self._route_template = None
-        self._cookies = None
         self._scheme = scheme
         self._root_path = root_path
-        self._authority_value = authority
         self._urls = urls
+        if authority is not None:
+            self._authority_value = authority
         if extensions:
             self._extensions = extensions
 
@@ -741,8 +778,11 @@ class Request(UrlAccess):
 
     @property
     def url(self) -> str:
-        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL."""
-        qs = self._raw_query_string.decode("latin-1")
+        """The app-relative path and query (``/users/7?x=1``); see ``full_url`` for the absolute URL.
+
+        Bytes outside ASCII in the query are percent-encoded; the path is decoded, like ``path``.
+        """
+        qs = query_text(self._raw_query_string)
         if qs:
             return f"{self._path}?{qs}"
         return self._path
@@ -805,7 +845,7 @@ class Request(UrlAccess):
         """The absolute request URL: ``scheme://host[:port]{root_path}{path}[?query]``."""
         scheme, host, port, root, _ = self._url_parts()
         url = compose_origin(scheme, host, port) + join_root(root, quote(self._path, safe=PATH_SAFE))
-        qs = self._raw_query_string.decode("latin-1")
+        qs = query_text(self._raw_query_string)
         return URL(f"{url}?{qs}" if qs else url)
 
     @property
@@ -820,10 +860,7 @@ class Request(UrlAccess):
     @property
     def query_params(self) -> dict[str, list[str]]:
         if self._query_params is None:
-            parsed: dict[str, list[str]] = {}
-            for k, v in parse_qsl(self._raw_query_string.decode("latin-1"), keep_blank_values=True):
-                parsed.setdefault(k, []).append(v)
-            self._query_params = parsed
+            self._query_params = _parse_query(self._raw_query_string)
         return self._query_params
 
     @property
@@ -863,7 +900,11 @@ class Request(UrlAccess):
 
     @property
     def state(self) -> State:
-        return self._state
+        state = self._state
+        if state is None:
+            # ``setdefault`` because sync code in two threads may ask at the same time.
+            state = self.__dict__.setdefault("_state", State())
+        return state
 
     @property
     def app_state(self) -> AppState:
@@ -928,6 +969,8 @@ class Request(UrlAccess):
         # number of digits it will convert, and an attacker can supply a much
         # longer but syntactically valid Content-Length. Still answer 413 before
         # awaiting receive, without a ValueError turning into a 500.
+        if len(declared) < 16 and int(declared) <= self._max_body_size:
+            return  # the usual case
         digits = declared.lstrip("0") or "0"
         maximum = str(self._max_body_size)
         if len(digits) > len(maximum) or (len(digits) == len(maximum) and digits > maximum):
@@ -1062,19 +1105,43 @@ class Request(UrlAccess):
         return self._body
 
     async def text(self, encoding: str = "utf-8") -> str:
+        """The body as text. Bytes that are not ``encoding`` raise the error :meth:`json` describes."""
         data = await self.body()
-        return data.decode(encoding)
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise _malformed_body(self, exc, "body_invalid", f"the body is not valid {encoding}") from exc
 
     async def json(self) -> Any:
+        """The body decoded from JSON, ``None`` when it is empty.
+
+        A body that is not JSON raises the error the extractors raise: a 422
+        :class:`~lauren.exceptions.ExtractorError`, or a :class:`~lauren.exceptions.BadRequestError`
+        with ``ContentConfig(malformed_body_status=400)``. It is also the error of the
+        decoder (``json.JSONDecodeError``, ``UnicodeDecodeError``), so either can be caught.
+        """
         data = await self.body()
         if not data:
             return None
-        return jsonlib.loads(data)
+        try:
+            return jsonlib.loads(data)
+        except (ValueError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
+            raise _malformed_body(self, exc, "json_invalid", f"invalid JSON: {exc}") from exc
 
     async def form(self) -> dict[str, list[str]]:
+        """The fields of a URL-encoded body. One that is not UTF-8 raises the error :meth:`json` describes.
+
+        More than ``MultipartConfig.max_fields`` raise ``RequestBodyTooLarge`` (413).
+        """
+        from ._forms._runtime import parse_urlencoded
+
         data = await self.body()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _malformed_body(self, exc, "body_invalid", "the form body is not UTF-8") from exc
         parsed: dict[str, list[str]] = {}
-        for k, v in parse_qsl(data.decode("utf-8"), keep_blank_values=True):
+        for k, v in parse_urlencoded(self, text):
             parsed.setdefault(k, []).append(v)
         return parsed
 
@@ -1151,7 +1218,57 @@ class Request(UrlAccess):
 _EMPTY_EXTENSIONS: Mapping[str, Any] = MappingProxyType({})
 #: Methods whose request carries no body unless a length header says otherwise.
 _METHODS_WITHOUT_BODY = frozenset({"GET", "HEAD", "OPTIONS", "DELETE", "TRACE"})
-_EMPTY_HOST_PARAMS: Mapping[str, str] = MappingProxyType({})
+
+
+@functools.cache
+def _also(base: type[HTTPError], cause: type[Exception]) -> type[HTTPError]:
+    """``base``, caught by ``except cause`` as well. Named like ``base``; the error catalog leaves it out."""
+    members = {
+        "__module__": base.__module__,
+        "__doc__": base.__doc__,
+        "__lauren_combined_error__": True,
+        "__reduce__": lambda self: (_combine, (base, cause, self.args, self.__dict__)),
+    }
+    return type(base.__name__, (base, cause), members)
+
+
+def _combine(
+    base: type[HTTPError], cause: type[Exception], args: tuple[Any, ...], state: dict[str, Any]
+) -> HTTPError:
+    """An error of the class :func:`_also` makes. ``copy`` and ``pickle`` call it as well."""
+    both = _also(base, cause)  # type: ignore[arg-type]
+    error = both.__new__(both, *args)
+    if isinstance(error, UnicodeDecodeError):
+        UnicodeDecodeError.__init__(error, *args)  # keeps them outside of ``__dict__``
+    error.__dict__.update(state)
+    return error
+
+
+def _malformed_body(
+    request: Any, cause: Exception, issue: str, message: str, loc: tuple[str | int, ...] = ("body",)
+) -> HTTPError:
+    """The 4xx for a body that cannot be decoded; it is an error of the type of ``cause`` too.
+
+    The ``Request`` methods and ``StreamReader`` used to raise ``cause`` itself, so handlers catch that type and
+    read its attributes.
+    """
+    error: HTTPError = ExtractorError.from_issues(
+        [{"loc": loc, "type": issue, "msg": message, "ctx": {"error": str(cause)}}],
+        field="body",
+        message=message,
+        detail={"reason": "malformed_body"},
+    )
+    content = getattr(request, "__dict__", {}).get("__lauren_content__")
+    if content is not None and content.malformed_status == 400:
+        if isinstance(cause, jsonlib.JSONDecodeError):
+            error.detail.update(line=cause.lineno, col=cause.colno)
+        error = BadRequestError(message, detail=error.detail)
+    kind = next(
+        t
+        for t in (jsonlib.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError)
+        if isinstance(cause, t)
+    )
+    return _combine(type(error), kind, cause.args, {**cause.__dict__, **error.__dict__})  # type: ignore[arg-type]
 
 
 async def _empty_receive() -> dict[str, Any]:
@@ -1511,7 +1628,10 @@ class Response:
 
     @classmethod
     def redirect(cls, location: str, *, status: int = 307) -> "Response":
-        return cls(b"", status=status, headers=Headers([("location", location)]))
+        """Redirect to ``location``. Characters outside ASCII are percent-encoded as UTF-8, all others
+        are sent as written; a control character raises :class:`ValueError`.
+        """
+        return cls(b"", status=status, headers=Headers([("location", encode_non_ascii(location))]))
 
     @classmethod
     def stream(
@@ -1579,7 +1699,8 @@ class Response:
         :param filename: Name sent in the ``Content-Disposition`` header.
             Defaults to the basename of ``path``. Any Unicode name works: a
             non-ASCII name gets an ASCII fallback plus an RFC 8187
-            ``filename*`` parameter.
+            ``filename*`` parameter. A control character (such as a line
+            break) and a lone surrogate become ``_``.
         :param inline: When ``True`` the browser displays the file inline
             (``Content-Disposition: inline``).  When ``False`` (the default)
             the browser opens a Save-As dialog
@@ -1596,7 +1717,6 @@ class Response:
         :param max_age: Convenience for ``Cache-Control: max-age=<seconds>``.
         :raises FileNotFoundError: When ``path`` does not point to an
             existing file.
-        :raises ValueError: When ``filename`` contains a control character.
         :return: A :class:`~lauren.http_caching.FileResponse` ready to be
             returned from a handler.
 
@@ -1634,9 +1754,8 @@ class Response:
             raise FileNotFoundError(f"Response.file: no such file: {file_path!s}")
 
         hdr = MutableHeaders(list((headers or Headers()).raw()))
-        hdr.set(
-            "content-disposition", content_disposition(filename or os.path.basename(file_path), inline=inline)
-        )
+        name = clean_filename(filename or os.path.basename(file_path))
+        hdr.set("content-disposition", content_disposition(name, inline=inline))
         return FileResponse.from_stat(
             file_path,
             info,
@@ -2031,9 +2150,18 @@ class _DiscriminatedMeta(type):
         return _build_discriminated_annotation(union_type, key)
 
 
+#: ``active`` while this thread looks up the tag of a class.
+_tag_lookup = threading.local()
+
+
 def _build_discriminated_annotation(union_type: Any, key: str) -> Any:
     """Construct Annotated[union_type, _DiscriminatorMarker(key, mapping)]."""
     from ._discriminated import _DiscriminatorMarker  # noqa: PLC0415
+
+    if getattr(_tag_lookup, "active", False):
+        # Python 3.14 evaluates all annotations of a class to read one, even as text. If a field spells out the
+        # union of its own class, that would never end. The lookup does not use what this returns.
+        raise TypeError("A Discriminated union cannot be built while the tag of a class is looked up.")
 
     variants: list[type] = []
     origin = get_origin(union_type)
@@ -2058,6 +2186,9 @@ def _build_discriminated_annotation(union_type: Any, key: str) -> Any:
 
     mapping: dict[str, type] = {}
     for variant in variants:
+        if not isinstance(variant, type) and get_origin(variant) is None:
+            # Such as the placeholder of Python 3.14 for a class that is not defined yet.
+            raise TypeError(f"Discriminated[..., '{key}']: variant {variant!r} is not a class.")
         tag = _extract_discriminator_tag(variant, key)
         if tag is None:
             raise TypeError(
@@ -2091,13 +2222,16 @@ def _extract_discriminator_tag(variant: type, key: str) -> str | None:
         if tag_field == key and tag is not None:
             return str(tag)
 
-    from ._typing import resolve_type_hints  # noqa: PLC0415
+    from ._typing import resolve_class_annotation  # noqa: PLC0415
 
+    _tag_lookup.active = True
     try:
-        hints = resolve_type_hints(variant, include_extras=False)
+        # Only this annotation: in a recursive union the others name the union, which does not exist yet.
+        ann = resolve_class_annotation(variant, key)
     except Exception:
-        hints = {}
-    ann = hints.get(key)
+        ann = None
+    finally:
+        _tag_lookup.active = False
     if ann is not None and get_origin(ann) is _typing.Literal:
         args = get_args(ann)
         if args:

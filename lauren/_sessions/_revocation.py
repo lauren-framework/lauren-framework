@@ -78,7 +78,8 @@ class RevocationStore(Protocol):
     Implementations must be safe under concurrent access and should prune
     expired entries so the index stays bounded. The default
     :class:`InMemoryRevocationStore` does both; production multi-worker
-    deployments implement the same surface over Redis or a database.
+    deployments implement the same surface over Redis or a database, and check
+    it with :func:`lauren.testing.sessions_contract.run_revocation_store_contract`.
 
     lauren calls ``user_cutoff`` with the id as text, ``str(session["user_id"])``.
     An application may pass the id as it is, for example an ``int``, to
@@ -159,6 +160,12 @@ class InMemoryRevocationStore:
                 return entry[0]
             self._put(self._tokens, token_id, successor, ttl)
             return None
+
+    async def _forget_successor(self, token_id: str, ttl: int | None) -> None:
+        """See ``InMemorySessionStore._forget_successor``."""
+        with self._lock:
+            if self._tokens.get(token_id, self._tokens.clock()) is not None:
+                self._tokens.set_value(token_id, "")
 
     async def is_token_revoked(self, token_id: str) -> bool:
         with self._lock:

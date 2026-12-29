@@ -265,10 +265,10 @@ def test_only_a_client_that_takes_nothing_loses_its_connection(
                 if reads:
                     received = 0
                     while received < size * count:
-                        data = client.recv(1 << 20)
+                        data = client.recv(128_000, socket.MSG_WAITALL)
                         assert data, f"cut off after {received} bytes"
                         received += len(data)
-                        clock.forward(len(data) / 320_000)  # 320 KB/s
+                        clock.forward(0.4)
                 else:
                     deadline = time.monotonic() + 60
                     while b"ended" not in output.read_bytes():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from pydantic import BaseModel
+import pytest
 
 from lauren import (
     LaurenFactory,
@@ -15,6 +15,7 @@ from lauren import (
     module,
     post,
 )
+from tests.fixtures.optional import BaseModel
 
 
 class Pet(BaseModel):
@@ -45,6 +46,7 @@ class PetModule:
 
 
 class TestOpenAPI:
+    @pytest.mark.pydantic
     def test_openapi_shape(self):
         app = LaurenFactory.create(PetModule)
         schema = app.openapi()

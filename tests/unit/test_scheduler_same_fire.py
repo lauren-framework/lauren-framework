@@ -157,8 +157,8 @@ async def test_a_fire_that_waited_longer_than_its_claim_is_skipped() -> None:
     [
         (lambda r: r.add_interval("job", lambda: None, seconds=60, exclusive=True, timeout=5), 3900),
         (lambda r: r.add_interval("job", lambda: None, seconds=7200, exclusive=True, timeout=5), 7560),
-        (lambda r: r.add_interval("job", lambda: None, seconds=1, exclusive=True), 1),
-        (lambda r: r.add_interval("job", lambda: None, seconds=0.5, exclusive=True, timeout=0.2), 0.2),
+        (lambda r: r.add_interval("job", lambda: None, seconds=1, exclusive=True), 1300),
+        (lambda r: r.add_interval("job", lambda: None, seconds=0.5, exclusive=True, timeout=0.2), 800),
     ],
 )
 async def test_the_length_of_a_claim(add: Any, ttl: float) -> None:

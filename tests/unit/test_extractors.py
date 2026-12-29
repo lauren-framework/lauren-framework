@@ -4,7 +4,6 @@ from __future__ import annotations
 
 
 import pytest
-from pydantic import BaseModel
 
 from lauren import (
     Json,
@@ -20,6 +19,7 @@ from lauren.extractors import (
     parse_extractor_hint,
 )
 from lauren.types import ExecutionContext, Headers, Request
+from tests.fixtures.optional import BaseModel
 
 
 def make_request(
@@ -261,6 +261,7 @@ class TestJsonExtraction:
         )
         assert await extract_parameter(req, ext) == {"k": "v"}
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_json_pydantic_validation(self):
         class User(BaseModel):
@@ -281,6 +282,7 @@ class TestJsonExtraction:
         assert u.name == "Alice"
         assert u.age == 30
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_json_validation_error(self):
         class User(BaseModel):
@@ -1675,6 +1677,7 @@ class TestHeaderExtractionWithFdDefault:
 class TestQueryModelOptionalNoFields:
     """Cover Query[OptionalModel] with no fields present."""
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_optional_model_with_no_query_params_returns_none(self):
         from pydantic import BaseModel
@@ -1700,6 +1703,7 @@ class TestQueryModelOptionalNoFields:
 class TestFormPydanticModel:
     """Cover form extraction with a pydantic model (lines 1311-1312)."""
 
+    @pytest.mark.pydantic
     @pytest.mark.asyncio
     async def test_form_with_pydantic_model(self):
         from pydantic import BaseModel
@@ -1954,6 +1958,7 @@ class TestCoerceScalarUnionEdgeCases:
 class TestIsPydanticModelType:
     """Cover _is_pydantic_model_type edge cases."""
 
+    @pytest.mark.pydantic
     def test_optional_model_is_true(self):
         """Optional[SomeModel] is recognized as a pydantic model type."""
         from lauren.extractors import _is_pydantic_model_type
@@ -1972,6 +1977,7 @@ class TestIsPydanticModelType:
         assert not _is_pydantic_model_type(int)
         assert not _is_pydantic_model_type(dict)
 
+    @pytest.mark.pydantic
     def test_plain_model_is_true(self):
         from lauren.extractors import _is_pydantic_model_type
         from pydantic import BaseModel

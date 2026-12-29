@@ -457,7 +457,10 @@ class UrlBuilder:
             raise RuntimeError("url_signing is not configured")
         from ._signing import request_origin
 
-        query = getattr(request, "query_string", None)
+        # The bytes the handler reads: ``request.url`` would show ``é`` and ``%C3%A9`` as the same.
+        query = getattr(request, "_raw_query_string", None)
+        if query is None:
+            query = getattr(request, "query_string", None)
         if query is None:
             query = request.url.partition("?")[2]
         elif isinstance(query, bytes):

@@ -36,7 +36,9 @@ SVG files are sent with ``charset=utf-8``.  A directory request serves its
 ``index`` file (``/docs`` redirects to ``/docs/`` first); ``spa_fallback`` serves
 one file for unknown paths a browser asks for as ``text/html``; ``precompressed``
 serves ``app.js.br`` / ``app.js.gz`` siblings by ``Accept-Encoding``;
-``immutable`` marks fingerprinted names as cacheable for a year.
+``immutable`` marks fingerprinted names as cacheable for a year.  A compressed file
+requested by its own name (``app.js.gz``) is a download of type ``application/gzip``;
+``.svgz`` is an SVG image sent with ``Content-Encoding: gzip``.
 
 Security
 --------
@@ -50,7 +52,8 @@ Dotfiles are not served by default: a request whose path has *any* segment
 starting with ``.`` (``/.env``, ``/.git/config``, ``/a/.hidden/b.txt``) gets
 the same empty 404 as a missing file, so existence is not revealed. The
 policy is checked on the request path and again on the resolved path, so
-``..`` detours and symlinks into dot-directories are covered.  The
+``..`` detours and symlinks into dot-directories are covered, also for the
+``precompressed`` variant of a file.  The
 ``dotfiles=`` option of :meth:`StaticFilesModule.for_root` selects the policy:
 ``"allow_well_known"`` (default) still serves ``/.well-known/**`` (RFC 8615),
 ``"deny"`` blocks it too, and ``"allow"`` serves every dotfile.
@@ -65,7 +68,6 @@ attached to every served file; ``max_age=0`` omits it.  Clients that echo the
 from __future__ import annotations
 
 import logging
-import mimetypes
 import os
 import posixpath
 import re
@@ -77,7 +79,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from ._http._encoding import accepted_codings
-from ._http._file import FileResponse
+from ._http._file import FileResponse, guess_media_type, is_svgz
 from ._modules.configurable import ConfigurableModule, ModuleParts
 from ._static_cache import FileStore, Identity, StaticFileCache, StoredFile, identity, read_small_file
 from ._urls._url import PATH_SAFE, same_site_location
@@ -140,7 +142,7 @@ class _Options:
 
 @dataclass(frozen=True, slots=True)
 class _Hit:
-    """A file to serve: its path, its ``stat`` and the ``Content-Encoding`` of a precompressed variant."""
+    """A file to serve: its path, its ``stat`` and the ``Content-Encoding`` of a precompressed variant or ``.svgz``."""
 
     path: str
     stat: os.stat_result
@@ -196,7 +198,12 @@ def _variant(opts: _Options, resolved: _FSPath, encoding: str) -> tuple[_FSPath,
     """The precompressed sibling of *resolved* for *encoding* (``app.js.br``), if a regular file inside the tree."""
     sibling = resolved.with_name(resolved.name + _ENCODING_SUFFIX[encoding])
     try:
-        if _inside(opts.base, sibling.resolve()) is None:
+        inside = _inside(opts.base, sibling.resolve())
+        if inside is None:
+            return None
+        if opts.dotfiles != "allow" and _is_hidden(
+            inside.as_posix(), allow_well_known=opts.dotfiles == "allow_well_known"
+        ):
             return None
         if not opts.follow_symlinks and sibling.is_symlink():
             return None
@@ -261,6 +268,8 @@ def _lookup(
         return found
     if not stat_module.S_ISREG(info.st_mode):
         return 404
+    if is_svgz(resolved.name):  # browsers show it only with the encoding
+        return _Hit(str(resolved), info, str(resolved), "gzip")
     if opts.precompressed and accepted:
         for encoding in opts.precompressed:
             if encoding in accepted:
@@ -271,7 +280,8 @@ def _lookup(
 
 
 def _content_type(path: str) -> str:
-    guessed = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    """The media type of ``path``, with a charset for text."""
+    guessed = guess_media_type(path)
     if guessed.startswith("text/") or guessed in _CHARSET_TYPES:
         return f"{guessed}; charset=utf-8"
     return guessed

@@ -3,8 +3,8 @@
 None of these numbers depends on how fast or busy the machine is, so unlike a time limit they can fail a build.
 
 How the limits were set: Python 3.11 to 3.15 on Linux, each with the oldest and the newest anyio and with pydantic,
-msgspec and orjson installed, 15 environments. ``import lauren`` loaded 115 of its own modules in all of them. Calls
-inside ``lauren`` differed by at most 9 per route, and each limit is the largest count plus 10 to 15 %.
+msgspec and orjson installed, 15 environments. The limits per request were lowered later, to 3 to 5 calls above the
+largest count on 3.11 to 3.14: the counts differ by at most 3 between versions (9 for a stream).
 What the standard library and anyio do varies more and is not ours, so it gets a wider limit or none.
 
 A change that exceeds a limit either does something on every request that could be done at startup, or is worth its
@@ -22,8 +22,8 @@ import sys
 
 import pytest
 
-#: 115 in every environment measured.
-MAX_LAUREN_MODULES = 127
+#: 129 in every environment measured.
+MAX_LAUREN_MODULES = 131
 #: 140 to 153 measured, not counting what the interpreter itself loads. Windows and macOS have other asyncio modules.
 MAX_STDLIB_MODULES = 190
 #: anyio and what it needs, depending on its version.
@@ -32,17 +32,18 @@ THIRD_PARTY = {"anyio", "exceptiongroup", "idna", "sniffio", "typing_extensions"
 #: Route -> most Python calls per request (in ``lauren``, elsewhere). The largest counts measured are in the comments.
 #: The other calls of a stream are the event loop's and anyio's.
 MAX_CALLS = {
-    "plain": (66, 20),  # 59, 9
-    "item": (96, 30),  # 86, 19
-    "create": (92, 27),  # 79, 16 on 3.11 and 3.13; 3 more in lauren are allowed for the other versions
-    "guarded": (73, 22),  # 65, 11
-    "stream": (140, None),  # 137; one per message is the ``send_timeout``
+    "plain": (50, 10),  # 47, 7
+    "item": (75, 13),  # 72, 10
+    "create": (66, 16),  # 63, 13
+    "guarded": (58, 12),  # 55, 9; ``request.state`` is made for the middleware
+    "stream": (126, None),  # 117; 123 on 3.11
 }
 
 #: Python calls in ``lauren`` that one more route costs ``LaurenFactory.create``, its share of a controller, a guard,
-#: a module and two models and its part of the OpenAPI document included: 437 to 463 measured on 3.11 to 3.14,
-#: about 7 of them to find where a parameter can have a tuple in it (``lauren._schema._received``).
-MAX_CALLS_PER_ROUTE = 465
+#: a module and two models and its part of the OpenAPI document included: 411 to 437 measured on 3.11 to 3.14,
+#: about 8 of them to find where a parameter can have a tuple in it (``lauren._schema._received``).
+#: 8 of them compile the check that ``stdlib_models="warn"``, the default, uses for JSON bodies.
+MAX_CALLS_PER_ROUTE = 441
 
 IMPORTS = """
 import json, sys

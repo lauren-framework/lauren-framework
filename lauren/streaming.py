@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import inspect as _inspect
 import json as jsonlib
+import re
 from dataclasses import dataclass
 from typing import (
     Annotated,
@@ -40,6 +41,7 @@ from typing import (
     get_origin,
 )
 
+from ._disconnect import TRUNCATED_BODY_MESSAGE
 from .exceptions import ExtractorError, RequestBodyTooLarge
 from ._json_rules import from_json, has_strict_part, validate_decoded
 from .extractors import ExtractionMarker
@@ -56,6 +58,8 @@ def _pydantic_available() -> bool:
 
 
 T = TypeVar("T")
+
+_SSE_BLANK_LINE = re.compile(rb"\r?\n\r?\n")
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +240,8 @@ class StreamReader(Generic[T]):
     async def __anext__(self) -> T:
         while True:
             line = self._pop_line()
+            if line is None and self._done:
+                line = self._pop_rest()
             if line is not None:
                 if not line.strip():
                     continue  # a blank line, or an SSE event without data
@@ -247,16 +253,17 @@ class StreamReader(Generic[T]):
             if mtype == "http.disconnect":
                 self._done = True
                 # An endless client stream legitimately ends when the client
-                # closes the connection, so this still ends the iteration; the
-                # request just learns the client is gone.
+                # closes the connection, so between two records this ends the
+                # iteration; the request just learns the client is gone. What
+                # is left of a record is no record, even if it is valid JSON.
+                cut = bool(self._buffer.strip())
+                self._buffer.clear()
+                if cut:
+                    truncated = getattr(self._request, "_truncated_body", None)
+                    raise ConnectionResetError(TRUNCATED_BODY_MESSAGE) if truncated is None else truncated()
                 note = getattr(self._request, "_note_disconnect", None)
                 if note is not None:
                     note()
-                # Flush any trailing fragment as a final record.
-                if self._buffer.strip():
-                    line = bytes(self._buffer)
-                    self._buffer.clear()
-                    return self._item(line)
                 raise StopAsyncIteration
             if mtype == "http.request":
                 chunk = msg.get("body", b"") or b""
@@ -267,35 +274,45 @@ class StreamReader(Generic[T]):
                     complete = getattr(self._request, "_mark_body_complete", None)
                     if complete is not None:
                         complete()
-                    # Drain full lines first; any trailing partial line is
-                    # still yielded on the next loop iteration via
-                    # ``_pop_line`` or the disconnect branch above.
-                    continue
                 continue
             # Unknown message type — keep waiting; ASGI servers generally
             # only emit http.request / http.disconnect on the request side.
 
+    def _pop_rest(self) -> bytes | None:
+        """The last record of a complete body, which needs no line end (SSE: no blank line)."""
+        rest = bytes(self._buffer)
+        self._buffer.clear()
+        if self._format == "sse":
+            rest = _sse_extract_data(rest)
+        return rest if rest.strip() else None
+
     def _pop_line(self) -> bytes | None:
         """Return the next complete framed record, or ``None`` if incomplete.
 
-        SSE frames end with a blank line (``\\n\\n``); NDJSON and JSON Lines
+        SSE frames end with a blank line (``\\n\\n`` or ``\\r\\n\\r\\n``); NDJSON and JSON Lines
         both frame on a single ``\\n``. The SSE parser consumes the whole
         block and extracts the ``data:`` payload to preserve back-compat
         with existing SSE clients. An SSE event counts for the size limit as it
         was sent: all of its lines, with field names and comments.
         """
-        end = b"\n\n" if self._format == "sse" else b"\n"
         buffer = self._buffer
-        size = buffer.find(end, self._searched)
+        if self._format == "sse":
+            found = _SSE_BLANK_LINE.search(buffer, self._searched)
+            size, end = found.span() if found is not None else (-1, -1)
+        else:
+            size = buffer.find(b"\n", self._searched)
+            end = size + 1
         if size < 0:
-            # The buffer may end in the first byte of an end.
-            cut = len(end) - 1 if buffer.endswith(end[:-1]) else 0
-            self._check_size(len(buffer) - cut)
-            self._searched = max(len(buffer) - len(end) + 1, 0)
+            size = self._searched = len(buffer)
+            if self._format == "sse":
+                # The last three bytes may begin the blank line, and are no part of the event then.
+                self._searched = max(size - 3, 0)
+                size = self._searched + len(buffer[self._searched :].rstrip(b"\r\n"))
+            self._check_size(size)
             return None
         self._check_size(size)
         record = bytes(buffer[:size])
-        del buffer[: size + len(end)]  # moves the start, it does not copy the rest
+        del buffer[:end]  # moves the start, it does not copy the rest
         self._searched = 0
         return _sse_extract_data(record) if self._format == "sse" else record
 
@@ -320,15 +337,17 @@ class StreamReader(Generic[T]):
         stripped = line.strip()
         try:
             data = jsonlib.loads(stripped)
-        except jsonlib.JSONDecodeError as e:
-            raise ExtractorError(
-                f"invalid JSON in streaming body: {e}",
-                detail={
-                    "field": self._field_name,
-                    "format": self._format,
-                    "fragment": stripped[:120].decode("utf-8", errors="replace"),
-                },
-            ) from e
+        except (ValueError, RecursionError) as e:  # RecursionError: absurdly deep nesting
+            from .types import _malformed_body
+
+            message = f"invalid JSON in streaming body: {e}"
+            error = _malformed_body(self._request, e, "json_invalid", message, ("item", self._index))
+            error.detail.update(
+                field=self._field_name,
+                format=self._format,
+                fragment=stripped[:120].decode("utf-8", errors="replace"),
+            )
+            raise error from e
         index = self._index
         self._index += 1
         plan = self._plan
