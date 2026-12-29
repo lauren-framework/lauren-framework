@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Security
+
+- **Clients that reconnect while the presence store or the pub/sub backend is down could fill the memory.** You are
+  affected if you use `channels.presence` with a store or backend on the network. Each visit during an outage left a
+  record, about 0.2 KB with the store down and about 1 KB plus the `meta` of the user with the backend down, until the
+  service was back. Now 10,000 such visits are remembered. Users who were listed before the outage are always cleaned up.
+  After an outage with more visits than that, a visitor whose call failed but arrived all the same can stay listed.
+  Affected: since 1.15.0 with the store down, since 1.17.0 with the backend down.
+
 ## [1.17.0] - 2026-12-28
 
 **What to do when you upgrade.** Most apps need only the first two points. Everything that 1.17 no longer accepts
