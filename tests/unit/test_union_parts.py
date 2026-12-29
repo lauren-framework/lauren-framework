@@ -204,14 +204,31 @@ class Model(pydantic.BaseModel):
     a: int = 0
 
 
+class Checked(pydantic.BaseModel):
+    a: int = 0
+
+    @pydantic.model_validator(mode="after")
+    def check(self) -> Any:
+        return self
+
+
 @dataclasses.dataclass
-class WithModel:
-    child: Optional[Union[WithModel, Point]] = None
-    model: Optional[Model] = None
+class WithChecked:
+    child: Union[WithChecked, WithCheckedToo, None] = None
+    model: Optional[Checked] = None
 
 
-def test_what_is_not_known_is_left_to_the_other_way() -> None:
-    assert PydanticUnions(pydantic.TypeAdapter(Union[WithModel, Point]).core_schema).parts is None
+@dataclasses.dataclass
+class WithCheckedToo:
+    child: Union[WithChecked, WithCheckedToo, None] = None
+    model: Optional[Checked] = None
+
+
+def test_what_is_not_known_is_left_to_pydantic() -> None:
+    adapter = pydantic.TypeAdapter(Union[WithChecked, WithCheckedToo])
+    unions = PydanticUnions(adapter.core_schema)
+    assert unions.parts is None
+    assert not unions.count({"child": {"model": {"a": 1}}}).costs_too_much()
 
 
 @dataclasses.dataclass
@@ -233,11 +250,18 @@ def test_a_model_beside_the_unions() -> None:
         assert _result(unions.validate, value) == _result(adapter.validate_python, value)
 
 
+class Outer(pydantic.BaseModel):
+    inner: Optional[Model] = None
+    models: list[Model] = []
+    outer: Optional[Outer] = None
+
+
 @dataclasses.dataclass
 class Holds:
     child: Union[Holds, HoldsToo, None] = None
     items: list[Union[Holds, HoldsToo]] = dataclasses.field(default_factory=list)
     model: Optional[Model] = None
+    outer: Union[Outer, None] = None
     number: int = 0
 
     def __post_init__(self) -> None:
@@ -248,6 +272,7 @@ class Holds:
 class HoldsToo:
     child: Union[Holds, HoldsToo, None] = None
     model: Optional[Model] = None
+    outer: Optional[Outer] = None
     number: str = ""
 
 
@@ -255,6 +280,10 @@ def _with_models(rng: random.Random, depth: int) -> Any:
     made: dict[str, Any] = {}
     if rng.random() < 0.6:
         made["model"] = rng.choice([{}, {"a": 1}, {"a": "1"}, {"a": "x"}, {"b": 1}])
+    if rng.random() < 0.4:
+        made["outer"] = rng.choice(
+            [{"inner": {"a": 1}}, {"models": [{"a": 1}, {"a": "1"}, {}]}, {"outer": {"inner": {}}}, {}]
+        )
     if rng.random() < 0.5:
         made["number"] = rng.choice([1, "1", "x"])
     if depth and rng.random() < 0.8:

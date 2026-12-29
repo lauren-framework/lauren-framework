@@ -5,9 +5,8 @@ question reads everything below the part again, for every member. Here the parts
 place Pydantic gets a stand-in with the finished result, which is exactly as exact and has as many fields set as the part
 itself. These two are what Pydantic compares, so its choice is the same, and each part is read once per member.
 
-This only covers what dataclasses and ``TypedDict``s without validators of Pydantic consist of, models with nothing but
-plain fields in them, and versions of Pydantic
-that count fields (from 2.8 on). For everything else :func:`parts_for` gives ``None``.
+This only covers what dataclasses and ``TypedDict``s without validators of Pydantic consist of, plain models without
+unions of models, and versions of Pydantic that count fields (from 2.8 on). For everything else :func:`parts_for` gives ``None``.
 """
 
 from __future__ import annotations
@@ -206,18 +205,43 @@ class Parts:
             else:
                 return schema
 
-    def _is_simple(self, core: Any) -> bool:
-        """Whether it is a model with nothing but plain fields. Pydantic reads it as it is, and it tells its fields."""
-        fields = core.get("schema", {})
-        return (
-            core["type"] == "model"
-            and fields.get("type") == "model-fields"
-            and not (core.get("custom_init") or core.get("root_model") or core.get("post_init"))
-            and fields.get("extra_behavior", "ignore") != "allow"
-            and not fields.get("extras_schema")
-            and (core.get("config") or {}).get("extra_fields_behavior") != "allow"
-            and all(self._is_leaf(field["schema"]) for field in fields["fields"].values())
-        )
+    def _is_simple(self, core: Any, nested: bool) -> bool:
+        """Whether it is a model that Pydantic can read as it is, because its result tells how many fields are set.
+
+        With ``nested`` it can have models in its fields. All of them are plain: validators could change the fields.
+        """
+        seen: set[int] = set()
+        todo = [core]
+        while todo:
+            item = todo.pop()
+            if id(item) in seen or (item is not core and self._is_leaf(item)):
+                continue
+            seen.add(id(item))
+            kind = item["type"]
+            if kind == "model" and (nested or item is core):
+                fields = item["schema"]
+                if (
+                    fields["type"] != "model-fields"
+                    or item.get("custom_init")
+                    or item.get("root_model")
+                    or item.get("post_init")
+                    or fields.get("extra_behavior", "ignore") == "allow"
+                    or fields.get("extras_schema")
+                    or (item.get("config") or {}).get("extra_fields_behavior") == "allow"
+                ):
+                    return False
+                todo.extend(field["schema"] for field in fields["fields"].values())
+            elif kind == "definition-ref":
+                todo.append(self._definitions[item["schema_ref"]])
+            elif kind == "nullable" or (kind == "default" and not item.get("validate_default")):
+                todo.append(item["schema"])
+            elif kind == "list":
+                todo.append(item["items_schema"])
+            elif kind == "dict" and self._is_leaf(item.get("keys_schema") or {"type": "any"}):
+                todo.append(item["values_schema"])
+            else:
+                return False
+        return core["type"] == "model"
 
     def spot(self, schema: Any) -> Spot | None:
         """The spot at ``schema``; ``None`` for a leaf."""
@@ -236,7 +260,7 @@ class Parts:
         self.spots.append(spot)
         self._distinct.append((plain, spot))
         self._by_id[id(core)] = spot
-        if _is_model(core) and not self._is_simple(core):
+        if _is_model(core) and not self._is_simple(core, nested=not spot.union):
             spot.finishes = False
             return spot
         if spot.union:
@@ -245,7 +269,7 @@ class Parts:
             choices = [choice[0] if isinstance(choice, tuple) else choice for choice in core["choices"]]
             spot.members = [self._member(choice) for choice in choices]
         else:
-            spot.members = [self._member(core)]
+            spot.members = [self._member(core, nested=True)]
         spot.dataclasses = all(member.schema["type"] == "dataclass" for member in spot.members)
         spot.constructs = any(member.schema.get("post_init") for member in spot.members)
         spot.most = len(spot.members) * (1 + max(len(member.fields) for member in spot.members))
@@ -268,12 +292,12 @@ class Parts:
             found = next((spot for other, spot in self._distinct if other == plain), None)
         return found
 
-    def _member(self, schema: Any) -> Member:
+    def _member(self, schema: Any, nested: bool = False) -> Member:
         if self._is_leaf(schema):
             return Member("leaf", schema)
         core = self._core(schema, wrappers=False)
         if _is_model(core):
-            if not self._is_simple(core):
+            if not self._is_simple(core, nested):
                 raise Unsupported("a model in a union")
             member = Member("model", {key: item for key, item in core.items() if key != "ref"})
             member.fields = frozenset(core["schema"]["fields"])
@@ -487,7 +511,7 @@ class Parts:
         if member.kind == "fields":
             fields = (fields or 0) + len(member.fields & part.keys())
         elif member.kind == "model":
-            fields = len(result.__pydantic_fields_set__)
+            fields = _fields_set(result)
         return result, exactness, fields, index
 
 
@@ -521,6 +545,22 @@ def _adding(index: int, most: int) -> Any:
             "none": {"type": "is-instance", "cls": object},
         },
     }
+
+
+def _fields_set(result: Any) -> int:
+    """How many fields Pydantic has set in a model and in the models below."""
+    total, todo = 0, [result]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            todo.extend(item.values())
+        elif isinstance(item, list):
+            todo.extend(item)
+        elif hasattr(type(item), "__pydantic_fields_set__"):
+            names = item.__pydantic_fields_set__
+            total += len(names)
+            todo.extend(item.__dict__[name] for name in names)
+    return total
 
 
 def _snapshot(run: Run, spot: Spot, part: Any) -> list[Any]:
