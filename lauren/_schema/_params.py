@@ -883,7 +883,7 @@ class ItemPlan:
             elif unions.parts is not None and count.work > WORTH_IT and count.work > 2 * count.size:
                 # The same, only sooner. What is refused goes on, for the errors of Pydantic.
                 with contextlib.suppress(Exception):
-                    value = unions.validate(data, count)
+                    value = unions.validate(data, count, by_parts=True)
         if value is MISSING:
             try:
                 value = self._legacy(data)

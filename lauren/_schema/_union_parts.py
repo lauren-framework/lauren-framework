@@ -5,8 +5,10 @@ question reads everything below the part again, for every member. Here the parts
 place Pydantic gets a stand-in with the finished result, which is exactly as exact and has as many fields set as the part
 itself. These two are what Pydantic compares, so its choice is the same, and each part is read once per member.
 
-This only covers what dataclasses and ``TypedDict``s without validators of Pydantic consist of, plain models without
-unions of models, and versions of Pydantic that count fields (from 2.8 on). For everything else :func:`parts_for` gives ``None``.
+This only covers what dataclasses and ``TypedDict``s consist of, plain models without unions of models, and versions of
+Pydantic that count fields (from 2.8 on). Code of the app, such as a ``__post_init__`` or a validator, could change what it
+gets, keep it or count its calls, and would show how often a part is read. For a type with such code, and for everything
+else, :func:`parts_for` gives ``None``.
 """
 
 from __future__ import annotations
@@ -39,10 +41,6 @@ _RUN: ContextVar[Run] = ContextVar("lauren_union_parts")
 
 class Unsupported(Exception):
     """A schema that is not decided here."""
-
-
-class ChangedParts(Exception):
-    """A constructor has changed the objects it got. Every member has to get its own then."""
 
 
 def _after(schema: Any, function: Any) -> Any:
@@ -104,7 +102,6 @@ class Spot:
             "values",
             "most",
             "dataclasses",
-            "constructs",
             "finishes",
         ),
         *("_strict_last", "_strict_first", "_alone", "_schemas"),
@@ -120,8 +117,6 @@ class Spot:
         self.values: tuple[Spot, ...] = ()
         self.most = 0
         self.dataclasses = False
-        #: Whether code of the app runs for a member and gets the parts below.
-        self.constructs = False
         #: Whether it can be finished here. A model of Pydantic, and what has one, only leads to what can be.
         self.finishes = True
         self._strict_last: list[Any] = [None, None]
@@ -273,7 +268,6 @@ class Parts:
         else:
             spot.members = [self._member(core, nested=True)]
         spot.dataclasses = all(member.schema["type"] == "dataclass" for member in spot.members)
-        spot.constructs = any(member.schema.get("post_init") for member in spot.members)
         spot.most = len(spot.members) * (1 + max(len(member.fields) for member in spot.members))
         keys: dict[str, dict[int, Spot]] = {}
         for member in spot.members:
@@ -502,13 +496,7 @@ class Parts:
             for number, member in zip(added, members)
         )
         run.added = added
-        if spot.constructs:
-            before = _snapshot(run, spot, part)
-            answer = self._ask(spot, part, counted)
-            if before != _snapshot(run, spot, part):
-                raise ChangedParts
-        else:
-            answer = self._ask(spot, part, counted)
+        answer = self._ask(spot, part, counted)
         if answer is None:
             return None
         index, result, exactness = answer
@@ -567,52 +555,6 @@ def _fields_set(result: Any) -> int:
             total += len(names)
             todo.extend(item.__dict__[name] for name in names)
     return total
-
-
-def _snapshot(run: Run, spot: Spot, part: Any) -> list[Any]:
-    """What is in the finished parts below ``part``."""
-    todo: list[Any] = []
-    if type(part) is dict:
-        for key in part.keys() & spot.keys.keys():
-            _add_parts(run, spot.keys[key], (part[key],), todo)
-        _add_parts(run, spot.values, part.values(), todo)
-    else:
-        _add_parts(run, spot.items, part, todo)
-    seen: list[Any] = []
-    while todo:
-        item = todo.pop()
-        kind = type(item)
-        seen.append(kind)
-        if kind is dict:
-            seen.extend(item)
-            todo.extend(item.values())
-        elif kind in (list, tuple, set, frozenset):
-            seen.append(len(item))
-            todo.extend(item)
-        elif hasattr(kind, "__dataclass_fields__"):
-            for name in kind.__dataclass_fields__:
-                todo.append(getattr(item, name, None))
-            known = getattr(item, "__dict__", None)
-            if known is not None and len(known) != len(kind.__dataclass_fields__):
-                seen.extend(known)
-                todo.extend(known.values())
-        elif hasattr(kind, "__pydantic_fields_set__"):
-            seen.extend(item.__pydantic_fields_set__)
-            seen.extend(item.__dict__)
-            todo.extend(item.__dict__.values())
-        else:
-            seen.append(item)
-    return seen
-
-
-def _add_parts(run: Run, spots: tuple[Spot, ...], elements: Any, found: list[Any]) -> None:
-    for spot in spots:
-        done = run.done[spot.index]
-        for element in elements:
-            if type(element) is dict or type(element) is list:
-                made = done[id(element) if element else type(element)]
-                if made is not None:
-                    found.append(made[0])
 
 
 def _fields_below(run: Run, member: Member, part: Any) -> int | None:
@@ -676,12 +618,56 @@ def _compares() -> bool:
     return True
 
 
+def _runs_code(schemas: list[Any]) -> bool:
+    """Whether code of the app runs while Pydantic validates, besides default factories."""
+    seen: set[int] = set()
+    todo: list[Any] = list(schemas)
+    while todo:
+        item = todo.pop()
+        if not isinstance(item, (dict, list, tuple)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if not isinstance(item, dict):
+            todo.extend(item)
+            continue
+        kind = item.get("type")
+        if isinstance(kind, str):
+            if item.get("post_init") or item.get("custom_init"):
+                return True
+            if kind in ("dataclass", "model") and "__new__" in _written(item["cls"]):
+                return True
+            if kind == "tagged-union" and callable(item["discriminator"]):
+                return True
+        function = item.get("function")
+        if function is not None and not isinstance(function, dict) and not _is_pydantic(function):
+            return True
+        todo.extend(part for key, part in item.items() if key not in ("metadata", "serialization", "cls"))
+    return False
+
+
+def _written(cls: Any) -> set[str]:
+    """The names that the app defines in a class and its bases."""
+    return {
+        name
+        for base in cls.__mro__
+        if base is not object and not _is_pydantic(base) and base.__module__ != "typing"
+        for name in vars(base)
+    }
+
+
+def _is_pydantic(item: Any) -> bool:
+    module = getattr(item, "__module__", None)
+    return isinstance(module, str) and module.split(".")[0] in ("pydantic", "pydantic_core")
+
+
 def parts_for(core_schema: Any, definitions: dict[str, Any]) -> Parts | None:
     """What decides the unions in a schema part by part; ``None`` if it has something that needs the whole value."""
     try:
-        return Parts(core_schema, definitions) if _compares() else None
+        if _runs_code([core_schema, *definitions.values()]) or not _compares():
+            return None
+        return Parts(core_schema, definitions)
     except Exception:  # noqa: BLE001 - ``Unsupported``, or a schema this module does not know
         return None
 
 
-__all__ = ["ChangedParts", "Parts", "Spot", "parts_for"]
+__all__ = ["Parts", "Spot", "parts_for"]

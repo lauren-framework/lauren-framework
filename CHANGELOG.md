@@ -18,7 +18,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   with eight. With `"warn"` and `"legacy"`, valid WebSocket messages and stream items were slow too. Now a list or dict is
   read once for all members, and equal unions are decided once. The result and the issues are the same as before.
   For WebSocket messages and stream items with `"warn"` and `"legacy"`, Pydantic now gets each part of the value once
-  for each member, however deep it is nested. The value it chooses is the same.
+  for each member, however deep it is nested, unless code of yours runs in the type (see below). The value it chooses is
+  the same.
   Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
   messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
   inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
@@ -28,6 +29,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Dataclasses that refer to each other in a union and hold a Pydantic model, such as `model: Settings | None`, doubled
   the time of WebSocket messages and stream items with each level, with `"warn"` and `"legacy"`: 175 bytes with 16 levels
   took a second. Now each level is read once if the model is a plain one. It is not fixed for:
+  - types in which code of yours runs: a `__post_init__` or `__new__` in one of the dataclasses, or a validator such as
+    `AfterValidator`. It could see how often a value is read, so it runs as before
   - models with a model validator, a private attribute, `extra="allow"`, an `__init__` of their own, or a tuple, a
     dataclass or a union of models in their fields; `RootModel` and dataclasses of Pydantic
   - a model with other models in its fields that is a member of the union itself

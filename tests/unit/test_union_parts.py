@@ -13,15 +13,21 @@ pydantic = pytest.importorskip("pydantic")
 
 from lauren import Json, LaurenFactory, Stream, WebSocket, controller, module, on_message, post, ws_controller  # noqa: E402
 from lauren._schema import _union_parts  # noqa: E402
-from lauren._schema._pydantic_unions import PydanticUnions  # noqa: E402
+from lauren._schema._params import ValidationRuntime, build_item_plan  # noqa: E402
+from lauren._schema._pydantic_unions import PydanticUnions, bounded_unions  # noqa: E402
 from lauren.testing import TestClient  # noqa: E402
-from lauren.validation import ValidationPolicy  # noqa: E402
+from lauren.validation import TypeCompiler, ValidationPolicy  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not _union_parts._compares(), reason="this version of Pydantic does not count fields"
 )
 
 BUILT = [0]
+
+
+def _built() -> int:
+    BUILT[0] += 1
+    return 0
 
 
 @dataclasses.dataclass
@@ -42,9 +48,7 @@ class Big:
     by_name: dict[str, Union[Big, Small, Third]] = dataclasses.field(default_factory=dict)
     place: Union[Point, Spot, None] = None
     number: int = 0
-
-    def __post_init__(self) -> None:
-        BUILT[0] += 1
+    built: int = dataclasses.field(default_factory=_built, repr=False)
 
 
 @dataclasses.dataclass
@@ -149,46 +153,135 @@ def test_the_work_does_not_grow_with_the_depth(depth: int, policy: Any, last: An
     assert BUILT[0] <= 8 * 1000 + 20 * depth
 
 
-@dataclasses.dataclass
-class Changes:
-    """Changes the object it gets, so the next member must not see that one."""
+class _Code:
+    """What a constructor of the app can do with what it gets."""
 
-    child: Optional[Union[Changes, Looks]] = None
-    a: int = 0
+    child: Any
+    meta: Any
+    a: int
 
-    def __post_init__(self) -> None:
+    def back(self) -> None:
+        if self.child is not None:
+            self.child.parent = self
+
+    def takes(self) -> None:
+        if isinstance(self.meta, dict):
+            self.a += self.meta.pop("n", 0)
+
+    def changes(self) -> None:
         if self.child is not None:
             self.child.a += 1
-            if self.child.a > 2:
-                raise ValueError("too many")
+
+    def keeps(self) -> None:
+        if isinstance(self.meta, dict):
+            self.meta.setdefault("of", []).append(type(self).__name__)
+
+    def refuses(self) -> None:
+        if self.a > 2:
+            raise ValueError("too many")
+
+
+#: Names the two classes that a test makes.
+PAIR = "Optional[Union[First, Second]]"
+CODE = ["back", "takes", "changes", "keeps", "refuses"]
+
+
+def _with_code(name: str) -> Any:
+    """Two dataclasses in a union that contains itself, with code in ``__post_init__``."""
+    space: dict[str, Any] = {}
+    union = PAIR
+    for title in ("First", "Second"):
+        body: dict[str, Any] = {
+            "__annotations__": {"child": union, "meta": Any, "a": int},
+            "__module__": __name__,
+            "child": None,
+            "meta": None,
+            "a": 0,
+        }
+        body["__post_init__"] = getattr(_Code, name)
+        space[title] = globals()[title] = dataclasses.dataclass(type(title, (), body))
+    first, second = space.values()
+    return Union[first, second]
+
+
+@pytest.mark.parametrize("name", CODE)
+def test_code_of_the_app_runs_as_before(name: str) -> None:
+    """It could change, keep or count what it gets. ``back`` made a circle that was followed forever."""
+    tp = _with_code(name)
+    plan = build_item_plan(
+        tp,
+        ValidationRuntime(TypeCompiler(ValidationPolicy(stdlib_models="legacy")), include_input=False),
+        route="test",
+    )
+    adapter = pydantic.TypeAdapter(tp)
+    assert plan.unions is not None and plan.unions.parts is None
+
+    def value() -> Any:
+        made: Any = {"a": 1, "meta": {"n": 1}}
+        for _ in range(7):
+            made = {"child": made, "a": 1, "meta": {"n": 1}}
+        return made
+
+    def shown(item: Any) -> list[Any]:
+        found = []
+        while item is not None:
+            found.append((type(item).__name__, item.a, item.meta, getattr(item, "parent", None) is None))
+            item = item.child
+        return found
+
+    assert shown(plan.validate(value())) == shown(adapter.validate_python(value()))
+
+
+def test_code_in_a_validator_or_new_counts_too() -> None:
+    def seen(value: Any) -> Any:
+        return value
+
+    class Made:
+        def __new__(cls) -> Any:
+            return super().__new__(cls)
+
+    for bases, meta in (((), Annotated[Any, pydantic.AfterValidator(seen)]), ((Made,), Any), ((), Any)):
+        for title in ("First", "Second"):
+            body = {
+                "__annotations__": {"child": PAIR, "meta": meta},
+                "__module__": __name__,
+                "child": None,
+                "meta": None,
+            }
+            globals()[title] = dataclasses.dataclass(type(title, bases, body))
+        first, second = globals()["First"], globals()["Second"]
+        tp = Union[first, second]
+        parts = PydanticUnions(pydantic.TypeAdapter(tp).core_schema).parts
+        assert (parts is None) is (bases != () or meta is not Any)
 
 
 @dataclasses.dataclass
-class Looks:
-    child: Optional[Union[Changes, Looks]] = None
-    a: int = 0
-
-    def __post_init__(self) -> None:
-        if self.child is not None and self.child.a == 2:
-            raise ValueError("two")
+class Move:
+    amount: Annotated[int, pydantic.Field(gt=0)] = 1
+    then: Optional[Union[Move, Note]] = None
 
 
-def test_a_constructor_that_changes_what_is_below() -> None:
-    adapter = pydantic.TypeAdapter(Union[Changes, Looks])
-    unions = PydanticUnions(adapter.core_schema)
-    changed = 0
-    for seed in range(300):
-        rng = random.Random(seed)
-        value: dict[str, Any] = {"a": rng.randint(0, 3)}
-        for _ in range(rng.randint(1, 5)):
-            value = {"child": value, "a": rng.randint(0, 3)}
-        assert unions.parts is not None
-        try:
-            unions.parts.decide(value)
-        except _union_parts.ChangedParts:
-            changed += 1
-        assert _result(unions.validate, value) == _result(adapter.validate_python, value)
-    assert changed
+@dataclasses.dataclass
+class Note:
+    text: str
+    then: Optional[Union[Move, Note]] = None
+
+
+@pytest.mark.parametrize("tp", [Union[Move, Note], list[Union[Move, Note]], Optional[Union[Move, Note]]])
+def test_constraints_hold_in_a_union_that_contains_itself(tp: Any) -> None:
+    """The union in the members was built first and taken for the outer one, without its constraints."""
+
+    async def add(self: Any, body: Any) -> dict:
+        return {"got": repr(body)}
+
+    add.__annotations__ = {"body": Json[tp], "return": dict}
+    routes = controller("/")(type("Routes", (), {"add": post("/")(add)}))
+    client = TestClient(LaurenFactory.create(module(controllers=[routes])(type("App", (), {}))))
+    for amount, status in ((5, 200), (-5, 422)):
+        sent = {"then": {"text": "x"}, "amount": amount}
+        answer = client.post("/", json=[sent] if tp == list[Union[Move, Note]] else sent)
+        assert answer.status_code == status
+        assert status == 422 or "Move(amount=5, " in answer.json()["got"]
 
 
 def test_the_same_object_at_two_depths() -> None:
@@ -263,9 +356,7 @@ class Holds:
     model: Optional[Model] = None
     outer: Union[Outer, None] = None
     number: int = 0
-
-    def __post_init__(self) -> None:
-        BUILT[0] += 1
+    built: int = dataclasses.field(default_factory=_built, repr=False)
 
 
 @dataclasses.dataclass
@@ -372,3 +463,19 @@ def test_fields_with_an_alias() -> None:
                 value[rng.choice(["no", "number"])] = rng.choice([1, 1.5, "1", "x"])
         unions.parts.decide(value)
         assert _result(unions.validate, value) == _result(adapter.validate_python, value)
+
+
+@dataclasses.dataclass
+class Node:
+    child: Union[Node, Reader, None] = None
+
+
+@dataclasses.dataclass
+class Reader:
+    child: Union[Node, Reader, None] = None
+
+
+def test_names_that_lauren_has_as_well() -> None:
+    """Pydantic before 2.10 took those of the module that asked it, so there was no limit for these types."""
+    tp = Union[Node, Reader]
+    assert bounded_unions(tp, TypeCompiler().compile(tp).node) is not None

@@ -560,6 +560,8 @@ class TypeCompiler:
             )
             key = _hashable_key(tuple(members), flavor)  # in their order, unlike the types themselves
             inner = union if key is None else self._unions.setdefault(key, union)
+            # One further in was built first, when it was not known yet what its members consist of.
+            inner.explicit = inner.explicit or union.explicit
         if not optional:
             return inner
         blank = flavor == STRING and not _accepts_blank(inner)
