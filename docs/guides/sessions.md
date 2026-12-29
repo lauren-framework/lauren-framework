@@ -62,6 +62,9 @@ to `LaurenFactory.create` (or the `Lauren(sessions=...)` constructor).
 | `serializer` | `SessionSerializer` | JSON | Payload codec for the cookie store. |
 | `revocation_store` | `RevocationStore \| None` | `None` | Opt in to [revocation](#revocation) (deny-list + per-user cutoff). |
 | `user_id_key` | `str` | `"user_id"` | Session key holding the user id, for per-user revocation. |
+| `load_timeout` | `float \| None` | `None` | The most seconds a request [waits for its session](#limit-the-wait-for-a-slow-store). |
+
+`autoload=` is deprecated: it never had an effect, and setting it emits a `DeprecationWarning`. Leave it out.
 
 Validation runs at startup and raises [`SessionConfigError`](#what-fails-at-startup):
 
@@ -69,7 +72,7 @@ Validation runs at startup and raises [`SessionConfigError`](#what-fails-at-star
 - A `__Host-` cookie requires `secure=True`, `path="/"`, and `domain=None`; a
   `__Secure-` cookie requires `secure=True`.
 - `secret` must be non-empty (the cookie is always signed).
-- `max_age` / `idle_timeout` must be positive or `None`.
+- `max_age` / `idle_timeout` / `load_timeout` must be positive or `None`.
 
 ---
 
@@ -310,8 +313,7 @@ valid. lauren then logs nobody in and nobody out:
 
 Every use of such a session raises `SessionUnavailableError`, also `bool(session)`, `"key" in session` and
 `session.is_new`. Only `repr(session)` works. The cause is in the log, at most once a minute for each kind of failure,
-and never in the response. The session is loaded for every request that has a cookie, so a store that hangs
-delays all of these until its client gives up: set a short timeout there.
+and never in the response.
 
 A global middleware that reads the session, for example to log the user, turns every route into a `503` for
 visitors with a cookie. Let it catch `SessionUnavailableError` and log "unknown" instead. The same goes for an exception
@@ -332,6 +334,40 @@ and has to log in again. If your serializer needs a service, for example for a k
 and timeout errors through, or raise your own error `from` them. They then give a `503`. Any other error, such as
 "too many requests" from a key service, counts as undecodable unless you raise `SessionUnavailableError` for it. In a
 session store of your own, return `None` from `load` for data you cannot decode: any error it raises is a `503`.
+
+### Limit the wait for a slow store
+
+The session is loaded for every request with a session cookie, before the route is known. So a store that hangs delays
+all of these, also those to routes that do not use the session, until its client gives up. `load_timeout` limits that:
+
+```python
+sessions = SessionConfig(secret=SECRET, store=RedisSessionStore(), load_timeout=2.0)
+```
+
+After that many seconds the request goes on [as if the store were down](#when-a-store-fails): routes that do not use the
+session answer, everything that uses it gets a `503`, and the cookie stays. The log says "could not load a session within
+load_timeout". Without the option, or with `None`, there is no limit.
+
+**Use 1 second or more.** With a shorter limit, a brief pause of the store or of your own process turns into `503`s for
+visitors whose session is fine.
+
+It does not replace the timeout of the store's client (`socket_timeout=` in redis-py). Set both:
+
+| | `load_timeout` | Timeout of the store's client |
+|---|---|---|
+| Limits | The whole load: up to three calls, the wait for a free connection and retries included | Each command or each connection attempt |
+| Saving, logout, `regenerate_id()` | Not limited: after a save that was cut off, nobody would know whether it has happened | Limited |
+| Everything else that uses the client | Not limited | Limited |
+
+When the time is up, lauren cancels the call to the store. redis-py then closes that connection and opens a new one
+for the next call. In a store of your own, `load` (and `is_token_revoked` and `user_cutoff` of a revocation store) must
+stand being cancelled at any `await`: release connections in `finally` or with `async with`, and do not catch
+`asyncio.CancelledError` without raising it again. A store that ignores the cancellation, or that blocks the event loop,
+is not limited.
+
+On Python 3.11, `asyncio.wait_for`, which redis-py uses, can lose a cancellation that arrives at the very moment its
+result does. That is rare. The request then waits until the client's own timeout, one more reason to set it. Python 3.12
+fixed this.
 
 ---
 
