@@ -5,7 +5,8 @@ question reads everything below the part again, for every member. Here the parts
 place Pydantic gets a stand-in with the finished result, which is exactly as exact and has as many fields set as the part
 itself. These two are what Pydantic compares, so its choice is the same, and each part is read once per member.
 
-This only covers what dataclasses and ``TypedDict``s without validators of Pydantic consist of, and versions of Pydantic
+This only covers what dataclasses and ``TypedDict``s without validators of Pydantic consist of, models with nothing but
+plain fields in them, and versions of Pydantic
 that count fields (from 2.8 on). For everything else :func:`parts_for` gives ``None``.
 """
 
@@ -80,7 +81,7 @@ class Member:
     __slots__ = ("kind", "schema", "fields", "children", "item", "plain_list")
 
     def __init__(self, kind: str, schema: Any) -> None:
-        self.kind = kind  #: "leaf", "fields", "list", "tuple" or "dict"
+        self.kind = kind  #: "leaf", "fields", "model", "list", "tuple" or "dict"
         self.schema = schema  #: with stand-ins below
         self.fields: frozenset[str] = frozenset()
         self.children: tuple[tuple[str, Spot], ...] = ()
@@ -205,6 +206,19 @@ class Parts:
             else:
                 return schema
 
+    def _is_simple(self, core: Any) -> bool:
+        """Whether it is a model with nothing but plain fields. Pydantic reads it as it is, and it tells its fields."""
+        fields = core.get("schema", {})
+        return (
+            core["type"] == "model"
+            and fields.get("type") == "model-fields"
+            and not (core.get("custom_init") or core.get("root_model") or core.get("post_init"))
+            and fields.get("extra_behavior", "ignore") != "allow"
+            and not fields.get("extras_schema")
+            and (core.get("config") or {}).get("extra_fields_behavior") != "allow"
+            and all(self._is_leaf(field["schema"]) for field in fields["fields"].values())
+        )
+
     def spot(self, schema: Any) -> Spot | None:
         """The spot at ``schema``; ``None`` for a leaf."""
         if self._is_leaf(schema):
@@ -222,7 +236,7 @@ class Parts:
         self.spots.append(spot)
         self._distinct.append((plain, spot))
         self._by_id[id(core)] = spot
-        if _is_model(core):
+        if _is_model(core) and not self._is_simple(core):
             spot.finishes = False
             return spot
         if spot.union:
@@ -259,7 +273,11 @@ class Parts:
             return Member("leaf", schema)
         core = self._core(schema, wrappers=False)
         if _is_model(core):
-            raise Unsupported("a model in a union")
+            if not self._is_simple(core):
+                raise Unsupported("a model in a union")
+            member = Member("model", {key: item for key, item in core.items() if key != "ref"})
+            member.fields = frozenset(core["schema"]["fields"])
+            return member
         kind = core["type"]
         copy = {key: item for key, item in core.items() if key != "ref"}
         if kind in ("dataclass", "typed-dict"):
@@ -450,7 +468,8 @@ class Parts:
         below = [_fields_below(run, member, part) for member in members]
         added = _evened(below, members, spot.most)
         counted = any(added) or any(
-            number is not None and member.kind != "fields" for number, member in zip(added, members)
+            number is not None and member.kind not in ("fields", "model")
+            for number, member in zip(added, members)
         )
         run.added = added
         if spot.constructs:
@@ -467,6 +486,8 @@ class Parts:
         fields = below[index]
         if member.kind == "fields":
             fields = (fields or 0) + len(member.fields & part.keys())
+        elif member.kind == "model":
+            fields = len(result.__pydantic_fields_set__)
         return result, exactness, fields, index
 
 
@@ -529,6 +550,10 @@ def _snapshot(run: Run, spot: Spot, part: Any) -> list[Any]:
             if known is not None and len(known) != len(kind.__dataclass_fields__):
                 seen.extend(known)
                 todo.extend(known.values())
+        elif hasattr(kind, "__pydantic_fields_set__"):
+            seen.extend(item.__pydantic_fields_set__)
+            seen.extend(item.__dict__)
+            todo.extend(item.__dict__.values())
         else:
             seen.append(item)
     return seen

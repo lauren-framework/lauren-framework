@@ -231,3 +231,86 @@ def test_a_model_beside_the_unions() -> None:
         value = [{"author": {"a": rng.choice([1, "1"])}, "tree": _value(rng, 3)}]
         unions.parts.decide(value)
         assert _result(unions.validate, value) == _result(adapter.validate_python, value)
+
+
+@dataclasses.dataclass
+class Holds:
+    child: Union[Holds, HoldsToo, None] = None
+    items: list[Union[Holds, HoldsToo]] = dataclasses.field(default_factory=list)
+    model: Optional[Model] = None
+    number: int = 0
+
+    def __post_init__(self) -> None:
+        BUILT[0] += 1
+
+
+@dataclasses.dataclass
+class HoldsToo:
+    child: Union[Holds, HoldsToo, None] = None
+    model: Optional[Model] = None
+    number: str = ""
+
+
+def _with_models(rng: random.Random, depth: int) -> Any:
+    made: dict[str, Any] = {}
+    if rng.random() < 0.6:
+        made["model"] = rng.choice([{}, {"a": 1}, {"a": "1"}, {"a": "x"}, {"b": 1}])
+    if rng.random() < 0.5:
+        made["number"] = rng.choice([1, "1", "x"])
+    if depth and rng.random() < 0.8:
+        made["child"] = _with_models(rng, depth - 1)
+    if depth and rng.random() < 0.3:
+        made["items"] = [_with_models(rng, depth - 1) for _ in range(rng.randint(0, 3))]
+    return made
+
+
+@pytest.mark.parametrize("tp", [Union[Holds, HoldsToo], Union[Holds, HoldsToo, Model]])
+def test_a_model_in_the_members(tp: Any) -> None:
+    adapter = pydantic.TypeAdapter(tp)
+    unions = PydanticUnions(adapter.core_schema)
+    assert unions.parts is not None
+    results = set()
+    for seed in range(400):
+        rng = random.Random(seed)
+        value = _with_models(rng, rng.randint(1, 4))
+        expected = _result(adapter.validate_python, value)
+        assert _result(unions.validate, value) == expected
+        results.add(expected == "refused")
+    assert False in results
+
+
+@pytest.mark.parametrize("policy", ["warn", "legacy"])
+@pytest.mark.parametrize("model", [{"a": 1}, {"a": "x"}])
+def test_a_model_in_the_members_does_not_double_the_work(policy: Any, model: Any) -> None:
+    @controller("/")
+    class Items:
+        @post("/")
+        async def add(self, items: Stream[Union[Holds, HoldsToo]]) -> dict:
+            return {"count": len([item async for item in items])}
+
+    @ws_controller("/ws")
+    class Gateway:
+        @on_message("add")
+        async def add(self, ws: WebSocket, data: Json[Union[Holds, HoldsToo]]) -> None:
+            await ws.send_json({"ok": True})
+
+    app = module(controllers=[Items, Gateway])(type("App", (), {}))
+    client = TestClient(LaurenFactory.create(app, validation=ValidationPolicy(stdlib_models=policy)))
+    value: Any = {"model": model}
+    for _ in range(14):
+        value = {"child": value}
+    BUILT[0] = 0
+    answer = client.post("/", content=json.dumps(value) + "\n")
+    assert answer.status_code == (200 if model == {"a": 1} else 422)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"event": "add", "data": value})
+        assert ("ok" in ws.receive_json()) is (model == {"a": 1})
+    assert BUILT[0] < 500
+
+
+def test_models_beside_the_unions_are_never_refused_for_their_cost() -> None:
+    unions = PydanticUnions(pydantic.TypeAdapter(Union[Holds, HoldsToo]).core_schema)
+    value: Any = {"items": [{"number": 1}]}
+    for _ in range(150):
+        value = {"child": value, "items": [{"number": index} for index in range(100)]}
+    assert unions.validate(value).child is not None

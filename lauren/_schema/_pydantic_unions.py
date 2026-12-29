@@ -135,6 +135,7 @@ class PydanticUnions:
         self._root = core_schema
         self._definitions: dict[str, Any] = {}
         self._readers: dict[int, tuple[list[Reader], list[Any]]] = {}
+        self._model_of: dict[int, Any] = {}
         self._models: set[int] = set()  # what Pydantic models consist of: unions with one stay with Pydantic
         self._schemas: list[Any] = []
         seen: set[int] = set()
@@ -154,10 +155,17 @@ class PydanticUnions:
                     item.get("cls"), "__dict__", ()
                 ):
                     self._models.add(id(item))
+                    self._model_of[id(item)] = item
             todo.extend(part for key, part in item.items() if key not in _NOT_SCHEMAS)
         self._strict = has_strict_part(core_schema)
         #: The unions to decide.
         self._ours = self._recursive()
+        #: Whether the unions have models of Pydantic beside them. Those were never limited, so nothing is refused for
+        #: its cost, and what :attr:`parts` cannot decide is left to Pydantic.
+        self.beside_models = False
+        if not self._ours and self._models and not self._strict:
+            self._ours = self._recursive(beside_models=True)
+            self.beside_models = bool(self._ours)
         self._same = self._equal()
         self._distinct = {id(schema): schema for schema in self._schemas if id(schema) in self._same.values()}
         #: What :meth:`count` knows of the schemas: the first of each class of equal ones, and what they read.
@@ -187,6 +195,8 @@ class PydanticUnions:
                     break
             if self.parts is not None:
                 self._spots = [(key, self.parts.spots[index]) for index, key in keys.items()]
+        if self.beside_models and self.parts is None:
+            self._ours = set()
         self._final: Any = None
         self._plain: Any = None
 
@@ -206,7 +216,7 @@ class PydanticUnions:
                     distinct.append((plain, id(union)))
         return same
 
-    def _recursive(self) -> set[int]:
+    def _recursive(self, beside_models: bool = False) -> set[int]:
         """The unions of stdlib models that can meet themselves again further down, in two members or more."""
         below: dict[int, set[int]] = {}
 
@@ -235,7 +245,11 @@ class PydanticUnions:
             for schema in self._schemas
             if schema["type"] == "union"
             and sum(id(schema) in reach(choice) for choice in _choices(schema)) > 1
-            and not self._models & reach(schema)
+            and not (
+                any(id(schema) in reach(self._model_of[model]) for model in self._models & reach(schema))
+                if beside_models
+                else self._models & reach(schema)
+            )
         }
 
     # -- what a value costs ------------------------------------------------
@@ -455,7 +469,8 @@ class PydanticUnions:
         if self._strict and from_json.get():
             return self._whole(value)
         pairs = (count or self.count(value)).pairs
-        self._check_cost(value, pairs)
+        if not self.beside_models:
+            self._check_cost(value, pairs)
         chosen: dict[tuple[int, Any], str | None] = {}
         if self.parts is not None:
             with suppress(KeyError, ChangedParts):
@@ -464,6 +479,8 @@ class PydanticUnions:
                     for part, made in run.done[spot.index].items():
                         chosen[union, part] = None if made is None else str(made[3])
                 pairs = []
+            if pairs and self.beside_models:
+                return self._as_it_is().validate_python(value)
         token = _CHOSEN.set(chosen)
         try:
             from pydantic import ValidationError
@@ -483,16 +500,20 @@ class PydanticUnions:
         finally:
             _CHOSEN.reset(token)
 
+    def _as_it_is(self) -> Any:
+        if self._plain is None:
+            from pydantic_core import SchemaValidator
+
+            self._plain = SchemaValidator(self._root)
+        return self._plain
+
     def _whole(self, value: Any) -> Any:
         """As :func:`~lauren._json_rules.validate_decoded`, but without the list of errors: it can be endless."""
         from pydantic import ValidationError
 
         if self.count(value).costs_too_much(MOST_STRICT, MOST_STRICT_REPEATS):
             raise TooMuchWork
-        if self._plain is None:
-            from pydantic_core import SchemaValidator
-
-            self._plain = SchemaValidator(self._root)
+        self._as_it_is()
         try:
             text = json.dumps(value)
         except (TypeError, ValueError, RecursionError):
