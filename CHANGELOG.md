@@ -15,10 +15,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   WebSocket message or stream item has a type such as `A | B` whose members have a list or dict of the same type,
   such as `items: list[A | B]`. If one value was wrong, every member read the whole list again, and nested once, as often
   as the number of members squared: a body of 1 MB took 6.5 seconds with two members, 26 seconds with four and 95 seconds
-  with eight. With `"warn"`, valid WebSocket messages and stream items were as slow. Now a list or dict is read once for
-  all members, and equal unions are decided once. The result and the issues are the same as before. Affected: 1.11.0 to
-  1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`. Until you can upgrade, use
-  `Discriminated[A | B, "kind"]` or a smaller `max_body_size`.
+  with eight. With `"warn"` and `"legacy"`, valid WebSocket messages and stream items were slow too. Now a list or dict is
+  read once for all members, and equal unions are decided once. The result and the issues are the same as before.
+  WebSocket messages and stream items with `"warn"` or `"legacy"` still take longer with every member: about 10 seconds
+  for 1 MB with four. Use `Discriminated` there, or `stdlib_models="enforce"`.
+  Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
+  messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
+  inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
 
 ## [1.17.2] - 2026-12-29
 
