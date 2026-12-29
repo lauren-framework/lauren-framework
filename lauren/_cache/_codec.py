@@ -68,7 +68,7 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
     """Build a function that turns decoded JSON data into ``tp`` (raising on mismatch)."""
     if tp is None or tp is Any or tp is object:
         return _identity
-    from .._validation import is_json_body_type, validate_as
+    from .._validation import is_json_body_type, is_msgspec_struct, is_pydantic_model, validate_as
 
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
@@ -85,11 +85,21 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
 
         return _union
     if is_json_body_type(tp):
+        from ._names import MaskedSecret, Reader
+
+        # The fields of a dataclass or TypedDict are not validated, so they stay as they were written.
+        # Pydantic's dataclasses are, and are called with their aliases, which ``validate_as`` would take away.
+        own = not is_pydantic_model(tp) and hasattr(tp, "__pydantic_fields__")
+        read = Reader(tp) if own or is_pydantic_model(tp) or is_msgspec_struct(tp) else _identity
 
         def _model(data: Any) -> Any:
             if not isinstance(data, dict):
                 raise TypeMismatch(f"expected an object for {tp!r}")
-            return validate_as(tp, data, field="cache")
+            try:
+                data = read(data)
+            except MaskedSecret:
+                raise TypeMismatch(f"a secret in {tp!r} is not stored") from None
+            return tp(**data) if own else validate_as(tp, data, field="cache")
 
         return _model
     if origin in (list, set, frozenset) and len(args) == 1:

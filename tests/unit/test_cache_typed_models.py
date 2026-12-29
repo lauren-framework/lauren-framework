@@ -1,0 +1,282 @@
+"""A typed read of the cache gives what was written, or nothing: never the defaults of a model or a masked secret."""
+
+from __future__ import annotations
+
+import logging
+from typing import Annotated, Any, Generic, Literal, Optional, TypeVar, Union
+
+import pytest
+
+from lauren.cache import Cache, JsonCacheCodec
+from lauren.serialization import MsgspecEncoder, PydanticEncoder, StdlibJSONEncoder
+from lauren.stores import MemoryStore
+
+pydantic = pytest.importorskip("pydantic")
+msgspec = pytest.importorskip("msgspec")
+pytest.importorskip("pydantic.dataclasses")
+
+ENCODERS = pytest.mark.parametrize("encoder", [StdlibJSONEncoder, MsgspecEncoder, PydanticEncoder])
+
+
+async def _again(tp: Any, value: Any, encoder: Any = StdlibJSONEncoder) -> Any:
+    cache = Cache(MemoryStore(max_entries=10), codec=JsonCacheCodec(encoder()))
+    await cache.set("k", value)
+    return await cache.get("k", type=tp)
+
+
+class Address(pydantic.BaseModel):
+    zip_code: str = pydantic.Field("none", alias="zipCode")
+
+
+class Person(pydantic.BaseModel):
+    first: str = pydantic.Field("nobody", alias="firstName")
+    home: Optional[Address] = None
+    others: list[Address] = []
+    named: dict[str, Address] = {}
+    any_of: Union[int, Address, None] = None
+    boss: Optional[Person] = None
+
+
+class Choices(pydantic.BaseModel):
+    name: str = pydantic.Field(
+        "none", validation_alias=pydantic.AliasChoices(pydantic.AliasPath("x", 0), "a", "b")
+    )
+
+
+class Generated(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(alias_generator=lambda name: name.upper())
+    text: str = "none"
+
+
+class Both(pydantic.BaseModel):
+    text: str = pydantic.Field("none", validation_alias="in", serialization_alias="out")
+
+
+class Row(msgspec.Struct, rename="camel"):
+    first_name: str = "nobody"
+    next_row: Optional[Row] = None
+
+
+class Tagged(msgspec.Struct, tag="t", rename={"n": "number"}):
+    n: int = 0
+
+
+class Split(pydantic.BaseModel):
+    """Two fields from one list, and one from an object inside another."""
+
+    first: str = pydantic.Field("none", validation_alias=pydantic.AliasPath("names", 0))
+    last: str = pydantic.Field("none", validation_alias=pydantic.AliasPath("names", 1))
+    city: str = pydantic.Field("none", validation_alias=pydantic.AliasPath("home", "city"))
+
+
+class ByRoom(pydantic.RootModel[dict[str, Address]]):
+    pass
+
+
+class Building(pydantic.BaseModel):
+    rooms: ByRoom
+
+
+class Cat(pydantic.BaseModel):
+    kind: Literal["cat"] = "cat"
+    name: str = pydantic.Field("none", alias="catName")
+
+
+class Dog(pydantic.BaseModel):
+    kind: Literal["dog"] = "dog"
+    name: str = pydantic.Field("none", alias="dogName")
+
+
+class Home(pydantic.BaseModel):
+    pets: list[Union[Cat, Dog]] = []
+    pet: Optional[Annotated[Union[Cat, Dog], pydantic.Field(discriminator="kind")]] = None
+
+
+@pydantic.dataclasses.dataclass
+class Point:
+    x: int = pydantic.Field(0, alias="xValue")
+
+
+class Line(pydantic.BaseModel):
+    start: Point
+
+
+T = TypeVar("T")
+
+
+class Box(pydantic.BaseModel, Generic[T]):
+    item: T
+
+
+class Crate(msgspec.Struct, Generic[T]):
+    item: T
+
+
+class Shelf(msgspec.Struct):
+    crate: Crate[Row]
+
+
+HOME = Address(zipCode="1")
+VALUES = [
+    (
+        Person,
+        Person(
+            firstName="a",
+            home=HOME,
+            others=[HOME],
+            named={"x": HOME},
+            any_of=HOME,
+            boss=Person(firstName="b"),
+        ),
+    ),
+    (list[Address], [HOME]),
+    (dict[str, Address], {"a": HOME}),
+    (Optional[Address], HOME),
+    (Choices, Choices(a="x")),
+    (Generated, Generated(TEXT="x")),
+    (Both, Both(**{"in": "x"})),
+    (Row, Row("a", Row("b"))),
+    (list[Row], [Row("a")]),
+    (Tagged, Tagged(3)),
+    (Split, Split(names=["a", "b"], home={"city": "c"})),
+    (ByRoom, ByRoom({"x": HOME})),
+    (Point, Point(xValue=1)),
+    (Line, Line(start=Point(xValue=1))),
+    (Building, Building(rooms=ByRoom({"x": HOME}))),
+    (Home, Home(pets=[Dog(dogName="d"), Cat(catName="c")], pet=Dog(dogName="d"))),
+    (Box[Address], Box[Address](item=HOME)),
+    (Shelf, Shelf(Crate(Row("a")))),
+]
+
+
+@ENCODERS
+@pytest.mark.parametrize(("tp", "value"), VALUES)
+async def test_a_model_with_aliases_comes_back(tp: Any, value: Any, encoder: Any) -> None:
+    assert await _again(tp, value, encoder) == value
+
+
+async def test_the_untyped_entry_stays_what_it_was() -> None:
+    """Code that reads an entry without ``type=`` knows the fields by their names."""
+    assert await _again(None, Address(zipCode="1")) == {"zip_code": "1"}
+
+
+async def test_an_entry_of_an_older_version() -> None:
+    """The bytes that 1.11.0, 1.16.5 and 1.17.0 store."""
+    store = MemoryStore(max_entries=10)
+    await store.set("val:k", b'\x01\x00\x00\x00\x0c{"w":1000.0}{"zip_code":"1"}')
+    assert await Cache(store).get("k", type=Address) == HOME
+    await Cache(store).set("new", HOME, ttl=None)
+    assert (await store.get("val:new")).endswith(b'{"zip_code":"1"}')
+
+
+async def test_an_entry_that_was_written_with_aliases() -> None:
+    assert await _again(Address, {"zipCode": "1"}) == HOME
+
+
+async def test_other_ways_to_name_a_field() -> None:
+    class Swapped(pydantic.BaseModel):
+        a: int = pydantic.Field(alias="b")
+        b: int = pydantic.Field(alias="a")
+
+    class ByAlias(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        text: str = pydantic.Field("none", validation_alias="in", serialization_alias="out")
+
+    assert await _again(Swapped, Swapped(b=1, a=2)) == Swapped(b=1, a=2)
+    assert await _again(ByAlias, ByAlias(**{"in": "x"})) == ByAlias(**{"in": "x"})
+
+
+async def test_computed_fields() -> None:
+    class Sized(pydantic.BaseModel, extra="forbid"):
+        side: int
+
+        @pydantic.computed_field
+        def area(self) -> int:
+            return self.side**2
+
+    assert await _again(Sized, Sized(side=2)) == Sized(side=2)
+
+
+class Login(pydantic.BaseModel):
+    user: str
+    password: pydantic.SecretStr
+    keys: list[Annotated[pydantic.SecretBytes, "note"]] = []
+
+
+class Account(pydantic.BaseModel):
+    login: Optional[Login] = None
+
+
+@pytest.mark.parametrize(
+    ("tp", "value"),
+    [
+        (Login, Login(user="u", password="pw")),
+        (list[Login], [Login(user="u", password="pw")]),
+        (Account, Account(login=Login(user="u", password="pw"))),
+        (Login, Login(user="u", password="", keys=[b"k"])),
+    ],
+)
+async def test_a_masked_secret_is_a_miss(tp: Any, value: Any, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, "lauren")
+    cache = Cache(MemoryStore(max_entries=10))
+    for _ in range(3):
+        assert await cache.get_or_set("k", lambda: value, type=tp) is value
+    assert await cache.get("k", type=tp) is None
+    told = [r.getMessage() for r in caplog.records if "secret" in r.getMessage()]
+    assert len(told) == 1 and ("Login" in told[0] or "Account" in told[0])
+
+
+async def test_a_model_without_its_secret_comes_back() -> None:
+    assert await _again(Login, Login(user="u", password="")) == Login(user="u", password="")
+    assert await _again(Account, Account()) == Account()
+
+
+async def test_a_secret_that_is_written_in_full_comes_back() -> None:
+    class Token(pydantic.BaseModel):
+        value: pydantic.SecretStr = pydantic.Field(alias="token")
+
+        @pydantic.field_serializer("value")
+        def _plain(self, value: pydantic.SecretStr) -> str:
+            return value.get_secret_value()
+
+    assert await _again(Token, Token(token="t")) == Token(token="t")
+
+
+async def test_an_excluded_field_has_its_default() -> None:
+    """It is not in the entry; without a default the entry is a miss."""
+
+    class Note(pydantic.BaseModel):
+        text: str = pydantic.Field(alias="body")
+        draft: str = pydantic.Field("none", exclude=True)
+
+    class Strict(Note):
+        draft: str = pydantic.Field(exclude=True)
+
+    assert await _again(Note, Note(body="a", draft="b")) == Note(body="a")
+    assert await _again(Strict, Strict(body="a", draft="b")) is None
+
+
+async def test_a_union_keeps_the_model_without_aliases() -> None:
+    """Nothing tells the two apart: what came back before still does."""
+
+    class Plain(pydantic.BaseModel):
+        zip_code: str = "none"
+
+    class Letter(pydantic.BaseModel):
+        to: Union[Address, Plain]
+
+    # Pydantic 2.0 takes the first member then, whatever the entry says.
+    expected = Letter.model_validate({"to": {"zip_code": "1"}})
+    assert await _again(Letter, Letter(to=Plain(zip_code="1"))) == expected
+
+
+async def test_a_type_without_a_hash() -> None:
+    try:
+
+        class Timer(pydantic.BaseModel):
+            times: dict[str, Annotated[int, {"unit": "ms"}]] = pydantic.Field({}, alias="allTimes")
+
+    except pydantic.errors.PydanticSchemaGenerationError:
+        pytest.skip("Pydantic 2.0 refuses such metadata")
+
+    assert await _again(Timer, Timer(allTimes={"a": 1})) == Timer(allTimes={"a": 1})

@@ -259,6 +259,15 @@ same = await products.get(f"product:{pid}")
 Cached data that no longer validates — the model changed since it was written —
 is a miss, so a deploy that changes a schema recomputes instead of failing.
 
+An entry has the names of the fields, not their aliases. `type=` knows both and gives back the model you stored. Some
+things are not in the entry, so think twice before you cache such a model:
+
+- **Secrets** (`SecretStr`, `SecretBytes`, `Secret`) are written as asterisks. Reading the entry with `type=` is a miss,
+  so the value is computed again each time, and a warning in the log names the class (since 1.17.1; before, the
+  asterisks came back as the secret). Leave the secret out of what you cache.
+- **Fields with `exclude=True`** are left out. They come back with their default, or, without one, the entry is a miss.
+- **Models inside a dataclass or `TypedDict`** come back as dicts, as nothing in these is validated here.
+
 ### Stampede protection
 
 - **Single-flight (always on).** Concurrent misses for one key in one process
