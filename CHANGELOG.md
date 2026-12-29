@@ -23,6 +23,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Affected: 1.11.0 to 1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`; with `"legacy"`, only WebSocket
   messages and stream items. Until you can upgrade, use `Discriminated[A | B, "kind"]` for each of these unions, the
   inner ones too, or a smaller `max_body_size`, and for WebSockets a smaller message size in the server.
+- The same types could keep a worker busy with many objects that are nested a few levels and hold a value to convert, such
+  as `"1"` for an `int`: with eight members a body of 50 KB took over 7 seconds, also a valid one. The locations of
+  issues that nobody reads are not written any more, and `child: A | B | None` in each member is judged once.
 
 ## [1.17.2] - 2026-12-29
 
