@@ -20,8 +20,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
       model, such as `settings: Settings | None`, the time multiplied with every level of nesting. A few hundred bytes
       were enough.
 
-  Now the time grows with the size only. 1 MB can still take up to about 30 seconds with eight members, so keep
-  `max_body_size` as small as you can. Handlers get the same values as before; constructors may run less often.
+  Now the time grows with the size only. 1 MB can still take up to about 30 seconds with eight members, and a stream item
+  or WebSocket message about a minute if the dataclasses have a `__post_init__`. So keep `max_body_size` as small as you
+  can. Handlers get the same values as before; constructors may run less often.
 
   **Not fixed yet** is the second case for:
     - types in which your code runs: a `__post_init__` or `__new__` in one of the dataclasses, or a validator such as
