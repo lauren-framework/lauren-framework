@@ -7,6 +7,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.17.3]
+
+### Security
+
+- **A long list in a union of dataclasses could keep a worker busy for many seconds.** You are affected if a body,
+  WebSocket message or stream item has a type such as `A | B` whose members have a list or dict of the same type,
+  such as `items: list[A | B]`. If one value was wrong, every member read the whole list again, and nested once, as often
+  as the number of members squared: a body of 1 MB took 6.5 seconds with two members, 26 seconds with four and 95 seconds
+  with eight. With `"warn"`, valid WebSocket messages and stream items were as slow. Now a list or dict is read once for
+  all members, and equal unions are decided once. The result and the issues are the same as before. Affected: 1.11.0 to
+  1.17.2, with `stdlib_models="warn"`, the default, and `"enforce"`. Until you can upgrade, use
+  `Discriminated[A | B, "kind"]` or a smaller `max_body_size`.
+
 ## [1.17.2] - 2026-12-29
 
 **What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,

@@ -304,3 +304,90 @@ def test_stream_items_and_messages(work: list[int]) -> None:
         answer = ws.receive_json()
     assert "ok" not in answer
     assert 0 < work[0] - streamed <= 16 * DEPTH
+
+
+# -- wide lists and dicts ------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Point:
+    x: int = 0
+
+
+def _wide(count: int, post_init: bool = False, container: str = "list") -> Any:
+    """A union of ``count`` dataclasses with the same containers in each."""
+    names = [f"Wide{index}" for index in range(count)]
+    union = f"Union[{', '.join(names)}]"
+    for name in names:
+        body: dict[str, Any] = {
+            "__annotations__": {
+                "child": f"Optional[{union}]",
+                "items": f"{container}[{union}]" if container == "list" else f"dict[str, {union}]",
+                "points": "list[Point]",
+                "number": "int",
+            },
+            "__module__": __name__,
+            "child": None,
+            "items": dataclasses.field(default_factory=list),
+            "points": dataclasses.field(default_factory=list),
+            "number": 0,
+        }
+        if post_init:
+            body["__post_init__"] = lambda self: None
+        globals()[name] = dataclasses.dataclass(type(name, (), body))
+    return Union[tuple(globals()[name] for name in names)]
+
+
+WIDE: dict[str, Any] = {
+    "the last item is wrong": lambda size: {"items": [{} for _ in range(size)] + [{"number": "x"}]},
+    "a field beside the list is wrong": lambda size: {"items": [{} for _ in range(size)], "number": "x"},
+    "a list without a union": lambda size: {"points": [{} for _ in range(size)] + [{"x": "x"}]},
+    "both": lambda size: {"items": [{"points": [{"x": 1}] * 9} for _ in range(size // 10)], "number": "x"},
+}
+
+
+@pytest.mark.parametrize("depth", [0, 1, 30])
+@pytest.mark.parametrize("case", WIDE)
+@pytest.mark.parametrize("post_init", [False, True])
+def test_the_members_read_a_wide_value_once(case: str, post_init: bool, depth: int, work: list[int]) -> None:
+    """Eight members read it like one; each, strictly and laxly, used to go through all items again."""
+    node = TypeCompiler().compile(_wide(8, post_init)).node
+    with pytest.raises(_Invalid):
+        node.validate(nested(WIDE[case](500), depth))
+    assert work[0] <= 3 * 500 + 150 * depth
+
+
+def test_a_wide_dict_is_read_once(work: list[int]) -> None:
+    node = TypeCompiler().compile(_wide(8, container="dict")).node
+    with pytest.raises(_Invalid):
+        node.validate({"items": {str(index): {} for index in range(500)}, "number": "x"})
+    assert work[0] <= 3 * 500
+
+
+@pytest.mark.parametrize("last", ["1", 1])
+def test_equal_unions_share_what_pydantic_decides(last: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every member has its own copy of ``A | B`` in its ``list[A | B]``: one decision for all of them."""
+    pytest.importorskip("pydantic")
+    from lauren._schema import _pydantic_unions
+
+    calls = [0]
+    named = _pydantic_unions._named
+
+    def counted(member: str) -> Any:
+        function = named(member)["function"]
+
+        def count(result: Any) -> Any:
+            calls[0] += 1
+            return function(result)
+
+        return {"type": "no-info", "function": count}
+
+    monkeypatch.setattr(_pydantic_unions, "_named", counted)
+    tp = _wide(8)
+    unions = _pydantic_unions.bounded_unions(tp, TypeCompiler().compile(tp).node)
+    assert unions is not None
+    value = {"child": {"items": [{} for _ in range(300)], "number": last}}
+    result = unions.validate(value)
+    assert {type(part).__name__ for part in (result, result.child, *result.child.items)} == {"Wide0"}
+    # Each member accepts ``{}``, and the two objects around the list.
+    assert calls[0] <= 8 * 302

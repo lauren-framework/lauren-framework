@@ -121,9 +121,28 @@ class PydanticUnions:
         self._strict = has_strict_part(core_schema)
         #: The unions to decide.
         self._ours = self._recursive()
+        self._same = self._equal()
+        self._distinct = {id(schema): schema for schema in self._schemas if id(schema) in self._same.values()}
+        self._firsts: dict[int, Any] = {}
         self._decide: dict[int, Any] = {}
         self._final: Any = None
         self._plain: Any = None
+
+    def _equal(self) -> dict[int, int]:
+        """The first of the equal unions for each one: every member with a ``list[A | B]`` has its own copy."""
+        same: dict[int, int] = {}
+        distinct: list[tuple[Any, int]] = []
+        for union in self._schemas:
+            if id(union) in self._ours:
+                plain = {
+                    key: item
+                    for key, item in union.items()
+                    if key not in ("ref", "metadata", "serialization")
+                }
+                same[id(union)] = next((first for other, first in distinct if other == plain), id(union))
+                if same[id(union)] == id(union):
+                    distinct.append((plain, id(union)))
+        return same
 
     def _recursive(self) -> set[int]:
         """The unions of stdlib models that can meet themselves again further down, in two members or more."""
@@ -226,32 +245,42 @@ class PydanticUnions:
 
     def _plan(
         self, value: Any, *, stop: bool, most: int = SMALL, repeats: int = REPEATS
-    ) -> list[tuple[Any, Any]] | None:
-        """The unions and the parts they have to decide, from the outside in. ``None``: it costs too much to finish."""
-        level: dict[tuple[int, int], list[Any]] = {(id(self._root), id(value)): [self._root, value, 1]}
+    ) -> list[tuple[Any, Any, int]] | None:
+        """The unions and the parts they have to decide, from the outside in. ``None``: it costs too much to finish.
+
+        Equal unions are read once. How many there are is counted, because Pydantic reads the part for each.
+        """
+        root = self._root
+        level: dict[tuple[int, int], list[Any]] = {(id(root), id(value)): [root, value, 1, {id(root)}]}
         work = size = 0
-        pairs: dict[tuple[int, int], tuple[Any, Any]] = {}
+        pairs: dict[tuple[int, int], tuple[Any, Any, int]] = {}
+        firsts = self._firsts
         while level:
             below: dict[tuple[int, int], list[Any]] = {}
-            for schema, part, times in level.values():
+            for schema, part, times, copies in level.values():
                 kind = type(part)
                 if kind is not dict and kind is not list:
                     continue
                 readers, unions = self._read(schema)
                 if not stop:
                     for union in unions:
-                        pairs[id(union), id(part)] = union, part
+                        pairs[id(union), id(part)] = union, part, len(copies)
                 weight = _weight(part)
+                counted = weight * len(copies)
                 for reader in readers:
                     read = reader(part)
                     if read is None:
                         continue
                     work += times * weight
-                    size += weight
+                    size += counted
                     for inner, element in read:
                         if type(element) not in _ATOMS:
-                            entry = below.setdefault((id(inner), id(element)), [inner, element, 0])
+                            first = firsts.get(id(inner)) or self._first(inner)
+                            entry = below.get((id(first), id(element)))
+                            if entry is None:
+                                entry = below[id(first), id(element)] = [first, element, 0, set()]
                             entry[2] = min(entry[2] + times, MOST)
+                            entry[3].add(id(inner))
             level = below
         if stop and work > max(most, repeats * size):
             return None
@@ -270,12 +299,15 @@ class PydanticUnions:
         try:
             from pydantic import ValidationError
 
-            for union, part in reversed(pairs):
+            for union, part, _ in reversed(pairs):
+                key = self._same[id(union)], id(part)
+                if key in chosen:
+                    continue
                 try:
                     choice, _ = self._decider(union).validate_python(part)
                 except ValidationError:
                     choice = None
-                chosen[id(union), id(part)] = choice
+                chosen[key] = choice
             if self._final is None:
                 self._final = self._validator(self._changed(self._root))
             return self._final.validate_python(value)
@@ -303,7 +335,16 @@ class PydanticUnions:
                 raise
         return self._plain.validate_python(value)
 
-    def _check_cost(self, value: Any, pairs: list[tuple[Any, Any]]) -> None:
+    def _first(self, schema: Any) -> Any:
+        """The schema to read in place of an equal one."""
+        inner = schema
+        while inner["type"] in ("nullable", "default"):
+            inner = inner["schema"]
+        first = self._distinct.get(self._same.get(id(inner), 0), schema)
+        self._firsts[id(schema)] = first
+        return first
+
+    def _check_cost(self, value: Any, pairs: list[tuple[Any, Any, int]]) -> None:
         """Each decision reads all that is below the part again."""
         sizes: dict[int, int] = {}
         order, todo = [], [value]
@@ -314,8 +355,8 @@ class PydanticUnions:
                 todo.extend(_parts(item))
         for item in reversed(order):
             sizes[id(item)] = _weight(item) + sum(sizes.get(id(part), 0) for part in _parts(item))
-        cost = sum(sizes[id(part)] * len(union["choices"]) for union, part in pairs)
-        size = sum(_weight(part) * len(union["choices"]) for union, part in pairs)
+        cost = sum(sizes[id(part)] * len(union["choices"]) * copies for union, part, copies in pairs)
+        size = sum(_weight(part) * len(union["choices"]) * copies for union, part, copies in pairs)
         if cost > max(MOST, MOST_REPEATS * size):
             raise TooMuchWork
 
@@ -357,7 +398,7 @@ class PydanticUnions:
         members = {str(index): choice for index, choice in enumerate(_choices(copy))}
         return {
             "type": "tagged-union",
-            "discriminator": _chooser(id(schema)),
+            "discriminator": _chooser(self._same[id(schema)]),
             "choices": {**members, "any": copy},
         }
 
