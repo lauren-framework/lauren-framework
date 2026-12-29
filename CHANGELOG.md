@@ -14,7 +14,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - **Unions of dataclasses that contain themselves could keep a worker busy for seconds, or without end.** You are
   affected if a body, WebSocket message or stream item has a type such as `A | B` whose members refer to that union
   again, as in `child: A | B | None` or `items: list[A | B]`, in dataclasses or `TypedDict`s. Affected: 1.11.0 to 1.17.2.
-    - A body of 50 KB with nested objects took 7 to 8 seconds with eight members, also a valid one. 1 MB took up to 95
+    - A body of 50 KB with nested objects took over 7 seconds with eight members, also a valid one. 1 MB took up to 95
       seconds.
     - Stream items and WebSocket messages, with `"warn"` (the default) and `"legacy"`: if the dataclasses hold a Pydantic
       model, such as `settings: Settings | None`, the time multiplied with every level of nesting. A few hundred bytes
@@ -23,10 +23,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   Now the time grows with the size only. The slowest input of 1 MB still takes about 5 to 16 seconds with eight members,
   so keep `max_body_size` as small as you can. The results are the same as before.
 
-  **Not fixed yet:** the second case, if the Pydantic model or one inside it has a model validator, `model_post_init`, a
-  private attribute, an `__init__` of its own, `extra="allow"`, strict fields or a union of models, if it is a
-  `RootModel` or a Pydantic dataclass, or if Pydantic is older than 2.8. Use `Discriminated[A | B, "kind"]` for the
-  unions of dataclasses there, or `stdlib_models="enforce"`.
+  **Not fixed yet** is the second case for:
+    - models with a model validator, `model_post_init`, a private attribute, an `__init__` of their own, `extra="allow"`,
+      strict fields, or a tuple, a dataclass or a union of models in their fields, also if a model inside them has these;
+      `RootModel` and Pydantic dataclasses;
+    - a model with other models in its fields that is itself a member of the union;
+    - dataclasses that also have a tagged union, a tuple of fixed length with a model or dataclass in it, or a field with
+      `AliasChoices`, `AliasPath` or `populate_by_name`;
+    - Pydantic before 2.8.
+
+  Use `Discriminated[A | B, "kind"]` for the unions of dataclasses there, or `stdlib_models="enforce"`.
 
   Until you can upgrade, use `Discriminated` for every such union, the inner ones too, and set a small `max_body_size`
   and a small message limit for WebSockets.
