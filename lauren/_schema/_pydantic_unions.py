@@ -19,7 +19,6 @@ from threading import RLock
 from typing import Any
 
 from .._json_rules import from_json, has_strict_part
-from ._app_names import core_schema_of
 from ._nodes import DiscriminatedNode, Field, Node, RefNode, TooMuchWork, UnionNode
 from ._union_parts import Spot, parts_for
 
@@ -100,6 +99,8 @@ def bounded_unions(tp: Any, node: Node | None) -> PydanticUnions | None:
     if node is not None and not _may_repeat(node):
         return None
     try:
+        from ._app_names import core_schema_of  # few apps have such a type
+
         found = PydanticUnions(core_schema_of(tp))
         return found if found._ours else None
     except Exception:  # noqa: BLE001 - a schema this module does not know
