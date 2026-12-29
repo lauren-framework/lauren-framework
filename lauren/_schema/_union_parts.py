@@ -39,6 +39,10 @@ class Unsupported(Exception):
     """A schema that is not decided here."""
 
 
+class ChangedParts(Exception):
+    """A constructor has changed the objects it got. Every member has to get its own then."""
+
+
 def _after(schema: Any, function: Any) -> Any:
     return {"type": "function-after", "function": {"type": "no-info", "function": function}, "schema": schema}
 
@@ -65,6 +69,11 @@ def _counting(most: int) -> Any:
     return {"type": "typed-dict", "fields": {str(index): field for index in range(most)}}
 
 
+def _is_model(schema: Any) -> bool:
+    """Whether it is a model or dataclass of Pydantic, which has a validator of its own."""
+    return schema["type"] == "model" or "__pydantic_validator__" in getattr(schema.get("cls"), "__dict__", ())
+
+
 class Member:
     """One way to read a part: a member of a union, or the only one."""
 
@@ -83,7 +92,19 @@ class Spot:
     """A place in the schema that reads objects or arrays: a union, or a container or model outside of one."""
 
     __slots__ = (
-        *("index", "schema", "union", "members", "keys", "items", "values", "most", "dataclasses"),
+        *(
+            "index",
+            "schema",
+            "union",
+            "members",
+            "keys",
+            "items",
+            "values",
+            "most",
+            "dataclasses",
+            "constructs",
+            "finishes",
+        ),
         *("_strict_last", "_strict_first", "_alone", "_schemas"),
     )
 
@@ -97,6 +118,10 @@ class Spot:
         self.values: tuple[Spot, ...] = ()
         self.most = 0
         self.dataclasses = False
+        #: Whether code of the app runs for a member and gets the parts below.
+        self.constructs = False
+        #: Whether it can be finished here. A model of Pydantic, and what has one, only leads to what can be.
+        self.finishes = True
         self._strict_last: list[Any] = [None, None]
         self._strict_first: list[Any] = [None, None]
         self._alone: list[Any] = [None, None]
@@ -128,6 +153,14 @@ class Parts:
         self._distinct: list[tuple[Any, Spot]] = []
         self.spots: list[Spot] = []
         self.root = self.spot(root)
+        changed = True
+        while changed:
+            changed = False
+            for spot in self.spots:
+                below = [child for member in spot.members for _, child in member.children]
+                below += [member.item for member in spot.members if member.item is not None]
+                if spot.finishes and not all(child.finishes for child in below):
+                    spot.finishes, changed = False, True
 
     # -- the schema --------------------------------------------------------
 
@@ -189,6 +222,9 @@ class Parts:
         self.spots.append(spot)
         self._distinct.append((plain, spot))
         self._by_id[id(core)] = spot
+        if _is_model(core):
+            spot.finishes = False
+            return spot
         if spot.union:
             if core.get("mode", "smart") != "smart" or core.keys() & {"custom_error_type", "strict"}:
                 raise Unsupported("union")
@@ -197,6 +233,7 @@ class Parts:
         else:
             spot.members = [self._member(core)]
         spot.dataclasses = all(member.schema["type"] == "dataclass" for member in spot.members)
+        spot.constructs = any(member.schema.get("post_init") for member in spot.members)
         spot.most = len(spot.members) * (1 + max(len(member.fields) for member in spot.members))
         keys: dict[str, dict[int, Spot]] = {}
         for member in spot.members:
@@ -210,19 +247,25 @@ class Parts:
         return spot
 
     def known(self, schema: Any) -> Spot | None:
-        """The spot at ``schema``, if one was made for it."""
-        return self._by_id.get(id(schema))
+        """The spot for ``schema`` or an equal one, if there is one."""
+        found = self._by_id.get(id(schema))
+        if found is None:
+            plain = {key: item for key, item in schema.items() if key not in _NOT_COMPARED}
+            found = next((spot for other, spot in self._distinct if other == plain), None)
+        return found
 
     def _member(self, schema: Any) -> Member:
         if self._is_leaf(schema):
             return Member("leaf", schema)
         core = self._core(schema, wrappers=False)
+        if _is_model(core):
+            raise Unsupported("a model in a union")
         kind = core["type"]
         copy = {key: item for key, item in core.items() if key != "ref"}
         if kind in ("dataclass", "typed-dict"):
             if kind == "dataclass":
                 holder = core["schema"]
-                if holder["type"] != "dataclass-args" or "__pydantic_validator__" in vars(core["cls"]):
+                if holder["type"] != "dataclass-args":
                     raise Unsupported(kind)
                 fields = [(field["name"], field) for field in holder["fields"]]
             else:
@@ -377,10 +420,12 @@ class Parts:
         try:
             order = self.order(value)
             for spot, part in order:
-                if not part:  # the same everywhere, so it can be needed further in than it was found
+                if (
+                    not part and spot.finishes
+                ):  # the same everywhere, so it can be needed further in than it was found
                     run.done[spot.index][type(part)] = self._finish(run, spot, part)
             for spot, part in reversed(order):
-                if part:
+                if part and spot.finishes:
                     run.done[spot.index][id(part)] = self._finish(run, spot, part)
         finally:
             _RUN.reset(token)
@@ -408,7 +453,13 @@ class Parts:
             number is not None and member.kind != "fields" for number, member in zip(added, members)
         )
         run.added = added
-        answer = self._ask(spot, part, counted)
+        if spot.constructs:
+            before = _snapshot(run, spot, part)
+            answer = self._ask(spot, part, counted)
+            if before != _snapshot(run, spot, part):
+                raise ChangedParts
+        else:
+            answer = self._ask(spot, part, counted)
         if answer is None:
             return None
         index, result, exactness = answer
@@ -449,6 +500,48 @@ def _adding(index: int, most: int) -> Any:
             "none": {"type": "is-instance", "cls": object},
         },
     }
+
+
+def _snapshot(run: Run, spot: Spot, part: Any) -> list[Any]:
+    """What is in the finished parts below ``part``."""
+    todo: list[Any] = []
+    if type(part) is dict:
+        for key in part.keys() & spot.keys.keys():
+            _add_parts(run, spot.keys[key], (part[key],), todo)
+        _add_parts(run, spot.values, part.values(), todo)
+    else:
+        _add_parts(run, spot.items, part, todo)
+    seen: list[Any] = []
+    while todo:
+        item = todo.pop()
+        kind = type(item)
+        seen.append(kind)
+        if kind is dict:
+            seen.extend(item)
+            todo.extend(item.values())
+        elif kind in (list, tuple, set, frozenset):
+            seen.append(len(item))
+            todo.extend(item)
+        elif hasattr(kind, "__dataclass_fields__"):
+            for name in kind.__dataclass_fields__:
+                todo.append(getattr(item, name, None))
+            known = getattr(item, "__dict__", None)
+            if known is not None and len(known) != len(kind.__dataclass_fields__):
+                seen.extend(known)
+                todo.extend(known.values())
+        else:
+            seen.append(item)
+    return seen
+
+
+def _add_parts(run: Run, spots: tuple[Spot, ...], elements: Any, found: list[Any]) -> None:
+    for spot in spots:
+        done = run.done[spot.index]
+        for element in elements:
+            if type(element) is dict or type(element) is list:
+                made = done[id(element) if element else type(element)]
+                if made is not None:
+                    found.append(made[0])
 
 
 def _fields_below(run: Run, member: Member, part: Any) -> int | None:
@@ -520,4 +613,4 @@ def parts_for(core_schema: Any, definitions: dict[str, Any]) -> Parts | None:
         return None
 
 
-__all__ = ["Parts", "Spot", "parts_for"]
+__all__ = ["ChangedParts", "Parts", "Spot", "parts_for"]

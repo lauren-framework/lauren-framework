@@ -20,7 +20,7 @@ from typing import Any
 
 from .._json_rules import from_json, has_strict_part
 from ._nodes import DiscriminatedNode, Field, Node, RefNode, TooMuchWork, UnionNode
-from ._union_parts import Spot, parts_for
+from ._union_parts import ChangedParts, Spot, parts_for
 
 #: Values below this are always validated in one go. A unit is an object, an array or one of their members.
 SMALL = 5_000
@@ -175,11 +175,18 @@ class PydanticUnions:
         if self.parts is not None:
             keys: dict[int, int] = {}
             for schema in sorted(self._schemas, key=lambda schema: id(schema) not in self._ours):
-                spot = self.parts.known(schema) if schema["type"] == "union" else None
-                if spot is not None:
-                    key = keys.setdefault(spot.index, self._same.get(id(schema), id(schema)))
-                    self._keys[id(schema)] = key
-            self._spots = [(key, self.parts.spots[index]) for index, key in keys.items()]
+                if schema["type"] != "union":
+                    continue
+                spot = self.parts.known(schema)
+                if spot is not None and spot.finishes:
+                    self._keys[id(schema)] = keys.setdefault(
+                        spot.index, self._same.get(id(schema), id(schema))
+                    )
+                elif id(schema) in self._ours:
+                    self.parts = None  # it is in a model, or has one
+                    break
+            if self.parts is not None:
+                self._spots = [(key, self.parts.spots[index]) for index, key in keys.items()]
         self._final: Any = None
         self._plain: Any = None
 
@@ -451,7 +458,7 @@ class PydanticUnions:
         self._check_cost(value, pairs)
         chosen: dict[tuple[int, Any], str | None] = {}
         if self.parts is not None:
-            with suppress(KeyError):
+            with suppress(KeyError, ChangedParts):
                 run = self.parts.decide(value)
                 for union, spot in self._spots:
                     for part, made in run.done[spot.index].items():

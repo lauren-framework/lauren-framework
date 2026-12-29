@@ -1,0 +1,233 @@
+"""Unions that Pydantic decides part by part: its own choice, and each part read once per member."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import random
+from typing import Any, Optional, Union
+
+import pytest
+
+pydantic = pytest.importorskip("pydantic")
+
+from lauren import Json, LaurenFactory, Stream, WebSocket, controller, module, on_message, post, ws_controller  # noqa: E402
+from lauren._schema import _union_parts  # noqa: E402
+from lauren._schema._pydantic_unions import PydanticUnions  # noqa: E402
+from lauren.testing import TestClient  # noqa: E402
+from lauren.validation import ValidationPolicy  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not _union_parts._compares(), reason="this version of Pydantic does not count fields"
+)
+
+BUILT = [0]
+
+
+@dataclasses.dataclass
+class Point:
+    x: int = 0
+
+
+@dataclasses.dataclass
+class Spot:
+    x: float = 0
+    y: str = ""
+
+
+@dataclasses.dataclass
+class Big:
+    child: Optional[Union[Big, Small, Third, int]] = None
+    items: list[Union[Big, Small, Third]] = dataclasses.field(default_factory=list)
+    by_name: dict[str, Union[Big, Small, Third]] = dataclasses.field(default_factory=dict)
+    place: Union[Point, Spot, None] = None
+    number: int = 0
+
+    def __post_init__(self) -> None:
+        BUILT[0] += 1
+
+
+@dataclasses.dataclass
+class Small:
+    child: Optional[Union[Big, Small, Third, int]] = None
+    items: list[Union[Big, Small, Third]] = dataclasses.field(default_factory=list)
+    number: float = 0
+
+
+@dataclasses.dataclass
+class Third:
+    items: list[Optional[Union[Big, Small, Third]]] = dataclasses.field(default_factory=list)
+    place: Union[Spot, Point, None] = None
+    text: str = ""
+
+
+ALL = Union[Big, Small, Third]
+
+
+def _value(rng: random.Random, depth: int) -> Any:
+    made: dict[str, Any] = {}
+    if depth:
+        if rng.random() < 0.6:
+            made["child"] = _value(rng, depth - 1) if rng.random() < 0.95 else 5
+        if rng.random() < 0.5:
+            made["items"] = [_value(rng, depth - 1) for _ in range(rng.randint(0, 3))]
+            if rng.random() < 0.1:
+                made["items"].append("bad")
+        if rng.random() < 0.2:
+            made["by_name"] = {"a": _value(rng, depth - 1)}
+    if rng.random() < 0.3:
+        made["place"] = rng.choice([{"x": 1}, {"x": 1.5}, {"x": "1", "y": "a"}, {}])
+    if rng.random() < 0.5:
+        made["number"] = rng.choice([1, 1, 1.5, "1", "x"])
+    if rng.random() < 0.3:
+        made["text"] = "a"
+    return made
+
+
+def _result(validate: Any, value: Any) -> str:
+    try:
+        return repr(validate(value))
+    except pydantic.ValidationError:
+        return "refused"
+
+
+@pytest.mark.parametrize(
+    ("tp", "around"),
+    [
+        (ALL, lambda value: value),
+        (list[ALL], lambda value: [value, {}]),
+        (dict[str, ALL], lambda value: {"a": value}),
+    ],
+    ids=["itself", "list", "dict"],
+)
+def test_the_choice_is_that_of_pydantic(tp: Any, around: Any) -> None:
+    adapter = pydantic.TypeAdapter(tp)
+    unions = PydanticUnions(adapter.core_schema)
+    assert unions.parts is not None
+    results = set()
+    for seed in range(400):
+        rng = random.Random(seed)
+        value = _value(rng, rng.randint(1, 4))
+        sent = around(value)
+        unions.parts.decide(sent)  # does not fall back
+        expected = _result(adapter.validate_python, sent)
+        assert _result(unions.validate, sent) == expected
+        results.add(expected == "refused")
+    assert results == {True, False}
+
+
+@pytest.mark.parametrize("depth", [1, 8, 16])
+@pytest.mark.parametrize("policy", ["warn", "legacy"])
+@pytest.mark.parametrize("last", [{}, "bad"])
+def test_the_work_does_not_grow_with_the_depth(depth: int, policy: Any, last: Any) -> None:
+    @controller("/")
+    class Items:
+        @post("/")
+        async def add(self, items: Stream[ALL]) -> dict:
+            return {"count": len([item async for item in items])}
+
+    @ws_controller("/ws")
+    class Gateway:
+        @on_message("add")
+        async def add(self, ws: WebSocket, data: Json[ALL]) -> None:
+            await ws.send_json({"ok": True})
+
+    app = module(controllers=[Items, Gateway])(type("App", (), {}))
+    client = TestClient(LaurenFactory.create(app, validation=ValidationPolicy(stdlib_models=policy)))
+    value: Any = {"items": [{"number": index} for index in range(1000)]}
+    for _ in range(depth):
+        value = {"child": value}
+    value["items"] = [last]
+    BUILT[0] = 0
+    answer = client.post("/", content=json.dumps(value) + "\n")
+    assert answer.status_code == (200 if last == {} else 422)
+    assert BUILT[0] <= 8 * 1000 + 20 * depth
+    BUILT[0] = 0
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"event": "add", "data": value})
+        assert ("ok" in ws.receive_json()) is (last == {})
+    assert BUILT[0] <= 8 * 1000 + 20 * depth
+
+
+@dataclasses.dataclass
+class Changes:
+    """Changes the object it gets, so the next member must not see that one."""
+
+    child: Optional[Union[Changes, Looks]] = None
+    a: int = 0
+
+    def __post_init__(self) -> None:
+        if self.child is not None:
+            self.child.a += 1
+            if self.child.a > 2:
+                raise ValueError("too many")
+
+
+@dataclasses.dataclass
+class Looks:
+    child: Optional[Union[Changes, Looks]] = None
+    a: int = 0
+
+    def __post_init__(self) -> None:
+        if self.child is not None and self.child.a == 2:
+            raise ValueError("two")
+
+
+def test_a_constructor_that_changes_what_is_below() -> None:
+    adapter = pydantic.TypeAdapter(Union[Changes, Looks])
+    unions = PydanticUnions(adapter.core_schema)
+    changed = 0
+    for seed in range(300):
+        rng = random.Random(seed)
+        value: dict[str, Any] = {"a": rng.randint(0, 3)}
+        for _ in range(rng.randint(1, 5)):
+            value = {"child": value, "a": rng.randint(0, 3)}
+        assert unions.parts is not None
+        try:
+            unions.parts.decide(value)
+        except _union_parts.ChangedParts:
+            changed += 1
+        assert _result(unions.validate, value) == _result(adapter.validate_python, value)
+    assert changed
+
+
+def test_the_same_object_at_two_depths() -> None:
+    adapter = pydantic.TypeAdapter(ALL)
+    shared = {"items": [{"number": 1}]}
+    value = {"child": {"child": shared, "items": [shared]}, "items": [shared]}
+    assert _result(PydanticUnions(adapter.core_schema).validate, value) == _result(
+        adapter.validate_python, value
+    )
+
+
+class Model(pydantic.BaseModel):
+    a: int = 0
+
+
+@dataclasses.dataclass
+class WithModel:
+    child: Optional[Union[WithModel, Point]] = None
+    model: Optional[Model] = None
+
+
+def test_what_is_not_known_is_left_to_the_other_way() -> None:
+    assert PydanticUnions(pydantic.TypeAdapter(Union[WithModel, Point]).core_schema).parts is None
+
+
+@dataclasses.dataclass
+class Message:
+    """The model is beside the unions, so they can be decided."""
+
+    author: Model
+    tree: Union[ALL, None] = None
+
+
+def test_a_model_beside_the_unions() -> None:
+    adapter = pydantic.TypeAdapter(list[Message])
+    unions = PydanticUnions(adapter.core_schema)
+    assert unions.parts is not None
+    for seed in range(100):
+        rng = random.Random(seed)
+        value = [{"author": {"a": rng.choice([1, "1"])}, "tree": _value(rng, 3)}]
+        unions.parts.decide(value)
+        assert _result(unions.validate, value) == _result(adapter.validate_python, value)
