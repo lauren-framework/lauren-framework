@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import sys
 from collections import Counter
 from typing import Any
@@ -50,7 +51,12 @@ def warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-async def test_a_client_comes_back_after_its_worker_was_stopped(cluster: Cluster) -> None:
+async def test_a_client_comes_back_after_its_worker_was_stopped(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Random ids can look like the head of an event packet; here they always do.
+    token = secrets.token_urlsafe
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda size: "42" + token(size)[2:])
     store = SharedStore(at_once)
     async with cluster.running(InMemoryPubSub.cluster(3), **saving(store)) as (a, b, c):
         first = await Peer(a.app).join()
@@ -59,7 +65,7 @@ async def test_a_client_comes_back_after_its_worker_was_stopped(cluster: Cluster
         await c.channels.broadcast("news", 1)
         await settle()
         claim = first.claim
-        first.sent, seen = [m for m in first.sent if "42" not in m.get("text", "")], first.events
+        first.sent, seen = [m for m in first.sent if not m.get("text", "").startswith("42")], first.events
         await a.app.shutdown()
         assert first.task.done()  # and nobody told the client to stay away
         assert not any(text.startswith("41") for text in first.texts)
