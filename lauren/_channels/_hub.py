@@ -352,12 +352,9 @@ class Channels:
         self._closed = False
         #: Set when Socket.IO clients may move between workers (``lauren._socketio_handover``).
         self._handover: Any = None
+        spans, shared = (getattr(part, "distributed", True) for part in (pubsub, presence_store))
         self.presence = Presence(
-            self,
-            presence,
-            presence_store,
-            node_local=getattr(pubsub, "distributed", True)
-            and not getattr(presence_store, "distributed", True),
+            self, presence, presence_store, node_local=spans and not shared, shared=spans and shared
         )
 
     @property
@@ -580,6 +577,7 @@ class Channels:
     def _drop_if_empty(self, topic: str, entry: _Topic) -> None:
         if not entry.members and not entry.streams and not entry.away:
             del self._topics[topic]
+            self.presence._known.pop(topic, None)
 
     async def _leave(self, connection: Connection, topics: Iterable[str] | None) -> None:
         async with connection.lock:
@@ -974,6 +972,12 @@ class Channels:
     def _send_to(self, connection: Connection, event: str, data: Any) -> None:
         connection.outbox.put(self._frame(connection.ws, event, data))
 
+    def _deliver_here(self, topic: str, event: str, payload: Any) -> None:
+        """An event for this node's members only."""
+        self._deliver(
+            ChannelMessage(topic=topic, event=event, data=self._encode(payload), origin_node=self.node_id)
+        )
+
     def _deliver(self, message: ChannelMessage) -> int:
         """Queue ``message`` for this node's subscribers; never waits for any of them."""
         if message.headers and MARKER in message.headers:
@@ -981,6 +985,8 @@ class Channels:
         entry = self._topics.get(message.topic)
         if entry is None:
             return 0
+        if message.event == EVENT_PRESENCE_DIFF:
+            self.presence._delivered(message)
         delivered = 0
         frames: dict[int, Frame | None] = {}  # one encoding per wire protocol
         for connection in tuple(entry.members.values()):
@@ -1196,6 +1202,7 @@ class Channels:
                     subscription = await self._subscribe()
                     logger.info("channels: resubscribed to the pub/sub backend")
                     self._report_gaps()
+                    self.presence._interrupted()
                 async for message in subscription:
                     delay = _BACKOFF_FIRST
                     self._receive(message)

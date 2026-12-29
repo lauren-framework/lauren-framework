@@ -459,6 +459,10 @@ class KeyDict(TypedDict):
         (pydantic.SecretStr, pydantic.SecretStr("pw")),
         (list[pydantic.SecretStr], [pydantic.SecretStr("pw")]),
         (list[Secret], [Secret("pw")]),
+        (tuple[int, pydantic.SecretStr], (1, pydantic.SecretStr("pw"))),
+        (Union[str, pydantic.SecretStr], pydantic.SecretStr("pw")),
+        (Optional[Union[int, Secret]], Secret("pw")),
+        (tuple[int, Key], (1, Key("a", pydantic.SecretStr("pw")))),
     ],
 )
 async def test_a_masked_secret_outside_a_model_is_a_miss(

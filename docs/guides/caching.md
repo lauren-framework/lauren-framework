@@ -267,7 +267,7 @@ things are not in the entry, so think twice before you cache such a model:
   asterisks came back as the secret). Leave the secret out of what you cache.
 - **Fields with `exclude=True`** are left out. They come back with their default, or, without one, the entry is a miss.
 - **Models inside a dataclass or `TypedDict`** come back as dicts, as nothing in these is validated here. A secret
-  inside one is a miss too (since 1.17.2).
+  inside one is a miss too (since 1.17.2), as in a tuple or union (since 1.18).
 - **Which member of a union it was** is not in the entry either. If two members have the same field names, or one is a
   `dict[str, str]`, the other one can come back.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -52,10 +53,17 @@ class Gateway:
 class Backend(InMemoryPubSub):
     down = False
 
+    deaf = False
+
     async def publish(self, message: ChannelMessage) -> str:
         if self.down:
             raise ConnectionError("pub/sub is down")
         return await super().publish(message)
+
+    def subscribe(self, *topics: str, patterns: Any = ()) -> Any:
+        if self.deaf:
+            raise ConnectionError("pub/sub is down")
+        return super().subscribe(*topics, patterns=patterns)
 
 
 class Store(InMemoryPresenceStore):
@@ -84,6 +92,12 @@ class Store(InMemoryPresenceStore):
         return await super().expire()
 
 
+async def until(done: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not done():
+            await asyncio.sleep(0.01)
+
+
 class Cluster:
     def __init__(self) -> None:
         self.clock = ManualClock()
@@ -101,6 +115,17 @@ class Cluster:
 
     def connect(self, worker: int, who: str) -> Any:
         return WsTestClient(self.apps[worker]).connect("/ws", query_string=who)
+
+    @asynccontextmanager
+    async def deaf(self, worker: int) -> AsyncIterator[None]:
+        """The worker misses what the others publish."""
+        hub, link = self.hubs[worker], self.links[worker]
+        link.deaf = True
+        await hub._subscription.aclose()
+        await until(lambda: hub._subscription is None)
+        yield
+        link.deaf = False
+        await until(lambda: hub._subscription is not None)
 
     async def kill(self, worker: int) -> None:
         """No cleanup and no more heartbeats."""
@@ -122,7 +147,7 @@ async def running() -> AsyncIterator[Cluster]:
     finally:
         cluster.store.trouble = None
         for link in cluster.links:
-            link.down = False
+            link.down = link.deaf = False
         for app in cluster.apps:
             await app.shutdown()
 
@@ -133,6 +158,7 @@ class Screen:
     def __init__(self, cluster: Cluster, ws: Any) -> None:
         self.cluster, self.ws = cluster, ws
         self.shown: dict[str, str] = {}
+        self.states = self.diffs = 0
 
     async def names(self) -> list[str]:
         await self.cluster.clock.advance()  # the other worker's messages are on their way
@@ -140,8 +166,10 @@ class Screen:
         while self.ws._inbox():
             frame = await self.ws.receive_event()
             if frame["event"] == "presence.state":
+                self.states += 1
                 self._apply(frame["data"], {})
             elif frame["event"] == "presence.diff":
+                self.diffs += 1
                 self._apply(**frame["data"])
         return sorted(self.shown.values())
 
@@ -622,3 +650,368 @@ async def test_users_come_back_after_a_quick_restart_of_a_store_that_lost_them()
             await cluster.clock.advance(TTL / 3)
             assert await cluster.listed("t1") == {"ann", "bob", "cat"}
             assert await screen.names() == ["ann", "bob", "cat"]
+
+
+# -- a subscription that was interrupted -------------------------------------------------------
+
+
+async def test_clients_see_who_came_and_left_while_their_worker_was_not_subscribed() -> None:
+    """Also one that is on two topics, whose events do not tell the topic."""
+    async with (
+        running() as cluster,
+        cluster.connect(1, "ann:t1+t2") as ann,
+        cluster.connect(1, "abe:t1") as abe,
+    ):
+        screens = [Screen(cluster, ann), Screen(cluster, abe)]
+        async with cluster.connect(0, "bob:t1"), cluster.connect(0, "eve:t1"):
+            assert await screens[0].names() == ["abe", "ann", "ann", "bob", "eve"]
+            assert await screens[1].names() == ["abe", "ann", "bob", "eve"]
+            async with cluster.deaf(1):
+                cat = cluster.connect(0, "cat:t1")
+                await cat.__aenter__()
+                bob = next(c for c in cluster.hubs[0]._connections.values() if b"bob" in c.ws.query_string)
+                await cluster.hubs[0].presence.untrack(bob.ws, "t1")
+            assert await screens[1].names() == ["abe", "ann", "bob", "eve"]
+            before = [(screen.states, screen.diffs) for screen in screens]
+            for _ in range(3):
+                await cluster.clock.advance(TTL / 3)
+            assert await screens[0].names() == ["abe", "ann", "ann", "cat", "eve"]
+            assert await screens[1].names() == ["abe", "ann", "cat", "eve"]
+            # Two events, with the changes only: who came at once, who left when the store did not list them twice.
+            assert [(s.states, s.diffs - 2) for s in screens] == before
+            await cat.__aexit__(None, None, None)
+        assert await screens[1].names() == ["abe", "ann"]
+        assert set(cluster.hubs[1].presence._known["t1"]) == set(screens[1].shown)
+    assert not cluster.hubs[1].presence._known and not cluster.hubs[0].presence._known
+
+
+async def test_an_interruption_without_a_change_sends_nothing() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen = Screen(cluster, ann)
+        assert await screen.names() == ["ann", "bob"]
+        before = screen.states, screen.diffs
+        async with cluster.deaf(1):
+            pass
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "bob"]
+        assert (screen.states, screen.diffs) == before
+
+
+async def test_what_was_missed_waits_for_the_store() -> None:
+    async def refuse(*_: Any) -> None:
+        raise ConnectionError("the store is down")
+
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, presence = Screen(cluster, ann), cluster.hubs[1].presence
+        bob = cluster.connect(0, "bob:t1")
+        await bob.__aenter__()
+        assert await screen.names() == ["ann", "bob"]
+        async with cluster.deaf(1):
+            await bob.__aexit__(None, None, None)
+        real, cluster.store.list = cluster.store.list, refuse  # type: ignore[method-assign]
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "bob"] and presence._stale
+        cluster.store.list = real  # type: ignore[method-assign]
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+        assert not presence._stale and not presence._readings
+
+
+async def test_what_was_missed_does_not_undo_changes_that_come_while_it_is_read() -> None:
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen, presence = Screen(cluster, ann), cluster.hubs[1].presence
+        real, reading, go_on = cluster.store.list, asyncio.Event(), asyncio.Event()
+
+        async def slow(topic: str) -> Any:
+            found = await real(topic)
+            if presence._readings and not reading.is_set():
+                reading.set()
+                await go_on.wait()
+            return found
+
+        async with cluster.connect(0, "bob:t1"):
+            assert await screen.names() == ["ann", "bob"]
+            async with cluster.deaf(1):
+                eve = cluster.connect(0, "eve:t1")
+                await eve.__aenter__()
+            cluster.store.list = slow  # type: ignore[method-assign]
+            await cluster.clock.advance(TTL / 3)
+            await reading.wait()
+            await eve.__aexit__(None, None, None)
+            async with cluster.connect(0, "dan:t1"):
+                assert await screen.names() == ["ann", "bob", "dan"]
+                go_on.set()
+                await until(lambda: not presence._readings)
+                assert await screen.names() == ["ann", "bob", "dan"]
+
+
+async def test_many_changes_come_in_parts_that_stay_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_presence, "_MAX_CHANGES", 2)
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann:
+        screen = Screen(cluster, ann)
+        old = [cluster.connect(0, f"old{n}:t1") for n in range(5)]
+        new = [cluster.connect(0, f"new{n}:t1") for n in range(5)]
+        for client in old:
+            await client.__aenter__()
+        assert len(await screen.names()) == 6
+        async with cluster.deaf(1):
+            for client in new:
+                await client.__aenter__()
+            for client in old:
+                await client.__aexit__(None, None, None)
+        await cluster.clock.advance(TTL / 3)
+        assert len(await screen.names()) == 8 and "new4" not in screen.shown.values()
+        await new[4].__aexit__(None, None, None)  # its join is still to come
+        for _ in range(3):
+            await cluster.clock.advance(_presence._CATCH_UP_PAUSE)
+        assert len(await screen.names()) == 10 and "new4" not in screen.shown.values()
+        await cluster.clock.advance(TTL / 3)
+        for _ in range(3):
+            await cluster.clock.advance(_presence._CATCH_UP_PAUSE)
+        assert await screen.names() == ["ann", "new0", "new1", "new2", "new3"]
+        for client in new[:4]:
+            await client.__aexit__(None, None, None)
+        assert await screen.names() == ["ann"]
+
+
+async def test_users_of_a_worker_that_was_away_longer_than_the_ttl_come_back_on_every_screen() -> None:
+    """Nobody removed them from the store, so only the worker itself can know."""
+
+    async def refuse(operation: str, node_id: str = "", *_: Any) -> None:
+        if operation == "expire" or node_id == cluster.hubs[0].node_id:
+            raise ConnectionError("no way to the store")
+
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen = Screen(cluster, ann)
+        assert await screen.names() == ["ann", "bob"]
+        async with cluster.deaf(1):
+            cluster.store.trouble = refuse
+            for _ in range(4):
+                await cluster.clock.advance(TTL / 3)
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+
+        async def refuse_expire(operation: str, *_: Any) -> None:
+            if operation == "expire":
+                raise ConnectionError("no way to the store")
+
+        cluster.store.trouble = refuse_expire
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"ann", "bob"}
+        assert await screen.names() == ["ann", "bob"]
+
+
+async def test_users_stay_on_the_screen_while_a_store_that_was_emptied_fills_again() -> None:
+    """After a restart of Redis without its data, the other workers register their users one after the other."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen, beat = Screen(cluster, ann), asyncio.Event()
+        assert await screen.names() == ["ann", "bob"]
+
+        async def late(operation: str, node_id: str = "", *_: Any) -> None:
+            if operation == "touch_node" and node_id == cluster.hubs[0].node_id:
+                await beat.wait()
+
+        async with cluster.deaf(1):
+            cluster.store._topics.clear()
+            cluster.store._nodes.clear()
+        cluster.store.trouble = late
+        await cluster.clock.advance(TTL / 3)
+        assert await cluster.listed("t1") == {"ann"}
+        assert await screen.names() == ["ann", "bob"]
+        beat.set()
+        await until(lambda: len(cluster.store._topics["t1"]) == 2)
+        for _ in range(3):
+            assert await screen.names() == ["ann", "bob"]
+            await cluster.clock.advance(TTL / 3)
+
+
+async def test_after_an_outage_the_first_worker_waits_for_the_others() -> None:
+    """All of them were silent for longer than the ttl. A worker that stays away is still removed."""
+    async with running() as cluster, cluster.connect(1, "ann:t1") as ann, cluster.connect(0, "bob:t1"):
+        screen, beat = Screen(cluster, ann), asyncio.Event()
+        assert await screen.names() == ["ann", "bob"]
+
+        async def refuse(*_: Any) -> None:
+            raise ConnectionError("the store is down")
+
+        async def late(operation: str, node_id: str = "", *_: Any) -> None:
+            if operation == "touch_node" and node_id == cluster.hubs[0].node_id:
+                await beat.wait()
+
+        cluster.store.trouble = refuse
+        for _ in range(4):
+            await cluster.clock.advance(TTL / 3)
+        cluster.store.trouble = late
+        await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "bob"]
+        beat.set()
+        for _ in range(3):
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann", "bob"]
+
+        await cluster.kill(0)
+        for _ in range(4):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann"]
+
+
+async def test_a_page_reload_while_changes_are_sent_brings_nobody_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_presence, "_MAX_CHANGES", 1)
+    async with running() as cluster:
+        async with cluster.connect(1, "ann:t1"):
+            async with cluster.deaf(1):
+                new = [cluster.connect(0, f"new{n}:t1") for n in range(3)]
+                for client in new:
+                    await client.__aenter__()
+            await cluster.clock.advance(TTL / 3)
+        await new[2].__aexit__(None, None, None)  # nobody here hears it, and its join is still to come
+        await until(lambda: len(cluster.store._topics["t1"]) == 2)
+        async with cluster.connect(1, "ann:t1") as ann:
+            for _ in range(4):
+                await cluster.clock.advance(_presence._CATCH_UP_PAUSE)
+            assert await Screen(cluster, ann).names() == ["ann", "new0", "new1"]
+        for client in new[:2]:
+            await client.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("deaf", [False, True])
+async def test_changes_while_the_first_roster_of_a_topic_is_read(deaf: bool) -> None:
+    async with running() as cluster:
+        presence, real = cluster.hubs[1].presence, cluster.store.list
+        reading, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow(topic: str) -> Any:
+            found = await real(topic)
+            if presence._readings and not reading.is_set():
+                reading.set()
+                await go_on.wait()
+            return found
+
+        bob, eve = cluster.connect(0, "bob:t1"), cluster.connect(0, "eve:t1")
+        await bob.__aenter__()
+        cluster.store.list = slow  # type: ignore[method-assign]
+        ann = cluster.connect(1, "ann:t1")
+        async with cluster.deaf(1) if deaf else contextlib.nullcontext():
+            opening = asyncio.create_task(ann.__aenter__())
+            await reading.wait()
+            await bob.__aexit__(None, None, None)
+            await eve.__aenter__()
+            await cluster.clock.advance()
+        go_on.set()
+        await opening
+        screen = Screen(cluster, ann)
+        for _ in range(2 if deaf else 0):
+            await cluster.clock.advance(TTL / 3)
+        assert await screen.names() == ["ann", "eve"]
+        assert sorted(key for key, _ in presence._known["t1"].values()) == ["ann", "eve"]
+        for client in (ann, eve):
+            await client.__aexit__(None, None, None)
+
+
+async def test_two_rosters_that_are_read_at_once_do_not_mix() -> None:
+    async with running() as cluster:
+        presence = cluster.hubs[0].presence
+        first, second = presence._reading("t1"), presence._reading("t1")
+        one = first.__enter__()
+        other = second.__enter__()
+        second.__exit__(None, None, None)
+        presence._known["t1"] = {}
+        leaves = {"bob": {"metas": [{"ref": "r1"}]}}
+        presence._delivered(
+            ChannelMessage("t1", "presence.diff", json.dumps({"joins": {}, "leaves": leaves}).encode())
+        )
+        first.__exit__(None, None, None)
+        assert (one, other) == ({"r1"}, set())
+        assert not presence._readings
+
+
+# -- calls that hang, and what they leave ------------------------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["track", "list"])
+async def test_a_store_that_hangs_does_not_keep_visitors(operation: str) -> None:
+    async with running() as cluster:
+        hub, idle = cluster.hubs[0], len(asyncio.all_tasks())
+        if operation == "track":
+            cluster.store.trouble = hanging("track")
+        else:
+            real, never = cluster.store.list, asyncio.Event()
+
+            async def hang(_: str) -> Any:
+                await never.wait()
+
+            cluster.store.list = hang  # type: ignore[method-assign]
+
+        async def visit(number: int) -> None:
+            with contextlib.suppress(Exception):
+                async with cluster.connect(0, f"visitor{number}:t1"):
+                    pass
+
+        visits = [asyncio.create_task(visit(number)) for number in range(10)]
+        await until(lambda: len(hub._connections) == 10)
+        await cluster.clock.advance(5)
+        async with asyncio.timeout(5):
+            await asyncio.gather(*visits)
+        assert not hub._connections and len(asyncio.all_tasks()) <= idle
+        if operation == "list":
+            cluster.store.list = real  # type: ignore[method-assign]
+        cluster.store.trouble = None
+        for _ in range(2):
+            await cluster.clock.advance(TTL / 3)
+        assert not await cluster.listed("t1") and not hub.presence._pending
+
+
+async def test_who_failed_but_was_seen_disappears_from_every_screen() -> None:
+    """The entry arrived although the call failed, and a client that came then has it in its roster."""
+
+    class Late(Exception): ...
+
+    async with running() as cluster:
+        real = cluster.store.track
+
+        async def track(entry: PresenceEntry, ttl: float) -> None:
+            await real(entry, ttl)
+            if entry.key == "ghost":
+                raise Late
+
+        cluster.store.track = track  # type: ignore[method-assign]
+        with contextlib.suppress(Exception):
+            async with cluster.connect(0, "ghost:t1"):
+                pass
+        async with cluster.connect(1, "ann:t1") as ann:
+            screen = Screen(cluster, ann)
+            assert await screen.names() == ["ann", "ghost"]
+            await cluster.clock.advance(TTL / 3)
+            assert await screen.names() == ["ann"]
+
+
+async def test_the_limit_is_logged_once_for_each_outage(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(_presence, "_MAX_DOUBTFUL", 3)
+
+    async def refuse(*_: Any) -> None:
+        raise ConnectionError("the store is down")
+
+    def told() -> int:
+        return sum("not remembered" in record.getMessage() for record in caplog.records)
+
+    async with running() as cluster:
+        for outage in (1, 2):
+            cluster.store.trouble = refuse
+            for number in range(8):
+                with contextlib.suppress(Exception):
+                    async with cluster.connect(0, f"visitor{number}:t1"):
+                        pass
+                if number > 4:
+                    cluster.hubs[0].presence._pending.popitem()  # one comes back and fails again
+            assert told() == outage
+            await cluster.clock.advance(TTL / 3)
+            assert told() == outage
+            cluster.store.trouble = None
+            await cluster.clock.advance(TTL / 3)
