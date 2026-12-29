@@ -19,8 +19,9 @@ from threading import RLock
 from typing import Any
 
 from .._json_rules import from_json, has_strict_part
+from ._app_names import core_schema_of
 from ._nodes import DiscriminatedNode, Field, Node, RefNode, TooMuchWork, UnionNode
-from ._union_parts import ChangedParts, Spot, parts_for
+from ._union_parts import Spot, parts_for
 
 #: Values below this are always validated in one go. A unit is an object, an array or one of their members.
 SMALL = 5_000
@@ -99,10 +100,7 @@ def bounded_unions(tp: Any, node: Node | None) -> PydanticUnions | None:
     if node is not None and not _may_repeat(node):
         return None
     try:
-        from pydantic import TypeAdapter
-
-        adapter: TypeAdapter[Any] = TypeAdapter(tp)
-        found = PydanticUnions(adapter.core_schema)
+        found = PydanticUnions(core_schema_of(tp))
         return found if found._ours else None
     except Exception:  # noqa: BLE001 - a schema this module does not know
         return None
@@ -464,8 +462,11 @@ class PydanticUnions:
 
     # -- deciding ----------------------------------------------------------
 
-    def validate(self, value: Any, count: Count | None = None) -> Any:
-        """What Pydantic makes of ``value``. Raises what it raises, though not with every issue."""
+    def validate(self, value: Any, count: Count | None = None, *, by_parts: bool = False) -> Any:
+        """What Pydantic makes of ``value``. Raises what it raises, though not with every issue.
+
+        With ``by_parts`` it raises ``KeyError`` if it cannot decide each part once.
+        """
         if self._strict and from_json.get():
             return self._whole(value)
         pairs = (count or self.count(value)).pairs
@@ -473,7 +474,7 @@ class PydanticUnions:
             self._check_cost(value, pairs)
         chosen: dict[tuple[int, Any], str | None] = {}
         if self.parts is not None:
-            with suppress(KeyError, ChangedParts):
+            with suppress(*(() if by_parts else (KeyError,))):
                 run = self.parts.decide(value)
                 for union, spot in self._spots:
                     for part, made in run.done[spot.index].items():
