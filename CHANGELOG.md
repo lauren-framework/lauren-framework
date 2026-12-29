@@ -17,7 +17,7 @@ miss now, as it is for models since 1.17.1. Leave the secret out of what you cac
 
 - **Clients that reconnect while the presence store or the pub/sub backend is down could fill the memory.** You are
   affected if you use `channels.presence` with a store or backend on the network. Each visit during an outage left a
-  record, about 0.2 KB with the store down and about 1 KB plus the `meta` of the user with the backend down, until the
+  record, about 0.2 KB with the store down and about 0.5 KB plus the `meta` of the user with the backend down, until the
   service was back. Now 10,000 such visits are remembered. Users who were listed before the outage and left during it
   are always removed from the list. After an outage with more visits than that, a visitor whose call failed but arrived
   all the same can stay listed. Affected: since 1.15.0 with the store down, since 1.17.0 with the backend down.
