@@ -87,6 +87,7 @@ Mounts a class as a Socket.IO endpoint.
     ping_timeout_ms=20_000,    # Engine.IO ping timeout (default 20 s)
     max_payload_bytes=1_000_000,  # Advertised maxPayload; caps a packet's attachments (1 MB)
     max_attachments=10,        # Max attachments of one inbound binary packet (default 10)
+    max_auth_bytes=65_536,     # Max size of the client's auth, as JSON (64 KB)
     namespace="/",             # Socket.IO namespace the class serves (default: the root)
     recovery=None,             # SocketIORecovery(): restore clients that lost their connection
 )
@@ -197,6 +198,8 @@ A few things to know:
 * A client that is in no namespace for 45 seconds is disconnected (`1008`).
 * Up to 16 events wait for a namespace that is still busy. After that, the server stops reading
   from the client until it catches up (up to 64 while a [`call`](#callevent-args-timeout100) is pending).
+  It also stops once the waiting events of all namespaces together take more than 32 MB of memory, attachments
+  included. One event alone may be larger.
 * When the app [shuts down](websockets.md#when-the-app-shuts-down), the connection is told to end once. Events that
   were already read are handled, then the WebSocket closes with the code of `ws_shutdown=`, and every namespace's
   `"disconnect"` handler runs. No `disconnect` packet is sent, so official clients reconnect to all their namespaces.
@@ -390,7 +393,7 @@ The per-connection facade passed to every event handler.
 |---|---|---|
 | `conn.sid` | `str` | Stable session identifier, generated at handshake time. |
 | `conn.namespace` | `str` | Socket.IO namespace: the controller's `namespace=` (`"/"` by default). |
-| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called. |
+| `conn.auth` | `dict` | The client's `auth` payload for this namespace, `{}` when it sent none. On an endpoint that serves only `/` it arrives after the `"connect"` handler was called, and a client whose `auth` is too large sees `connect` first and then `connect_error`. |
 | `conn.recovered` | `bool` | `True` when the client is back after a lost connection and was [restored](#connection-state-recovery). |
 | `conn.connected` | `bool` | `True` while the client is in the namespace and the transport is open. |
 | `conn.websocket` | `WebSocket` | Escape hatch to the Lauren `WebSocket` (one per [namespace](#namespaces)). |
@@ -444,9 +447,15 @@ client's other events are kept until the handler is done. This has two consequen
 
 * The client must be able to answer without the server handling another of its events first. A client
   that emits with an acknowledgement of its own, and waits for that before it calls back, waits for
-  the handler that waits for it, until `timeout`. Call from a background task in such a case.
-* If 64 other events pile up in front of the acknowledgement, the call fails at once with the reason
-  `"too_many_events"`.
+  the handler that waits for it, until `timeout`. Call from a background task in such a case, and let the
+  handler end.
+* If 64 other events, or more than 32 MB of them, wait for the handler that called, the call fails at
+  once with the reason `"too_many_events"`. A call from a background task does not, once the handler that
+  started the task has ended.
+
+A call from a background task still depends on the other handlers. While one of them runs and that many events
+wait for it, the server does not read from the client: the call ends with `SocketIOCallTimeout`, and a client that
+leaves is noticed only when the handler is done.
 
 | Raised | When |
 |---|---|

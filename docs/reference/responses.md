@@ -2,7 +2,7 @@
 
 Typed results, the `Status` marker and `@raises` — the response-contract surface.
 See the [Response Contracts guide](../guides/response-contracts.md) for the full
-story (`status_code=`, `response_validation=`, `json_fallback=`).
+story (`status_code=`, `response_validation=`, `response_tuples=`, `json_fallback=`).
 
 ```python
 from lauren import Ok, Created, Accepted, NoContent, Status, raises

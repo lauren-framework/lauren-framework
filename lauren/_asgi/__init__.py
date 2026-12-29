@@ -97,6 +97,7 @@ from ..decorators import (
     EXCEPTION_HANDLER_META,
     MODULE_META,
     RAISES_META,
+    RESPONSE_TUPLE_MODES,
     RESPONSE_VALIDATION_MODES,
     ROUTE_META,
     SET_METADATA,
@@ -235,11 +236,13 @@ from ._contracts import (
     ResponseContractViolation,
     _coerce_result,
     compile_response_plan,
+    refuse_status_tuples,
     describe_responses,
 )
-from ..responses import RESULT_TYPES as _RESULT_TYPES
+from ..responses import RESULT_TYPES as _RESULT_TYPES, _checked_status, _looks_like_status
 
 if TYPE_CHECKING:
+    from .._schema._received import Received, Watch
     from .._pagination import PaginationConfig, ResolvedPagination
     from .._plugins import AppOptions, LaurenPlugin, PluginRun
     from .._scheduling._module import SchedulingRuntime
@@ -392,6 +395,8 @@ class CompiledHandler:
     #: Startup-compiled ``@cache_control`` / ``@etag`` / ``@require_if_match`` policy
     #: (:class:`lauren._http._policy.HttpPolicy`), or ``None`` when the route declares none.
     http_policy: Any = None
+    #: Parameters with client data that can have a tuple in them (:mod:`lauren._schema._received`).
+    watch: Watch | None = None
     #: The owning module's effective policy (:class:`lauren._modules._routing.ModulePolicies`,
     #: tree ancestors included). Its guards / interceptors / middlewares / exception handlers are
     #: already inside this handler's chains; OpenAPI tags, caching and reflection read the rest.
@@ -1245,6 +1250,7 @@ class LaurenApp:
         validation: ValidationRuntime | None = None,
         response_validation: str = "off",
         json_fallback: str = "warn",
+        response_tuples: str = "status",
         routing: RoutingConfig | None = None,
     ) -> None:
         self._router = router
@@ -1393,6 +1399,10 @@ class LaurenApp:
         #: ``json_fallback`` policy, applied to every encoder without a pinned
         #: ``fallback=`` while this app handles a request (``_ACTIVE_FALLBACK``).
         self._json_fallback = _FallbackPolicy(json_fallback, logger=self._logger)
+        #: ``response_tuples="status"``: a returned ``(body, status)`` sets the status.
+        self._tuple_status = response_tuples == "status"
+        #: Routes whose tuples were reported by :meth:`_note_tuple`.
+        self._noted_tuples: set[str] = set()
         #: (route, error class) pairs already reported by the debug-mode
         #: undeclared-``@raises`` check.
         self._undeclared_raise_warned: set[tuple[str, type]] = set()
@@ -1657,6 +1667,11 @@ class LaurenApp:
     def json_fallback(self) -> str:
         """The ``json_fallback`` policy: ``"dict"``, ``"warn"`` or ``"error"``."""
         return self._json_fallback.mode
+
+    @property
+    def response_tuples(self) -> str:
+        """What a returned ``(body, status)`` tuple means: ``"status"`` or ``"data"``."""
+        return "status" if self._tuple_status else "data"
 
     def routes(self) -> list[RouteEntry]:
         return self._router.routes()
@@ -2149,7 +2164,10 @@ class LaurenApp:
                 if inspect.isawaitable(result):
                     result = await result
                 encoder = (compiled.encoder if compiled is not None else None) or self._json_encoder
-                return _coerce_to_response(result, encoder=encoder)
+                self._note_tuple(result, request)
+                if request._received is not None:
+                    result = request._received.as_data(result)
+                return _coerce_to_response(result, encoder=encoder, tuple_status=self._tuple_status)
             except Exception as handler_error:
                 # A failing handler is a bug — including one that returns a
                 # value that cannot be rendered. Report it with both the
@@ -2379,15 +2397,19 @@ class LaurenApp:
         json_encoder: Any,
         plan: Any,
         request: Request,
+        *,
+        as_data: bool = False,
     ) -> Response:
         """Serialize a structured result in the media type negotiated from ``Accept``."""
         if media is None:  # ``strict_accept`` and nothing acceptable
             raise negotiation.not_acceptable(request.headers.get("accept"))
         encoder = negotiation.encoder(media, json_encoder)
         if plan is not None:
-            response = plan.coerce(raw, encoder)
+            response = plan.coerce(raw, encoder, as_data=as_data)
         else:
-            response = _coerce_to_response(raw, encoder=encoder, pagination=self._pagination)
+            response = _coerce_to_response(
+                raw, encoder=encoder, pagination=self._pagination, tuple_status=self._tuple_status
+            )
         return _add_vary_accept(response) if negotiation.vary else response
 
     def _log_unhandled(self, exc: BaseException, request: Request, *, origin: str) -> None:
@@ -2429,6 +2451,22 @@ class LaurenApp:
             origin="exception_handler",
             handler=failure.handler_name,
             cause=type(failure.original).__name__,
+        )
+
+    def _note_tuple(self, value: Any, request: Request) -> None:
+        """``response_tuples="data"``: warn once for each route that returns what looks like ``(body, status)``."""
+        if self._tuple_status or not _looks_like_status(value):
+            return
+        route = f"{request.method} {request._route_template or '(no route)'}"
+        if route in self._noted_tuples:
+            return
+        self._noted_tuples.add(route)
+        logger.warning(
+            "%s returned a tuple that looks like (body, status) with the status %d. This app has "
+            'response_tuples="data", so it was sent as a JSON array. If the status was meant, return a Response or '
+            "a typed result such as Created(...), or raise an HTTPError; if it is data, return a list.",
+            route,
+            value[1],
         )
 
     def _log_contract_violation(self, violation: ResponseContractViolation, request: Request | None) -> None:
@@ -2919,7 +2957,10 @@ class LaurenApp:
                                 req2._negotiated_media_type = _negotiated or _negotiation.offers[0]  # type: ignore[attr-defined]
 
                         # ------------ inner invocation (wrapped by interceptors) ---
+                        _received: Received | None = None
+
                         async def _invoke_handler() -> Any:
+                            nonlocal _received
                             _t_extract = time.perf_counter() if _tm is not None else 0.0
                             if compiled.form_buffer_body:
                                 await req2.body()
@@ -2991,6 +3032,9 @@ class LaurenApp:
                             # ``kwargs`` below re-aliases the same pooled dict so
                             # the existing dispatch branches stay identical.
                             kwargs = kwargs_dict
+                            if compiled.watch is not None:
+                                _received = compiled.watch.begin(kwargs, req2)
+                                req._received = req2._received = _received
                             # Invoke the handler via the descriptor protocol.
                             #
                             # ``raw_descriptor.__get__(instance, cls)`` produces
@@ -3043,7 +3087,13 @@ class LaurenApp:
                         _plan = compiled.response_plan
 
                         async def _coerced_invoke() -> Response:
-                            raw = await _invoke_handler()
+                            raw = returned = await _invoke_handler()
+                            if type(raw) is tuple:
+                                self._note_tuple(raw, _captured_req2)
+                            if _received is not None:
+                                raw = _received.as_data(returned)
+                            #: A tuple from the request does not have the status that ``-> tuple[T, int]`` declares.
+                            as_data = raw is not returned and type(raw) is list
                             if _captured_streaming_item_type is not None and not isinstance(raw, Response):
                                 return await _coerce_streaming_response(
                                     raw,
@@ -3056,7 +3106,7 @@ class LaurenApp:
                                     streams=self._streams_open,
                                     on_shutdown=compiled.route_meta.on_shutdown,
                                 )
-                            if _negotiation is not None and _produces_structured(raw):
+                            if _negotiation is not None and _produces_structured(raw, self._tuple_status):
                                 return self._negotiated_response(
                                     raw,
                                     _negotiation,
@@ -3064,11 +3114,15 @@ class LaurenApp:
                                     _captured_effective_encoder,
                                     _plan,
                                     _captured_req2,
+                                    as_data=as_data,
                                 )
                             if _plan is not None:
-                                return _plan.coerce(raw, _captured_effective_encoder)
+                                return _plan.coerce(raw, _captured_effective_encoder, as_data=as_data)
                             return _coerce_to_response(
-                                raw, encoder=_captured_effective_encoder, pagination=self._pagination
+                                raw,
+                                encoder=_captured_effective_encoder,
+                                pagination=self._pagination,
+                                tuple_status=self._tuple_status,
                             )
 
                         invoke = (
@@ -3094,8 +3148,14 @@ class LaurenApp:
                         # result is a Response — already coerced inside _coerced_invoke.
                         result = await call_handler.handle()
                         if not isinstance(result, Response):
+                            self._note_tuple(result, req2)
+                            if _received is not None:
+                                result = _received.as_data(result)
                             result = _coerce_to_response(
-                                result, encoder=effective_encoder, pagination=self._pagination
+                                result,
+                                encoder=effective_encoder,
+                                pagination=self._pagination,
+                                tuple_status=self._tuple_status,
                             )
                         if on_shutdown is not None and result._on_shutdown is None:
                             result._on_shutdown = on_shutdown
@@ -3838,7 +3898,11 @@ def _wrap_interceptor(instance: Any, ctx: ExecutionContext, next_handler: CallHa
 
 
 def _coerce_to_response(
-    value: Any, *, encoder: JSONEncoder | None = None, pagination: ResolvedPagination | None = None
+    value: Any,
+    *,
+    encoder: JSONEncoder | None = None,
+    pagination: ResolvedPagination | None = None,
+    tuple_status: bool = True,
 ) -> Response:
     """Convert a handler return value into a :class:`Response`.
 
@@ -3846,7 +3910,8 @@ def _coerce_to_response(
     every recursive call so JSON emission uses the configured
     backend; when omitted, :meth:`Response.json` falls back to the
     process-wide default. ``pagination`` is the app's pagination config,
-    used for pages built without a paging parameter.
+    used for pages built without a paging parameter. Without ``tuple_status``
+    (``response_tuples="data"``) rules 2 and 3 do not apply.
 
     Accepted shapes (in priority order):
 
@@ -3872,11 +3937,12 @@ def _coerce_to_response(
         return Response.json(value, encoder=encoder)
     # Status-override tuple form: (body, status) or (body, status, headers).
     # A plain tuple only: a NamedTuple is a value, not a status pair.
-    if type(value) is tuple and len(value) in (2, 3):
+    if type(value) is tuple and tuple_status and len(value) in (2, 3):
         body_val = value[0]
         status = value[1]
         headers = value[2] if len(value) == 3 else None
         if isinstance(status, int):
+            status = _checked_status(status)
             resp = _coerce_to_response(body_val, encoder=encoder, pagination=pagination).with_status(status)
             if headers:
                 resp = resp.with_headers(headers)
@@ -3917,7 +3983,12 @@ def _coerce_to_response(
         return Response.json([v.model_dump(mode="json") for v in value], encoder=encoder)
     # Typed results are dataclasses: unwrap them before the dataclass branch.
     if isinstance(value, _RESULT_TYPES):
-        return _coerce_result(value, encoder=encoder, coerce=_coerce_to_response)
+        coerce = (
+            _coerce_to_response
+            if tuple_status
+            else functools.partial(_coerce_to_response, tuple_status=False)
+        )
+        return _coerce_result(value, encoder=encoder, coerce=coerce)
     # Dataclass instance?
     try:
         if hasattr(type(value), "__dataclass_fields__"):
@@ -4400,6 +4471,7 @@ class LaurenFactory:
         strict_request_scope: bool = False,
         response_validation: str = "off",
         json_fallback: str = "warn",
+        response_tuples: str = "status",
         pagination: PaginationConfig | None = None,
         routing: RoutingConfig | None = None,
         proxy: ProxyConfig | None = None,
@@ -4509,6 +4581,16 @@ class LaurenFactory:
         an encoder does with an object it has no rule for: ``"dict"`` sends its
         public attributes, ``"warn"`` (the default) does too and logs once per
         type, ``"error"`` fails the response with a 500.
+
+        ``response_tuples`` says what a returned ``(body, status)`` or
+        ``(body, status, headers)`` tuple means. ``"status"`` (the default)
+        sends ``body`` with that status and those headers. With ``"data"``
+        every returned tuple is a JSON array, and only a ``Response``, a typed
+        result such as ``Created(...)`` and ``status_code=`` set a status or
+        headers. A return annotation such as ``-> tuple[User, int]`` then
+        raises :class:`~lauren.exceptions.DecoratorUsageError`. Another
+        tuple that looks like a status is logged once for each route. This is
+        for this app; mounted apps have their own setting.
 
         ``pagination`` (a :class:`~lauren.pagination.PaginationConfig`) sets the
         app-wide paging defaults, maxima, parameter names, page envelope and
@@ -4643,6 +4725,16 @@ class LaurenFactory:
                 f"got {json_fallback!r}",
                 detail={"reason": "invalid_json_fallback", "got": repr(json_fallback)},
             )
+        if response_tuples not in RESPONSE_TUPLE_MODES:
+            raise StartupError(
+                f"response_tuples must be one of {', '.join(map(repr, RESPONSE_TUPLE_MODES))}, "
+                f"got {response_tuples!r}",
+                detail={"reason": "invalid_response_tuples", "got": repr(response_tuples)},
+            )
+        tuple_status = response_tuples == "status"
+        from .._schema._received import Types, watch
+
+        tuple_types = Types()
         if problem_type_base is not None and (
             not isinstance(problem_type_base, str) or not problem_type_base
         ):
@@ -5167,7 +5259,11 @@ class LaurenFactory:
                     # runtime work, its compiled plan.
                     route_label = f"{rmeta.method} {entry.path_template}"
                     response_table = describe_responses(
-                        rmeta, return_hint, fn=fn, streaming_item=streaming_item
+                        rmeta,
+                        return_hint,
+                        fn=fn,
+                        streaming_item=streaming_item,
+                        tuple_status=tuple_status,
                     )
                     route_mode = rmeta.response_validation or response_validation
                     if route_mode != "off" and not response_table.typed:
@@ -5183,7 +5279,10 @@ class LaurenFactory:
                         response_table,
                         mode=route_mode,
                         compiler=validation_runtime.compiler,
-                        coerce=functools.partial(_coerce_to_response, pagination=pagination_config),
+                        coerce=functools.partial(
+                            _coerce_to_response, pagination=pagination_config, tuple_status=tuple_status
+                        ),
+                        tuple_status=tuple_status,
                         controller_cls=ctrl_cls,
                         fn=fn,
                         route=route_label,
@@ -5222,6 +5321,7 @@ class LaurenFactory:
                         path_template=entry.path_template,
                         host=entry.host,
                         extractions=extractions,
+                        watch=watch(extractions, tuple_types) if tuple_status else None,
                         # Module-level policies are the outermost layer (ancestors first).
                         middleware_chain=(*module_policies.middlewares, *ctrl_mw, *fn_mw),
                         guards=(*module_policies.guards, *ctrl_guards, *fn_guards),
@@ -5467,6 +5567,11 @@ class LaurenFactory:
             global_ws_interceptors=effective_global_ws_interceptors,
         )
 
+        if not tuple_status:
+            _refuse_status_tuples(
+                compiled_handlers, effective_global_interceptors, effective_global_exception_handlers
+            )
+
         # Re-compile after late registrations.
         container._compiled = False
         try:
@@ -5592,6 +5697,7 @@ class LaurenFactory:
             validation=validation_runtime,
             response_validation=response_validation,
             json_fallback=json_fallback,
+            response_tuples=response_tuples,
             routing=routing_config,
         )
         # The immutable Phase 6a index; feature consumers read their markers.
@@ -5702,6 +5808,25 @@ class LaurenFactory:
                 root_module, hosted_services=hosted_services, scheduler=scheduler, **create_kwargs
             )
         return app.context(hosted_services=hosted_services, scheduler=scheduler, drain_timeout=drain_timeout)
+
+
+def _refuse_status_tuples(
+    compiled_handlers: Mapping[tuple[str, str], CompiledHandler],
+    global_interceptors: Iterable[type],
+    global_exception_handlers: Iterable[Any],
+) -> None:
+    """``response_tuples="data"``: check the return annotations of interceptors and exception handlers.
+
+    Those of the routes were checked with their response table.
+    """
+    handlers = compiled_handlers.values()
+    interceptors = [*global_interceptors, *(i for handler in handlers for i in handler.interceptors)]
+    catchers = [*global_exception_handlers, *(c for handler in handlers for c in handler.exception_handlers)]
+    for policy, method in dict.fromkeys(
+        [*((i, "intercept") for i in interceptors), *((c, "catch") for c in catchers)]
+    ):
+        fn = getattr(policy, method) if isinstance(policy, type) else policy
+        refuse_status_tuples(fn, _safe_type_hints(fn).get("return", inspect.Parameter.empty))
 
 
 def _check_route_state_provenance(

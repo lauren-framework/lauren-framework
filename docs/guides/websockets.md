@@ -1032,8 +1032,9 @@ app = LaurenFactory.create(AppModule, send_timeout=120.0)  # None: no limit
 
 - A `send` that waits in a WebSocket handler raises `ConnectionAbortedError`, `@on_disconnect` runs with code `1013`, and
   the producer of a stream is closed as it is when a client leaves.
-- A client that reads slowly is left alone. On uvicorn without TLS, any progress counts. Elsewhere lauren cannot see it,
-  so a message gets one more second for every 8 KB.
+- A client that reads slowly is left alone. On uvicorn without TLS, any progress counts; on other systems than Linux it
+  is seen only when the system takes more data, which can be a megabyte at a time. Elsewhere lauren cannot see it, so a
+  message gets one more second for every 8 KB.
 - A client that takes a little every minute keeps its connection. Limit the number of connections per client in your
   proxy if that matters to you.
 - A phone that sleeps for longer than that with a full buffer has to reconnect. For event streams, support
