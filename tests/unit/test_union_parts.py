@@ -431,7 +431,7 @@ def test_a_model_in_the_members_does_not_double_the_work(policy: Any, model: Any
 def test_models_beside_the_unions_are_never_refused_for_their_cost() -> None:
     unions = PydanticUnions(pydantic.TypeAdapter(Union[Holds, HoldsToo]).core_schema)
     value: Any = {"items": [{"number": 1}]}
-    for _ in range(150):
+    for _ in range(90):  # Pydantic itself goes 99 levels deep on Windows
         value = {"child": value, "items": [{"number": index} for index in range(100)]}
     assert unions.validate(value).child is not None
 
