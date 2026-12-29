@@ -16,6 +16,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   WebSocket messages and stream items were as slow. Now a list or dict is read once for all members, and equal unions are
   decided once. The result and the issues are the same as before. Affected: 1.11.0 to 1.17.1, with
   `stdlib_models="warn"`, the default, and `"enforce"`. Until you can upgrade, use `Discriminated[A | B, "kind"]`.
+- The same types could keep a worker busy with many objects that are nested a few levels and hold a value to convert, such
+  as `"1"` for an `int`: with eight members a body of 50 KB took over 7 seconds, also a valid one. The locations of
+  issues that nobody reads are not written any more, and `child: A | B | None` in each member is judged once.
 
 ## [1.17.1] - 2026-12-29
 

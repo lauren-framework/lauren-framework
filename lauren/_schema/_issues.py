@@ -13,7 +13,7 @@ raises, with absolute locations.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -192,6 +192,66 @@ def make_issue(
     return ValidationIssue(loc, issue_type, _bounded(msg), value, dict(ctx) if ctx else None)
 
 
+class Issues:
+    """The issues of a value, gathered from its parts. They get their full ``loc`` when somebody reads them.
+
+    Most are never read: a union tries one member after the other, and forgets why it refused the value once another one
+    takes it. To write the ``loc`` of 50 issues again at every level of nesting took most of the time.
+    """
+
+    __slots__ = ("_count", "_flat", "_parts")
+
+    def __init__(self) -> None:
+        #: What comes before the ``loc``, the issues, and how many of them count.
+        self._parts: list[tuple[tuple[str | int, ...], Sequence[ValidationIssue] | Issues, int]] = []
+        self._count = 0
+        self._flat: list[ValidationIssue] | None = None
+
+    def append(self, issue: ValidationIssue) -> None:
+        self.add((issue,))
+
+    def add(
+        self, issues: Sequence[ValidationIssue] | Issues, *prefix: str | int, most: int | None = None
+    ) -> None:
+        """Add the first ``most`` of ``issues``, below ``prefix``."""
+        count = len(issues) if most is None else min(len(issues), most)
+        if count > 0:
+            self._parts.append((prefix, issues, count))
+            self._count += count
+            self._flat = None
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __iter__(self) -> Iterator[ValidationIssue]:
+        return iter(self._all())
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._all()[index]
+
+    def _all(self) -> list[ValidationIssue]:
+        if self._flat is not None:
+            return self._flat
+        out: list[ValidationIssue] = []
+        todo: list[tuple[tuple[str | int, ...], Sequence[ValidationIssue] | Issues, int]] = [
+            ((), self, self._count)
+        ]
+        while todo:  # no recursion: values may be nested deeply
+            loc, issues, count = todo.pop()
+            if not isinstance(issues, Issues):
+                out.extend([issue.prefixed(*loc) if loc else issue for issue in issues[:count]])
+                continue
+            below = []
+            for prefix, part, most in issues._parts:
+                below.append((loc + prefix, part, min(most, count)))
+                count -= most
+                if count <= 0:
+                    break
+            todo.extend(reversed(below))
+        self._flat = out
+        return out
+
+
 class _Invalid(Exception):
     """Internal: a node rejected its input. ``issues`` carry node-relative ``loc``s.
 
@@ -201,9 +261,9 @@ class _Invalid(Exception):
 
     __slots__ = ("issues", "text")
 
-    def __init__(self, issues: list[ValidationIssue], text: str | None = None) -> None:
+    def __init__(self, issues: Sequence[ValidationIssue] | Issues, text: str | None = None) -> None:
         super().__init__()
-        self.issues = issues
+        self.issues: Any = issues  # to be read like a list
         self.text = text
 
 
