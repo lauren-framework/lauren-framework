@@ -583,6 +583,8 @@ class Request(UrlAccess):
     _life: Any = None
     #: Sends early hints; set by the dispatcher when the server supports them.
     _early_hints: Any = None
+    #: The tuples that came with the request (:class:`lauren._schema._received.Received`), if there can be any.
+    _received: Any = None
 
     def __init__(
         self,

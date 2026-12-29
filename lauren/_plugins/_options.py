@@ -116,6 +116,7 @@ class AppOptions:
     strict_request_scope: bool = False
     response_validation: str = "off"
     json_fallback: str = "warn"
+    response_tuples: str = "status"
     pagination: PaginationConfig | None = None
     routing: RoutingConfig | None = None
     proxy: ProxyConfig | None = None

@@ -563,6 +563,17 @@ class WsLimits:
             return self.burst
         return max(1, math.ceil(self.messages_per_second or 1))
 
+    def exceeded_by(self, message: str | bytes | None) -> bool:
+        """Whether a received message is larger than ``max_message_bytes``."""
+        cap = self.max_message_bytes
+        if cap is None or message is None:
+            return False
+        size = len(message)
+        if isinstance(message, str) and size <= cap < size * 4:
+            # A character is at most 4 UTF-8 bytes: only borderline text is encoded to be measured.
+            size = len(message.encode("utf-8"))
+        return size > cap
+
 
 @dataclass(frozen=True)
 class WsConcurrency:
