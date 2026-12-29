@@ -2,7 +2,7 @@
 
 This repository welcomes contributions from AI coding agents (Claude
 Code, Cursor, Aider, Codex, Continue, etc.). This file is the
-human-readable mirror of `.CLAUDE.md` and is the canonical entry
+human-readable mirror of `CLAUDE.md` and is the canonical entry
 point consulted by agents that follow the [agents.md][agents-md]
 convention.
 
@@ -54,7 +54,7 @@ This is a repository rule, not a suggestion.
 
 1. **Follow the test policy above.** Run the tests that cover your change
    locally; the full suite runs in GitHub Actions on `dev`.
-2. **Read `.CLAUDE.md` first.** It contains the design invariants. An
+2. **Read `CLAUDE.md` first.** It contains the design invariants. An
    agent proposal that violates those invariants should be rejected
    even if it passes tests.
 3. **Add tests for every new behaviour.** Follow the unit/integration

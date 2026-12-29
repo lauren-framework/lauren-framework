@@ -160,23 +160,22 @@ framework, or let the reverse proxy check hosts and limit requests. If you only 
 part of your own app, you do not need a mount: a module with
 [`prefix=` and `guards=`](module-routing.md) stays inside the outer app, and the global middlewares run.
 
-### lifespan
+### Startup and shutdown
 
-Lifespan events (`startup` / `shutdown`) of the sub-app are **not** forwarded.
-If your sub-app needs lifespan, wire it up separately or wrap it:
+A mounted app starts and stops with the outer app. You do not have to wire up its lifespan:
+
+- **A Lauren app** runs its own startup, `@post_construct` hooks included, before the outer app takes requests. An app
+  that already runs is left alone.
+- **Any other ASGI app** receives the lifespan events `startup` and `shutdown`. One that does not support them, such as
+  `StaticFiles`, is mounted all the same.
+
+Mount before the outer app starts: an app that is mounted later gets requests, but is not started. If a mounted app
+fails to start, the outer app does not start either. At shutdown, the apps stop in reverse order. Pass
+`lifespan=False` to keep the events from an ASGI app that something else starts and stops; a Lauren app is started
+anyway:
 
 ```python
-from contextlib import asynccontextmanager
-from starlette.applications import Starlette
-
-@asynccontextmanager
-async def sub_lifespan(app):
-    await db.connect()
-    yield
-    await db.disconnect()
-
-sub = Starlette(routes=[...], lifespan=sub_lifespan)
-app.mount("/sub", sub)
+app.mount("/sub", sub, lifespan=False)
 ```
 
 ---
