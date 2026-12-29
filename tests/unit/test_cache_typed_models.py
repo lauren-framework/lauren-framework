@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
-from typing import Annotated, Any, Generic, Literal, Optional, Sequence, TypeVar, Union
+from typing import Annotated, Any, Dict, Generic, Literal, NamedTuple, Optional, Sequence, TypeVar, Union
 
 import pytest
+from typing_extensions import TypedDict
 
 from lauren.cache import Cache, JsonCacheCodec
+from lauren.config import Secret
 from lauren.serialization import MsgspecEncoder, PydanticEncoder, StdlibJSONEncoder
 from lauren.stores import MemoryStore
 
@@ -388,3 +391,100 @@ async def test_a_type_statement_with_parameters() -> None:
         return pytest.skip("this Pydantic refuses a type statement with parameters")
     value = Report(pages=[HOME], pairs={"a": (HOME, 1)})
     assert await _again(Report, value) == value
+
+
+class Pair(NamedTuple):
+    home: Address
+    count: int
+
+
+class Holder(pydantic.BaseModel):
+    pair: Pair
+    pairs: list[Pair] = []
+    either: Union[Pair, int, None] = None
+
+
+PAIR = Pair(HOME, 1)
+
+
+@ENCODERS
+@pytest.mark.parametrize(
+    "value",
+    [
+        Holder(pair=PAIR),
+        Holder(pair=PAIR, pairs=[PAIR], either=PAIR),
+    ],
+)
+async def test_models_in_named_tuples(value: Any, encoder: Any) -> None:
+    assert await _again(Holder, value, encoder) == value
+
+
+@ENCODERS
+async def test_models_among_the_extra_values(encoder: Any) -> None:
+    try:
+
+        class Extras(pydantic.BaseModel, extra="allow"):
+            __pydantic_extra__: Dict[str, Address]
+            count: int = 0
+
+    except pydantic.errors.PydanticSchemaGenerationError:
+        pytest.skip("Pydantic 2.0 does not resolve this annotation")
+
+    class More(Extras):
+        note: str = ""
+
+    for tp in (Extras, More):
+        value = tp(count=1, x={"zipCode": "1"})
+        assert await _again(tp, value, encoder) == value
+
+
+@dataclasses.dataclass
+class Key:
+    name: str
+    value: Optional[pydantic.SecretStr] = None
+    home: Optional[Address] = None
+
+
+class KeyDict(TypedDict):
+    value: Secret
+
+
+@pytest.mark.parametrize(
+    ("tp", "value"),
+    [
+        (Key, Key("a", pydantic.SecretStr("pw"))),
+        (Optional[Key], Key("a", pydantic.SecretStr("pw"))),
+        (dict[str, Key], {"x": Key("a", pydantic.SecretStr("pw"))}),
+        (KeyDict, {"value": Secret("pw")}),
+        (pydantic.SecretStr, pydantic.SecretStr("pw")),
+        (list[pydantic.SecretStr], [pydantic.SecretStr("pw")]),
+        (list[Secret], [Secret("pw")]),
+    ],
+)
+async def test_a_masked_secret_outside_a_model_is_a_miss(
+    tp: Any, value: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    cache = Cache(MemoryStore(max_entries=10))
+    await cache.set("k", value)
+    with caplog.at_level(logging.WARNING, "lauren"):
+        assert await cache.get("k", type=tp) is None
+    assert len([r for r in caplog.records if "secret" in r.getMessage()]) == 1
+
+
+async def test_a_dataclass_without_its_secret_is_as_before() -> None:
+    """The names in it stay, as nothing in a dataclass is validated here."""
+    entry = {"name": "a", "value": None, "home": {"zip_code": "1"}}
+    assert await _again(Key, Key("a", None, HOME)) == Key(**entry)
+
+
+async def test_a_generic_named_tuple() -> None:
+    if sys.version_info < (3, 11):
+        pytest.skip("needs generic named tuples")
+
+    class Both(NamedTuple, Generic[T]):
+        count: int
+        item: T
+
+    Model = pydantic.create_model("Model", both=(Both[Address], ...))
+    value = Model(both=(1, HOME))
+    assert await _again(Model, value) == value

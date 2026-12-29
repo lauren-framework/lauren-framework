@@ -87,10 +87,11 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
     if is_json_body_type(tp):
         from ._names import MaskedSecret, Reader
 
-        # The fields of a dataclass or TypedDict are not validated, so they stay as they were written.
+        # The fields of a dataclass or TypedDict are not validated, so they stay as they were written,
+        # but a masked secret is as useless there.
         # Pydantic's dataclasses are, and are called with their aliases, which ``validate_as`` would take away.
         own = not is_pydantic_model(tp) and hasattr(tp, "__pydantic_fields__")
-        read = Reader(tp) if own or is_pydantic_model(tp) or is_msgspec_struct(tp) else _identity
+        read = Reader(tp, only_secrets=not (own or is_pydantic_model(tp) or is_msgspec_struct(tp)))
 
         def _model(data: Any) -> Any:
             if not isinstance(data, dict):
@@ -140,6 +141,18 @@ def compile_decoder(tp: Any) -> Callable[[Any], Any]:
             return data
 
         return _scalar
+    if hasattr(origin or tp, "get_secret_value"):
+        from ._names import MaskedSecret, Reader
+
+        check = Reader(tp)
+
+        def _secret(data: Any) -> Any:
+            try:
+                return check(data)
+            except MaskedSecret:
+                raise TypeMismatch(f"{tp!r} is not stored") from None
+
+        return _secret
     return _identity
 
 

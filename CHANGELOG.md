@@ -7,6 +7,26 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+**What to do when you upgrade.** Look at this if you cache dataclasses or `TypedDict`s with a `SecretStr`,
+`SecretBytes` or `lauren.config.Secret`, or such secrets themselves, and read them with `type=`: every such read is a
+miss now, as it is for models since 1.17.1. Leave the secret out of what you cache.
+
+### Fixed
+
+- **A `Stream[T]` got nothing if a middleware had read the body.** With a real server the handler even waited until the
+  client left. Now it gets the records of a body that was read with `request.body()`, `text()` or `json()`. If the
+  body was read with `request.stream()`, it is gone, and the handler gets a `RuntimeError`, as from `request.body()`.
+- **Sessions after a change to a serializer that compresses.** You are affected in 1.17.0 and 1.17.1 if your own session
+  serializer uses `gzip` or `bz2` and users still have sessions that were stored without it. These users got a `503`
+  until their session expired. Now they get a new session, as for all other data that cannot be decoded.
+- **A session serializer that fetches its key with `httpx`** no longer logs users out if the key server drops the
+  connection (`RemoteProtocolError`). They get a `503` for that request, as for other outages.
+- **Typed reads of the cache** find models with aliases also inside a `NamedTuple` and among the extra values of a model
+  with `__pydantic_extra__: dict[str, T]`. They came back with their defaults.
+- **A masked secret in a cached dataclass or `TypedDict`**, or one that was cached by itself (`type=list[SecretStr]`), is
+  a miss with a warning. It came back as a string of asterisks.
+- The guide on proxies and static files said that a mounted app does not get the lifespan events. It does.
+
 ## [1.17.1] - 2026-12-29
 
 **What to do when you upgrade.** Look at this if you cache models with a `SecretStr`, `SecretBytes` or
