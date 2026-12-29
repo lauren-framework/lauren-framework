@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any, Generic, Literal, Optional, TypeVar, Union
+import sys
+from typing import Annotated, Any, Generic, Literal, Optional, Sequence, TypeVar, Union
 
 import pytest
 
@@ -280,3 +281,107 @@ async def test_a_type_without_a_hash() -> None:
         pytest.skip("Pydantic 2.0 refuses such metadata")
 
     assert await _again(Timer, Timer(allTimes={"a": 1})) == Timer(allTimes={"a": 1})
+
+
+@pytest.mark.parametrize("option", ["populate_by_name", "validate_by_name"])
+async def test_a_validator_still_finds_the_names(option: str) -> None:
+    """A model that reads both names got the names of the fields before, and its validators may expect them."""
+
+    class Named(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(**{option: True})  # type: ignore[misc]
+        first_name: str = pydantic.Field("none", alias="firstName")
+
+        @pydantic.model_validator(mode="before")
+        @classmethod
+        def _strip(cls, data: Any) -> Any:
+            return {**data, "first_name": data["first_name"].strip()}
+
+    try:
+        value = Named(first_name="a")
+    except pydantic.ValidationError:  # pragma: no cover
+        pytest.skip("this Pydantic has no such option")
+    if value.first_name != "a":
+        pytest.skip("this Pydantic has no such option")
+    assert await _again(Named, value) == value
+
+
+async def test_a_name_that_is_the_alias_of_another_field() -> None:
+    class Chain(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(populate_by_name=True)
+        a: int = pydantic.Field(0, alias="b")
+        b: int = pydantic.Field(0, alias="c")
+
+    assert await _again(Chain, Chain(b=1, c=2)) == Chain(b=1, c=2)
+
+
+class Swap(msgspec.Struct, rename={"a": "b", "b": "a"}):
+    a: int = 0
+    b: int = 0
+
+
+class Short(msgspec.Struct, rename={"a": "b", "b": "c"}, omit_defaults=True):
+    a: int = 0
+    b: int = 0
+
+
+@ENCODERS
+async def test_a_struct_with_swapped_names(encoder: Any) -> None:
+    assert await _again(Swap, Swap(1, 2), encoder) == Swap(1, 2)
+
+
+async def test_a_struct_that_can_be_read_in_two_ways_is_a_miss() -> None:
+    """``{"b": 1}`` is ``a`` from msgspec's encoder, and ``b`` from others."""
+    assert await _again(Short, Short(1), MsgspecEncoder) is None
+
+
+class Parcel(pydantic.BaseModel):
+    zip_code: str
+    weight: int
+
+
+class ManyOf(pydantic.BaseModel):
+    rows: Union[list[Address], list[Parcel], None] = None
+    seen: Union[Sequence[Address], int, None] = None
+    named: Union[dict[str, Address], dict[str, Parcel], None] = None
+    plain: Union[Address, dict[str, str], None] = None
+    one: Union[Address, Parcel, None] = None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ManyOf(rows=[HOME]),
+        ManyOf(rows=[Parcel(zip_code="1", weight=2)]),
+        ManyOf(seen=[HOME]),
+        ManyOf(named={"x": HOME}),
+        ManyOf(named={"x": Parcel(zip_code="1", weight=2)}),
+        ManyOf(plain={"zip_code": "1"}),
+        ManyOf(one=HOME),
+        ManyOf(one=Parcel(zip_code="1", weight=2)),
+    ],
+)
+async def test_a_union_of_containers(value: Any) -> None:
+    # Older versions of Pydantic take the first member that fits, whatever the entry says.
+    if ManyOf.model_validate(value.model_dump(by_alias=True)) != value:
+        pytest.skip("this Pydantic takes the first member that fits")
+    assert await _again(ManyOf, value) == value
+
+
+async def test_a_path_from_the_end_of_a_list_is_a_miss() -> None:
+    class Ends(pydantic.BaseModel):
+        first: int = pydantic.Field(0, validation_alias=pydantic.AliasPath("all", 0))
+        last: int = pydantic.Field(0, validation_alias=pydantic.AliasPath("all", -1))
+
+    assert await _again(Ends, Ends(all=[1, 2, 3])) is None
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+async def test_a_type_statement_with_parameters() -> None:
+    scope: dict[str, Any] = {}
+    exec("type Pair[K, V] = dict[str, tuple[V, K]]\ntype Page[T] = list[T]", scope)
+
+    Report = pydantic.create_model(
+        "Report", pages=(scope["Page"][Address], []), pairs=(scope["Pair"][int, Address], {})
+    )
+    value = Report(pages=[HOME], pairs={"a": (HOME, 1)})
+    assert await _again(Report, value) == value

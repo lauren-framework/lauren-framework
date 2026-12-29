@@ -19,10 +19,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   default, without an error, also in models inside other models. If it had none, every read was a miss. Now the model
   you stored comes back. Entries that are already in the store can be read as well, and what a read without `type=`
   gives has not changed. Models with `populate_by_name=True` or only a `serialization_alias=` were not affected, nor
-  were Structs with `MsgspecEncoder`. Affected: 1.11.0 to 1.17.0. Until you can upgrade, set `populate_by_name=True`.
+  were Structs with `MsgspecEncoder`. A field that is read from the end of a list (`AliasPath("x", -1)`) makes the entry a
+  miss. Affected: 1.11.0 to 1.17.0. Until you can upgrade, set `populate_by_name=True`; for
+  Structs use `MsgspecEncoder`.
 - **A cached model came back with asterisks as its secret.** You are affected if you read a model with a `SecretStr`,
-  `SecretBytes` or `lauren.config.Secret` with `type=`. An entry never has the secret itself. Such a read is now a
-  miss.
+  `SecretBytes` or `lauren.config.Secret` with `type=`. An entry has the secret itself only if a serializer of
+  yours writes it. Without it such a read is now a miss.
 - Pydantic models with computed fields and `extra="forbid"` can be read from the cache with `type=`. Every read was a
   miss.
 

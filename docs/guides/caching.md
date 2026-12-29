@@ -266,7 +266,10 @@ things are not in the entry, so think twice before you cache such a model:
   so the value is computed again each time, and a warning in the log names the class (since 1.17.1; before, the
   asterisks came back as the secret). Leave the secret out of what you cache.
 - **Fields with `exclude=True`** are left out. They come back with their default, or, without one, the entry is a miss.
-- **Models inside a dataclass or `TypedDict`** come back as dicts, as nothing in these is validated here.
+- **Models inside a dataclass or `TypedDict`** come back as dicts, and secrets inside one as asterisks, as nothing in
+  these is validated here.
+- **Which member of a union it was** is not in the entry either. If two members have the same field names, or one is a
+  `dict[str, str]`, the other one can come back.
 
 ### Stampede protection
 
