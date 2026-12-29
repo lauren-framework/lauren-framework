@@ -366,6 +366,8 @@ class TypeCompiler:
         self._policy = policy or ValidationPolicy()
         self._cache: dict[tuple[Any, int], Node] = {}
         self._building: dict[tuple[Any, int], RefNode] = {}
+        #: The unions of two members or more, without ``None``: ``A | B | None`` in each member is one union.
+        self._unions: dict[tuple[tuple[Any, int], bool], UnionNode] = {}
         #: When true, ``FieldDescriptor`` constraints that do not apply to the
         #: parameter type are dropped (the pre-engine behaviour) with a warning.
         self.soft_legacy = self._policy.stdlib_models != "enforce"
@@ -549,13 +551,17 @@ class TypeCompiler:
         else:
             nodes = [self.node(m, flavor) for m in members]
             strict_nodes = nodes if flavor != LAX else [self.node(m, STRICT) for m in members]
-            inner = UnionNode(
+            union = UnionNode(
                 nodes,
                 strict_nodes,
                 left_to_right=flavor == STRING,
                 strict=flavor == STRICT,
                 limit=self.max_issues,
             )
+            key = _hashable_key(tuple(members), flavor)  # in their order, unlike the types themselves
+            # Not shared with one that differs in ``explicit``: the one further in is built before it is known whether its
+            # members have constraints. That flag decides if the handler gets objects, so each keeps its own.
+            inner = union if key is None else self._unions.setdefault((key, union.explicit), union)
         if not optional:
             return inner
         blank = flavor == STRING and not _accepts_blank(inner)

@@ -34,8 +34,8 @@ from typing import Any
 from .._validation import is_typeddict
 from ._issues import (
     MISSING,
+    Issues,
     ValidationFailed,
-    ValidationIssue,
     _Invalid,
     format_expected,
     invalid,
@@ -51,6 +51,8 @@ _TAKEN: Any = object()
 #: How many times the size of a value may be read to build results anew, for each member of the largest union, and what
 #: is always allowed. Without a memory, a value above this would be read hundreds of times: about ``members ** depth``.
 REBUILDS = 5
+#: Lists and dicts remember what they made of a value. Those of up to so many scalars do not: they are read again.
+SHORT = 8
 REBUILDS_FREE = 5_000
 
 _ATOMS = frozenset({str, int, float, bool, bytes, _NoneType})
@@ -69,7 +71,7 @@ class Verdict:
 
     __slots__ = ("value", "result", "issues", "member", "owner", "spoiled")
 
-    def __init__(self, value: Any, result: Any, issues: list[ValidationIssue] | None, member: Any = None):
+    def __init__(self, value: Any, result: Any, issues: Any, member: Any = None):
         self.value = value  # kept, so that its ``id`` stays taken
         self.result = result
         self.issues = issues
@@ -132,6 +134,14 @@ class Verdicts:
         for part in used[start:]:
             part.owner = None
         del used[start:]
+
+    def settle(self, known: dict[int, Verdict], value: Any, result: Any, issues: Any, start: int) -> Any:
+        """Remember what a list or dict made of ``value``: the members of a union read it one after the other."""
+        if issues:
+            self.give_up(start)
+            known[id(value)] = Verdict(value, None, issues)
+            raise _Invalid(issues)
+        return self.keep(known, value, result, None, start)
 
     def rebuild(self, value: Any) -> None:
         """Count the work to build the result for ``value`` anew. Its parts are included."""
@@ -1068,28 +1078,42 @@ class SequenceNode(Node):
     def validate(self, value: Any) -> Any:
         if not isinstance(value, self._accepted):
             raise invalid(self._code, value)
+        known, start = None, 0
+        elements: Any = value
+        verdicts = VERDICTS.get() if len(elements) > SHORT else verdicts_of(value)
+        if verdicts is not None:
+            known = verdicts.nodes.setdefault(self, {})
+            verdict = known.get(id(value))
+            if verdict is not None:
+                if verdict.issues is not None:
+                    raise _Invalid(verdict.issues)
+                if verdicts.take(verdict):
+                    return verdict.result
+            start = len(verdicts.used)
         validate = self.item.validate
         out: list[Any] = []
         append = out.append
-        issues: list[ValidationIssue] | None = None
-        elements: Any = value
+        issues: Any = None
         for index, element in enumerate(elements):
             try:
                 append(validate(element))
             except _Invalid as exc:
                 if issues is None:
-                    issues = []
-                issues.extend(issue.prefixed(index) for issue in exc.issues)
+                    issues = Issues()
+                issues.add(exc.issues, index)
                 if len(issues) >= self.limit:
                     break
+        result: Any = out
+        if self.container is not list and not issues:
+            try:
+                result = self.container(out)
+            except TypeError:
+                issues = invalid("set_item_not_hashable", value).issues
+        if verdicts is not None and known is not None:
+            return verdicts.settle(known, value, result, issues, start)
         if issues:
             raise _Invalid(issues)
-        if self.container is list:
-            return out
-        try:
-            return self.container(out)
-        except TypeError:
-            raise invalid("set_item_not_hashable", value) from None
+        return result
 
     def project(self, value: Any) -> Any:
         item = self.item
@@ -1121,7 +1145,7 @@ class TupleNode(Node):
     def validate(self, value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
             raise invalid("tuple_type", value)
-        issues: list[ValidationIssue] = []
+        issues: Any = Issues()
         out: list[Any] = []
         for index, node in enumerate(self.items):
             if index >= len(value):
@@ -1130,7 +1154,7 @@ class TupleNode(Node):
             try:
                 out.append(node.validate(value[index]))
             except _Invalid as exc:
-                issues.extend(issue.prefixed(index) for issue in exc.issues)
+                issues.add(exc.issues, index)
         if len(value) > len(self.items):
             ctx = {"field_type": "Tuple", "max_length": len(self.items), "actual_length": len(value)}
             issues.append(make_issue("too_long", value, ctx))
@@ -1166,27 +1190,40 @@ class DictNode(Node):
     def validate(self, value: Any) -> Any:
         if not isinstance(value, Mapping):
             raise invalid("dict_type", value)
+        known, start = None, 0
+        verdicts = VERDICTS.get() if len(value) > SHORT else verdicts_of(value)
+        if verdicts is not None:
+            known = verdicts.nodes.setdefault(self, {})
+            verdict = known.get(id(value))
+            if verdict is not None:
+                if verdict.issues is not None:
+                    raise _Invalid(verdict.issues)
+                if verdicts.take(verdict):
+                    return verdict.result
+            start = len(verdicts.used)
         out: dict[Any, Any] = {}
-        issues: list[ValidationIssue] | None = None
+        issues: Any = None
         key_node, value_node = self.key, self.value
         for k, v in value.items():
             try:
                 new_key = key_node.validate(k)
             except _Invalid as exc:
-                issues = issues or []
-                issues.extend(issue.prefixed(k, "[key]") for issue in exc.issues)
+                issues = issues or Issues()
+                issues.add(exc.issues, k, "[key]")
                 new_key = MISSING
             try:
                 new_value = value_node.validate(v)
             except _Invalid as exc:
-                issues = issues or []
-                issues.extend(issue.prefixed(k) for issue in exc.issues)
+                issues = issues or Issues()
+                issues.add(exc.issues, k)
                 new_value = MISSING
             if issues:
                 if len(issues) >= self.limit:
                     break
                 continue
             out[new_key] = new_value
+        if verdicts is not None and known is not None:
+            return verdicts.settle(known, value, out, issues, start)
         if issues:
             raise _Invalid(issues)
         return out
@@ -1303,7 +1340,7 @@ class UnionNode(Node):
                     if outermost:
                         verdicts.rebuild(value)
                 start = len(verdicts.used)
-            issues: list[ValidationIssue] = []
+            issues: Any = Issues()
             for members, report in rounds:
                 for member in members:
                     try:
@@ -1313,7 +1350,7 @@ class UnionNode(Node):
                             verdicts.give_up(start)
                         if report:
                             label, room = member.label, self.limit - len(issues)
-                            issues.extend(issue.prefixed(label) for issue in exc.issues[:room])
+                            issues.add(exc.issues, label, most=room)
                     else:
                         if verdicts is None or known is None:
                             return result
@@ -1416,7 +1453,8 @@ class DiscriminatedNode(Node):
         try:
             result = node.validate(payload)
         except _Invalid as exc:
-            issues = [issue.prefixed(tag) for issue in exc.issues]
+            issues = Issues()
+            issues.add(exc.issues, tag)
             if verdicts is not None and known is not None:
                 verdicts.give_up(start)
                 known[id(value)] = Verdict(value, None, issues)
@@ -1515,26 +1553,26 @@ class ModelNode(Node):
         if type(value) is not dict and not isinstance(value, Mapping):
             raise invalid("model_type", value, {"class_name": self.cls.__name__})
         kwargs: dict[str, Any] = {}
-        issues: list[ValidationIssue] | None = None
+        issues: Any = None
         get = value.get
         for name, wire, validate, required in self._plan:
             raw = get(wire, MISSING)
             if raw is MISSING:
                 if required:
-                    issues = issues or []
+                    issues = issues or Issues()
                     issues.append(make_issue("missing", loc=(wire,)))
                 continue
             try:
                 kwargs[name] = validate(raw)
             except _Invalid as exc:
-                issues = issues or []
-                issues.extend(issue.prefixed(wire) for issue in exc.issues)
+                issues = issues or Issues()
+                issues.add(exc.issues, wire)
                 if len(issues) >= self.limit:
                     raise _Invalid(issues) from None
         if self.forbid:
             for key in value:
                 if key not in self._known:
-                    issues = issues or []
+                    issues = issues or Issues()
                     issues.append(make_issue("extra_forbidden", value[key], loc=(key,)))
         if issues:
             raise _Invalid(issues)
