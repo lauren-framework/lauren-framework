@@ -277,11 +277,21 @@ def test_a_discriminator_bounds_the_work_of_pydantic_itself(monkeypatch: pytest.
     assert READS[0] == 40
 
 
-@pytest.mark.parametrize(
-    "tp", [_Next, _Next | _Model, _Plain, list[_Plain], int | str, _Mixed, dict[str, Any]]
-)
+@pytest.mark.parametrize("tp", [_Next, _Next | _Model, _Plain, list[_Plain], int | str, dict[str, Any]])
 def test_other_types_go_the_way_they_went(tp: Any) -> None:
     assert plan(tp).unions is None
+
+
+@by_pydantic
+def test_a_union_with_a_pydantic_model_in_it_is_not_refused_for_its_cost() -> None:
+    checked = plan(_Mixed)
+    value: Any = {}
+    for _ in range(12):
+        value = {"child": value}
+    expected = pydantic.TypeAdapter(_Mixed).validate_python(value)
+    assert checked.validate(value) == expected
+    if checked.unions is not None:  # Pydantic counts fields
+        assert checked.unions.beside_models
 
 
 @by_pydantic
